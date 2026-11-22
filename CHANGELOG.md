@@ -8,37 +8,7 @@ and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until 1.0, minor
 versions may contain breaking changes.
 
-## [Unreleased]
-
-### Changed
-
-- Live VM controls allow brief lock contention. The VM record remains readable
-  during an exec, and live status now reports fresh VMM uptime and vCPU health
-  during the command. DELETE can cancel an active local exec before teardown.
-- A single tenant can use the full authenticated HTTP concurrency budget.
-  Operators can configure the node, tenant and VM limits for background commands.
-- Rebuilt guest kernels with the same Linux version can coexist in the default
-  VMM cache. Python fork callers receive a definitive late response by default.
-- Upgrade the VMM and guest agent together. Older in-memory snapshots need
-  their original host/agent pair for recovery. See the [migration steps](vmm/guest/agent/README.md).
-- Network recovery writes version 3 state. Hosts with existing Tarit TAPs need
-  `conntrack` even with networking disabled. See [host requirements](orch/docs/OPERATIONS.md).
-
-### Fixed
-
-- A guest FLUSH no longer blocks a pause or snapshot. On a disk backed by
-  an NBD device, a FLUSH writes every page the host has buffered for it to
-  storage, which under heavy guest writes takes seconds; the block worker
-  served it with the queue held, so a pause that arrived meanwhile ran out
-  of its 5 s budget and the suspend or clone failed (8 of 20 pauses on an
-  Azure host with a guest writing 200 MB/s). The worker now runs the host
-  flush between passes, holding no queue state, and a pause proceeds at
-  once. The FLUSH stays on the avail ring until the flush has finished and
-  the worker runs again, so a snapshot taken in between records it as
-  pending and the restored VM serves it again. The same benchmark: 0 of 20
-  refused, 19 pauses in about 1 ms.
-
-## [0.2.0] - 2026-11-08
+## [Unreleased] (0.2.0 candidate)
 
 ### Added
 
@@ -122,6 +92,17 @@ versions may contain breaking changes.
 
 ### Changed
 
+- Live VM controls allow brief lock contention. The VM record remains readable
+  during an exec, and live status now reports fresh VMM uptime and vCPU health
+  during the command. DELETE can cancel an active local exec before teardown.
+- A single tenant can use the full authenticated HTTP concurrency budget.
+  Operators can configure the node, tenant and VM limits for background commands.
+- Rebuilt guest kernels with the same Linux version can coexist in the default
+  VMM cache. Python fork callers receive a definitive late response by default.
+- Upgrade the VMM and guest agent together. Older in-memory snapshots need
+  their original host/agent pair for recovery. See the [migration steps](vmm/guest/agent/README.md).
+- Network recovery writes version 3 state. Hosts with existing Tarit TAPs need
+  `conntrack` even with networking disabled. See [host requirements](orch/docs/OPERATIONS.md).
 - A restore's RAM CRC check reads only the snapshot's data extents and folds
   the holes into the CRC without reading them, so it costs what the guest
   wrote rather than the RAM size; the CRC is the same. A snapshot with an
@@ -235,6 +216,21 @@ versions may contain breaking changes.
   binaries to verify rolling snapshot-format upgrades.
 
 ### Fixed
+
+- A guest FLUSH no longer blocks a pause or snapshot. On a disk backed by
+  an NBD device, a FLUSH writes every page the host has buffered for it to
+  storage, which under heavy guest writes takes seconds; the block worker
+  served it with the queue held, so a pause that arrived meanwhile ran out
+  of its 5 s budget and the suspend or clone failed (8 of 20 pauses on an
+  Azure host with a guest writing 200 MB/s). The worker now runs the host
+  flush between passes, holding no queue state, and a pause proceeds at
+  once. The FLUSH stays on the avail ring until the flush has finished and
+  the worker runs again, so a snapshot taken in between records it as
+  pending and the restored VM serves it again. The same benchmark: 0 of 20
+  refused, 19 pauses in about 1 ms.
+
+- Share WebSocket bridges drain the close handshake in both directions.
+- Guest repair reports the last reported stage on timeout. Fleet hibernation handoff returns the timestamp persisted by PostgreSQL. See the [release checklist](PRODUCTION_READINESS.md) for qualification status.
 
 - A burst of snapshots or forks on one host all wrote and synced guest RAM
   at once. On a 40-VM soak with a saturated disk, 40% of live snapshots ran
