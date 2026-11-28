@@ -357,7 +357,10 @@ The API server listens on a Unix domain socket and accepts **length-prefixed JSO
 ```
 
 Each connection handles one request → one response, except `attach_pty`, which
-switches the connection to stream framing.
+switches the connection to stream framing. During a guest exec, `status` can
+read the current VM state and uptime. The VMM serializes other framed commands,
+with room for one waiting command. If that queue fills, the next command
+receives an error before it starts.
 
 The maximum accepted frame body is 16 MiB. The server creates a missing socket
 parent directory with mode `0700`, sets the socket node to mode `0600`, and

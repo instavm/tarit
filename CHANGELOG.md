@@ -13,7 +13,8 @@ versions may contain breaking changes.
 ### Changed
 
 - Live VM controls allow brief lock contention. The VM record remains readable
-  during an exec. DELETE can cancel an active local exec before teardown.
+  during an exec, and live status now reports fresh VMM uptime and vCPU health
+  during the command. DELETE can cancel an active local exec before teardown.
 - A single tenant can use the full authenticated HTTP concurrency budget.
   Operators can configure the node, tenant and VM limits for background commands.
 - Rebuilt guest kernels with the same Linux version can coexist in the default

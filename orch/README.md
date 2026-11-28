@@ -171,8 +171,10 @@ budget has its own half-sized concurrency cap. Total admitted handlers are thus
 bounded by the global authenticated cap plus the unauthenticated cap. A global
 cap of one cannot reserve simultaneous capacity for another tenant.
 
-Use `GET /v1/vms/{id}` for the recorded lifecycle state during an exec.
-Live status, balloon, snapshot/fork, pause/suspend/resume, hibernate and
+During an exec, `GET /v1/vms/{id}/status` reads the current uptime and vCPU
+health directly from the VMM. If it observes a guest shutdown, it takes the
+operation gate and confirms the shutdown on the same runtime before recording it.
+Balloon, snapshot/fork, pause/suspend/resume, hibernate and
 egress-policy updates wait briefly for the local VM's operation gate (up to
 100 ms or a quarter of the API request timeout, whichever is shorter). If
 the gate stays busy they return 409. Retry after the current operation

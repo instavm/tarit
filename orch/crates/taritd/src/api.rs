@@ -2568,7 +2568,7 @@ async fn vm_status(
         Owner::Local => {
             let vm = ops::get_local(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
-            ops::status_local(&state, id).await?
+            ops::status_local(&state, &vm).await?
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
@@ -6567,7 +6567,6 @@ pub(crate) mod tests {
             assert_eq!(vm.status(), StatusCode::OK);
             for _ in 0..3 {
                 for (method, suffix, body) in [
-                    ("GET", "/status", serde_json::json!({})),
                     ("GET", "/balloon", serde_json::json!({})),
                     ("PUT", "/balloon", serde_json::json!({"target_mib": 0})),
                     ("POST", "/snapshot", serde_json::json!({"diff": false})),

@@ -441,6 +441,17 @@ pub fn serve_with_controller(socket_path: &str, controller: VmmController) -> st
     // net loops, fds) and unlink the socket, so the orchestrator never leaves
     // an orphaned guest or a stale socket behind.
     install_shutdown_handler(controller.clone(), socket_path.to_string());
+    // Keep mutations ordered, with at most one complete frame waiting in memory.
+    // Guest exec can block this worker for the full guest command timeout.
+    let (control_tx, control_rx) = std::sync::mpsc::sync_channel(1);
+    let control_controller = controller.clone();
+    std::thread::Builder::new()
+        .name("api-control".into())
+        .spawn(move || {
+            for (stream, request) in control_rx {
+                serve_request(stream, request, &control_controller);
+            }
+        })?;
     log::info!("api listening on {socket_path}");
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -487,27 +498,47 @@ pub fn serve_with_controller(socket_path: &str, controller: VmmController) -> st
             }
             continue;
         }
-        // Isolate handler panics: a panic in dispatch must not crash the whole
-        // `vmm serve` process (which would orphan the VM before the orchestrator
-        // can stop it cleanly). Catch it and return a framed error instead.
-        let resp =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(req, &controller)))
-                .unwrap_or_else(|payload| {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| payload.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "unknown panic".to_string());
-                    log::error!("request handler panicked: {msg}");
-                    ApiResponse::Err {
-                        msg: format!("internal error: {msg}"),
-                    }
+        if matches!(req, ApiRequest::Status) {
+            serve_request(stream, req, &controller);
+            continue;
+        }
+        match control_tx.try_send((stream, req)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full((mut stream, _))) => {
+                let response = ApiResponse::Err {
+                    msg: "VMM control queue is full".into(),
+                };
+                write_frame(&mut stream, &encode_response(&response)).unwrap_or_else(|error| {
+                    log::warn!("write busy response: {error}");
                 });
-        if let Err(e) = write_frame(&mut stream, &encode_response_for_frame(&resp)) {
-            log::warn!("write_frame: {e}");
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                return Err(std::io::Error::other("VMM control worker stopped"));
+            }
         }
     }
     Ok(())
+}
+
+fn serve_request(mut stream: UnixStream, req: ApiRequest, controller: &VmmController) {
+    // Isolate handler panics: a panic in dispatch must not crash the whole
+    // `vmm serve` process (which would orphan the VM before the orchestrator
+    // can stop it cleanly). Catch it and return a framed error instead.
+    let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(req, controller)))
+        .unwrap_or_else(|payload| {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            log::error!("request handler panicked: {msg}");
+            ApiResponse::Err {
+                msg: format!("internal error: {msg}"),
+            }
+        });
+    if let Err(e) = write_frame(&mut stream, &encode_response_for_frame(&resp)) {
+        log::warn!("write_frame: {e}");
+    }
 }
 
 fn serve_attach_pty(

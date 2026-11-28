@@ -330,11 +330,12 @@ This differs from `GET /v1/vms/{id}`: `/status` reports sanitized live state,
 uptime, shape, and `vcpu_alive`; it does not expose the VMM's kernel path or
 device configuration.
 
-A live probe can record a guest shutdown. If another operation keeps the VM
-busy past the short control wait, the probe returns `409`. Use
-`GET /v1/vms/{id}` to read the recorded state while a command runs.
+During a guest command, the probe reads fresh status directly from the VMM.
+If the guest has shut down, Tarit takes the VM's operation lock and checks
+the same runtime again before recording the shutdown and ending billing.
+That confirmation can return `409` if the lock stays busy.
 
-Status codes: `200`, `401`, `403`, `404`, `409` (VM busy or outside a live state), `500`, `503`.
+Status codes: `200`, `401`, `403`, `404`, `409` (runtime changed, VM outside a live state, or shutdown confirmation busy), `500`, `503`.
 
 ### SSH keys
 

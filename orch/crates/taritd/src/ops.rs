@@ -144,11 +144,17 @@ async fn observe_vm_control_state(
     state: &AppState,
     id: Uuid,
 ) -> Result<tarit_vmm_client::VmState, OrchError> {
+    Ok(read_live_status(state, id).await?.state)
+}
+
+async fn read_live_status(
+    state: &AppState,
+    id: Uuid,
+) -> Result<tarit_vmm_client::VmStatus, OrchError> {
     let supervisor = Arc::clone(&state.supervisor);
     tokio::task::spawn_blocking(move || supervisor.status_vm(id))
         .await
         .map_err(|error| OrchError::Internal(format!("status reconciliation join: {error}")))?
-        .map(|status| status.state)
 }
 
 fn retain_confirmed_guest_stop(
@@ -2310,7 +2316,7 @@ pub async fn exec_local(
     let gate = state.supervisor.operation_gate(vm_id)?;
     let operation = lock_operation_gate(gate, vm_id, gate_deadline).await?;
     let current = ensure_vm_status(state, vm_id, "exec", &[VmStatus::Running])?;
-    ensure_execution_incarnation(expected_vm, &current)?;
+    ensure_vm_incarnation(expected_vm, &current)?;
     let sup = Arc::clone(&state.supervisor);
     let execution = sup.begin_execution(vm_id, operation)?;
     tokio::task::spawn_blocking(move || sup.exec_vm(vm_id, &command, timeout_ms, &execution))
@@ -2318,13 +2324,13 @@ pub async fn exec_local(
         .map_err(|e| OrchError::Internal(format!("join: {e}")))?
 }
 
-fn ensure_execution_incarnation(expected: &VmRecord, current: &VmRecord) -> Result<(), OrchError> {
+fn ensure_vm_incarnation(expected: &VmRecord, current: &VmRecord) -> Result<(), OrchError> {
     if expected.id != current.id
         || expected.owner_key != current.owner_key
         || expected.created_at != current.created_at
     {
         return Err(OrchError::Conflict(
-            "VM incarnation changed before execution".into(),
+            "VM incarnation changed during operation".into(),
         ));
     }
     Ok(())
@@ -2337,16 +2343,33 @@ async fn lock_live_operation_gate(
     vm_id: Uuid,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, OrchError> {
     let gate = state.supervisor.operation_gate(vm_id)?;
+    lock_live_runtime(state, vm_id, &gate).await
+}
+
+async fn lock_live_runtime(
+    state: &AppState,
+    vm_id: Uuid,
+    gate: &Arc<tokio::sync::Mutex<()>>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, OrchError> {
     let wait_ms = (state.config.api_request_timeout_ms / 4).min(100);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-    let guard = lock_operation_gate(Arc::clone(&gate), vm_id, Some(deadline)).await?;
+    let guard = lock_operation_gate(Arc::clone(gate), vm_id, Some(deadline)).await?;
     // A deletion or wake can replace the runtime while this request is queued.
-    if !Arc::ptr_eq(&gate, &state.supervisor.operation_gate(vm_id)?) {
+    ensure_live_runtime(state, vm_id, gate)?;
+    Ok(guard)
+}
+
+fn ensure_live_runtime(
+    state: &AppState,
+    vm_id: Uuid,
+    gate: &Arc<tokio::sync::Mutex<()>>,
+) -> Result<(), OrchError> {
+    if !Arc::ptr_eq(gate, &state.supervisor.operation_gate(vm_id)?) {
         return Err(OrchError::Conflict(format!(
-            "VM {vm_id} runtime changed while waiting"
+            "VM {vm_id} runtime changed during operation"
         )));
     }
-    Ok(guard)
+    Ok(())
 }
 
 async fn lock_operation_gate(
@@ -3134,7 +3157,7 @@ async fn ensure_active_local_owned(
         return Err(OrchError::NotFound(format!("VM {id} not found")));
     }
     if let Some(expected) = expected_vm {
-        ensure_execution_incarnation(expected, &current)?;
+        ensure_vm_incarnation(expected, &current)?;
     }
     if current.status == VmStatus::Hibernated {
         resume_hibernated_local_locked(state, id, false).await
@@ -4756,16 +4779,32 @@ pub fn get_local(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
 
 /// Live VMM status for a locally-owned VM (state/uptime/vcpus/mem/vcpu_alive),
 /// queried from the `vmm serve` process over its UDS.
-pub async fn status_local(state: &AppState, id: Uuid) -> Result<serde_json::Value, OrchError> {
-    ensure_vm_status(state, id, "query live status for", LIVE_CONTROL_STATUSES)?;
-    let _operation = lock_live_operation_gate(state, id).await?;
-    let record = ensure_vm_status(state, id, "query live status for", LIVE_CONTROL_STATUSES)?;
-    let sup = Arc::clone(&state.supervisor);
-    let status = tokio::task::spawn_blocking(move || sup.status_vm(id))
-        .await
-        .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+pub async fn status_local(
+    state: &AppState,
+    expected: &VmRecord,
+) -> Result<serde_json::Value, OrchError> {
+    let id = expected.id;
+    let live_record = || {
+        let record = ensure_vm_status(state, id, "query live status for", LIVE_CONTROL_STATUSES)?;
+        ensure_vm_incarnation(expected, &record)?;
+        Ok::<_, OrchError>(record)
+    };
+    live_record()?;
+    let runtime = state.supervisor.operation_gate(id)?;
+    let mut status = read_live_status(state, id).await?;
+    ensure_live_runtime(state, id, &runtime)?;
     if status.state == tarit_vmm_client::VmState::Stopped {
-        retain_confirmed_guest_stop(state, record, Timestamp::now())?;
+        // Recording shutdown changes lifecycle and billing. Confirm it on the
+        // same runtime under its operation gate before publishing either change.
+        let _operation = lock_live_runtime(state, id, &runtime).await?;
+        status = read_live_status(state, id).await?;
+        ensure_live_runtime(state, id, &runtime)?;
+        let record = live_record()?;
+        if status.state == tarit_vmm_client::VmState::Stopped {
+            retain_confirmed_guest_stop(state, record, Timestamp::now())?;
+        }
+    } else {
+        live_record()?;
     }
     serde_json::to_value(status).map_err(|e| OrchError::Internal(format!("status encode: {e}")))
 }
@@ -5613,6 +5652,96 @@ mod tests {
             rollback_plan(VmStatus::Suspended, VmStatus::Running),
             Some(RollbackPlan::Suspend)
         );
+    }
+
+    #[test]
+    fn live_status_rechecks_the_runtime_before_recording_shutdown() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        use tarit_vmm_client::{ApiRequest, ApiResponse, VmState};
+
+        // A replacement between request and response must never inherit the
+        // old runtime's billing end. A stopped reply on the same runtime must
+        // also survive a second observation under the operation gate.
+        for (replace, confirmed_state) in [
+            (true, VmState::Stopped),
+            (false, VmState::Running),
+            (false, VmState::Stopped),
+        ] {
+            let (state, _rx) = test_state_with_durable_writer();
+            let id = insert_running_vm(&state);
+            let record = vm_get(&state, id).unwrap();
+            state.store.lock().unwrap().insert_vm(&record).unwrap();
+            let socket = PathBuf::from(format!("/tmp/tarit-status-{id}.sock"));
+            let listener = UnixListener::bind(&socket).unwrap();
+            state
+                .supervisor
+                .install_test_control_runtime(id, socket.clone());
+            let supervisor = state.supervisor.clone();
+            let server = std::thread::spawn(move || {
+                for observed in [VmState::Stopped, confirmed_state] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut length = [0; 4];
+                    stream.read_exact(&mut length).unwrap();
+                    let mut body = vec![0; u32::from_be_bytes(length) as usize];
+                    stream.read_exact(&mut body).unwrap();
+                    assert!(matches!(
+                        serde_json::from_slice(&body),
+                        Ok(ApiRequest::Status)
+                    ));
+                    if replace {
+                        supervisor.install_test_control_runtime(id, "replacement.sock".into());
+                    }
+                    let response = ApiResponse::Status(tarit_vmm_client::VmStatus {
+                        state: observed,
+                        uptime_ms: 42,
+                        vcpus: 1,
+                        mem_mib: 256,
+                        volumes: 0,
+                        nets: 0,
+                        kernel: "kernel".into(),
+                        vcpu_alive: observed == VmState::Running,
+                    });
+                    let data = serde_json::to_vec(&response).unwrap();
+                    stream
+                        .write_all(&(data.len() as u32).to_be_bytes())
+                        .unwrap();
+                    stream.write_all(&data).unwrap();
+                    if replace {
+                        break;
+                    }
+                }
+            });
+            let reply = test_runtime().block_on(status_local(&state, &record));
+            if replace {
+                assert!(matches!(reply, Err(OrchError::Conflict(_))), "{reply:?}");
+            } else {
+                assert_eq!(reply.unwrap()["state"], serde_json::json!(confirmed_state));
+            }
+            let stopped = !replace && confirmed_state == VmState::Stopped;
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get_billing_end(id)
+                    .unwrap()
+                    .is_some(),
+                stopped
+            );
+            assert_eq!(
+                matches!(
+                    lifecycle_state(&state, id).unwrap(),
+                    Some(LifecycleState::Reconciling {
+                        stopped_at: Some(_),
+                        ..
+                    })
+                ),
+                stopped
+            );
+            server.join().unwrap();
+            std::fs::remove_file(socket).unwrap();
+        }
     }
 
     #[test]
