@@ -1052,8 +1052,8 @@ async fn internal_status(
     identity: Option<Extension<ApiIdentity>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
-    Ok(Json(ops::status_local(&state, id).await?))
+    let vm = enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
+    Ok(Json(ops::status_local(&state, &vm).await?))
 }
 
 async fn internal_pause(

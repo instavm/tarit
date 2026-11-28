@@ -134,7 +134,11 @@ vmm kernel install [--output <PATH>] [--force]
 
 The command downloads the version and URL embedded at build time, requires
 HTTPS, verifies the embedded SHA-256, and installs with an atomic rename.
-`TARIT_KERNEL` overrides the default path. `--force` replaces a regular file
+The default cache stores each build under `kernels/<linux-version>/<sha256>/vmlinux`.
+A matching installation at the previous version-only path is still usable offline.
+After upgrading, run `vmm kernel install` as the account that starts the VMM to
+install a changed pin before starting guests non-interactively. An older binary
+can continue using its installed kernel. `TARIT_KERNEL` overrides the default path. `--force` replaces a regular file
 whose checksum is wrong; symlinks and non-regular files are rejected.
 
 ### `vmm serve` (`server`): Start the API server
@@ -353,7 +357,10 @@ The API server listens on a Unix domain socket and accepts **length-prefixed JSO
 ```
 
 Each connection handles one request → one response, except `attach_pty`, which
-switches the connection to stream framing.
+switches the connection to stream framing. During a guest exec, `status` can
+read the current VM state and uptime. The VMM serializes other framed commands,
+with room for one waiting command. If that queue fills, the next command
+receives an error before it starts.
 
 The maximum accepted frame body is 16 MiB. The server creates a missing socket
 parent directory with mode `0700`, sets the socket node to mode `0600`, and

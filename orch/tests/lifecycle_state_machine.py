@@ -10,6 +10,7 @@ import os
 import random
 import re
 import sqlite3
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -454,9 +455,41 @@ class Gate:
                 ancestor = proc_vmm[ancestor]
             assert ancestor in resident_pids, (label, pid, proc_vmm, resident_pids)
 
+    def live_status_during_exec(self, vm_id: str) -> None:
+        path = f"/v1/vms/{vm_id}"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            command = pool.submit(self.request, "POST", "/v1/execute", {
+                "vm_id": vm_id,
+                "command": "sleep 30 && echo status-probe-complete",
+                "timeout_ms": 45000,
+            })
+            # A busy balloon read confirms that exec owns this VM's gate.
+            deadline = time.monotonic() + 5
+            while self.request("GET", path + "/balloon", expected={200, 409})[0] != 409:
+                assert time.monotonic() < deadline, "exec never acquired the operation gate"
+                time.sleep(0.05)
+
+            prior_uptime = None
+            for _ in range(3):
+                start = time.monotonic()
+                _, status = self.request("GET", path + "/status", timeout=2)
+                elapsed_ms = (time.monotonic() - start) * 1000
+                assert not command.done(), "status waited for exec to finish"
+                assert status["state"] == "running" and status["vcpu_alive"], status
+                uptime = status["uptime_ms"]
+                assert prior_uptime is None or uptime > prior_uptime, status
+                print(f"live status during exec: {elapsed_ms:.1f} ms, uptime {uptime} ms",
+                      flush=True)
+                prior_uptime = uptime
+                time.sleep(0.1)
+            _, result = command.result()
+            assert result["status"] == "completed" and result["exit_code"] == 0, result
+            assert result["stdout"].strip() == "status-probe-complete", result
+
     def deterministic(self) -> None:
         print("== deterministic lifecycle transition table ==", flush=True)
         source = self.create("source-v1")
+        self.live_status_during_exec(source)
         assert self.balloon(source, 257) == -1
         assert self.balloon(source, 32) == 32
         self.assert_invariants("create")
