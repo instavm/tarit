@@ -2299,7 +2299,10 @@ pub async fn exec_local(
     gate_deadline: Option<tokio::time::Instant>,
 ) -> Result<(i32, String, String, u64), OrchError> {
     let vm_id = expected_vm.id;
-    ensure_active_local_for_vm(state, expected_vm, tenant).await?;
+    ensure_active_local_checked(state, vm_id, tenant, |current| {
+        ensure_vm_incarnation(expected_vm, current)
+    })
+    .await?;
     let gate = state.supervisor.operation_gate(vm_id)?;
     let operation = lock_operation_gate(gate, vm_id, gate_deadline).await?;
     let current = ensure_vm_status(state, vm_id, "exec", &[VmStatus::Running])?;
@@ -3115,15 +3118,19 @@ pub(crate) fn activation_gate(state: &AppState, id: Uuid) -> Result<ActivationGa
     })
 }
 
-/// Make a logical VM runnable, coalescing every concurrent wake source into
-/// one restore. This is deliberately callable before a supervisor operation
-/// gate exists: hibernation removes the old runtime and its operation gate.
-pub(crate) async fn ensure_active_local_for_vm(
+/// A PTY waiter must still see the same owner it authorized before queueing.
+pub(crate) async fn ensure_active_local_for_pty(
     state: &AppState,
     vm: &VmRecord,
     tenant: &str,
 ) -> Result<VmRecord, OrchError> {
-    ensure_active_local_owned(state, vm.id, tenant, None, Some(vm)).await
+    ensure_active_local_checked(state, vm.id, tenant, |current| {
+        if current.owner_key != vm.owner_key {
+            return Err(cluster::vm_not_found(state, vm.id));
+        }
+        ensure_vm_incarnation(vm, current)
+    })
+    .await
 }
 
 /// Share ownership must be checked under the activation gate, before waking
@@ -3133,25 +3140,28 @@ pub(crate) async fn ensure_active_local_for_owner(
     id: Uuid,
     owner_key: &str,
 ) -> Result<VmRecord, OrchError> {
-    ensure_active_local_owned(state, id, owner_key, Some(owner_key), None).await
+    ensure_active_local_checked(state, id, owner_key, |current| {
+        if current.owner_key.as_deref() != Some(owner_key) {
+            return Err(OrchError::NotFound(format!("VM {id} not found")));
+        }
+        Ok(())
+    })
+    .await
 }
 
-async fn ensure_active_local_owned(
+/// Make a logical VM runnable, coalescing every concurrent wake source into
+/// one restore. This is deliberately callable before a supervisor operation
+/// gate exists: hibernation removes the old runtime and its operation gate.
+async fn ensure_active_local_checked(
     state: &AppState,
     id: Uuid,
     wake_tenant: &str,
-    owner_key: Option<&str>,
-    expected_vm: Option<&VmRecord>,
+    check: impl FnOnce(&VmRecord) -> Result<(), OrchError>,
 ) -> Result<VmRecord, OrchError> {
     let gate = activation_gate(state, id)?;
     let _activation = gate.lock().await;
     let current = get_local(state, id)?;
-    if owner_key.is_some_and(|owner| current.owner_key.as_deref() != Some(owner)) {
-        return Err(OrchError::NotFound(format!("VM {id} not found")));
-    }
-    if let Some(expected) = expected_vm {
-        ensure_vm_incarnation(expected, &current)?;
-    }
+    check(&current)?;
     if current.status == VmStatus::Hibernated {
         resume_hibernated_local_locked(state, id, wake_tenant, false).await
     } else {

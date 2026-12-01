@@ -65,6 +65,15 @@ pub(crate) fn set_test_authoritative_owner(
         );
 }
 
+pub(crate) fn vm_not_found(state: &AppState, id: Uuid) -> OrchError {
+    let registry = if state.fleet.is_some() {
+        "fleet"
+    } else {
+        "cluster"
+    };
+    OrchError::NotFound(format!("vm {id} not found in {registry}"))
+}
+
 /// Resolve the owner of `id`. In cluster mode the fleet ownership map is
 /// authoritative and unavailable authority fails closed. Single-host mode
 /// falls back to the local store so the node still answers for VMs it owns.
@@ -74,7 +83,7 @@ pub async fn resolve_owner(state: &AppState, id: Uuid) -> Result<Owner, OrchErro
             .get_vm_host(id)
             .await
             .map_err(|error| OrchError::Internal(format!("fleet get_vm_host: {error}")))?
-            .ok_or_else(|| OrchError::NotFound(format!("vm {id} not found in fleet")))?;
+            .ok_or_else(|| vm_not_found(state, id))?;
         if host_id == state.config.host_id {
             return Ok(Owner::Local);
         }
@@ -130,7 +139,7 @@ pub async fn resolve_owner(state: &AppState, id: Uuid) -> Result<Owner, OrchErro
     if exists {
         Ok(Owner::Local)
     } else {
-        Err(OrchError::NotFound(format!("vm {id} not found in cluster")))
+        Err(vm_not_found(state, id))
     }
 }
 

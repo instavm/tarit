@@ -817,7 +817,7 @@ async fn ensure_local_vm_for_pty(
         Owner::Local => {
             let vm = ops::get_local(state, vm_id)?;
             ensure_vm_access(identity, &vm)?;
-            ops::ensure_active_local_for_vm(state, &vm, &identity.tenant).await?;
+            ops::ensure_active_local_for_pty(state, &vm, &identity.tenant).await?;
             Ok(())
         }
         // TODO: proxy the WebSocket to the peer returned here once the internal
