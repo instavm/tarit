@@ -817,13 +817,7 @@ async fn ensure_local_vm_for_pty(
         Owner::Local => {
             let vm = ops::get_local(state, vm_id)?;
             ensure_vm_access(identity, &vm)?;
-            if let Some(owner_key) = vm.owner_key.as_deref() {
-                ops::ensure_active_local_for_owner(state, vm_id, owner_key).await?;
-            } else {
-                // Only admins can authorize an unowned legacy VM. Preserve
-                // that access without treating the admin's tenant as its owner.
-                ops::ensure_active_local(state, vm_id).await?;
-            }
+            ops::ensure_active_local_for_vm(state, &vm, &identity.tenant).await?;
             Ok(())
         }
         // TODO: proxy the WebSocket to the peer returned here once the internal

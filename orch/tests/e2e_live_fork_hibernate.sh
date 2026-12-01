@@ -644,12 +644,21 @@ if [ "${TARIT_TEST_SHARE:-0}" = 1 ]; then
     "command -v busybox >/dev/null; mkdir -p /usr/libexec/tarit /run/tarit /tmp/tarit-share; printf '%s\\n' '#!/bin/sh' 'set -eu' 'test \"\$TARIT_POST_FORK\" = 1' 'test -f /run/tarit/cached-token' 'printf started > /run/tarit/mixed-hook-started' 'sleep 2' 'rm -f /run/tarit/cached-token' 'printf \"repaired:%s\\n\" \"\$TARIT_CLONE_ID\" > /run/tarit/mixed-userspace-token' 'printf REPAIRED_SHARE > /tmp/tarit-share/index.html' > /usr/libexec/tarit/post-fork; chmod 0755 /usr/libexec/tarit/post-fork; printf inherited-token > /run/tarit/cached-token; printf UNREPAIRED_SHARE > /tmp/tarit-share/index.html; busybox httpd -f -p 18080 -h /tmp/tarit-share >/tmp/tarit-share.log 2>&1 & echo mixed-ingress-ready" \
     'mixed-ingress-ready'
   SHARE_JSON=$(api -H 'Content-Type: application/json' \
-    -d "{\"vm_id\":\"$RECOVERY_ID\",\"guest_port\":18080,\"visibility\":\"public\"}" \
+    -d "{\"vm_id\":\"$RECOVERY_ID\",\"guest_port\":18080,\"visibility\":\"private\"}" \
     "$BASE_URL/v1/shares")
+  SHARE_ID=$(printf '%s' "$SHARE_JSON" | json_field id)
+  share_request() {
+    curl -fsS --max-time 90 -H "X-Tarit-Share-Token: $share_token" -H "Host: $SHARE_SLUG.shares.e2e.test" "http://127.0.0.1:$SHARE_PORT/"
+  }
   SHARE_SLUG=$(printf '%s' "$SHARE_JSON" | json_field slug)
   api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate" | grep -q '"status":"hibernated"'
   [ -z "$(vmm_pids_for_id "$RECOVERY_ID")" ] || { echo "FAIL: mixed-ingress fixture VMM survived hibernate"; exit 1; }
 
+  stop_taritd
+  export TARIT_REQUIRE_POST_FORK_HOOK=1
+  start_taritd
+  share_token=$(api -X POST "$BASE_URL/v1/shares/$SHARE_ID/tokens" | json_field token)
+  mixed_start=$(now_ms)
   MIXED_PIDS=()
   for index in $(seq 1 4); do
     (expect_exec "$RECOVERY_ID" \
@@ -658,15 +667,15 @@ if [ "${TARIT_TEST_SHARE:-0}" = 1 ]; then
     MIXED_PIDS+=("$!")
   done
   (api -H 'Content-Type: application/json' -d '{"cols":80,"rows":24}' \
-    "$BASE_URL/v1/vms/$RECOVERY_ID/pty/sessions" >"$DIR/mixed-pty.json") &
+    "$BASE_URL/v1/vms/$RECOVERY_ID/pty/sessions" >"$DIR/mixed-pty.json" &&
+    [ "$(( $(now_ms) - mixed_start ))" -ge 2000 ]) &
   MIXED_PIDS+=("$!")
   (python3 "$ROOT/orch/tests/ssh_pty_test.py" \
     "$DIR/ssh-client-ed25519" "$SSH_PORT" "$RECOVERY_ID" 127.0.0.1 \
     'if [ -e /run/tarit/cached-token ]; then echo UNREPAIRED_SSH; exit 97; fi; echo REPAIRED_SSH' \
     REPAIRED_SSH >"$DIR/mixed-ssh.log" 2>&1) &
   MIXED_PIDS+=("$!")
-  (curl -fsS --max-time 90 -H "Host: $SHARE_SLUG.shares.e2e.test" \
-    "http://127.0.0.1:$SHARE_PORT/" >"$DIR/mixed-share.out") &
+  (share_request >"$DIR/mixed-share.out") &
   MIXED_PIDS+=("$!")
 
   MIXED_FAILED=0
@@ -690,6 +699,24 @@ if [ "${TARIT_TEST_SHARE:-0}" = 1 ]; then
   expect_exec "$RECOVERY_ID" \
     'test ! -e /run/tarit/cached-token && grep -q "^repaired:" /run/tarit/mixed-userspace-token && test -e /run/tarit/mixed-hook-started' \
     ''
+  # An ACK from an image without the required hook must never admit a
+  # child or wake the source, including via the already-authorized share.
+  expect_exec "$RECOVERY_ID" 'rm -f /usr/libexec/tarit/post-fork' ''
+  fork_status=$(curl -sS --max-time 90 -o "$DIR/missing-hook-fork.json" -w '%{http_code}' \
+    -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/fork")
+  [[ "$fork_status" =~ ^[45][0-9][0-9]$ ]]
+  expect_exec "$RECOVERY_ID" 'echo parent-alive' parent-alive
+  api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate" | grep -q '"status":"hibernated"'
+  share_token=$(api -X POST "$BASE_URL/v1/shares/$SHARE_ID/tokens" | json_field token)
+  if exec_request "$RECOVERY_ID" 'echo premature' >/dev/null ||
+    api -H 'Content-Type: application/json' -d '{"cols":80,"rows":24}' "$BASE_URL/v1/vms/$RECOVERY_ID/pty/sessions" >/dev/null ||
+    python3 "$ROOT/orch/tests/ssh_pty_test.py" "$DIR/ssh-client-ed25519" "$SSH_PORT" "$RECOVERY_ID" 127.0.0.1 ||
+    share_request >/dev/null; then
+    echo 'FAIL: guest without required hook admitted ingress' >&2
+    exit 1
+  fi
+  api "$BASE_URL/v1/vms/$RECOVERY_ID" | grep -q '"status":"hibernated"'
+  [ -z "$(vmm_pids_for_id "$RECOVERY_ID")" ]
 else
   echo "== SSH gateway is an authenticated activation source =="
   api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate" | grep -q '"status":"hibernated"'

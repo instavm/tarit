@@ -1950,13 +1950,21 @@ pub(crate) struct VerifiedSnapshotIntegrity {
     chunk_size: u64,
 }
 
+/// An operator golden: the only VM state taritd hands to more than one tenant.
+///
+/// The type itself is the marker. Its fields are private to this module and
+/// the only constructor is [`VmmSupervisor::create_golden`], which cold-boots
+/// a warm class from an operator-provided rootfs and runs the operator's
+/// prewarm command before any tenant can reach the VM. A tenant snapshot
+/// (`SnapshotRecord`) can never become one, so customer-derived RAM or disk
+/// only restores into its own tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GoldenBundle {
+pub(crate) struct OperatorGolden {
     snapshot_path: String,
     overlay_path: Option<String>,
 }
 
-impl GoldenBundle {
+impl OperatorGolden {
     pub(crate) fn snapshot_path(&self) -> &str {
         &self.snapshot_path
     }
@@ -3525,7 +3533,7 @@ pub struct VmmSupervisor {
     /// Ready golden snapshot of each restore warm class, by the class's
     /// spawn configuration. Its files live until the class is retired or
     /// taritd shuts down.
-    goldens: Mutex<HashMap<VmSpawnConfig, GoldenBundle>>,
+    goldens: Mutex<HashMap<VmSpawnConfig, OperatorGolden>>,
     /// Warm classes taritd added on its own for VM shapes that creates ask
     /// for, with when each was last asked for.
     learned: Mutex<HashMap<VmSpawnConfig, LearnedClass>>,
@@ -6530,7 +6538,7 @@ impl VmmSupervisor {
         let client = VmmClient::new(&vm.socket_path).with_request_timeout(LIFECYCLE_OP_TIMEOUT);
         let restore_path = runtime.guest_snapshot.as_deref().unwrap_or(snapshot_path);
         let volume_override = runtime_volume_configs(&runtime.data_volumes);
-        if let Err(e) = client.restore_with_memory_target(
+        if let Err(e) = client.restore_with_repair_policy(
             restore_path,
             overlay.clone(),
             Some(net_override),
@@ -6538,6 +6546,11 @@ impl VmmSupervisor {
             tarit_vmm_client::RestoreMemoryPolicy::Auto,
             memory_integrity,
             vm_config.target_memory_mib,
+            Some(if self.config.require_post_fork_hook {
+                tarit_proto::CloneRepairPolicy::RequireHook
+            } else {
+                tarit_proto::CloneRepairPolicy::Identity
+            }),
         ) {
             return Err(self.cleanup_boot_failure(
                 id,
@@ -6718,7 +6731,7 @@ impl VmmSupervisor {
     pub(crate) async fn create_golden(
         self: Arc<Self>,
         class: WarmClass,
-    ) -> Result<GoldenBundle, OrchError> {
+    ) -> Result<OperatorGolden, OrchError> {
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
         self.run_owned_task(id, SpawnPurpose::Refill, move |task| async move {
@@ -6732,7 +6745,7 @@ impl VmmSupervisor {
         id: Uuid,
         class: WarmClass,
         task: &OwnedTaskControl,
-    ) -> Result<GoldenBundle, OrchError> {
+    ) -> Result<OperatorGolden, OrchError> {
         let spec = VmSpawnConfig::from_warm_class(&self.config, &class);
         let ticket = self
             .begin_boot_with_registration(
@@ -6963,7 +6976,7 @@ impl VmmSupervisor {
             return Err(self.discard_booted_vm(booted));
         }
         self.finish_booted_vm(id, booted.control, &booted.vm)?;
-        Ok(GoldenBundle {
+        Ok(OperatorGolden {
             snapshot_path: durable_snapshot_path.display().to_string(),
             overlay_path,
         })
@@ -6973,7 +6986,7 @@ impl VmmSupervisor {
     pub(crate) async fn spawn_warm_restore(
         self: Arc<Self>,
         class: WarmClass,
-        bundle: GoldenBundle,
+        bundle: OperatorGolden,
     ) -> Result<(), OrchError> {
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
@@ -6989,7 +7002,7 @@ impl VmmSupervisor {
         self: Arc<Self>,
         id: Uuid,
         class: WarmClass,
-        bundle: GoldenBundle,
+        bundle: OperatorGolden,
         task: &OwnedTaskControl,
     ) -> Result<(), OrchError> {
         let spec = VmSpawnConfig::from_warm_class(&self.config, &class);
@@ -7153,14 +7166,14 @@ impl VmmSupervisor {
     }
 
     /// Make a warm class's golden snapshot available for on-demand restores.
-    pub(crate) fn publish_golden(&self, spec: VmSpawnConfig, bundle: GoldenBundle) {
+    pub(crate) fn publish_golden(&self, spec: VmSpawnConfig, bundle: OperatorGolden) {
         if let Ok(mut goldens) = self.goldens.lock() {
             goldens.insert(spec, bundle);
         }
     }
 
     /// The ready golden snapshot for a warm class's spawn configuration.
-    pub(crate) fn golden(&self, spec: &VmSpawnConfig) -> Option<GoldenBundle> {
+    pub(crate) fn golden(&self, spec: &VmSpawnConfig) -> Option<OperatorGolden> {
         self.goldens.lock().ok()?.get(spec).cloned()
     }
 
@@ -10757,6 +10770,7 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -11234,6 +11248,7 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -13112,7 +13127,7 @@ mod tests {
 
     #[test]
     fn golden_bundle_restores_from_its_captured_disk_upper() {
-        let (snapshot, overlay) = GoldenBundle {
+        let (snapshot, overlay) = OperatorGolden {
             snapshot_path: "golden.ram".into(),
             overlay_path: Some("golden.cow".into()),
         }
@@ -13177,7 +13192,7 @@ mod tests {
             caller_supervisor
                 .spawn_warm_restore(
                     class,
-                    GoldenBundle {
+                    OperatorGolden {
                         snapshot_path: "golden.snap".into(),
                         overlay_path: Some("golden.cow".into()),
                     },
@@ -14074,7 +14089,7 @@ mod tests {
         let class = WarmClass::learned(1, 256, Some(PathBuf::from("/images/node")), 4, None);
         assert!(!supervisor.set_learned_prewarm(&spec, Some("node -e 0".into())));
         assert!(supervisor.learn_warm_class(spec.clone(), class, 4));
-        let bundle = |name: &str| GoldenBundle {
+        let bundle = |name: &str| OperatorGolden {
             snapshot_path: format!("target/never-created/{name}.snap"),
             overlay_path: None,
         };
@@ -14119,7 +14134,7 @@ mod tests {
             let spec = spawn_config(false, Some(PathBuf::from(format!("/images/{name}"))));
             supervisor.publish_golden(
                 spec.clone(),
-                GoldenBundle {
+                OperatorGolden {
                     snapshot_path: snapshot.display().to_string(),
                     overlay_path: Some(overlay.display().to_string()),
                 },

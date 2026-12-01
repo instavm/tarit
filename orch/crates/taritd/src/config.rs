@@ -750,6 +750,8 @@ pub struct Config {
     /// always opens the base image immutably and gives each VM a private CoW
     /// overlay, regardless of this setting. Env TARIT_ROOTFS_READONLY.
     pub rootfs_read_only: bool,
+    /// Fail restore if the guest cannot confirm running its post-fork hook.
+    pub require_post_fork_hook: bool,
     /// Expose raw tenant names and VM ids as labels on the authenticated
     /// `/metrics` endpoint. Off by default: tenant and vm_id labels are replaced
     /// with a stable short hash so scraping cannot enumerate tenant or VM
@@ -1147,6 +1149,7 @@ impl Config {
             enable_net,
             guest_dns,
             rootfs_read_only,
+            require_post_fork_hook: env_bool_checked("TARIT_REQUIRE_POST_FORK_HOOK", false)?,
             metrics_expose_tenant_labels,
             api_max_in_flight,
             async_execution_limits,
