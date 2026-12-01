@@ -477,28 +477,20 @@ impl VirtioNetMmio {
     /// raised just before the snapshot captured the vCPUs exists nowhere
     /// else, and the guest would wait for it forever. The guest reads the
     /// status before acting, so a repeated interrupt is harmless.
-    pub fn reassert_pending_interrupt(&self) {
+    pub fn reassert_pending_interrupt(&self) -> MmioWriteResult {
         #[cfg(target_os = "linux")]
-        {
-            if self.interrupt_status.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            if let Ok(guard) = self.try_lock_state(&self.irq_evt, "irq_evt") {
-                if let Some(evt) = guard.as_ref() {
-                    let _ = evt.write(1);
-                }
+        if self.interrupt_status.load(Ordering::SeqCst) != 0 {
+            if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
+                super::signal_irq(evt).map_err(crate::bus::MmioError::Interrupt)?;
             }
         }
+        Ok(())
     }
 
     fn trigger_interrupt(&self) -> MmioWriteResult {
         self.interrupt_status
             .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
-        if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
-            let _ = evt.write(1);
-        }
-        Ok(())
+        self.reassert_pending_interrupt()
     }
 
     fn queue_config(&self, idx: usize) -> Result<Option<QueueConfig>, MmioError> {
@@ -2548,10 +2540,10 @@ mod tests {
         let dev = VirtioNetMmio::new(6, [0; 6]);
         let evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).expect("evt");
         dev.set_irq_evt(evt.try_clone().expect("clone evt"));
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert!(evt.read().is_err(), "nothing pending, nothing raised");
         dev.interrupt_status.store(1, Ordering::SeqCst);
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert_eq!(evt.read().expect("interrupt raised"), 1);
     }
 }

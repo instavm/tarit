@@ -412,36 +412,21 @@ impl VirtioBlkMmio {
     /// raised just before the snapshot captured the vCPUs exists nowhere
     /// else, and the guest would wait for it forever. The guest reads the
     /// status before acting, so a repeated interrupt is harmless.
-    pub fn reassert_pending_interrupt(&self) {
+    pub fn reassert_pending_interrupt(&self) -> MmioWriteResult {
         #[cfg(target_os = "linux")]
-        {
-            if self.interrupt_status.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            if let Ok(guard) = self.try_lock_state(&self.irq_evt, "irq_evt") {
-                if let Some(evt) = guard.as_ref() {
-                    let _ = evt.write(1);
-                }
+        if self.interrupt_status.load(Ordering::SeqCst) != 0 {
+            if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
+                super::signal_irq(evt).map_err(crate::bus::MmioError::Interrupt)?;
             }
         }
+        Ok(())
     }
 
     /// Signal an interrupt to the guest.
-    #[cfg(target_os = "linux")]
     fn trigger_interrupt(&self) -> MmioWriteResult {
         self.interrupt_status
             .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
-        if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
-            let _ = evt.write(1);
-        }
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn trigger_interrupt(&self) -> MmioWriteResult {
-        self.interrupt_status
-            .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
-        Ok(())
+        self.reassert_pending_interrupt()
     }
 
     /// Set the guest memory (called after KvmVm creation).
@@ -2522,7 +2507,7 @@ mod tests {
         restored.set_irq_evt(evt.try_clone().expect("clone evt"));
         restored.restore(state);
         assert!(evt.read().is_err(), "restore alone raises nothing");
-        restored.reassert_pending_interrupt();
+        restored.reassert_pending_interrupt().unwrap();
         assert_eq!(evt.read().expect("interrupt raised"), 1);
         assert_eq!(
             restored.mmio_read(reg::INTERRUPT_STATUS, 4).unwrap(),
@@ -2533,7 +2518,7 @@ mod tests {
         restored
             .mmio_write(reg::INTERRUPT_ACK, u64::from(VIRTIO_MMIO_INT_VRING), 4)
             .unwrap();
-        restored.reassert_pending_interrupt();
+        restored.reassert_pending_interrupt().unwrap();
         assert!(evt.read().is_err());
     }
 }

@@ -8779,7 +8779,9 @@ fn build_running_vm(
     // LAPIC is installed, so restore cannot overwrite an injected config IRQ.
     // Replay saved pending causes even when there was no target override.
     if let Some(device) = memory_device.as_ref() {
-        device.reassert_pending_interrupt();
+        device
+            .reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert virtio-mem interrupt: {error}")))?;
     }
 
     // Notify only after the restored vCPUs are live. Injecting a GED edge into
@@ -8810,18 +8812,24 @@ fn build_running_vm(
     // without a new one the guest waits on that I/O forever. Raise every
     // still-pending device interrupt again now that the vCPUs run.
     for blk in &blks {
-        blk.reassert_pending_interrupt();
+        blk.reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert block interrupt: {error}")))?;
     }
     for net in &net_devices {
-        net.reassert_pending_interrupt();
+        net.reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert network interrupt: {error}")))?;
     }
     if let Some((dev, _)) = &vsock_reset {
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert vsock interrupt: {error}")))?;
     }
     if let Some(balloon) = &balloon_device {
-        balloon.reassert_pending_interrupt();
+        balloon
+            .reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert balloon interrupt: {error}")))?;
     }
-    rng.reassert_pending_interrupt();
+    rng.reassert_pending_interrupt()
+        .map_err(|error| VmmError::Device(format!("reassert RNG interrupt: {error}")))?;
     serial.reassert_pending_interrupt();
 
     Ok(RunningVm {
@@ -9036,7 +9044,10 @@ impl LevelIrqResample {
                     }
                     let _ = resample_evt.read();
                     if pending() {
-                        let _ = irq_evt.write(1);
+                        if let Err(error) = vmm_devices::virtio::signal_irq(&irq_evt) {
+                            log::error!("virtio IRQ resample failed: {error}");
+                            break;
+                        }
                     }
                 }
             })

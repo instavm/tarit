@@ -168,8 +168,8 @@ impl VirtioBalloonMmio {
         }
         self.target_pages.store(pages, Ordering::Release);
         self.config_generation.fetch_add(1, Ordering::AcqRel);
-        self.trigger_interrupt(INT_CONFIG);
-        Ok(())
+        self.trigger_interrupt(INT_CONFIG)
+            .map_err(|error| error.to_string())
     }
 
     /// Fire the interrupt again if one is still unacknowledged. A restore
@@ -177,34 +177,24 @@ impl VirtioBalloonMmio {
     /// raised just before the snapshot captured the vCPUs exists nowhere
     /// else, and the guest would wait for it forever. The guest reads the
     /// status before acting, so a repeated interrupt is harmless.
-    pub fn reassert_pending_interrupt(&self) {
+    pub fn reassert_pending_interrupt(&self) -> MmioWriteResult {
         #[cfg(target_os = "linux")]
-        {
-            if self.interrupt_status.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            if let Some(event) = self
+        if self.interrupt_status.load(Ordering::SeqCst) != 0 {
+            if let Some(evt) = self
                 .irq_evt
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
             {
-                let _ = event.write(1);
+                super::signal_irq(evt).map_err(crate::bus::MmioError::Interrupt)?;
             }
         }
+        Ok(())
     }
 
-    fn trigger_interrupt(&self, kind: u32) {
+    fn trigger_interrupt(&self, kind: u32) -> MmioWriteResult {
         self.interrupt_status.fetch_or(kind, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
-        if let Some(event) = self
-            .irq_evt
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            let _ = event.write(1);
-        }
+        self.reassert_pending_interrupt()
     }
 
     fn selected_queue(&self) -> Option<QueueState> {
@@ -285,9 +275,9 @@ impl VirtioBalloonMmio {
         true
     }
 
-    fn process_queue(&self, queue_index: usize) -> usize {
+    fn process_queue(&self, queue_index: usize) -> Result<usize, crate::bus::MmioError> {
         if queue_index >= QUEUE_COUNT {
-            return 0;
+            return Ok(0);
         }
         let Some(config) = self
             .queues
@@ -296,7 +286,7 @@ impl VirtioBalloonMmio {
             .get(queue_index)
             .and_then(QueueState::config)
         else {
-            return 0;
+            return Ok(0);
         };
         let mut processors = self.processors.lock().unwrap_or_else(|p| p.into_inner());
         let processor =
@@ -322,9 +312,9 @@ impl VirtioBalloonMmio {
             },
         );
         if processed > 0 {
-            self.trigger_interrupt(INT_VRING);
+            self.trigger_interrupt(INT_VRING)?;
         }
-        processed
+        Ok(processed)
     }
 
     fn reset(&self) {
@@ -528,7 +518,7 @@ impl MmioDevice for VirtioBalloonMmio {
                 q.used_ring_addr = (q.used_ring_addr & 0xffff_ffff) | (u64::from(value) << 32)
             }),
             reg::QUEUE_NOTIFY => {
-                self.process_queue(value as usize);
+                self.process_queue(value as usize)?;
             }
             reg::INTERRUPT_ACK => {
                 self.interrupt_status.fetch_and(!value, Ordering::SeqCst);
@@ -689,10 +679,10 @@ mod tests {
         let dev = VirtioBalloonMmio::new(9, memory(), 0).unwrap();
         let evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).expect("evt");
         dev.set_irq_evt(evt.try_clone().expect("clone evt"));
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert!(evt.read().is_err(), "nothing pending, nothing raised");
         dev.interrupt_status.store(1, Ordering::SeqCst);
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert_eq!(evt.read().expect("interrupt raised"), 1);
     }
 }
