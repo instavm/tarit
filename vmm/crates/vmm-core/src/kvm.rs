@@ -799,8 +799,12 @@ impl KvmVm {
                                 val |= (b as u64) << (i * 8);
                             }
                             log::debug!("MMIO write 0x{addr:x} len={} val=0x{val:x}", data.len());
-                            if self.mmio_bus.write(addr, val, data.len() as u8).is_err() {
-                                log::warn!("unhandled MMIO write at 0x{addr:x}");
+                            match self.mmio_bus.write(addr, val, data.len() as u8) {
+                                Err(error @ vmm_devices::bus::MmioError::Interrupt(_)) => {
+                                    return Err(VmmError::Device(error.to_string()));
+                                }
+                                Err(_) => log::warn!("unhandled MMIO write at 0x{addr:x}"),
+                                Ok(()) => {}
                             }
                         }
                         VcpuExit::MmioRead(addr, data) => {

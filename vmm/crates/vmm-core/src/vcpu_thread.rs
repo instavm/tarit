@@ -10,7 +10,7 @@ use kvm_ioctls::{VcpuExit, VcpuFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use vmm_devices::bus::MmioBus;
+use vmm_devices::bus::{MmioBus, MmioError};
 
 const SNAPSHOT_VCPU_TRANSITION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a stopping vCPU may keep ignoring stop and repeated kicks. A
@@ -655,7 +655,12 @@ fn handle_io_exit(
             for (dst, src) in bytes.iter_mut().zip(data.iter()) {
                 *dst = *src;
             }
-            let _ = bus.write(addr, u64::from_le_bytes(bytes), data.len() as u8);
+            if let Err(error @ MmioError::Interrupt(_)) =
+                bus.write(addr, u64::from_le_bytes(bytes), data.len() as u8)
+            {
+                log::error!("MMIO write at {addr:#x}: {error}");
+                return Err(VmmError::Device(error.to_string()));
+            }
         }
         VcpuExit::MmioRead(addr, data) => {
             if let Ok(value) = bus.read(addr, data.len() as u8) {
@@ -865,6 +870,31 @@ mod tests {
                 .any(|line| line.contains("InternalError") && line.contains("stopping")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn mmio_irq_failure_stops_the_vcpu() {
+        use vmm_devices::bus::{MmioDevice, MmioRange, MmioReadResult, MmioWriteResult};
+
+        struct FailedIrq;
+        impl MmioDevice for FailedIrq {
+            fn mmio_read(&self, _: u64, _: u8) -> MmioReadResult {
+                Ok(0)
+            }
+
+            fn mmio_write(&self, _: u64, _: u64, _: u8) -> MmioWriteResult {
+                Err(MmioError::Interrupt(std::io::Error::from_raw_os_error(
+                    libc::EBADF,
+                )))
+            }
+        }
+
+        let mut bus = MmioBus::new();
+        bus.insert(MmioRange::new(0x1000, 0x1000), Box::new(FailedIrq))
+            .unwrap();
+        let error =
+            handle_io_exit(VcpuExit::MmioWrite(0x1050, &[0; 4]), &bus, &test_serial()).unwrap_err();
+        assert!(matches!(error, VmmError::Device(_)));
     }
 
     /// Every way a guest resets or shuts itself down stops its vCPU cleanly
