@@ -25,6 +25,9 @@ TAP_B=
 TAP_C=
 IPV6_FORWARDING=
 IPV4_FORWARDING=
+BOUNDARY_NAT_TABLE=e2e_egress_boundary
+BOUNDARY_VETH=tarite2e0
+BOUNDARY_NS=
 VM_IDS=()
 VM_TAPS=()
 VMM_PIDS=()
@@ -334,6 +337,9 @@ export TARIT_KERNEL
 export TARIT_ROOTFS="$ROOTFS"
 export TARIT_ROOTFS_READONLY="0"
 export TARIT_ENABLE_NET="1"
+# Infrastructure no guest may reach, on top of taritd's built-in ranges. The
+# default is a benchmarking range (RFC 2544) that nothing routes to.
+export TARIT_DENY_EGRESS_CIDRS="${EGRESS_DENIED_CIDR:-198.18.0.0/24}"
 export TARIT_MAX_VMS="2"
 export TARIT_REAP_ON_SHUTDOWN="0"
 export TARIT_SOCKET_DIR="$RUN_DIR/sockets"
@@ -600,10 +606,11 @@ assert_managed_ingress_table() {
   [ "$slot" != "$tap" ] && [ "$slot" -ge 0 ] 2>/dev/null || return 1
   listing=$(nft -a list table netdev "taritd_ingress_$slot") || return 1
   python3 -c '
+import ipaddress
 import re
 import sys
 
-slot, vm_id, tap = sys.argv[1:]
+slot, vm_id, tap, operator_denied = sys.argv[1:]
 text = "\n".join(
     re.sub(r"\s+# handle [0-9]+\s*$", "", line)
     for line in sys.stdin.read().splitlines()
@@ -646,22 +653,46 @@ if token:
     tokens.append("".join(token))
 
 comment = f"\"taritd-ingress slot={slot} vm={vm_id} tap={tap}\""
+# The destinations every TAP drops before routing or DNAT: the built-in ranges
+# plus TARIT_DENY_EGRESS_CIDRS, in the order taritd programs them (by address,
+# then prefix length), a /32 listed as a bare address.
+denied = sorted(
+    {
+        ipaddress.IPv4Network(cidr.strip())
+        for cidr in ["169.254.0.0/16", "168.63.129.16/32", "172.16.0.0/16"]
+        + [cidr for cidr in operator_denied.split(",") if cidr.strip()]
+    },
+    key=lambda network: (int(network.network_address), network.prefixlen),
+)
+host_ip = str(ipaddress.IPv4Address("172.16.0.0") + int(slot) * 4 + 1)
 expected = [
     ["table", "netdev", f"taritd_ingress_{slot}", "{"],
     ["chain", "ingress", "{"],
     ["type", "filter", "hook", "ingress", "device", f"\"{tap}\"", "priority", "filter", ";", "policy", "drop", ";"],
     ["ether", "type", "arp", "accept", "comment", comment],
-    ["ether", "type", "ip", "accept", "comment", comment],
+    ["ip", "daddr", host_ip, "accept", "comment", comment],
 ]
+expected += [
+    [
+        "ip",
+        "daddr",
+        str(network.network_address) if network.prefixlen == 32 else str(network),
+        "drop",
+        "comment",
+        comment,
+    ]
+    for network in denied
+]
+expected.append(["ether", "type", "ip", "accept", "comment", comment])
 index = 0
 for rule_index, rule in enumerate(expected):
     if tokens[index:index + len(rule)] != rule:
         raise SystemExit(1)
     index += len(rule)
-    if rule_index in (3, 4) and index < len(tokens) and tokens[index] == ";":
+    if rule_index >= 3 and index < len(tokens) and tokens[index] == ";":
         index += 1
 raise SystemExit(0 if tokens[index:] == ["}", "}"] else 1)
-' "$slot" "$vm_id" "$tap" <<<"$listing"
+' "$slot" "$vm_id" "$tap" "${TARIT_DENY_EGRESS_CIDRS:-}" <<<"$listing"
 }
 
 guest_ip_for_slot() {
@@ -690,7 +721,9 @@ recognized_managed_cleanup_rule() {
     vm_egress)
       [[ "$rule" == "iifname \"$tap\" ip saddr != $guest counter drop comment \"taritd-guard $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest ip daddr 172.16.0.0/16 drop comment \"taritd-guard $tag\"" ]] ||
+        [[ "$rule" == "iifname \"$tap\" ip saddr $guest ip daddr 169.254.0.0/16 drop comment \"taritd-guard $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest oifname != \"$uplink\" drop comment \"taritd-guard $tag\"" ]] ||
+        [[ "$rule" == "oifname \"$tap\" ct state new drop comment \"taritd-guard $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest ct state established,related accept comment \"taritd-egress $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest ip daddr $EGRESS_TEST_IP tcp dport $EGRESS_TEST_PORT accept comment \"taritd-egress $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest drop comment \"taritd-egress $tag\"" ]] ||
@@ -891,8 +924,28 @@ delete_recorded_vms() {
   done
 }
 
+remove_boundary_fixtures() {
+  local failed=0
+  if nft list table ip "$BOUNDARY_NAT_TABLE" >/dev/null 2>&1; then
+    nft delete table ip "$BOUNDARY_NAT_TABLE" || failed=1
+  fi
+  # Delete the host end first: that removes the pair at once, whereas the
+  # kernel tears a deleted namespace's devices down later.
+  if ip link show "$BOUNDARY_VETH" >/dev/null 2>&1; then
+    ip link del "$BOUNDARY_VETH" || failed=1
+  fi
+  if [ -n "$BOUNDARY_NS" ] && ip netns list | awk '{ print $1 }' | grep -Fx -- "$BOUNDARY_NS" >/dev/null; then
+    ip netns del "$BOUNDARY_NS" || failed=1
+  fi
+  return "$failed"
+}
+
 cleanup() {
   local original_status=$? cleanup_failed=0 final_status
+  remove_boundary_fixtures || {
+    echo "WARN: could not remove the boundary test NAT table, namespace or veth" >&2
+    cleanup_failed=1
+  }
   delete_recorded_vms || true
   cleanup_run_vmm_processes || cleanup_failed=1
   cleanup_recorded_tap_policies || cleanup_failed=1
@@ -1134,7 +1187,7 @@ normalize_nft_counter() {
 assert_known_tarit_tap() {
   local line=$1 tap
   for tap in "$TAP_A" "$TAP_B" "$TAP_C"; do
-    [ -n "$tap" ] && [[ "$line" == *"iifname \"$tap\""* ]] && return
+    [ -n "$tap" ] && [[ "$line" == "iifname \"$tap\" "* || "$line" == "oifname \"$tap\" "* ]] && return
   done
   fail "closed Tarit chain has an untracked TAP rule: $line"
 }
@@ -1152,12 +1205,12 @@ assert_closed_tarit_chain_for_tap() {
       fail "closed Tarit chain has an indirect verdict: $line"
     [[ "$rule" == *" accept"* && ! "$rule" =~ ^iifname\ \"insta[0-9]+\"\  ]] &&
       fail "accept lacks an exact TAP matcher in $chain: $line"
-    [[ "$rule" =~ ^iifname\ \"insta[0-9]+\"\  ]] ||
+    [[ "$rule" =~ ^(iifname|oifname)\ \"insta[0-9]+\"\  ]] ||
       fail "closed Tarit chain has a globally effective unknown rule: $line"
     [[ "$line" == *'comment "taritd'* ]] ||
       fail "closed Tarit chain has an untagged rule: $line"
     assert_known_tarit_tap "$rule"
-    [[ "$rule" == *"iifname \"$tap\""* ]] || continue
+    [[ "$rule" == "iifname \"$tap\" "* || "$rule" == "oifname \"$tap\" "* ]] || continue
     rule=${line%% comment \"*}
     comment=${line#* comment \"}
     comment=${comment%%\"*}
@@ -1165,7 +1218,9 @@ assert_closed_tarit_chain_for_tap() {
     case "$chain:$rule:$comment" in
       "vm_egress:iifname \"$tap\" ip saddr != $guest counter drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest ip daddr 172.16.0.0/16 drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
+      "vm_egress:iifname \"$tap\" ip saddr $guest ip daddr 169.254.0.0/16 drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest oifname != \"$uplink\" drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
+      "vm_egress:oifname \"$tap\" ct state new drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest ct state established,related accept:taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest ip daddr $EGRESS_TEST_IP tcp dport $EGRESS_TEST_PORT accept:taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest drop:taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap"|\
@@ -1185,8 +1240,11 @@ count_rule() {
 }
 
 assert_egress_rule_order() {
-  local listing=$1 tap=$2 guest=$3 vm_id=$4 source lateral uplink stateful allow deny
+  local listing=$1 tap=$2 guest=$3 vm_id=$4 source lateral uplink inbound stateful allow deny
   listing=$(while IFS= read -r line; do normalize_nft_rule "$line"; done <<<"$listing")
+  inbound=$(grep -nF \
+    "oifname \"$tap\" ct state new drop comment \"taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap\"" \
+    <<<"$listing" | head -1 | cut -d: -f1)
   source=$(grep -nF \
     "iifname \"$tap\" ip saddr != $guest counter" \
     <<<"$listing" | head -1 | cut -d: -f1)
@@ -1205,10 +1263,11 @@ assert_egress_rule_order() {
   deny=$(grep -nF \
     "iifname \"$tap\" ip saddr $guest drop comment \"taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap\"" \
     <<<"$listing" | tail -1 | cut -d: -f1)
-  [ -n "$source" ] && [ -n "$lateral" ] && [ -n "$uplink" ] &&
+  [ -n "$source" ] && [ -n "$lateral" ] && [ -n "$uplink" ] && [ -n "$inbound" ] &&
     [ -n "$stateful" ] && [ -n "$allow" ] && [ -n "$deny" ] ||
     fail "missing guard, stateful-return, allow, or final default-deny for $tap"
   [ "$(count_rule "$listing" "iifname \"$tap\" ip saddr != $guest counter")" = 1 ] &&
+    [ "$(count_rule "$listing" "oifname \"$tap\" ct state new drop")" = 1 ] &&
     [ "$(count_rule "$listing" "iifname \"$tap\" ip saddr $guest ip daddr 172.16.0.0/16 drop")" = 1 ] &&
     [ "$(count_rule "$listing" "iifname \"$tap\" ip saddr $guest oifname !=")" = 1 ] &&
     [ "$(count_rule "$listing" "iifname \"$tap\" ip saddr $guest ct state established,related accept comment \"taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap\"")" = 1 ] &&
@@ -1216,7 +1275,8 @@ assert_egress_rule_order() {
     [ "$(count_rule "$listing" "iifname \"$tap\" ip saddr $guest drop comment \"taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap\"")" = 1 ] ||
     fail "duplicate required egress policy rule for $tap"
   [ "$source" -lt "$stateful" ] && [ "$lateral" -lt "$stateful" ] &&
-    [ "$uplink" -lt "$stateful" ] && [ "$stateful" -lt "$allow" ] &&
+    [ "$uplink" -lt "$stateful" ] && [ "$inbound" -lt "$stateful" ] &&
+    [ "$stateful" -lt "$allow" ] &&
     [ "$allow" -lt "$deny" ] ||
     fail "default-open or misordered egress policy for $tap"
 }
@@ -1251,7 +1311,9 @@ assert_recovered_policy() {
   assert_closed_tarit_chain_for_tap "$forward" vm_egress "$tap" "$vm_id" "$guest" "$uplink"
   require_rule "$forward" "iifname \"$tap\" ip saddr != $guest counter"
   require_rule "$forward" "iifname \"$tap\" ip saddr $guest ip daddr 172.16.0.0/16 drop"
+  require_rule "$forward" "iifname \"$tap\" ip saddr $guest ip daddr 169.254.0.0/16 drop"
   require_rule "$forward" "iifname \"$tap\" ip saddr $guest oifname != \"$uplink\" drop"
+  require_rule "$forward" "oifname \"$tap\" ct state new drop"
   assert_egress_rule_order "$forward" "$tap" "$guest" "$vm_id"
   input=$(nft -a list chain ip taritd_nat vm_input)
   assert_closed_tarit_chain_for_tap "$input" vm_input "$tap" "$vm_id" "$guest" "$uplink"
@@ -1404,6 +1466,79 @@ for vm_id in "$VM_A" "$VM_B"; do
     "$TARIT_BASE_URL/v1/egress/vm/$vm_id" >/dev/null
   expect_guest_success "$vm_id" "$GUEST_CURL"
 done
+
+set_egress() {
+  local vm_id=$1 allowlist=$2
+  curl -fsS -X PATCH \
+    -H "X-API-Key: $TARIT_API_KEY" \
+    -H 'Content-Type: application/json' \
+    -d "{\"allowlist\":$allowlist,\"allow_existing\":true}" \
+    "$TARIT_BASE_URL/v1/egress/vm/$vm_id" >/dev/null
+}
+
+# Infrastructure boundary. Give guest A the broadest policy a customer can set,
+# and have the host translate every probed destination to the reachable
+# external endpoint, the way a transparent proxy or port redirect would. A
+# destination guard evaluated after that translation would only ever see the
+# permitted endpoint.
+BOUNDARY_CONTROL_IP=198.51.100.77
+BOUNDARY_DENIED_IP=$(python3 -c '
+import ipaddress
+import sys
+
+network = ipaddress.IPv4Network(sys.argv[1].split(",")[0].strip())
+print(network.network_address + (1 if network.num_addresses > 1 else 0))
+' "$TARIT_DENY_EGRESS_CIDRS") || fail "could not derive a probe address from TARIT_DENY_EGRESS_CIDRS"
+set_egress "$VM_A" '["0.0.0.0/0"]'
+expect_guest_success "$VM_A" "$GUEST_CURL"
+nft add table ip "$BOUNDARY_NAT_TABLE"
+nft add chain ip "$BOUNDARY_NAT_TABLE" pre \
+  '{ type nat hook prerouting priority -100 ; policy accept ; }'
+for probe in "$BOUNDARY_CONTROL_IP" 168.63.129.16 169.254.169.254 "$BOUNDARY_DENIED_IP" "$GUEST_B"; do
+  nft add rule ip "$BOUNDARY_NAT_TABLE" pre \
+    iifname "$TAP_A" ip daddr "$probe" tcp dport "$EGRESS_TEST_PORT" dnat to "$EGRESS_TEST_IP"
+done
+# The control address is not denied. Reaching the endpoint through it proves
+# the translation works, so each refusal below is the TAP's own ingress guard.
+expect_guest_success "$VM_A" "timeout 8 nc -z -w 5 $BOUNDARY_CONTROL_IP $EGRESS_TEST_PORT"
+for probe in 168.63.129.16 169.254.169.254 "$BOUNDARY_DENIED_IP" "$GUEST_B"; do
+  expect_guest_denial "$VM_A" "timeout 8 nc -z -w 5 $probe $EGRESS_TEST_PORT"
+done
+nft delete table ip "$BOUNDARY_NAT_TABLE"
+
+# Nothing outside may open a connection toward a guest through the host: a
+# datagram from a routed neighbour must never reach guest B's UDP listener.
+# (A TCP connect would prove nothing here, because the uplink guard already
+# drops guest B's reply to a neighbour that is not behind the uplink.)
+BOUNDARY_NS="tarit-e2e-$$"
+ip netns add "$BOUNDARY_NS"
+ip link add "$BOUNDARY_VETH" type veth peer name "${BOUNDARY_VETH}p" netns "$BOUNDARY_NS"
+ip addr add 198.18.255.1/30 dev "$BOUNDARY_VETH"
+ip link set "$BOUNDARY_VETH" up
+ip -n "$BOUNDARY_NS" addr add 198.18.255.2/30 dev "${BOUNDARY_VETH}p"
+ip -n "$BOUNDARY_NS" link set "${BOUNDARY_VETH}p" up
+ip -n "$BOUNDARY_NS" route add 172.16.0.0/16 via 198.18.255.1
+ip route get "$GUEST_B" from 198.18.255.2 iif "$BOUNDARY_VETH" |
+  grep -F "dev $TAP_B" >/dev/null ||
+  fail "host has no routed path from the neighbour namespace to $TAP_B"
+wait_for_guest_listener "$VM_B" udp 31338 /run/tarit-udp.pid
+ip netns exec "$BOUNDARY_NS" python3 -c '
+import socket
+import sys
+
+sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(3):
+    sender.sendto(b"unsolicited\n", (sys.argv[1], int(sys.argv[2])))
+' "$GUEST_B" 31338 || fail "could not send the unsolicited datagram toward $GUEST_B"
+sleep 2
+wait_for_guest_listener "$VM_B" udp 31338 /run/tarit-udp.pid
+expect_guest_success "$VM_B" '[ ! -s /run/tarit-udp ]'
+remove_boundary_fixtures || fail "could not remove the boundary test namespace and veth"
+BOUNDARY_NS=
+
+# Back to the narrow policy the recovery checks below expect.
+set_egress "$VM_A" "[\"$EGRESS_TEST_IP/32:$EGRESS_TEST_PORT/tcp\"]"
+expect_guest_success "$VM_A" "$GUEST_CURL"
 
 STALE_VM_A=$(cat /proc/sys/kernel/random/uuid) ||
   fail "could not create a distinct prior-owner restart sentinel identity"
