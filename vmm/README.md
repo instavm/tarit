@@ -56,6 +56,38 @@ and `create` commands offer that install when `--kernel` is omitted.
 - [Bring your own orchestrator](docs/INTEGRATION.md): wire protocol, JSON operations, PTY stream framing, and a Rust client using `tarit-proto`.
 - [Build and API reference](docs/BUILD-AND-API.md): build commands, complete CLI reference, API reference, and architecture notes.
 
+## Robustness tests
+
+Property-based tests (proptest, stable toolchain, no KVM) feed malformed
+guest-controlled and snapshot input to the parsers and check that they return
+an error or drop the input, never panic, loop without bound or allocate without
+bound:
+
+- `crates/vmm-devices/tests/robustness/`: virtqueue walking (`vqueue.rs`),
+  virtio-blk requests and CoW overlay headers (`blk.rs`), virtio-net and vsock
+  packets (`net_vsock.rs`), MMIO register writes on every transport (`mmio.rs`),
+  and restore of saved device and UART state (`restore.rs`). Known failures are
+  `#[ignore]`d regression tests in `findings.rs`.
+- `crates/vmm-snapshot/tests/robustness.rs`: device-state blob, snapshot
+  validation and diff application.
+- `../proto/tests/robustness.rs`: the chunk-integrity manifest (also the
+  live-snapshot sidecar) and PTY frames.
+
+They run with the normal `cargo test`, at case counts chosen to keep CI fast.
+For a longer run, raise the count per property with `PROPTEST_CASES`, and run
+release builds for speed:
+
+```sh
+cd vmm
+PROPTEST_CASES=20000 cargo test --release -p vmm-devices -p vmm-snapshot --test robustness
+cd ../proto && PROPTEST_CASES=20000 cargo test --release --test robustness
+# Known failures, with their panic messages:
+cd ../vmm && RUST_BACKTRACE=1 cargo test -p vmm-devices --test robustness findings -- --ignored
+```
+
+A failing property prints its shrunk input; turn it into a test in
+`findings.rs` before excluding it from the property.
+
 ## Current limits
 
 - Running guests requires x86_64 Linux with KVM. macOS is useful for development and non-KVM checks only.
