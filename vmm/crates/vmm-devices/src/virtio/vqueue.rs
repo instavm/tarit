@@ -959,27 +959,10 @@ impl VirtQueueProcessor {
                         .min(self.config.size)
             {
                 let position = self.last_avail_idx.wrapping_add(self.peeked.len() as u16);
-                let slot = (position % self.config.size) as u64;
-                let Some(head) = checked_add_u64(4, slot * 2, "avail ring entry offset")
-                    .and_then(|off| {
-                        checked_guest_addr(self.config.avail_ring_addr, off, "avail entry")
-                    })
-                    .and_then(|addr| read_obj_mem::<u16>(mem, addr))
-                else {
-                    break;
-                };
-                let chain = self
-                    .walk_descriptor_chain(mem, head)
-                    .filter(|chain| chain.readable.is_empty() && !chain.writable.is_empty());
-                match chain {
+                match self.read_writable_chain(mem, position) {
                     Some(chain) => {
-                        let capacity = chain.writable.iter().map(|&(_, len)| len as usize).sum();
-                        have += capacity;
-                        self.peeked.push_back(PeekedChain {
-                            head,
-                            buffers: chain.writable,
-                            capacity,
-                        });
+                        have += chain.capacity;
+                        self.peeked.push_back(chain);
                     }
                     None if self.peeked.is_empty() => {
                         log::warn!("vqueue: skipping a malformed receive chain");
@@ -990,6 +973,83 @@ impl VirtQueueProcessor {
             }
         }
         self.peeked.make_contiguous()
+    }
+
+    fn read_writable_chain(&self, mem: &GuestMemoryMmap, position: u16) -> Option<PeekedChain> {
+        let slot = (position % self.config.size) as u64;
+        let entry = checked_guest_addr(self.config.avail_ring_addr, 4 + slot * 2, "avail entry")?;
+        let head = read_obj_mem::<u16>(mem, entry)?;
+        let chain = self.walk_descriptor_chain(mem, head)?;
+        if !chain.readable.is_empty() || chain.writable.is_empty() {
+            return None;
+        }
+        Some(PeekedChain {
+            head,
+            capacity: chain.writable.iter().map(|&(_, len)| len as usize).sum(),
+            buffers: chain.writable,
+        })
+    }
+
+    /// Reserve the prefix needed for one RX frame. An empty slice means the
+    /// driver can post more buffers. An unusable published chain is an error.
+    pub(crate) fn prepare_rx_chains(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        dirty: Option<&SoftwareDirtyBitmap>,
+        want: usize,
+        max_chains: usize,
+    ) -> Result<&[PeekedChain], &'static str> {
+        if !self.queue_is_usable(mem, "prepare_rx_chains") {
+            return Err("invalid receive queue");
+        }
+        let idx_addr = checked_guest_addr(self.config.avail_ring_addr, 2, "avail idx")
+            .ok_or("invalid receive ring address")?;
+        let start = self.last_avail_idx;
+        let size = usize::from(self.config.size);
+        let posted_count = || {
+            let idx = read_obj_mem::<u16>(mem, idx_addr).ok_or("invalid receive index")?;
+            let posted = usize::from(idx.wrapping_sub(start));
+            if posted > size {
+                return Err("invalid receive ring index");
+            }
+            Ok(posted)
+        };
+        let mut posted = posted_count()?;
+        if posted < self.peeked.len() {
+            return Err("receive ring index moved backwards");
+        }
+        let mut room = 0;
+        for count in 0..max_chains {
+            if count == posted {
+                // Arm kicks before sleeping. Only continue a raced publication
+                // if it supplied another chain for this frame.
+                if !self.publish_used(mem, dirty) {
+                    return Ok(&[]);
+                }
+                posted = posted_count()?;
+                if posted <= count {
+                    return Err("receive ring made no progress");
+                }
+            }
+            if count == self.peeked.len() {
+                let position = self.last_avail_idx.wrapping_add(count as u16);
+                let chain = self
+                    .read_writable_chain(mem, position)
+                    .filter(|chain| chain.capacity > 0)
+                    .ok_or("unusable receive chain")?;
+                self.peeked.push_back(chain);
+            }
+            room += self.peeked[count].capacity;
+            if room >= want {
+                return Ok(&self.peeked.make_contiguous()[..=count]);
+            }
+        }
+        Err("receive frame exceeds chain budget")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn discard_peeked(&mut self) {
+        self.peeked.clear();
     }
 
     /// Use the first `lens.len()` peeked chains, in order, the i-th with

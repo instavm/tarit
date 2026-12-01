@@ -107,13 +107,8 @@ impl Harness for VirtioNetMmio {
         Ok(())
     }
     fn after(&self) {
-        // Finding 1 (findings.rs): skip RX while the spinning pair is on.
-        let spin = Persist::try_save(self)
-            .map_or(true, |s| crate::findings::net_rx_may_spin(s.guest_features));
-        if !spin {
-            let _ = self.inject_rx_packet(&[0xAA; 60]);
-            let _ = self.inject_rx_vnet_frame(&[0u8; 72]);
-        }
+        let _ = self.inject_rx_packet(&[0xAA; 60]);
+        let _ = self.inject_rx_vnet_frame(&[0u8; 72]);
     }
 }
 

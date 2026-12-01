@@ -9,6 +9,7 @@ use proptest::prelude::*;
 use std::sync::Arc;
 use vm_memory::{Bytes, GuestAddress};
 use vmm_devices::bus::MmioDevice;
+use vmm_devices::virtio::blk_transport::status_bits;
 use vmm_devices::virtio::net_transport::{
     net_features, tap_offloads_for, VirtioNetMmio, MAX_GSO_FRAME_BYTES, VIRTIO_NET_HDR_LEN,
 };
@@ -180,7 +181,6 @@ proptest! {
         vnet_hdr in any::<bool>(),
         packets in prop::collection::vec(frame(), 0..4),
         vnet_frames in prop::collection::vec(frame(), 0..4),
-        good_rx in prop::collection::vec((BUFFERS..R1.0, 1u32..4096), 1..=8),
     ) {
         let dev = VirtioNetMmio::new(7, [2, 0, 0, 0, 0, 1]);
         let mem = Arc::new(guest_memory());
@@ -188,29 +188,7 @@ proptest! {
         dev.set_vnet_hdr(vnet_hdr);
         let (rx_rings, tx_rings) = rings_pair(0);
         let features = if accept_all { dev.host_features() | extra_features } else { extra_features };
-        // Finding 1 (findings.rs): with MRG_RXBUF and EVENT_IDX both on, a
-        // receive ring the walker cannot fully take makes RX spin forever.
-        // Keep that pair (Linux negotiates it) but give it a well-formed
-        // receive ring: single writable buffers, published once.
-        let rx = if crate::findings::net_rx_may_spin(features) {
-            let table: Vec<Descriptor> = good_rx
-                .iter()
-                .map(|&(addr, len)| Descriptor { addr, len, flags: desc_flags::WRITE, next: 0 })
-                .collect();
-            let heads = (0..table.len() as u16).collect();
-            Scenario {
-                rings: Rings { size: 8, ..rx_rings },
-                table,
-                start: rx.start,
-                heads,
-                avail_idx: None,
-                event_idx: true,
-                used_event: rx.used_event,
-                fixed: false,
-            }
-        } else {
-            place(rx, rx_rings)
-        };
+        let rx = place(rx, rx_rings);
         let tx = place(tx, tx_rings);
         lay_out(&mem, &rx);
         lay_out(&mem, &tx);
@@ -224,10 +202,14 @@ proptest! {
             dev.mmio_write(reg::QUEUE_NOTIFY, 1, 4).expect("TX kick");
             dev.mmio_write(reg::QUEUE_NOTIFY, 0, 4).expect("RX kick");
             for packet in &packets {
-                dev.inject_rx_packet(packet).expect("RX packet");
+                if dev.inject_rx_packet(packet).is_err() {
+                    assert_ne!(dev.current_status() & status_bits::FAILED, 0);
+                }
             }
             for frame in &vnet_frames {
-                dev.inject_rx_vnet_frame(frame).expect("RX vnet frame");
+                if dev.inject_rx_vnet_frame(frame).is_err() {
+                    assert_ne!(dev.current_status() & status_bits::FAILED, 0);
+                }
             }
             dev.signal_rx().unwrap();
         });

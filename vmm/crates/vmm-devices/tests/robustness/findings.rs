@@ -1,12 +1,4 @@
-//! Inputs the properties found that the product code does not yet handle.
-//! Each is a minimal literal case, `#[ignore]`d so the default suite stays
-//! green, and excluded from the property that found it (see the pointers
-//! there). Run them with:
-//!
-//!   cargo test -p vmm-devices --test robustness findings -- --ignored
-//!
-//! A test here passes once the product code is fixed; then drop `#[ignore]`
-//! and the exclusion.
+//! Regression cases found by the properties, plus two opt-in observations.
 
 use crate::blk::{activate, configure_queue, negotiate};
 use crate::support::*;
@@ -15,13 +7,15 @@ use serde_json::json;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use vm_memory::{Bytes, GuestAddress};
+use vmm_devices::bus::MmioError;
 use vmm_devices::persist::Persist;
 use vmm_devices::virtio::balloon::{VirtioBalloonMmio, VirtioBalloonMmioState};
+use vmm_devices::virtio::blk_transport::status_bits;
 use vmm_devices::virtio::net_transport::{net_features, VirtioNetMmio};
 use vmm_devices::virtio::vqueue::{desc_flags, Descriptor, VirtQueueProcessor};
 use vmm_memory_backend::GuestMemory;
 
-/// Findings run only when asked for (see the module comment).
+/// Keep the two outstanding observations opt-in when CI runs ignored tests.
 fn opted_in() -> bool {
     let on = std::env::var_os("TARIT_ROBUSTNESS_FINDINGS").is_some_and(|v| v == "1");
     if !on {
@@ -76,60 +70,57 @@ fn net_rx_guest(second: Option<Descriptor>, avail_idx: u16) -> (Arc<VirtioNetMmi
     (dev, rings)
 }
 
-/// FINDING 1 (guest-reachable): virtio-net receive spins forever.
-///
-/// With VIRTIO_NET_F_MRG_RXBUF and VIRTIO_RING_F_EVENT_IDX negotiated (both
-/// offered; Linux negotiates both), `inject_rx_mergeable` loops
-/// `peek_writable` / `publish_used` until `publish_used` returns false.
-/// With EVENT_IDX, `publish_used` returns true whenever the avail index is
-/// not `last_avail_idx + peeked`. If the guest publishes a chain the walker
-/// cannot take (here an INDIRECT descriptor behind a good chain), the peek
-/// never advances past it and the call never returns: the net worker thread
-/// spins holding the RX processor lock for any frame bigger than the good
-/// buffers. Found by `net_vsock::net_tx_and_rx_survive_malformed_rings` and
-/// `mmio::net_registers`.
-///
-/// Not executed here (by reading the code): `rx_from_vnet_tap`, the Linux
-/// vnet-header path, ends its loop on the same `publish_used` result; the
-/// net worker's `pause()` then times out and fails the device (snapshot
-/// fails), and `stop()` joins the worker thread, which would not return.
+/// A malformed chain behind a valid prefix must fail the pending frame.
 #[test]
-#[ignore = "finding: virtio-net mergeable RX spins forever on a malformed chain"]
 fn net_mergeable_rx_with_malformed_chain_terminates() {
-    if !opted_in() {
-        return;
-    }
     let bad = Descriptor {
         addr: BUFFERS + 0x100,
         len: 16,
         flags: desc_flags::WRITE | desc_flags::INDIRECT,
         next: 0,
     };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let (dev, _) = net_rx_guest(Some(bad), 2);
+        dev.set_vnet_hdr(true);
+        let (tap, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        tap.set_nonblocking(true).unwrap();
+        assert!(finishes_within(Duration::from_secs(5), move || {
+            assert!(matches!(
+                dev.rx_from_vnet_tap(tap.as_raw_fd(), 64),
+                Err(MmioError::Device)
+            ));
+            assert_ne!(dev.current_status() & status_bits::FAILED, 0);
+        }));
+    }
     let (dev, _) = net_rx_guest(Some(bad), 2);
     let returned = finishes_within(Duration::from_secs(5), move || {
-        let _ = dev.inject_rx_packet(&[0xAB; 100]);
+        assert!(matches!(
+            dev.inject_rx_packet(&[0xAB; 100]),
+            Err(MmioError::Device)
+        ));
+        assert_ne!(dev.current_status() & status_bits::FAILED, 0);
     });
     assert!(
         returned,
-        "inject_rx_packet did not return within 5 s (spinning in inject_rx_mergeable)"
+        "inject_rx_packet did not return within 5 s on a malformed receive chain"
     );
 }
 
-/// Same loop, second trigger: the guest's avail index runs more than a ring
-/// ahead (`peek_writable` stops at the ring size, so the index never
-/// matches).
+/// A driver cannot publish more outstanding chains than there are slots.
 #[test]
-#[ignore = "finding: virtio-net mergeable RX spins forever when avail idx runs past the ring"]
 fn net_mergeable_rx_with_avail_idx_past_ring_terminates() {
-    if !opted_in() {
-        return;
-    }
     // Every ring slot names the good 16-byte chain: 8 peeked chains hold
     // 128 bytes, short of the frame, and the 9th published entry is never
     // peeked.
     let (dev, _) = net_rx_guest(None, 9);
     let returned = finishes_within(Duration::from_secs(5), move || {
-        let _ = dev.inject_rx_packet(&[0xAB; 1000]);
+        assert!(matches!(
+            dev.inject_rx_packet(&[0xAB; 1000]),
+            Err(MmioError::Device)
+        ));
+        assert_ne!(dev.current_status() & status_bits::FAILED, 0);
     });
     assert!(returned, "inject_rx_packet did not return within 5 s");
 }
@@ -142,13 +133,6 @@ fn net_mergeable_rx_with_good_chains_returns() {
         assert!(!dev.inject_rx_packet(&[0xAB; 100]).unwrap());
     });
     assert!(returned);
-}
-
-/// Whether a net device has negotiated the feature pair that can make RX
-/// spin (finding 1); properties skip RX injection then.
-pub fn net_rx_may_spin(features: u32) -> bool {
-    let both = net_features::MRG_RXBUF | net_features::RING_EVENT_IDX;
-    features & both == both
 }
 
 /// The balloon snapshot state with two ready queues but one processor slot.

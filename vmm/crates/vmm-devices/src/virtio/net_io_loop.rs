@@ -10,7 +10,7 @@
 
 #![cfg(target_os = "linux")]
 
-use crate::virtio::net_transport::VirtioNetMmio;
+use crate::virtio::net_transport::{RxBudget, TapRx, VirtioNetMmio, RX_BATCH};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -397,7 +397,7 @@ fn run(
 /// What [`drain_tap`] left behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rx {
-    /// The tap is empty.
+    /// Keep watching the tap (empty or this pass reached its budget).
     Drained,
     /// The guest has no free receive buffer. Frames stay queued in the tap
     /// (or in `pending`) until it posts one and kicks the queue: dropping
@@ -452,9 +452,7 @@ fn drain_tap(
     pending: &mut Option<usize>,
 ) -> Rx {
     apply_offloads(tap_fd, device);
-    // Interrupt the guest once per batch (at most RX_BATCH frames, so a
-    // steady stream still interrupts promptly).
-    const RX_BATCH: usize = 64;
+    let mut budget = RxBudget::new(RX_BATCH);
     let signal = || match device.signal_rx() {
         Ok(()) => true,
         Err(error) => {
@@ -462,21 +460,10 @@ fn drain_tap(
             false
         }
     };
-    let deliver = |frame: &[u8]| {
-        if device.vnet_hdr() {
-            device.inject_rx_vnet_frame(frame)
-        } else {
-            device.inject_rx_packet_quiet(frame)
-        }
-    };
-    let mut unsignalled = 0usize;
     if let Some(len) = *pending {
-        match deliver(&buf[..len]) {
-            Ok(true) => {
-                *pending = None;
-                unsignalled += 1;
-            }
+        match device.copy_tap_frame(&buf[..len], &mut budget) {
             Ok(false) => return Rx::Blocked,
+            Ok(true) => *pending = None,
             Err(error) => {
                 log::error!("net_io_loop: device failed during RX: {error}");
                 return Rx::Failed;
@@ -485,33 +472,28 @@ fn drain_tap(
     }
     // With a virtio-net header the kernel writes frames straight into the
     // guest's buffers, reading nothing when there is no buffer.
-    loop {
-        match device.rx_from_vnet_tap(tap_fd, RX_BATCH) {
-            Ok(Some((delivered, tap_empty))) => {
-                if (delivered > 0 || unsignalled > 0) && !signal() {
-                    return Rx::Failed;
-                }
-                unsignalled = 0;
-                if tap_empty {
-                    return Rx::Drained;
-                }
-                if delivered < RX_BATCH {
-                    // Out of guest buffers: blocked only if more is waiting.
-                    return if tap_readable(tap_fd) {
-                        Rx::Blocked
-                    } else {
-                        Rx::Drained
-                    };
-                }
-            }
-            Ok(None) => break,
-            Err(error) => {
-                log::error!("net_io_loop: device failed during RX: {error}");
+    match device.rx_tap_pass(tap_fd, &mut budget) {
+        Ok(Some((_, end))) => {
+            if !signal() {
                 return Rx::Failed;
             }
+            return if end == TapRx::WaitingForBuffers && tap_readable(tap_fd) {
+                Rx::Blocked
+            } else {
+                // Level-triggered epoll will report any remaining frames.
+                Rx::Drained
+            };
+        }
+        Ok(None) => {}
+        Err(error) => {
+            log::error!("net_io_loop: device failed during RX: {error}");
+            return Rx::Failed;
         }
     }
-    let state = loop {
+    // Charge every read, including discarded frames. Return to the worker
+    // after one batch so it can service a pause or stop under sustained RX.
+    let mut state = Rx::Drained;
+    while budget.can_read() {
         // SAFETY: `buf` is a valid writable slice for `buf.len()` bytes; invalid
         // or non-ready fds are reported by read and handled below.
         let rc = unsafe { libc::read(tap_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -523,10 +505,10 @@ fn drain_tap(
             ) {
                 log::warn!("net_io_loop: tap read: {err}");
             }
-            break Rx::Drained;
+            break;
         }
         if rc == 0 {
-            break Rx::Drained;
+            break;
         }
         // inject_rx returns false both for missing descriptors and a frame
         // that can never fit the transport limit. Only the former may park
@@ -535,29 +517,23 @@ fn drain_tap(
             && rc as usize
                 > super::net_transport::MAX_FRAME_BYTES - super::net_transport::VIRTIO_NET_HDR_LEN
         {
+            budget.charge(rc as usize, 0);
             continue;
         }
-        match deliver(&buf[..rc as usize]) {
-            Ok(true) => {
-                unsignalled += 1;
-                if unsignalled == RX_BATCH {
-                    unsignalled = 0;
-                    if !signal() {
-                        return Rx::Failed;
-                    }
-                }
-            }
+        match device.copy_tap_frame(&buf[..rc as usize], &mut budget) {
             Ok(false) => {
                 *pending = Some(rc as usize);
-                break Rx::Blocked;
+                state = Rx::Blocked;
+                break;
             }
+            Ok(true) => {}
             Err(error) => {
                 log::error!("net_io_loop: device failed during RX: {error}");
                 return Rx::Failed;
             }
         }
-    };
-    if unsignalled > 0 && !signal() {
+    }
+    if !signal() {
         return Rx::Failed;
     }
     state
