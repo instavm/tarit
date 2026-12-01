@@ -39,9 +39,16 @@ const NFT_INPUT_CHAIN: &str = "vm_input";
 const NFT_INGRESS_TABLE_PREFIX: &str = "taritd_ingress_";
 const NFT_INGRESS_CHAIN: &str = "ingress";
 /// IPv4 link-local, which hosts cloud instance metadata services
-/// (169.254.169.254) and other host-adjacent endpoints. Every TAP drops it in
-/// the forward chain ahead of tenant allow rules, so no allowlist can open it.
+/// (169.254.169.254) and other host-adjacent endpoints. Every TAP drops it at
+/// ingress and again in the forward chain ahead of tenant allow rules, so no
+/// allowlist can open it.
 const LINK_LOCAL_CIDR: &str = "169.254.0.0/16";
+/// Azure WireServer (platform DNS, DHCP, health probes and the VM agent
+/// channel). It is not link-local, so the link-local guard does not cover it.
+const AZURE_WIRESERVER_CIDR: &str = "168.63.129.16/32";
+/// Every guest and every TAP's host address. A guest reaches only its own TAP's
+/// host address, and that only to answer connections the host opened.
+const GUEST_POOL_CIDR: &str = "172.16.0.0/16";
 const TAP_PREFIX: &str = "insta";
 const NET_POOL_SLOTS: u32 = 1 << 14;
 const NET_STATE_VERSION: u32 = 3;
@@ -109,6 +116,9 @@ pub struct NetProvisioner {
     state_path: PathBuf,
     uplink: String,
     quota: VmNetQuotaConfig,
+    /// Destinations every TAP drops at ingress, before routing or any DNAT:
+    /// the built-in guards plus `TARIT_DENY_EGRESS_CIDRS`.
+    denied_destinations: Vec<Ipv4Net>,
     recovered_tap_owners: HashMap<Uuid, (u32, u32)>,
     /// A post-rename state-sync error leaves the on-disk ownership ambiguous.
     /// Keep all current reservations and refuse further provisioning in this
@@ -144,7 +154,7 @@ impl NetProvisioner {
         live_vm_ids: impl IntoIterator<Item = Uuid>,
         quota: VmNetQuotaConfig,
     ) -> Result<Self, OrchError> {
-        Self::new_with_tap_owners(state_path, live_vm_ids, quota, HashMap::new())
+        Self::new_with_tap_owners(state_path, live_vm_ids, quota, HashMap::new(), &[])
     }
 
     pub fn new_with_tap_owners(
@@ -152,6 +162,7 @@ impl NetProvisioner {
         live_vm_ids: impl IntoIterator<Item = Uuid>,
         quota: VmNetQuotaConfig,
         recovered_tap_owners: HashMap<Uuid, (u32, u32)>,
+        deny_egress_cidrs: &[Ipv4Net],
     ) -> Result<Self, OrchError> {
         let live_vm_ids = live_vm_ids.into_iter().collect::<HashSet<_>>();
         // Verify the dependency before changing live networking. Once that
@@ -168,6 +179,7 @@ impl NetProvisioner {
             state_path,
             uplink,
             quota,
+            denied_destinations: denied_egress_destinations(deny_egress_cidrs),
             recovered_tap_owners,
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
@@ -552,7 +564,7 @@ impl NetProvisioner {
         policy: &EgressPolicy,
         owner: Option<(u32, u32)>,
     ) -> Result<(), OrchError> {
-        for argv in tap_provision_argv(alloc, &self.uplink, owner) {
+        for argv in tap_provision_argv(alloc, &self.uplink, owner, &self.denied_destinations) {
             run_argv(&argv)?;
         }
         self.add_nft_rule(alloc)?;
@@ -1025,7 +1037,7 @@ impl NetProvisioner {
         if let Some(owner) = self.recovered_tap_owners.get(&alloc.vm_id).copied() {
             self.verify_recovered_tap_owner(alloc, owner)?;
         }
-        for argv in recovered_tap_reconcile_argv(alloc, &self.uplink) {
+        for argv in recovered_tap_reconcile_argv(alloc, &self.uplink, &self.denied_destinations) {
             run_argv(&argv)?;
         }
         self.add_nft_rule(alloc)?;
@@ -1076,7 +1088,7 @@ impl NetProvisioner {
         }
         let ingress_table = ingress_table_name(alloc.idx);
         let ingress = command_stdout("nft", &["-a", "list", "table", "netdev", &ingress_table])?;
-        if !ingress_table_belongs_to_alloc(&ingress, alloc) {
+        if !ingress_table_enforces(&ingress, alloc, &self.denied_destinations) {
             return Err(OrchError::Internal(format!(
                 "net: recovered tap {} ingress policy is incomplete",
                 alloc.tap
@@ -1084,7 +1096,7 @@ impl NetProvisioner {
         }
         for (chain, kind, minimum_rules) in [
             (NFT_CHAIN, TaritdNftRuleKind::Nat, 1),
-            (NFT_FWD_CHAIN, TaritdNftRuleKind::Guard, 4),
+            (NFT_FWD_CHAIN, TaritdNftRuleKind::Guard, 5),
             (NFT_INPUT_CHAIN, TaritdNftRuleKind::Input, 3),
         ] {
             let listing = command_stdout("nft", &["-a", "list", "chain", "ip", NFT_TABLE, chain])?;
@@ -1923,10 +1935,33 @@ fn validate_nft_base_chain_topology_json(chain: &str, listing: &str) -> Result<(
     }
 }
 
+/// Destinations a guest can never reach, whatever its egress allowlist says:
+/// IPv4 link-local (instance metadata), Azure WireServer, the guest pool, and
+/// the operator's infrastructure ranges (`TARIT_DENY_EGRESS_CIDRS`). Sorted and
+/// deduplicated so every TAP carries the same rules in the same order.
+pub(crate) fn denied_egress_destinations(operator: &[Ipv4Net]) -> Vec<Ipv4Net> {
+    let mut denied = [LINK_LOCAL_CIDR, AZURE_WIRESERVER_CIDR, GUEST_POOL_CIDR]
+        .into_iter()
+        .map(|cidr| {
+            cidr.parse::<Ipv4Net>()
+                .expect("built-in deny CIDR is valid")
+        })
+        .chain(operator.iter().map(Ipv4Net::trunc))
+        .collect::<Vec<_>>();
+    denied.sort_unstable();
+    denied.dedup();
+    denied
+}
+
+/// The TAP's netdev ingress chain sees each guest frame before prerouting, so
+/// its destination drops act on the address the guest chose, before routing or
+/// any DNAT can rewrite it. The TAP's own host address stays reachable for
+/// replies to host-initiated connections; `vm_input` still polices it.
 fn tap_provision_argv(
     alloc: &NetAlloc,
     uplink: &str,
     owner: Option<(u32, u32)>,
+    denied: &[Ipv4Net],
 ) -> Vec<Vec<String>> {
     let tap = tap_name(alloc.idx);
     let ingress_table = ingress_table_name(alloc.idx);
@@ -1985,6 +2020,38 @@ fn tap_provision_argv(
             "comment".into(),
             ingress_comment.clone(),
         ],
+        vec![
+            "nft".into(),
+            "add".into(),
+            "rule".into(),
+            "netdev".into(),
+            ingress_table.clone(),
+            NFT_INGRESS_CHAIN.into(),
+            "ip".into(),
+            "daddr".into(),
+            alloc.host_ip.clone(),
+            "accept".into(),
+            "comment".into(),
+            ingress_comment.clone(),
+        ],
+    ]);
+    argv.extend(denied.iter().map(|cidr| {
+        vec![
+            "nft".into(),
+            "add".into(),
+            "rule".into(),
+            "netdev".into(),
+            ingress_table.clone(),
+            NFT_INGRESS_CHAIN.into(),
+            "ip".into(),
+            "daddr".into(),
+            nft_ipv4_daddr(*cidr),
+            "drop".into(),
+            "comment".into(),
+            ingress_comment.clone(),
+        ]
+    }));
+    argv.extend([
         vec![
             "nft".into(),
             "add".into(),
@@ -2078,6 +2145,26 @@ fn tap_provision_argv(
             "oifname".into(),
             "!=".into(),
             uplink,
+            "drop".into(),
+            "comment".into(),
+            guard_comment.clone(),
+        ],
+        // Nothing reaches a guest through forwarding unless it answers the
+        // guest's own connection. taritd's ingress (shares, PTY, exec) comes
+        // from host-local sockets and never crosses this chain. A drop, not an
+        // accept, so no rule for this TAP can skip another TAP's guards.
+        vec![
+            "nft".into(),
+            "add".into(),
+            "rule".into(),
+            "ip".into(),
+            NFT_TABLE.into(),
+            NFT_FWD_CHAIN.into(),
+            "oifname".into(),
+            interface.clone(),
+            "ct".into(),
+            "state".into(),
+            "new".into(),
             "drop".into(),
             "comment".into(),
             guard_comment,
@@ -2256,8 +2343,12 @@ fn tbf_burst_bytes(rate_bps: u64) -> u64 {
     (rate_bps / 100).max(16 * 1024)
 }
 
-fn recovered_tap_reconcile_argv(alloc: &NetAlloc, uplink: &str) -> Vec<Vec<String>> {
-    tap_provision_argv(alloc, uplink, None)
+fn recovered_tap_reconcile_argv(
+    alloc: &NetAlloc,
+    uplink: &str,
+    denied: &[Ipv4Net],
+) -> Vec<Vec<String>> {
+    tap_provision_argv(alloc, uplink, None, denied)
         .into_iter()
         .filter_map(|mut argv| {
             if argv.starts_with(&["ip".into(), "tuntap".into(), "add".into()]) {
@@ -2911,15 +3002,25 @@ fn is_empty_netdev_table(listing: &str, table: &str) -> bool {
         .is_some_and(|tokens| tokens == ["table", "netdev", table, "{", "}"].map(String::from))
 }
 
-fn ingress_table_belongs_to_alloc(listing: &str, alloc: &NetAlloc) -> bool {
-    let Some(tokens) = nft_listing_tokens(listing) else {
-        return false;
-    };
+#[derive(Debug, PartialEq, Eq)]
+struct ManagedIngress {
+    gateway_accept: bool,
+    denied: Vec<String>,
+}
+
+/// Parse a slot's netdev table when it is exactly Tarit's ingress policy for
+/// `alloc`: ARP, an optional accept for the TAP's host address, any
+/// well-formed destination drops, then IPv4. Any deny list is recognized, so a
+/// table written by an earlier release or under an earlier
+/// `TARIT_DENY_EGRESS_CIDRS` can still be reclaimed;
+/// [`ingress_table_enforces`] checks it against the current list.
+fn parse_managed_ingress_table(listing: &str, alloc: &NetAlloc) -> Option<ManagedIngress> {
+    let tokens = nft_listing_tokens(listing)?;
     let mut index = 0;
     let comment = nft_quote(&ingress_comment(alloc));
     let table = ingress_table_name(alloc.idx);
     let device = nft_quote(&alloc.tap);
-    let required = [
+    let header = [
         vec!["table".into(), "netdev".into(), table, "{".into()],
         vec!["chain".into(), NFT_INGRESS_CHAIN.into(), "{".into()],
         vec![
@@ -2936,34 +3037,76 @@ fn ingress_table_belongs_to_alloc(listing: &str, alloc: &NetAlloc) -> bool {
             "drop".into(),
             ";".into(),
         ],
-        vec![
-            "ether".into(),
-            "type".into(),
-            "arp".into(),
-            "accept".into(),
-            "comment".into(),
-            comment.clone(),
-        ],
-        vec![
-            "ether".into(),
-            "type".into(),
-            "ip".into(),
-            "accept".into(),
-            "comment".into(),
-            comment,
-        ],
     ];
-    for (rule_index, expected) in required.iter().enumerate() {
+    for expected in &header {
         if !consume_nft_tokens(&tokens, &mut index, expected) {
+            return None;
+        }
+    }
+    let rule = |index: &mut usize, body: &[&str]| {
+        let expected = body
+            .iter()
+            .map(|word| (*word).to_string())
+            .chain(["comment".to_string(), comment.clone()])
+            .collect::<Vec<_>>();
+        if !consume_nft_tokens(&tokens, index, &expected) {
             return false;
         }
-        if matches!(rule_index, 3 | 4) && tokens.get(index).is_some_and(|token| token == ";") {
+        if tokens.get(*index).is_some_and(|token| token == ";") {
+            *index += 1;
+        }
+        true
+    };
+    if !rule(&mut index, &["ether", "type", "arp", "accept"]) {
+        return None;
+    }
+    let gateway_accept = rule(&mut index, &["ip", "daddr", &alloc.host_ip, "accept"]);
+    let mut denied = Vec::new();
+    while let Some(words) = tokens.get(index..index + 6) {
+        if !(words[0] == "ip"
+            && words[1] == "daddr"
+            && words[3] == "drop"
+            && words[4] == "comment"
+            && words[5] == comment)
+        {
+            break;
+        }
+        let cidr = &words[2];
+        if parse_ipv4_egress_cidr(cidr, cidr).ok().map(nft_ipv4_daddr) != Some(cidr.clone()) {
+            return None;
+        }
+        denied.push(cidr.clone());
+        index += 6;
+        if tokens.get(index).is_some_and(|token| token == ";") {
             index += 1;
         }
     }
-    tokens.get(index) == Some(&"}".to_string())
-        && tokens.get(index + 1) == Some(&"}".to_string())
-        && index + 2 == tokens.len()
+    if !rule(&mut index, &["ether", "type", "ip", "accept"]) {
+        return None;
+    }
+    (tokens.get(index..) == Some(&["}".to_string(), "}".to_string()][..])).then_some(
+        ManagedIngress {
+            gateway_accept,
+            denied,
+        },
+    )
+}
+
+fn ingress_table_belongs_to_alloc(listing: &str, alloc: &NetAlloc) -> bool {
+    parse_managed_ingress_table(listing, alloc).is_some()
+}
+
+/// Whether `listing` is the complete current ingress policy for `alloc`.
+fn ingress_table_enforces(listing: &str, alloc: &NetAlloc, denied: &[Ipv4Net]) -> bool {
+    parse_managed_ingress_table(listing, alloc).is_some_and(|table| {
+        table.gateway_accept
+            && table.denied
+                == denied
+                    .iter()
+                    .copied()
+                    .map(nft_ipv4_daddr)
+                    .collect::<Vec<_>>()
+    })
 }
 
 fn delete_ingress_table_for_alloc(alloc: &NetAlloc) -> Result<usize, OrchError> {
@@ -3684,6 +3827,7 @@ fn validate_security_rule_order(
                 SecurityRuleRole::ForwardLateralGuard,
                 SecurityRuleRole::ForwardLinkLocalGuard,
                 SecurityRuleRole::ForwardUplinkGuard,
+                SecurityRuleRole::ForwardInboundGuard,
             ];
             let first_accept = first(&[
                 SecurityRuleRole::EgressStateful,
@@ -3878,6 +4022,10 @@ fn validate_complete_forward_policy(
             SecurityRuleRole::ForwardUplinkGuard,
             format!("iifname {tap} ip saddr {} oifname != ", alloc.guest_ip),
         ),
+        (
+            SecurityRuleRole::ForwardInboundGuard,
+            format!("oifname {tap} ct state new drop"),
+        ),
     ];
     let mut guard_positions = Vec::with_capacity(guards.len());
     for (role, expected) in guards {
@@ -3955,6 +4103,7 @@ fn validate_complete_forward_policy(
                     | SecurityRuleRole::ForwardLateralGuard
                     | SecurityRuleRole::ForwardLinkLocalGuard
                     | SecurityRuleRole::ForwardUplinkGuard
+                    | SecurityRuleRole::ForwardInboundGuard
                     | SecurityRuleRole::EgressStateful
                     | SecurityRuleRole::EgressAllow
                     | SecurityRuleRole::EgressDeny
@@ -4084,6 +4233,7 @@ enum SecurityRuleRole {
     ForwardLateralGuard,
     ForwardLinkLocalGuard,
     ForwardUplinkGuard,
+    ForwardInboundGuard,
     InputSourceGuard,
     InputStateful,
     InputDeny,
@@ -4136,6 +4286,11 @@ fn valid_taritd_security_rule(
             if valid_any_uplink_guard_rule(rule, &tap, &alloc.guest_ip) =>
         {
             Some(SecurityRuleRole::ForwardUplinkGuard)
+        }
+        (NFT_FWD_CHAIN, TaritdNftRuleKind::Guard)
+            if rule == format!("oifname {tap} ct state new drop") =>
+        {
+            Some(SecurityRuleRole::ForwardInboundGuard)
         }
         (NFT_INPUT_CHAIN, TaritdNftRuleKind::Input)
             if rule == format!("iifname {tap} ip saddr != {} counter drop", alloc.guest_ip) =>
@@ -4356,7 +4511,7 @@ mod tests {
     fn jailed_tap_creation_uses_unique_identity_atomically() {
         let alloc = NetAlloc::for_idx(9);
         assert_eq!(
-            tap_provision_argv(&alloc, "eth0", Some((20_009, 30_009)))[0],
+            tap_provision_argv(&alloc, "eth0", Some((20_009, 30_009)), &[])[0],
             argv(&[
                 "ip", "tuntap", "add", "dev", &alloc.tap, "mode", "tap", "user", "20009", "group",
                 "30009",
@@ -4367,7 +4522,7 @@ mod tests {
     #[test]
     fn recovered_tap_plan_never_uses_invalid_owner_set_command() {
         let alloc = NetAlloc::for_idx(9);
-        let plan = recovered_tap_reconcile_argv(&alloc, "eth0");
+        let plan = recovered_tap_reconcile_argv(&alloc, "eth0", &denied_egress_destinations(&[]));
         let invalid_prefix = argv(&["ip", "tuntap", "set"]);
         assert!(!plan
             .iter()
@@ -4448,6 +4603,10 @@ mod tests {
                 alloc.guest_ip,
                 nft_quote(&guard_comment(alloc))
             ),
+            format!(
+                "oifname {tap} ct state new drop comment {} # handle 5",
+                nft_quote(&guard_comment(alloc))
+            ),
         ]
         .into_iter()
         .chain(
@@ -4455,7 +4614,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .enumerate()
-                .map(|(index, rule)| format!("{} # handle {}", rule[6..].join(" "), index + 5)),
+                .map(|(index, rule)| format!("{} # handle {}", rule[6..].join(" "), index + 6)),
         )
         .collect::<Vec<_>>()
         .join("\n");
@@ -4630,8 +4789,14 @@ esac
             &comment,
         ]);
         for (kind, plan) in [
-            ("provision", tap_provision_argv(&alloc, "eth0", None)),
-            ("reconcile", recovered_tap_reconcile_argv(&alloc, "eth0")),
+            (
+                "provision",
+                tap_provision_argv(&alloc, "eth0", None, &denied_egress_destinations(&[])),
+            ),
+            (
+                "reconcile",
+                recovered_tap_reconcile_argv(&alloc, "eth0", &denied_egress_destinations(&[])),
+            ),
         ] {
             let input_rules = plan
                 .into_iter()
@@ -4659,7 +4824,54 @@ esac
     #[test]
     fn tap_provision_plan_hardens_before_link_is_up() {
         let alloc = NetAlloc::for_idx(0);
-        let plan = tap_provision_argv(&alloc, "eth0", None);
+        let denied = denied_egress_destinations(&["10.1.0.0/16".parse().unwrap()]);
+        let plan = tap_provision_argv(&alloc, "eth0", None, &denied);
+        let ingress_rule = |words: &[&str]| {
+            let mut rule = argv(&[
+                "nft",
+                "add",
+                "rule",
+                "netdev",
+                "taritd_ingress_0",
+                "ingress",
+            ]);
+            rule.extend(argv(words));
+            rule.extend(argv(&[
+                "comment",
+                "\"taritd-ingress slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+            ]));
+            rule
+        };
+        // Destination drops sit in the TAP's ingress hook, which runs before
+        // prerouting, so they see the address the guest chose before any DNAT.
+        let ingress = plan
+            .iter()
+            .filter(|rule| rule.get(3).is_some_and(|family| family == "netdev"))
+            .filter(|rule| rule.get(2).is_some_and(|verb| verb == "rule"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ingress,
+            vec![
+                ingress_rule(&["ether", "type", "arp", "accept"]),
+                ingress_rule(&["ip", "daddr", "172.16.0.1", "accept"]),
+                ingress_rule(&["ip", "daddr", "10.1.0.0/16", "drop"]),
+                ingress_rule(&["ip", "daddr", "168.63.129.16", "drop"]),
+                ingress_rule(&["ip", "daddr", "169.254.0.0/16", "drop"]),
+                ingress_rule(&["ip", "daddr", "172.16.0.0/16", "drop"]),
+                ingress_rule(&["ether", "type", "ip", "accept"]),
+            ]
+        );
+        // Everything else, in order, with the destination rules checked above
+        // left out.
+        let plan = plan
+            .into_iter()
+            .filter(|rule| {
+                !ingress
+                    .iter()
+                    .any(|ingress| ingress == rule && rule[6] == "ip")
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
             plan,
             vec![
@@ -4780,6 +4992,22 @@ esac
                     "oifname",
                     "!=",
                     "\"eth0\"",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
+                    "oifname",
+                    "\"insta0\"",
+                    "ct",
+                    "state",
+                    "new",
                     "drop",
                     "comment",
                     "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
@@ -4934,10 +5162,11 @@ esac
     #[test]
     fn forward_egress_guards_precede_broad_guest_allowlists() {
         let alloc = NetAlloc::for_idx(0);
-        let mut forward_rules = tap_provision_argv(&alloc, "eth0", None)
-            .into_iter()
-            .filter(|rule| rule.get(5).is_some_and(|chain| chain == NFT_FWD_CHAIN))
-            .collect::<Vec<_>>();
+        let mut forward_rules =
+            tap_provision_argv(&alloc, "eth0", None, &denied_egress_destinations(&[]))
+                .into_iter()
+                .filter(|rule| rule.get(5).is_some_and(|chain| chain == NFT_FWD_CHAIN))
+                .collect::<Vec<_>>();
         forward_rules.extend(
             egress_policy_argv(
                 &alloc,
@@ -5032,6 +5261,22 @@ esac
                     "ip",
                     "taritd_nat",
                     "vm_egress",
+                    "oifname",
+                    "\"insta0\"",
+                    "ct",
+                    "state",
+                    "new",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
                     "iifname",
                     "\"insta0\"",
                     "ip",
@@ -5105,13 +5350,14 @@ esac
     #[test]
     fn forged_source_guard_counts_before_dropping() {
         let alloc = NetAlloc::for_idx(0);
-        let source_guard = tap_provision_argv(&alloc, "eth0", None)
-            .into_iter()
-            .find(|argv| {
-                argv.windows(3)
-                    .any(|window| window == ["ip", "saddr", "!="])
-            })
-            .unwrap();
+        let source_guard =
+            tap_provision_argv(&alloc, "eth0", None, &denied_egress_destinations(&[]))
+                .into_iter()
+                .find(|argv| {
+                    argv.windows(3)
+                        .any(|window| window == ["ip", "saddr", "!="])
+                })
+                .unwrap();
         assert!(
             source_guard
                 .windows(2)
@@ -5494,7 +5740,7 @@ esac
             is_recognized_taritd_rule(NFT_FWD_CHAIN, line)
                 && is_stale_recovery_rule_for_alloc(line, &alloc)
         }));
-        assert!(recovered_tap_reconcile_argv(&alloc, "eth0")
+        assert!(recovered_tap_reconcile_argv(&alloc, "eth0", &denied_egress_destinations(&[]))
             .iter()
             .any(|argv| argv.join(" ").contains(&format!(
                 "vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr {LINK_LOCAL_CIDR} drop comment"
@@ -5878,7 +6124,13 @@ case "${0##*/}:$*" in
     fi
     ;;
   "nft:-a list table netdev taritd_ingress_7")
-    echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; } }"
+    # Before recovery the table has the pre-deny-list shape of an earlier
+    # release; recovery must still reclaim it and install the current one.
+    if [ -e "$TARIT_TEST_FAKE_STATE.initial-ingress-removed" ]; then
+      echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ip daddr 172.16.0.29 accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ip daddr 168.63.129.16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ip daddr 169.254.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ip daddr 172.16.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; } }"
+    else
+      echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; } }"
+    fi
     ;;
   "nft:add table netdev taritd_ingress_7") touch "$TARIT_TEST_FAKE_STATE.policy" ;;
   "nft:-a list chain ip taritd_nat post")
@@ -5898,6 +6150,7 @@ case "${0##*/}:$*" in
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 13"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 18"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 14"
+      echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 19"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 15"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 198.51.100.10 tcp dport 443 accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 16"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 17"
@@ -6035,11 +6288,16 @@ esac
             "nft add table netdev taritd_ingress_7",
             "nft add chain netdev taritd_ingress_7 ingress",
             "nft add rule netdev taritd_ingress_7 ingress ether type arp accept",
+            "nft add rule netdev taritd_ingress_7 ingress ip daddr 172.16.0.29 accept",
+            "nft add rule netdev taritd_ingress_7 ingress ip daddr 168.63.129.16 drop",
+            "nft add rule netdev taritd_ingress_7 ingress ip daddr 169.254.0.0/16 drop",
+            "nft add rule netdev taritd_ingress_7 ingress ip daddr 172.16.0.0/16 drop",
             "nft add rule netdev taritd_ingress_7 ingress ether type ip accept",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr != 172.16.0.30 counter drop",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop",
+            "nft add rule ip taritd_nat vm_egress oifname \"insta7\" ct state new drop",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 198.51.100.10 tcp dport 443 accept",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 drop",
@@ -6154,6 +6412,7 @@ esac
             state_path: root.join("state.json"),
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
+            denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
@@ -6433,7 +6692,7 @@ case "${0##*/}:$*" in
   "nft:add table netdev taritd_ingress_8") touch "$TARIT_TEST_FAKE_STATE.policy8" ;;
   "nft:add rule ip taritd_nat vm_egress iifname \"insta8\" ip saddr !="*) touch "$TARIT_TEST_FAKE_STATE.partial8"; exit 1 ;;
   "nft:-a list table netdev taritd_ingress_7") [ ! -e "$TARIT_TEST_FAKE_STATE.policy7" ] || {
-    echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; } }"
+    echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 172.16.0.29 accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 168.63.129.16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 169.254.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 172.16.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; } }"
   } ;;
   "nft:-a list table netdev taritd_ingress_8") [ ! -e "$TARIT_TEST_FAKE_STATE.policy8" ] || {
     echo "table netdev taritd_ingress_8 { chain ingress { type filter hook ingress device \"insta8\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=8 vm=$TARIT_TEST_VM_8 tap=insta8\"; ether type ip accept comment \"taritd-ingress slot=8 vm=$TARIT_TEST_VM_8 tap=insta8\"; } }"
@@ -6449,6 +6708,7 @@ case "${0##*/}:$*" in
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 15"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 24"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 16"
+      echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 25"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 19"
     }
     [ ! -e "$TARIT_TEST_FAKE_STATE.partial8" ] || echo "iifname \"insta8\" ip saddr != 172.16.0.34 counter drop comment \"taritd-guard slot=8 vm=$TARIT_TEST_VM_8 tap=insta8\" # handle 13"
@@ -6825,6 +7085,285 @@ esac
     }
 
     #[test]
+    fn denied_destinations_always_include_the_built_in_ranges() {
+        let cidrs = |denied: &[Ipv4Net]| denied.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let built_in = denied_egress_destinations(&[]);
+        assert_eq!(
+            cidrs(&built_in),
+            ["168.63.129.16/32", "169.254.0.0/16", "172.16.0.0/16"]
+        );
+        // Operator ranges add to the built-in ones; nothing an operator
+        // configures removes one.
+        let configured = denied_egress_destinations(&[
+            "10.1.0.0/16".parse().unwrap(),
+            "169.254.0.0/16".parse().unwrap(),
+            "10.1.0.0/16".parse().unwrap(),
+            "10.0.0.4/32".parse().unwrap(),
+        ]);
+        assert_eq!(
+            cidrs(&configured),
+            [
+                "10.0.0.4/32",
+                "10.1.0.0/16",
+                "168.63.129.16/32",
+                "169.254.0.0/16",
+                "172.16.0.0/16"
+            ]
+        );
+    }
+
+    #[test]
+    fn ingress_policy_must_carry_the_exact_current_deny_list() {
+        let alloc = NetAlloc::for_idx(7);
+        let listing = |rules: &[&str]| {
+            let comment = nft_quote(&ingress_comment(&alloc));
+            let rules = rules
+                .iter()
+                .enumerate()
+                .map(|(index, rule)| format!("  {rule} comment {comment} # handle {}\n", index + 2))
+                .collect::<String>();
+            format!(
+                "table netdev taritd_ingress_7 {{\n chain ingress {{\n  type filter hook ingress device \"insta7\" priority filter; policy drop;\n{rules} }}\n}}\n"
+            )
+        };
+        let built_in = denied_egress_destinations(&[]);
+        let configured = denied_egress_destinations(&["10.1.0.0/16".parse().unwrap()]);
+        let current = listing(&[
+            "ether type arp accept",
+            "ip daddr 172.16.0.29 accept",
+            "ip daddr 10.1.0.0/16 drop",
+            "ip daddr 168.63.129.16 drop",
+            "ip daddr 169.254.0.0/16 drop",
+            "ip daddr 172.16.0.0/16 drop",
+            "ether type ip accept",
+        ]);
+        assert!(ingress_table_enforces(&current, &alloc, &configured));
+        assert!(ingress_table_belongs_to_alloc(&current, &alloc));
+
+        // Tables from an earlier release or an earlier deny list are still
+        // recognized, so recovery and teardown can replace or remove them, but
+        // none of them passes as the current policy.
+        for (reason, rules) in [
+            (
+                "earlier release without destination rules",
+                &["ether type arp accept", "ether type ip accept"][..],
+            ),
+            (
+                "operator range missing",
+                &[
+                    "ether type arp accept",
+                    "ip daddr 172.16.0.29 accept",
+                    "ip daddr 168.63.129.16 drop",
+                    "ip daddr 169.254.0.0/16 drop",
+                    "ip daddr 172.16.0.0/16 drop",
+                    "ether type ip accept",
+                ],
+            ),
+            (
+                "a different operator range",
+                &[
+                    "ether type arp accept",
+                    "ip daddr 172.16.0.29 accept",
+                    "ip daddr 10.2.0.0/16 drop",
+                    "ip daddr 168.63.129.16 drop",
+                    "ip daddr 169.254.0.0/16 drop",
+                    "ip daddr 172.16.0.0/16 drop",
+                    "ether type ip accept",
+                ],
+            ),
+            (
+                "WireServer missing",
+                &[
+                    "ether type arp accept",
+                    "ip daddr 172.16.0.29 accept",
+                    "ip daddr 10.1.0.0/16 drop",
+                    "ip daddr 169.254.0.0/16 drop",
+                    "ip daddr 172.16.0.0/16 drop",
+                    "ether type ip accept",
+                ],
+            ),
+            (
+                "host address accept missing",
+                &[
+                    "ether type arp accept",
+                    "ip daddr 10.1.0.0/16 drop",
+                    "ip daddr 168.63.129.16 drop",
+                    "ip daddr 169.254.0.0/16 drop",
+                    "ip daddr 172.16.0.0/16 drop",
+                    "ether type ip accept",
+                ],
+            ),
+        ] {
+            let table = listing(rules);
+            assert!(
+                !ingress_table_enforces(&table, &alloc, &configured),
+                "{reason}: accepted as the current policy"
+            );
+            assert!(
+                ingress_table_belongs_to_alloc(&table, &alloc),
+                "{reason}: not recognized as this allocation's table"
+            );
+        }
+        assert!(!ingress_table_enforces(&current, &alloc, &built_in));
+
+        // Anything that is not Tarit's exact shape is nobody's managed table.
+        for (reason, rules) in [
+            (
+                "destination rule after the IPv4 accept",
+                &[
+                    "ether type arp accept",
+                    "ip daddr 172.16.0.29 accept",
+                    "ip daddr 168.63.129.16 drop",
+                    "ip daddr 169.254.0.0/16 drop",
+                    "ether type ip accept",
+                    "ip daddr 172.16.0.0/16 drop",
+                ][..],
+            ),
+            (
+                "denied range accepted instead of dropped",
+                &[
+                    "ether type arp accept",
+                    "ip daddr 172.16.0.29 accept",
+                    "ip daddr 168.63.129.16 accept",
+                    "ip daddr 169.254.0.0/16 drop",
+                    "ip daddr 172.16.0.0/16 drop",
+                    "ether type ip accept",
+                ],
+            ),
+            (
+                "accept for another TAP's host address",
+                &[
+                    "ether type arp accept",
+                    "ip daddr 172.16.0.33 accept",
+                    "ip daddr 168.63.129.16 drop",
+                    "ip daddr 169.254.0.0/16 drop",
+                    "ip daddr 172.16.0.0/16 drop",
+                    "ether type ip accept",
+                ],
+            ),
+            (
+                "destination that is not a canonical network",
+                &[
+                    "ether type arp accept",
+                    "ip daddr 172.16.0.29 accept",
+                    "ip daddr 10.1.2.3/16 drop",
+                    "ether type ip accept",
+                ],
+            ),
+        ] {
+            let table = listing(rules);
+            assert!(
+                !ingress_table_belongs_to_alloc(&table, &alloc),
+                "{reason}: recognized as a managed table"
+            );
+            assert!(!ingress_table_enforces(&table, &alloc, &configured));
+        }
+    }
+
+    #[test]
+    fn egress_allowlists_never_program_the_ingress_deny_chain() {
+        let alloc = NetAlloc::for_idx(0);
+        let denied = denied_egress_destinations(&["10.1.0.0/16".parse().unwrap()]);
+        // A tenant policy naming every denied range still only adds accepts to
+        // the forward chain, which a packet reaches after the TAP's ingress
+        // chain has dropped those destinations.
+        let allowlist = normalize_egress_allowlist(&[
+            "0.0.0.0/0".into(),
+            "10.1.0.0/16".into(),
+            "168.63.129.16".into(),
+            "172.16.0.0/16:443".into(),
+        ])
+        .unwrap();
+        for rule in egress_policy_argv(&alloc, &allowlist, true).unwrap() {
+            assert_eq!(
+                rule[..6],
+                argv(&["nft", "add", "rule", "ip", NFT_TABLE, NFT_FWD_CHAIN])
+            );
+        }
+        let ingress = tap_provision_argv(&alloc, "eth0", None, &denied)
+            .into_iter()
+            .filter(|rule| rule.starts_with(&argv(&["nft", "add", "rule", "netdev"])))
+            .map(|rule| rule[6..rule.len() - 2].join(" "))
+            .collect::<Vec<_>>();
+        let ipv4_accept = ingress
+            .iter()
+            .position(|rule| rule == "ether type ip accept")
+            .unwrap();
+        for cidr in &denied {
+            let drop = format!("ip daddr {} drop", nft_ipv4_daddr(*cidr));
+            let position = ingress.iter().position(|rule| *rule == drop);
+            assert!(
+                position.is_some_and(|position| position < ipv4_accept),
+                "{drop:?} does not precede the IPv4 accept: {ingress:?}"
+            );
+        }
+        // The only accepts ahead of the drops are ARP and the TAP's own host
+        // address.
+        assert_eq!(
+            ingress[..2],
+            ["ether type arp accept", "ip daddr 172.16.0.1 accept"]
+        );
+        assert_eq!(ingress.len(), denied.len() + 3);
+    }
+
+    /// Real `nft`, `ip` and `sysctl` in a private network namespace: the kernel
+    /// must take every generated rule and list it back in the exact form that
+    /// recovery, activation and teardown compare against.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires dedicated network namespace; run test/net-guards-isolated.sh"]
+    fn tap_guards_linux_namespace_round_trip_through_nft() {
+        let namespace = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let expected = std::env::var_os("TARIT_TEST_NET_ISOLATED_NS")
+            .expect("use isolated namespace test script");
+        let outer = std::env::var_os("TARIT_TEST_NET_OUTER_NS")
+            .expect("use isolated namespace test script");
+        assert_eq!(namespace.as_os_str(), expected);
+        assert_ne!(
+            expected, outer,
+            "refusing to modify caller's network namespace"
+        );
+        let alloc = NetAlloc::for_slot(Uuid::new_v4(), 7).unwrap();
+        let denied = denied_egress_destinations(&[
+            "10.1.0.0/16".parse().unwrap(),
+            "10.2.3.4/32".parse().unwrap(),
+        ]);
+        let policy = EgressPolicy {
+            allowlist: normalize_egress_allowlist(&["0.0.0.0/0".into()]).unwrap(),
+            allow_existing: true,
+        };
+        // The namespace has only loopback, which stands in for the uplink.
+        ensure_host_networking().unwrap();
+        for argv in tap_provision_argv(&alloc, "lo", None, &denied) {
+            run_argv(&argv).unwrap();
+        }
+        run_argv(&masquerade_nft_argv(&alloc, "lo")).unwrap();
+        for argv in egress_policy_argv(&alloc, &policy.allowlist, policy.allow_existing).unwrap() {
+            run_argv(&argv).unwrap();
+        }
+
+        let table = ingress_table_name(alloc.idx);
+        let ingress = command_stdout("nft", &["-a", "list", "table", "netdev", &table]).unwrap();
+        assert!(
+            ingress_table_enforces(&ingress, &alloc, &denied),
+            "{ingress}"
+        );
+        let chain = |chain: &str| {
+            command_stdout("nft", &["-a", "list", "chain", "ip", NFT_TABLE, chain]).unwrap()
+        };
+        validate_complete_effective_security_policies(
+            &[(alloc.clone(), policy)],
+            "lo",
+            &chain(NFT_CHAIN),
+            &chain(NFT_FWD_CHAIN),
+            &chain(NFT_INPUT_CHAIN),
+        )
+        .unwrap();
+        // Teardown must recognize the same table as its own.
+        assert_eq!(delete_ingress_table_for_alloc(&alloc).unwrap(), 1);
+    }
+
+    #[test]
     fn egress_replacement_is_one_transaction_with_final_default_deny() {
         let alloc = NetAlloc::for_idx(7);
         let listing = format!(
@@ -7071,6 +7610,7 @@ forward_rules() {
   echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 12"
   echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 14"
   echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 13"
+  echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 15"
   if [ -e "$TARIT_TEST_STATE.replaced" ]; then
     echo "iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 21"
     echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 198.51.100.10 tcp dport 443 accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 22"
@@ -7126,6 +7666,7 @@ esac
             state_path: root.join("state.json"),
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
+            denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
@@ -7366,6 +7907,7 @@ esac
             ("forward", "ip daddr 172.16.0.0/16 drop"),
             ("forward", "ip daddr 169.254.0.0/16 drop"),
             ("forward", "oifname != \"eth0\" drop"),
+            ("forward", "oifname \"insta7\" ct state new drop"),
             ("forward", "ct state established,related accept"),
             ("forward", "ip daddr 198.51.100.10 tcp dport 443 accept"),
             ("forward", "ip daddr 203.0.113.20 udp dport 53 accept"),
@@ -7410,6 +7952,7 @@ esac
             ("forward", "ip daddr 172.16.0.0/16 drop"),
             ("forward", "ip daddr 169.254.0.0/16 drop"),
             ("forward", "oifname != \"eth0\" drop"),
+            ("forward", "oifname \"insta7\" ct state new drop"),
             ("forward", "ct state established,related accept"),
             ("forward", "ip daddr 198.51.100.10 tcp dport 443 accept"),
             ("forward", "ip daddr 203.0.113.20 udp dport 53 accept"),
@@ -7450,6 +7993,7 @@ esac
             ("forward", "ip daddr 172.16.0.0/16 drop", true),
             ("forward", "ip daddr 169.254.0.0/16 drop", true),
             ("forward", "oifname != \"eth0\" drop", true),
+            ("forward", "oifname \"insta7\" ct state new drop", true),
             ("forward", "ct state established,related accept", false),
             (
                 "forward",
@@ -7625,6 +8169,7 @@ esac
                 state_path,
                 uplink: "eth0".into(),
                 quota: VmNetQuotaConfig::default(),
+                denied_destinations: denied_egress_destinations(&[]),
                 recovered_tap_owners: HashMap::new(),
                 fail_closed: AtomicBool::new(false),
                 retry_cursor: AtomicU32::new(0),
@@ -8212,6 +8757,7 @@ esac
             state_path: state_path.clone(),
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
+            denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
@@ -8333,6 +8879,7 @@ esac
             state_path: state_path.clone(),
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
+            denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
@@ -8431,6 +8978,7 @@ esac
             state_path: root.join("state.json"),
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
+            denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
@@ -8547,6 +9095,7 @@ esac
             state_path: state_path.clone(),
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
+            denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
