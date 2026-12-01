@@ -277,6 +277,11 @@ fn served_vmm_confines_every_thread() {
     }
     let stopped = call(&ApiRequest::Stop);
     assert!(matches!(stopped, ApiResponse::Ok), "{stopped:?}");
+    // Stop removes the VM's own overlay. Restore seeds from a preseeded target,
+    // so put the snapshot's overlay copy in place, as taritd does.
+    if let Some(snapshot_overlay) = &overlay_path {
+        std::fs::rename(snapshot_overlay, overlay("restore.cow")).unwrap();
+    }
     let restored = call(&ApiRequest::Restore {
         target_memory_mib: None,
         snapshot_path: path,
