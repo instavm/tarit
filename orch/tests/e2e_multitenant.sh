@@ -20,6 +20,9 @@ export TARIT_ROOTFS="$ROOTFS"
 export TARIT_ROOTFS_READONLY="0"
 export TARIT_ENABLE_NET="0"
 export TARIT_MAX_VMS="8"
+# No warm pool: its spares would fill the 8-VM cap and turn the cross-tenant
+# refusals this suite checks into capacity answers (429).
+export TARIT_WARM_POOL="0"
 export TARIT_SOCKET_DIR="${TARIT_SOCKET_DIR:-$TARITD_HOME/sockets}"
 export TARIT_DB="${TARIT_DB:-$TARITD_HOME/fleet.db}"
 export RUST_LOG="info"
