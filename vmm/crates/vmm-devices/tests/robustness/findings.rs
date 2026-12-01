@@ -15,11 +15,9 @@ use serde_json::json;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use vm_memory::{Bytes, GuestAddress};
-use vmm_devices::bus::MmioDevice;
 use vmm_devices::persist::Persist;
 use vmm_devices::virtio::balloon::{VirtioBalloonMmio, VirtioBalloonMmioState};
 use vmm_devices::virtio::net_transport::{net_features, VirtioNetMmio};
-use vmm_devices::virtio::regs::reg;
 use vmm_devices::virtio::vqueue::{desc_flags, Descriptor, VirtQueueProcessor};
 use vmm_memory_backend::GuestMemory;
 
@@ -154,7 +152,7 @@ pub fn net_rx_may_spin(features: u32) -> bool {
 }
 
 /// The balloon snapshot state with two ready queues but one processor slot.
-pub fn short_balloon_state() -> VirtioBalloonMmioState {
+fn short_balloon_state() -> VirtioBalloonMmioState {
     serde_json::from_value(json!({
         "status": 15, "queue_sel": 0, "host_features_sel": 0, "guest_features_sel": 0,
         "guest_features_low": 0, "guest_features_high": 1,
@@ -169,37 +167,16 @@ pub fn short_balloon_state() -> VirtioBalloonMmioState {
     .unwrap()
 }
 
-/// Whether a balloon state has fewer processor slots than queues
-/// (finding 2); properties do not restore such states.
-pub fn balloon_state_is_short(state: &VirtioBalloonMmioState) -> bool {
-    let value = serde_json::to_value(state).unwrap();
-    let len = |key: &str| value[key].as_array().map_or(0, Vec::len);
-    len("processors") < len("queues").min(2)
-}
-
-/// FINDING 2 (restore-only): virtio-balloon panics after restoring a state
-/// whose `processors` list is shorter than its queue list.
-///
-/// `Persist::restore` (used by controller.rs for the balloon trailer)
-/// stores both vectors as decoded. The next QUEUE_NOTIFY indexes
-/// `processors[queue_index]`: "index out of bounds: the len is 1 but the
-/// index is 1" at balloon.rs:303 (process_queue). The balloon has no
-/// ioeventfd (controller.rs registers them for blk, net and vsock only), so
-/// the kick is handled on the vCPU thread that took the MMIO exit. virtio-mem rejects the same shape in
-/// `validate_layout`. Found by `restore::balloon::edited_saved_state`.
 #[test]
-#[ignore = "finding: balloon restore with fewer processors than queues panics on kick"]
-fn balloon_restore_with_short_processor_list_rejects_or_survives() {
-    if !opted_in() {
-        return;
-    }
+fn balloon_restore_rejects_short_processor_list() {
     let state = short_balloon_state();
     // The snapshot bytes as the controller would decode them.
     let bytes = postcard::to_allocvec(&state).unwrap();
     let decoded: VirtioBalloonMmioState = postcard::from_bytes(&bytes).unwrap();
     let mut dev = VirtioBalloonMmio::new(9, GuestMemory::new(8 << 20).unwrap(), 16).unwrap();
-    Persist::restore(&mut dev, decoded);
-    let _ = dev.mmio_write(reg::QUEUE_NOTIFY, 1, 4); // panics here
+    let before = dev.save();
+    assert!(dev.try_restore(decoded).is_err());
+    assert_eq!(dev.save(), before);
 }
 
 /// Observation (not a crash): `process_queue_descriptors` with EVENT_IDX

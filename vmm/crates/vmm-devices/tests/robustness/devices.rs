@@ -195,13 +195,7 @@ impl Harness for VirtioBalloonMmio {
         Some(Persist::save(self))
     }
     fn restore(&mut self, state: Self::State) -> Result<(), String> {
-        // Finding 2 (findings.rs): states with fewer processor slots than
-        // queues panic on the next kick; not restored until fixed.
-        if crate::findings::balloon_state_is_short(&state) {
-            return Err("excluded: finding 2".into());
-        }
-        Persist::restore(self, state);
-        Ok(())
+        Persist::try_restore(self, state).map_err(|error| error.to_string())
     }
 }
 

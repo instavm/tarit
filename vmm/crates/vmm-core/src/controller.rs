@@ -8460,7 +8460,8 @@ fn build_running_vm(
     restore_virtio_net_states(&mut net_devices, restored.virtio_net)?;
     let mut balloon = balloon;
     if let (Some(wired), Some(state)) = (balloon.as_mut(), restored.balloon) {
-        vmm_devices::persist::Persist::restore(&mut wired.device, state.clone());
+        vmm_devices::persist::Persist::try_restore(&mut wired.device, state.clone())
+            .map_err(|error| VmmError::Snapshot(error.to_string()))?;
     }
     let mut irq_evts: Vec<vmm_sys_util::eventfd::EventFd> = blk_irq_evts;
 
