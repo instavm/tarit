@@ -41,6 +41,15 @@ host applies defense in depth, in two tiers:
   I/O worker threads, an nftables egress allowlist for VMs that set an egress
   policy, and per-VM cgroup v2 limits when a parent cgroup is configured. The
   coordinator thread is not seccomp-confined.
+- Enforced on every networked VM by `taritd`, independent of the VM's egress
+  policy: each TAP drops traffic to IPv4 link-local, Azure WireServer, the
+  guest pool and the operator's infrastructure ranges
+  (`TARIT_DENY_EGRESS_CIDRS`, mandatory in production mode) before routing or
+  destination NAT, and new connections routed toward a guest are dropped. Egress
+  policy is IPv4 CIDR only; `taritd` has no domain, DNS or TLS policy, so a
+  control plane in front of it must reject such policies instead of
+  approximating them. Details are in
+  [orch/docs/ISOLATION.md](orch/docs/ISOLATION.md#network-boundary).
 - Available as an opt-in hardened mode (`vmm serve --jail`): chroot, privilege
   drop to an unprivileged uid/gid, mount namespaces, optional entry into an
   explicit network namespace, and cgroup placement. Without `--netns`, the VMM

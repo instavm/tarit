@@ -36,6 +36,9 @@ and process network namespace are enabled together. taritd keeps each TAP,
 routing policy, nftables state, and traffic control in the host namespace. It
 opens the TAP queue before launch and passes the validated descriptor to the
 VMM child after that child enters an otherwise empty network namespace.
+Production mode also refuses to start without `TARIT_DENY_EGRESS_CIDRS`, the
+operator's list of infrastructure ranges no guest may reach (see
+[Network boundary](#network-boundary)).
 
 The launch boundary:
 
@@ -57,6 +60,68 @@ Partial staging must fail the VM spawn. Falling back to an unjailed process is
 never a production recovery path. The privilege-dropped launcher remains in the
 host PID and network namespaces only to supervise the namespace child; it holds
 no Linux capabilities and does not process guest requests.
+
+## Network boundary
+
+Each networked VM has its own TAP and `/30`; there is no shared guest bridge.
+taritd programs every rule below before the TAP is brought up, again on every
+recovery while the TAP is quarantined and down, and for every slot reuse. None
+of it is configurable per VM or per tenant.
+
+**Destinations no guest can reach.** Each TAP's `netdev` ingress chain drops
+IPv4 packets addressed to:
+
+- IPv4 link-local `169.254.0.0/16` (instance metadata services);
+- Azure WireServer `168.63.129.16`;
+- the guest pool `172.16.0.0/16` (every other guest and every other TAP's host
+  address; the TAP's own host address stays reachable only for replies to
+  connections the host opened);
+- every range in `TARIT_DENY_EGRESS_CIDRS`: the worker's own network, peered
+  networks, management and storage endpoints.
+
+The ingress hook runs before prerouting, so the drop is decided on the
+destination the guest wrote, before routing and before any destination NAT on
+the host can replace it. Egress allowlists are evaluated later, in the forward
+chain, and only for packets that passed these drops: an allowlist entry that
+covers a denied range (`0.0.0.0/0` included) is accepted by the API but opens
+nothing inside it. Entries entirely inside link-local are still rejected with
+`400`; entries inside an operator range are not, so the API does not disclose
+the operator's infrastructure ranges.
+
+`TARIT_PRODUCTION=1` refuses to start with an empty
+`TARIT_DENY_EGRESS_CIDRS`: the built-in ranges do not cover the worker's own
+network, and taritd does not guess it. List at least the worker VNet/subnet and
+every network routable from it that guests must not reach. Changing the list
+takes effect for running VMs at the next taritd restart, when recovery rebuilds
+each TAP's ingress chain and refuses to release a TAP whose chain does not
+carry exactly the configured list.
+
+**Traffic toward a guest.** The forward chain drops every new connection
+routed to a TAP, whatever its source; only replies to connections the guest
+opened are forwarded to it. Intended ingress does not use forwarding: the share
+gateway connects to the guest from taritd's own sockets on the host, and exec,
+PTY and the SSH gateway go through the VMM over vsock. taritd creates no port
+forwards, and DNAT or routed
+ingress to a guest installed by anything else is unsupported and dropped by
+this rule. The match is on connection state `new`; packets conntrack classifies
+as `invalid` are not part of any connection and are not covered by it.
+
+**Egress policy is IPv4 CIDR only.** An allowlist entry is
+`CIDR[:port[/tcp|udp]]`, enforced per TAP and guest source address with a final
+drop. taritd has no domain-name, DNS-interception or TLS/SNI policy. A control
+plane in front of taritd (the InstaVM API) must reject a domain-based policy
+for a VM that runs on taritd. It must not resolve names to addresses and submit
+those as CIDRs: the result would silently stop matching when the addresses
+change and would admit every other site on a shared address.
+
+Also enforced per TAP: only ARP and IPv4 frames are accepted (IPv6 and every
+other EtherType are dropped), the source address must be the guest's own, guest
+traffic may leave only through the detected uplink, and a guest cannot open a
+connection to the host.
+
+Rolling back to a taritd release without these rules needs a drained node: an
+older binary does not recognize the newer ingress and forward rules and fails
+recovery closed instead of adopting them.
 
 ## Verified (bare metal, c8i.metal-48xl)
 

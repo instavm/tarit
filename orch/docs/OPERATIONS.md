@@ -279,10 +279,14 @@ When enabled, `taritd`:
    restart. Version-1 state with any live allocation is rejected; only an empty or
    entirely stale version-1 file is safely migrated.
 8. Adds a per-slot nftables masquerade rule tagged with an `taritd` comment.
-9. Installs per-tap forward guards before bringing the tap up: guest traffic may
-   leave only through the detected uplink and cannot target the `172.16.0.0/16`
-   VM pool or IPv4 link-local `169.254.0.0/16` (cloud instance metadata), whatever
-   the allowlist; established and related return traffic remains allowed.
+9. Installs per-tap guards before bringing the tap up. The tap's netdev ingress
+   chain drops, before routing or destination NAT, every packet addressed to the
+   `172.16.0.0/16` VM pool, IPv4 link-local `169.254.0.0/16` (cloud instance
+   metadata), Azure WireServer `168.63.129.16` or a range in
+   `TARIT_DENY_EGRESS_CIDRS`, whatever the allowlist. The forward guards let
+   guest traffic leave only through the detected uplink and drop every new
+   connection routed toward the tap; established and related return traffic
+   remains allowed. See [ISOLATION.md](ISOLATION.md#network-boundary).
 10. Appends a Linux `ip=` kernel command-line fragment so the guest configures `eth0`.
 
 Network slot reuse requires `conntrack` from conntrack-tools (1.4.6 or later), with kernel ctnetlink and conntrack-zone support and
@@ -328,6 +332,14 @@ helper against TCP, UDP, ICMP and NAT reply tuples, including repeated cleanup
 and preservation of another guest, zone and IPv6 flow. It requires permission
 to create a network namespace; no KVM or VM guest is needed.
 
+`sudo test/net-guards-isolated.sh /absolute/path/to/the/test-binary` does the
+same for the per-TAP guards: in a private namespace it programs a TAP's ingress
+deny rules, forward and input guards, masquerade and a broad egress policy with
+the real `nft`, `ip` and `sysctl`, then checks that the kernel lists them back
+in the exact form recovery, activation and teardown compare against. Run it on
+a worker image before rolling out a taritd or nftables upgrade there: a listing
+taritd does not recognize makes recovery fail closed.
+
 Snapshot restore assigns a new host TAP allocation. Before publishing the VM,
 taritd sends a typed IPv4 repair request to the guest agent and verifies
 host-to-guest reachability. The agent applies and checks the configuration
@@ -346,9 +358,11 @@ can still be adopted from local durable state. It then reconciles the persisted
 map with live local VM records, validates the
 required nft base-chain hooks, and atomically inserts top-of-chain forward and
 input drop quarantines for every recovered TAP. It removes Tarit-owned stale
-policy for all their slots and programs and verifies every netdev IPv4/ARP,
-source, VM-pool lateral, link-local, uplink, host-input, masquerade, and
-persisted egress policy while all TAPs remain contained.
+policy for all their slots and programs and verifies every netdev IPv4/ARP and
+denied-destination rule (the built-in ranges plus the current
+`TARIT_DENY_EGRESS_CIDRS`), source, VM-pool lateral, link-local, uplink,
+inbound, host-input, masquerade, and persisted egress policy while all TAPs
+remain contained.
 
 `taritd_nat` forward and input chains are closed Tarit ownership domains:
 every rule relevant to a recovered TAP must have a recognized Tarit comment and

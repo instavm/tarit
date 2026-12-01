@@ -678,7 +678,9 @@ Request:
 }
 ```
 
-`allow_existing` defaults to `false`. Entries entirely inside IPv4 link-local `169.254.0.0/16` are rejected with `400`: the host always drops that range.
+`allow_existing` defaults to `false`. Entries entirely inside IPv4 link-local `169.254.0.0/16` are rejected with `400`: the host always drops that range. The host also always drops Azure WireServer `168.63.129.16`, the guest pool `172.16.0.0/16` and the operator's `TARIT_DENY_EGRESS_CIDRS` ranges; an entry that covers them is accepted but opens nothing inside them.
+
+Entries are IPv4 `CIDR[:port[/tcp|udp]]` only. There is no domain-name, DNS or TLS policy: a caller that offers such policies must reject them for VMs on taritd rather than resolve names into CIDR entries (see [ISOLATION.md](ISOLATION.md#network-boundary)).
 
 Response `200`:
 
