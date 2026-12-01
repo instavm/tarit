@@ -148,6 +148,18 @@ pub struct VirtioBlkMmioState {
     processor: Option<VirtQueueProcessorState>,
 }
 
+#[cfg(feature = "test-failpoints")]
+#[derive(Clone, Copy, Debug)]
+pub enum BlockTestPoint {
+    BeforeBacking,
+    BeforeIrq,
+    BeforeWorkerPause,
+    WorkerPauseRequested,
+}
+
+#[cfg(feature = "test-failpoints")]
+type BlockTestHook = std::sync::Arc<dyn Fn(BlockTestPoint) + Send + Sync>;
+
 /// The virtio-mmio transport for a block device.
 /// Owns the BlkBackend and processes virtqueue requests on QUEUE_NOTIFY.
 pub struct VirtioBlkMmio {
@@ -189,6 +201,8 @@ pub struct VirtioBlkMmio {
     irq_evt: Mutex<Option<vmm_sys_util::eventfd::EventFd>>,
     #[cfg(feature = "test-failpoints")]
     delayed_services: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(feature = "test-failpoints")]
+    test_hook: Mutex<Option<BlockTestHook>>,
     /// Diagnostic counter: number of QUEUE_NOTIFY writes received from the
     /// guest. Used by the OCI-boot-to-login probe to distinguish "guest never
     /// kicked the queue" (driver didn't activate) from "queue kicked but
@@ -219,6 +233,26 @@ impl VirtioBlkMmio {
     #[cfg(feature = "test-failpoints")]
     pub fn test_delayed_services(&self) -> usize {
         self.delayed_services.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    pub fn set_test_hook(&self, hook: BlockTestHook) {
+        *self.test_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    pub fn test_point(&self, point: BlockTestPoint) {
+        let hook = self.test_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(point);
+        }
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    pub fn test_ring(&self) -> (std::sync::Arc<GuestMemoryMmap>, QueueConfig) {
+        let mem = self.guest_mem.lock().unwrap().clone().unwrap();
+        let queue = Self::queue_config_from_state(&self.queues.lock().unwrap()[0]);
+        (mem, queue)
     }
 
     fn fail_device(&self, context: &str) {
@@ -355,6 +389,8 @@ impl VirtioBlkMmio {
             irq_evt: Mutex::new(None),
             #[cfg(feature = "test-failpoints")]
             delayed_services,
+            #[cfg(feature = "test-failpoints")]
+            test_hook: Mutex::new(None),
             notify_count: AtomicU64::new(0),
             status_writes: AtomicU64::new(0),
         }
@@ -386,6 +422,8 @@ impl VirtioBlkMmio {
             irq_evt: Mutex::new(None),
             #[cfg(feature = "test-failpoints")]
             delayed_services: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(feature = "test-failpoints")]
+            test_hook: Mutex::new(None),
             notify_count: AtomicU64::new(0),
             status_writes: AtomicU64::new(0),
         }
@@ -426,6 +464,8 @@ impl VirtioBlkMmio {
     fn trigger_interrupt(&self) -> MmioWriteResult {
         self.interrupt_status
             .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
+        #[cfg(feature = "test-failpoints")]
+        self.test_point(BlockTestPoint::BeforeIrq);
         self.reassert_pending_interrupt()
     }
 
@@ -838,6 +878,8 @@ impl VirtioBlkMmio {
                 // For OUT (write): the readable data after the header is the data.
                 // For FLUSH: no data, just status.
                 let mut data_written = 0;
+                #[cfg(feature = "test-failpoints")]
+                self.test_point(BlockTestPoint::BeforeBacking);
                 let st = match header.req_type {
                     req_type::IN => {
                         if request_bytes == 0 {

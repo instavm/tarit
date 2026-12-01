@@ -502,6 +502,23 @@ impl VmmController {
         Ok(device.test_delayed_services())
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        feature = "boot",
+        feature = "test-failpoints"
+    ))]
+    pub fn test_block_device(&self, index: usize) -> Arc<vmm_devices::virtio::VirtioBlkMmio> {
+        self.lock()
+            .as_ref()
+            .unwrap()
+            .running
+            .as_ref()
+            .unwrap()
+            .blk_devices[index]
+            .clone()
+    }
+
     /// Pause and immediately resume only the vCPUs. Used to prove that a slow
     /// storage backend cannot occupy the KVM execution/control thread.
     #[cfg(all(
