@@ -8,8 +8,8 @@ use axum::{
     },
     http::{
         header::{
-            HeaderName, HeaderValue, CONNECTION, FORWARDED, HOST, PROXY_AUTHENTICATE,
-            PROXY_AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL, UPGRADE,
+            HeaderName, HeaderValue, AUTHORIZATION, CONNECTION, COOKIE, FORWARDED, HOST,
+            PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL, UPGRADE,
         },
         Request, StatusCode, Uri,
     },
@@ -33,7 +33,7 @@ use std::{
     },
     time::Duration,
 };
-use tarit_types::{ErrorBody, OrchError, ShareRecord};
+use tarit_types::{ErrorBody, OrchError, ShareRecord, ShareVisibility};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex},
@@ -508,6 +508,41 @@ pub(crate) struct TrustedForwarding {
     peer: Option<SocketAddr>,
     host: String,
     scheme: ForwardedScheme,
+    client_headers: ClientHeaders,
+}
+
+/// Which client request headers reach the guest, on top of the control set
+/// that is always stripped and the forwarding headers the gateway rebuilds.
+#[derive(Clone)]
+enum ClientHeaders {
+    /// Public shares: every other header.
+    All,
+    /// Private shares without a configured allowlist: every other header
+    /// except `Authorization` and `Cookie`.
+    WithoutCredentials,
+    /// Private shares with TARIT_SHARE_PRIVATE_FORWARD_HEADERS: only these.
+    Only(Arc<[HeaderName]>),
+}
+
+impl ClientHeaders {
+    fn for_share(state: &AppState, share: &ShareRecord) -> Self {
+        match (
+            share.visibility,
+            &state.config.share_private_forward_headers,
+        ) {
+            (ShareVisibility::Public, _) => Self::All,
+            (ShareVisibility::Private, None) => Self::WithoutCredentials,
+            (ShareVisibility::Private, Some(names)) => Self::Only(Arc::clone(names)),
+        }
+    }
+
+    fn admits(&self, name: &HeaderName) -> bool {
+        match self {
+            Self::All => true,
+            Self::WithoutCredentials => name != AUTHORIZATION && name != COOKIE,
+            Self::Only(names) => names.contains(name),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -682,6 +717,7 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
             peer,
             host: format!("{slug}.{domain}"),
             scheme: trusted_forwarded_scheme(request.headers()),
+            client_headers: ClientHeaders::for_share(&state, &share),
         };
         let (mut parts, body) = request.into_parts();
         let activation_identity = ApiIdentity {
@@ -705,7 +741,7 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
             if state.share_runtime.is_shutting_down() {
                 return Err(GatewayError::Unavailable);
             }
-            let protocols = requested_subprotocols(&parts.headers)?;
+            let protocols = requested_subprotocols(&parts.headers, &forwarding.client_headers)?;
             let websocket = WebSocketUpgrade::from_request_parts(&mut parts, &state)
                 .await
                 .map_err(|_| GatewayError::NotFound)?;
@@ -847,14 +883,15 @@ async fn proxy_remote_http(
     state: &AppState,
     share: &ShareRecord,
     target: &crate::cluster::PeerTarget,
-    request: Request<Body>,
+    mut request: Request<Body>,
 ) -> Result<Response, GatewayError> {
     let identity = share_identity(share);
-    let scheme = request
+    let forwarding = request
         .extensions()
         .get::<TrustedForwarding>()
-        .map(|forwarding| forwarding.scheme.as_str())
         .ok_or(GatewayError::Unavailable)?;
+    let scheme = forwarding.scheme.as_str();
+    *request.headers_mut() = sanitized_request_headers(request.headers(), forwarding)?;
     state
         .peer
         .proxy_share_http(target, share.id, &identity, request, scheme)
@@ -880,6 +917,7 @@ async fn proxy_remote_websocket(
         forwarding,
     } = request;
     let identity = share_identity(share);
+    let headers = sanitized_request_headers(headers, forwarding)?;
     let (upstream, response_protocol) = time::timeout(
         connect_timeout(state),
         state.peer.connect_share_websocket(
@@ -888,7 +926,7 @@ async fn proxy_remote_websocket(
             &identity,
             crate::peer::ShareWebSocketRequest {
                 request_uri,
-                headers,
+                headers: &headers,
                 protocols: &protocols,
                 trusted_proto: forwarding.scheme.as_str(),
             },
@@ -953,10 +991,11 @@ pub(crate) async fn proxy_authoritative_local_share(
         peer: None,
         host: format!("{}.{}", share.slug, domain),
         scheme: trusted_forwarded_scheme(request.headers()),
+        client_headers: ClientHeaders::for_share(state, share),
     };
     let (mut parts, body) = request.into_parts();
     if is_websocket_request(&parts) {
-        let protocols = requested_subprotocols(&parts.headers)?;
+        let protocols = requested_subprotocols(&parts.headers, &forwarding.client_headers)?;
         let websocket = WebSocketUpgrade::from_request_parts(&mut parts, state)
             .await
             .map_err(|_| GatewayError::Unavailable)?;
@@ -1052,7 +1091,15 @@ fn share_token(headers: &axum::http::HeaderMap) -> Result<Option<String>, Gatewa
     Ok(Some(token.into()))
 }
 
-fn requested_subprotocols(headers: &axum::http::HeaderMap) -> Result<Vec<String>, GatewayError> {
+fn requested_subprotocols(
+    headers: &axum::http::HeaderMap,
+    policy: &ClientHeaders,
+) -> Result<Vec<String>, GatewayError> {
+    if !policy.admits(&SEC_WEBSOCKET_PROTOCOL)
+        || connection_headers(headers).contains(&SEC_WEBSOCKET_PROTOCOL)
+    {
+        return Ok(Vec::new());
+    }
     let mut protocols = Vec::new();
     for value in headers.get_all(SEC_WEBSOCKET_PROTOCOL) {
         let value = value.to_str().map_err(|_| GatewayError::NotFound)?;
@@ -1262,7 +1309,9 @@ fn sanitized_request_headers(
     let connection_headers = connection_headers(headers);
     let mut sanitized = axum::http::HeaderMap::new();
     for (name, value) in headers {
-        if should_strip_request_header(name, &connection_headers) {
+        if should_strip_request_header(name, &connection_headers)
+            || !forwarding.client_headers.admits(name)
+        {
             continue;
         }
         sanitized.append(name.clone(), value.clone());
@@ -1346,6 +1395,11 @@ fn trusted_forwarded_scheme(headers: &axum::http::HeaderMap) -> ForwardedScheme 
         b"https" => ForwardedScheme::Https,
         _ => ForwardedScheme::Http,
     }
+}
+
+/// Headers no share forwards from the client, whatever its allowlist.
+pub(crate) fn never_forwarded_request_header(name: &HeaderName) -> bool {
+    should_strip_request_header(name, &HashSet::new())
 }
 
 fn should_strip_request_header(
@@ -1856,8 +1910,8 @@ fn upstream_message(message: TungsteniteMessage) -> Option<AxumMessage> {
 mod tests {
     use super::{
         meter_response_body, proxy_http_to_target, proxy_websocket_to_target,
-        router as gateway_router, share_slug, ActiveBridgeTask, BridgeTaskTracker, ForwardedScheme,
-        ShareRuntime, TrackedBridgeTasks, TrustedForwarding, UpstreamTarget,
+        router as gateway_router, share_slug, ActiveBridgeTask, BridgeTaskTracker, ClientHeaders,
+        ForwardedScheme, ShareRuntime, TrackedBridgeTasks, TrustedForwarding, UpstreamTarget,
         WebSocketTargetRequest,
     };
     use axum::{
@@ -1868,7 +1922,7 @@ mod tests {
                 AUTHORIZATION, CONNECTION, COOKIE, FORWARDED, HOST, ORIGIN, PROXY_AUTHORIZATION,
                 SEC_WEBSOCKET_PROTOCOL,
             },
-            HeaderMap, HeaderValue, Method, Request, StatusCode, Uri,
+            HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri,
         },
         response::Response,
         routing::{get, post},
@@ -2009,13 +2063,113 @@ mod tests {
         assert!(pings.consume(&Bytes::from_static(&[super::MAX_PENDING_PINGS as u8])));
     }
 
-    #[test]
-    fn header_sanitation_preserves_basic_and_bearer_application_credentials() {
-        let forwarding = TrustedForwarding {
+    fn forwarding_with(client_headers: ClientHeaders) -> TrustedForwarding {
+        TrustedForwarding {
             peer: Some("203.0.113.9:443".parse().unwrap()),
             host: SHARE_HOST.into(),
             scheme: ForwardedScheme::Http,
-        };
+            client_headers,
+        }
+    }
+
+    fn client_request_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer caller"));
+        headers.insert(COOKIE, HeaderValue::from_static("session=caller"));
+        headers.insert("x-app-token", HeaderValue::from_static("guest-token"));
+        headers.insert("accept", HeaderValue::from_static("text/plain"));
+        headers.insert("x-api-key", HeaderValue::from_static("tarit-key"));
+        headers.insert("x-tarit-share-token", HeaderValue::from_static("share"));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
+        headers
+    }
+
+    #[test]
+    fn private_shares_strip_authorization_and_cookie_by_default() {
+        let forwarding = forwarding_with(ClientHeaders::WithoutCredentials);
+        let sanitized =
+            super::sanitized_request_headers(&client_request_headers(), &forwarding).unwrap();
+
+        assert!(sanitized.get(AUTHORIZATION).is_none());
+        assert!(sanitized.get(COOKIE).is_none());
+        assert_eq!(sanitized.get("x-app-token").unwrap(), "guest-token");
+        assert_eq!(sanitized.get("accept").unwrap(), "text/plain");
+        assert!(sanitized.get("x-api-key").is_none());
+        assert!(sanitized.get("x-tarit-share-token").is_none());
+        assert_eq!(sanitized.get("x-forwarded-for").unwrap(), "203.0.113.9");
+    }
+
+    #[test]
+    fn private_share_allowlist_forwards_exactly_the_listed_client_headers() {
+        let allowlist: Arc<[HeaderName]> = vec![
+            HeaderName::from_static("x-app-token"),
+            AUTHORIZATION,
+            HeaderName::from_static("x-not-sent"),
+        ]
+        .into();
+        let forwarding = forwarding_with(ClientHeaders::Only(allowlist));
+        let sanitized =
+            super::sanitized_request_headers(&client_request_headers(), &forwarding).unwrap();
+
+        let mut names = sanitized
+            .keys()
+            .map(|name| name.as_str().to_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        // Only the allowlisted client headers plus the gateway's own rebuilt
+        // forwarding headers reach the guest.
+        assert_eq!(
+            names,
+            [
+                "authorization",
+                "forwarded",
+                "x-app-token",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "x-forwarded-proto"
+            ]
+        );
+        assert_eq!(sanitized.get(AUTHORIZATION).unwrap(), "Bearer caller");
+        assert_eq!(sanitized.get("x-forwarded-for").unwrap(), "203.0.113.9");
+    }
+
+    #[test]
+    fn private_websocket_subprotocols_follow_the_header_allowlist() {
+        let mut headers = HeaderMap::new();
+        headers.insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("chat"));
+        let offer = |policy| super::requested_subprotocols(&headers, &policy).unwrap();
+        assert!(offer(ClientHeaders::Only(Arc::from([]))).is_empty());
+        assert_eq!(
+            offer(ClientHeaders::Only(Arc::from([SEC_WEBSOCKET_PROTOCOL]))),
+            ["chat"]
+        );
+    }
+
+    #[test]
+    fn share_allowlist_cannot_name_gateway_control_headers() {
+        for name in [
+            "x-api-key",
+            "x-tarit-share-token",
+            "x-tarit-anything",
+            "x-peer-secret",
+            "proxy-authorization",
+            "host",
+            "connection",
+            "x-forwarded-for",
+            "forwarded",
+        ] {
+            assert!(
+                super::never_forwarded_request_header(&HeaderName::from_static(name)),
+                "{name}"
+            );
+        }
+        assert!(!super::never_forwarded_request_header(&AUTHORIZATION));
+        assert!(!super::never_forwarded_request_header(&COOKIE));
+    }
+
+    #[test]
+    fn public_shares_preserve_basic_and_bearer_application_credentials() {
+        let forwarding = forwarding_with(ClientHeaders::All);
 
         for authorization in ["Basic YXBwbGljYXRpb246c2VjcmV0", "Bearer application-token"] {
             let mut headers = HeaderMap::new();
@@ -2558,6 +2712,7 @@ mod tests {
             .header(CONNECTION, "keep-alive, x-smuggled")
             .header("x-smuggled", "remove-me")
             .header(PROXY_AUTHORIZATION, "Basic cHJveHktc2VjcmV0")
+            .header("x-app-token", "application-token")
             .body(Body::empty())
             .unwrap();
 
@@ -2566,15 +2721,59 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let (headers, uri) = received.await.unwrap();
         assert_eq!(uri, "/inspect?unrelated=keep");
-        assert_eq!(
-            headers.get(AUTHORIZATION).unwrap(),
-            "Bearer application-credential"
-        );
-        assert_eq!(headers.get(COOKIE).unwrap(), "session=application");
+        // A private share does not pass its caller's credentials to the guest
+        // unless the operator allowlists them.
+        assert!(headers.get(AUTHORIZATION).is_none());
+        assert!(headers.get(COOKIE).is_none());
+        assert_eq!(headers.get("x-app-token").unwrap(), "application-token");
         assert!(headers.get("x-tarit-share-token").is_none());
         assert!(headers.get("x-api-key").is_none());
         assert!(headers.get(PROXY_AUTHORIZATION).is_none());
         assert!(headers.get("x-smuggled").is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_router_forwards_only_allowlisted_headers_on_private_shares() {
+        for (visibility, expect_cookie) in [
+            (ShareVisibility::Private, false),
+            (ShareVisibility::Public, true),
+        ] {
+            let (upstream, received) = spawn_inspecting_http_upstream().await;
+            let mut state = gateway_test_state();
+            state.config.share_private_forward_headers = Some(Arc::from([
+                HeaderName::from_static("x-app-token"),
+                AUTHORIZATION,
+            ]));
+            let share = install_gateway_share(&state, upstream, visibility).await;
+            let mut request = Request::builder()
+                .uri("/inspect")
+                .header(HOST, SHARE_HOST)
+                .header(AUTHORIZATION, "Bearer allowed")
+                .header(COOKIE, "session=caller")
+                .header("x-app-token", "allowed-token")
+                .header("x-other", "dropped-when-private")
+                .header("x-api-key", "control-secret");
+            if visibility == ShareVisibility::Private {
+                let token = ShareTokenSigner::new([7; 32], Duration::from_secs(300))
+                    .issue(&share, Timestamp::now())
+                    .unwrap();
+                request = request.header("x-tarit-share-token", token);
+            }
+
+            let response = gateway_router(state)
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            let (headers, _) = received.await.unwrap();
+            assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer allowed");
+            assert_eq!(headers.get("x-app-token").unwrap(), "allowed-token");
+            assert_eq!(headers.get(COOKIE).is_some(), expect_cookie);
+            assert_eq!(headers.get("x-other").is_some(), expect_cookie);
+            assert!(headers.get("x-api-key").is_none());
+            assert!(headers.get("x-tarit-share-token").is_none());
+        }
     }
 
     #[tokio::test]
@@ -2662,6 +2861,7 @@ mod tests {
             peer: Some("203.0.113.9:443".parse().unwrap()),
             host: SHARE_HOST.into(),
             scheme: ForwardedScheme::Http,
+            client_headers: ClientHeaders::All,
         });
 
         let response = proxy_http_to_target(
@@ -2728,6 +2928,7 @@ mod tests {
             peer: Some("203.0.113.9:443".parse().unwrap()),
             host: SHARE_HOST.into(),
             scheme: ForwardedScheme::Http,
+            client_headers: ClientHeaders::All,
         });
 
         let response = proxy_http_to_target(
@@ -3232,6 +3433,8 @@ mod tests {
                 &[
                     ("x-tarit-share-token", &token),
                     ("X-aPi-KeY", "control-secret"),
+                    ("authorization", "Bearer caller"),
+                    ("cookie", "session=caller"),
                     ("proxy-authorization", "Basic cHJveHktc2VjcmV0"),
                 ],
             )
@@ -3239,6 +3442,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let (headers, uri) = received.await.unwrap();
         assert_eq!(uri, "/inspect?preserve=this");
+        assert!(headers.get(AUTHORIZATION).is_none());
+        assert!(headers.get(COOKIE).is_none());
         assert!(headers.get("x-api-key").is_none());
         assert!(headers.get("x-tarit-share-token").is_none());
         assert!(headers.get(PROXY_AUTHORIZATION).is_none());
@@ -3814,6 +4019,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 1_000,
             share_idle_timeout_secs: 1,
+            share_private_forward_headers: None,
         };
         let store = Arc::new(Mutex::new(tarit_store::Store::open(":memory:").unwrap()));
         let shares = ShareRepository::new(Arc::clone(&store), None);
@@ -4120,6 +4326,7 @@ mod tests {
                             peer: Some("203.0.113.9:443".parse().unwrap()),
                             host: SHARE_HOST.into(),
                             scheme: ForwardedScheme::Http,
+                            client_headers: ClientHeaders::All,
                         };
                         proxy_websocket_to_target(WebSocketTargetRequest {
                             target: UpstreamTarget::new(upstream.ip(), upstream.port()),

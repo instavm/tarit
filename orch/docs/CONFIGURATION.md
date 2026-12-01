@@ -13,7 +13,8 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_API_KEY` | string | unset | Single public API key. When set, it adds tenant `default`, role `admin`, and unlimited VM quota (`max_vms = 0`). Empty values are rejected. |
-| `TARIT_API_KEYS` | comma-separated string | unset | Multi-key config. Format is `key:tenant:role[:max_vms]`. `role` is `admin` or `user`. Omitted or `0` `max_vms` means unlimited. Entries are added to any TOML keys. |
+| `TARIT_API_KEYS` | comma-separated string | unset | Multi-key config. Format is `key:tenant:role[:max_vms]`. `role` is `admin`, `user` or `service` (see [Service keys](#service-keys)). Omitted or `0` `max_vms` means unlimited. Entries are added to any TOML keys. |
+| `TARIT_SERVICE_SHELL_ACCESS` | bool | `false` | Enable native exec, PTY, SSH key registration and SSH gateway access for service tenants. Defaults to off in every mode, including production. See [Service keys](#service-keys). |
 | `TARIT_LISTEN` | socket address | `0.0.0.0:8080` | HTTP bind address for public and internal routes. Invalid socket addresses are rejected. |
 | `TARIT_HOST_ID` | string | output of `hostname`, else `localhost` | Stable node identity used in local records and fleet ownership. |
 | `TARIT_RPC_ADDR` | string | `http://{listen.ip()}:{listen.port()}` | HTTP(S) origin advertised to peers. In cluster mode, set this to an address other nodes can reach; HTTPS is required unless insecure peer HTTP is explicitly enabled for development. |
@@ -25,6 +26,39 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | `TARIT_DB` | path | `~/.taritd/fleet.db` | Node-local SQLite database path. `~/` is expanded. |
 | `TARIT_IMAGES_DIR` | path | `~/.taritd/images` | Directory for registered rootfs images. `~/` is expanded. |
 | `TARIT_CONFIG` | path | `~/.taritd/config.toml` | Optional TOML config file. Missing file is allowed. The default path expands `~/`; a path supplied in `TARIT_CONFIG` is used as given. |
+
+### Service keys
+
+A `service` key lets one trusted backend, such as a platform that keeps its own
+customer accounts, act for many tenants without holding an admin key. The key's
+`tenant` field is a namespace, for example `svc`. Every request made with the
+key must carry exactly one `X-Tarit-On-Behalf-Of: <namespace>.<name>` header,
+for example `X-Tarit-On-Behalf-Of: svc.acct-42`. Use the full tenant ID
+as the owner for VMs, snapshots, volumes, shares, execution results and keys.
+
+- A missing or out-of-namespace assertion returns `403`. A malformed or
+  repeated service assertion returns `400`. Direct keys ignore the assertion header.
+- The tenant's direct keys and service requests share VM counts and the same
+  API rate and concurrency budget. Delegation uses the tightest `max_vms` of
+  the tenant's user keys. For a tenant without a direct key, the service key's
+  `max_vms` applies separately to that tenant.
+- Service requests require owner equality on snapshot restore, follow normal
+  tenant image and host-path admission, and receive `403` on admin routes.
+  Usage and audit filtering uses a distinct `service:<key id>/<tenant>` ID.
+- Native exec, PTY and SSH key registration require
+  `TARIT_SERVICE_SHELL_ACCESS=1` for service requests. The SSH listener
+  applies this switch to every owner inside the service namespace, including
+  previously registered SSH keys. VMs attributed to a service key retain this
+  protection after key removal.
+- User keys may name tenants inside the namespace. Admin tenants must stay
+  outside it. The bare namespace is reserved and service namespaces cannot nest.
+- Upgrade all fleet members before enabling service keys. Configure the
+  namespace and shell policy consistently across management and peer listeners.
+
+Bind `TARIT_LISTEN` to a private address behind authenticated TLS termination.
+Restrict ingress to the trusted backend, and restrict the separate peer
+listener to fleet members. The backend can act for every tenant in its
+namespace and must derive the tenant ID from its own authenticated customer.
 
 ## Cluster and durability
 
@@ -194,6 +228,16 @@ Tarit removes those headers plus the private-share token after gateway
 authorization. Guest applications needing an application credential must use
 `Authorization` or a different non-reserved header, never `X-API-Key`.
 
+Private shares also strip the client's `Authorization` and `Cookie` headers by
+default. Other application headers still pass through when the allowlist is unset.
+Set `TARIT_SHARE_PRIVATE_FORWARD_HEADERS` to decide exactly which client
+headers a private share forwards. `Authorization` and `Cookie` reach the guest
+only when listed. For a fixed-port guest agent, set it to the headers the agent
+needs, for example `X-InstaVM-Token,Content-Type`. Both the ingress and owner
+gateways apply their lists. WebSocket subprotocol offers require
+`Sec-WebSocket-Protocol` when a list is set. Public shares forward client headers
+outside the control set.
+
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_SHARE_LISTEN` | socket address | unset (disabled) | Bind address for the guest port-share gateway. It is required to be a valid socket address when set. Enabling it also requires `TARIT_SHARE_DOMAIN` and `TARIT_SHARE_TOKEN_KEY`. |
@@ -202,6 +246,7 @@ authorization. Guest applications needing an application credential must use
 | `TARIT_SHARE_TOKEN_TTL_SECS` | positive integer seconds | `300` | Lifetime of an issued private-share token. |
 | `TARIT_SHARE_CONNECT_TIMEOUT_MS` | positive integer milliseconds | `10000` | Maximum time to establish an upstream HTTP or WebSocket connection to the guest. |
 | `TARIT_SHARE_IDLE_TIMEOUT_SECS` | positive integer seconds | `300` | Maximum idle period while proxying an HTTP body or WebSocket connection. |
+| `TARIT_SHARE_PRIVATE_FORWARD_HEADERS` | comma-separated header names | unset | Allowlist of client request headers a private share forwards to the guest. Unset forwards every header outside the control set except `Authorization` and `Cookie`. An explicit list permits only its entries. An empty list removes all client headers. The gateway still adds its own `Forwarded`/`X-Forwarded-*` values, and WebSocket handshake headers are generated by the gateway. Names are case-insensitive. |
 
 Startup validation:
 
@@ -215,6 +260,10 @@ Startup validation:
   canonical unpadded base64url and decode to exactly 32 bytes.
 - Each timeout and TTL setting must be a positive integer. The token TTL must
   also fit UTC timestamp arithmetic.
+- `TARIT_SHARE_PRIVATE_FORWARD_HEADERS` entries must be valid header names and
+  cannot name a header the gateway always strips or rebuilds (`Host`,
+  `X-API-Key`, the share token, `X-Tarit-*`, `X-Peer-Secret`, proxy and
+  hop-by-hop headers, `Forwarded`, `X-Forwarded-*`, `X-Real-IP`).
 
 Use a wildcard DNS record and a wildcard certificate for
 `*.${TARIT_SHARE_DOMAIN}`. The checked-in
@@ -249,6 +298,7 @@ Supported top-level TOML sections are `[api_keys]` and `[warm_pool]`. Other daem
 [api_keys]
 "dev-admin-key" = { tenant = "default", role = "admin", max_vms = 0 }
 "tenant-a-key" = { tenant = "tenant-a", role = "user", max_vms = 20 }
+"backend-service-key" = { tenant = "svc", role = "service", max_vms = 5 } # max_vms per svc.* tenant
 
 [warm_pool]
 enabled = true                 # bool, default false
@@ -358,7 +408,8 @@ origin and set `TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
 - `TARIT_API_KEYS` entries reject empty keys and tenants: `TARIT_API_KEYS entries must not contain empty keys` and `TARIT_API_KEYS entries must not contain empty tenants`.
 - `TARIT_API_KEYS` `max_vms` must parse as `usize`: `TARIT_API_KEYS max_vms must be a non-negative integer`.
 - `TARIT_API_KEYS` must include at least one non-empty entry: `TARIT_API_KEYS must include at least one entry`.
-- API key roles must be `admin` or `user`: `API key role must be 'admin' or 'user'`.
+- API keys accept the roles `admin`, `user` and `service`.
+- Service namespaces cannot nest or contain admin tenants. Their bare names are reserved.
 - API keys from all sources must not be empty or duplicated: `API keys must not be empty` and `duplicate API key configured`.
 - Tenant IDs must be non-empty and contain only ASCII letters, digits, `.`, `_`, or `-`: `tenant id must not be empty` and `tenant id may only contain ASCII letters, digits, '.', '_', or '-'`.
 - Cluster mode requires a strong peer secret: `TARIT_PEER_SECRET must be set to a strong value when TARIT_DATABASE_URL is configured for a fleet`.

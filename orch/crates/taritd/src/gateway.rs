@@ -559,7 +559,7 @@ async fn lookup_active_key(
     // A public key may legitimately be registered by several tenants. Resolve
     // the requested VM first; another tenant's later registration must never
     // change the identity selected for this connection.
-    let Some(owner_key) = vm_owner_key(state, vm_id).await? else {
+    let Some(owner_key) = ssh_vm_owner(state, vm_id).await? else {
         return Ok(None);
     };
     let store = Arc::clone(&state.store);
@@ -619,7 +619,7 @@ async fn attach_authorized_pty(
 /// activating it. Missing and foreign VMs return the same error.
 async fn authorize_vm_owner(state: &AppState, auth: &Authenticated) -> Result<(), OrchError> {
     let not_found = || OrchError::NotFound(format!("vm {} not found", auth.vm_id));
-    let owner_key = vm_owner_key(state, auth.vm_id).await?;
+    let owner_key = ssh_vm_owner(state, auth.vm_id).await?;
     if owner_key.as_deref() != Some(auth.owner_key.as_str()) {
         tracing::warn!(
             vm_id = %auth.vm_id,
@@ -631,25 +631,25 @@ async fn authorize_vm_owner(state: &AppState, auth: &Authenticated) -> Result<()
     Ok(())
 }
 
-async fn vm_owner_key(state: &AppState, vm_id: Uuid) -> Result<Option<String>, OrchError> {
+async fn ssh_vm_owner(state: &AppState, vm_id: Uuid) -> Result<Option<String>, OrchError> {
     let not_found = || OrchError::NotFound(format!("vm {vm_id} not found"));
-    match local_vm_record(state, vm_id) {
-        Ok(record) => Ok(record.owner_key),
+    let record = match local_vm_record(state, vm_id) {
+        Ok(record) => record,
         Err(OrchError::NotFound(_)) => {
-            let Some(fleet) = state.fleet.as_ref() else {
-                return Err(not_found());
-            };
-            Ok(fleet
-                .get_vm(vm_id)
-                .await
-                .map_err(|error| match error {
-                    tarit_fleet::FleetError::NotFound => not_found(),
-                    other => OrchError::Internal(format!("read fleet VM owner: {other}")),
-                })?
-                .owner_key)
+            let fleet = state.fleet.as_ref().ok_or_else(not_found)?;
+            fleet.get_vm(vm_id).await.map_err(|error| match error {
+                tarit_fleet::FleetError::NotFound => not_found(),
+                other => OrchError::Internal(format!("read fleet VM owner: {other}")),
+            })?
         }
-        Err(error) => Err(error),
-    }
+        Err(error) => return Err(error),
+    };
+    Ok(record.owner_key.filter(|owner| {
+        state
+            .config
+            .api_keys
+            .native_shell_allowed_for_owner(owner, record.api_key_id.as_deref())
+    }))
 }
 
 /// Validate an SSH channel's command and reserve the same global, tenant, and
@@ -1077,6 +1077,58 @@ mod tests {
         assert_eq!(handler.auth.as_ref().unwrap().owner_key, "test-owner");
     }
 
+    #[test]
+    fn service_tenant_vms_refuse_ssh_unless_service_shells_are_enabled() {
+        let key = PublicKey::from_openssh(ED25519_KEY).unwrap();
+        let fingerprint = public_key_fingerprint_sha256(&key).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (shells_enabled, owner, accepted) in [
+            (false, "svc.alice", false),
+            (true, "svc.alice", true),
+            (false, "test-owner", true),
+        ] {
+            let mut state = test_state();
+            state.config.api_keys = ApiKeyRegistry::from_plaintext_entries(vec![
+                ("tenant-a-key".into(), "tenant-a".into(), ApiRole::User, 1),
+                ("service-key".into(), "svc".into(), ApiRole::Service, 0),
+            ])
+            .unwrap()
+            .with_service_shell_access(shells_enabled);
+            // A key registered for the tenant earlier must not open a shell.
+            state
+                .store
+                .lock()
+                .unwrap()
+                .insert_ssh_key(&SshKeyRecord {
+                    id: Uuid::new_v4(),
+                    owner_key: owner.into(),
+                    fingerprint: fingerprint.clone(),
+                    public_key: ED25519_KEY.into(),
+                    key_type: "ssh-ed25519".into(),
+                    created_at: Timestamp::now(),
+                    is_active: true,
+                })
+                .unwrap();
+            let vm_id = Uuid::new_v4();
+            insert_vm_record(&state, vm_id, owner);
+            let mut handler = GatewayHandler::new(state, None);
+
+            let auth = runtime
+                .block_on(handler.authorize_verified_key(&vm_id.to_string(), &key))
+                .unwrap();
+
+            assert_eq!(
+                matches!(auth, server::Auth::Accept),
+                accepted,
+                "{owner} enabled={shells_enabled}"
+            );
+            assert_eq!(handler.auth.is_some(), accepted);
+        }
+    }
+
     fn authenticated(tenant: &str, vm_id: Uuid) -> Authenticated {
         Authenticated {
             owner_key: tenant.into(),
@@ -1415,6 +1467,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 10_000,
             share_idle_timeout_secs: 300,
+            share_private_forward_headers: None,
         };
         let store = Arc::new(Mutex::new(Store::open(":memory:").unwrap()));
         let shares = crate::shares::ShareRepository::new(Arc::clone(&store), None);

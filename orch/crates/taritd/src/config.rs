@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
-use tarit_types::Timestamp;
+use tarit_types::{OrchError, Timestamp};
 use uuid::Uuid;
 
 /// One warm-pool VM class: a (vcpus, memory) shape kept pre-booted and ready.
@@ -290,6 +290,11 @@ impl Default for AutoscaleConfig {
 pub enum ApiRole {
     Admin,
     User,
+    /// A trusted backend acting for one tenant per request. The key's
+    /// configured tenant is a namespace: each request names a tenant inside it
+    /// in `X-Tarit-On-Behalf-Of` and is then checked exactly like that
+    /// tenant's own non-admin key. It never has admin rights.
+    Service,
 }
 
 impl ApiRole {
@@ -297,6 +302,7 @@ impl ApiRole {
         match self {
             Self::Admin => "admin",
             Self::User => "user",
+            Self::Service => "service",
         }
     }
 }
@@ -308,10 +314,14 @@ impl FromStr for ApiRole {
         match raw.trim().to_ascii_lowercase().as_str() {
             "admin" => Ok(Self::Admin),
             "user" => Ok(Self::User),
-            _ => bail!("API key role must be 'admin' or 'user'"),
+            "service" => Ok(Self::Service),
+            _ => bail!("API key role must be 'admin', 'user' or 'service'"),
         }
     }
 }
+
+/// Request header with which a service key names the tenant it acts for.
+pub const ON_BEHALF_OF_HEADER: &str = "x-tarit-on-behalf-of";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiIdentity {
@@ -327,6 +337,10 @@ impl ApiIdentity {
     pub fn is_admin(&self) -> bool {
         self.role == ApiRole::Admin
     }
+
+    pub fn is_service(&self) -> bool {
+        self.role == ApiRole::Service
+    }
 }
 
 #[derive(Clone)]
@@ -338,6 +352,10 @@ struct ApiKeyEntry {
 #[derive(Clone, Default)]
 pub struct ApiKeyRegistry {
     entries: Vec<ApiKeyEntry>,
+    /// Whether tenants acting through a service key may use native shells:
+    /// `/v1/execute*`, PTY sessions, SSH key registration and the SSH
+    /// gateway. Env TARIT_SERVICE_SHELL_ACCESS; default false.
+    service_shell_access: bool,
 }
 
 impl fmt::Debug for ApiKeyRegistry {
@@ -359,7 +377,13 @@ impl ApiKeyRegistry {
         if registry.entries.is_empty() {
             bail!("at least one API key must be configured");
         }
+        registry.validate_service_namespaces()?;
         Ok(registry)
+    }
+
+    pub(crate) fn with_service_shell_access(mut self, allowed: bool) -> Self {
+        self.service_shell_access = allowed;
+        self
     }
 
     pub(crate) fn tenants(&self) -> impl Iterator<Item = &str> {
@@ -377,6 +401,120 @@ impl ApiKeyRegistry {
             }
         }
         found
+    }
+
+    /// Resolve the identity a request acts as. Admin and user keys act as
+    /// themselves regardless of the assertion header. A service key must name
+    /// exactly one tenant inside its namespace and then acts as that tenant
+    /// with the service role, the tenant quota, and
+    /// a key id scoped to that tenant for usage and audit.
+    pub fn resolve_acting(
+        &self,
+        provided_key: &str,
+        on_behalf_of: &[&[u8]],
+    ) -> Result<ApiIdentity, OrchError> {
+        let identity = self.resolve(provided_key).ok_or(OrchError::Unauthorized)?;
+        if identity.role != ApiRole::Service {
+            return Ok(identity);
+        }
+        let tenant = match on_behalf_of {
+            [] => {
+                return Err(OrchError::Forbidden(format!(
+                    "a service key must name a tenant in {ON_BEHALF_OF_HEADER}"
+                )))
+            }
+            [value] => std::str::from_utf8(value)
+                .ok()
+                .filter(|tenant| validate_tenant_id(tenant).is_ok())
+                .ok_or_else(|| {
+                    OrchError::BadRequest(format!("{ON_BEHALF_OF_HEADER} is not a valid tenant id"))
+                })?,
+            _ => {
+                return Err(OrchError::BadRequest(format!(
+                    "{ON_BEHALF_OF_HEADER} must be sent once"
+                )))
+            }
+        };
+        if namespace_member(&identity.tenant, tenant).is_none() {
+            return Err(OrchError::Forbidden(format!(
+                "tenant is outside this service key's namespace '{}.'",
+                identity.tenant
+            )));
+        }
+        // Direct keys for one tenant may have different limits. Delegation
+        // uses the tightest configured tenant quota. An unprovisioned tenant
+        // inherits the service credential's limit.
+        let max_vms = self
+            .entries
+            .iter()
+            .map(|entry| &entry.identity)
+            .filter(|key| key.role == ApiRole::User && key.tenant == tenant)
+            .min_by_key(|key| key.max_vms.unwrap_or(usize::MAX))
+            .map_or(identity.max_vms, |key| key.max_vms);
+        Ok(ApiIdentity {
+            max_vms,
+            api_key_id: format!("service:{}/{tenant}", identity.api_key_id),
+            tenant: tenant.to_string(),
+            ..identity
+        })
+    }
+
+    /// The service namespace a tenant belongs to, if any.
+    pub(crate) fn service_namespace(&self, tenant: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.identity.role == ApiRole::Service)
+            .map(|entry| entry.identity.tenant.as_str())
+            .find(|namespace| namespace_member(namespace, tenant).is_some())
+    }
+
+    /// Refuse native shell entry points (exec, PTY, SSH key registration) to
+    /// a service-asserted identity unless the operator enabled them.
+    pub(crate) fn ensure_native_shell(&self, identity: &ApiIdentity) -> Result<(), OrchError> {
+        if identity.is_service() && !self.service_shell_access {
+            return Err(OrchError::Forbidden(
+                "native exec, PTY and SSH are disabled for service tenants".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the SSH gateway may serve a VM owned by `owner`.
+    pub(crate) fn native_shell_allowed_for_owner(
+        &self,
+        owner: &str,
+        vm_key_id: Option<&str>,
+    ) -> bool {
+        // The persisted attribution also covers VMs created before service
+        // key removal, or routed to a gateway without the creating key.
+        self.service_shell_access
+            || (self.service_namespace(owner).is_none()
+                && !vm_key_id.is_some_and(|id| id.starts_with("service:")))
+    }
+
+    /// Keep admin tenants and other services outside the delegation boundary.
+    fn validate_service_namespaces(&self) -> Result<()> {
+        for service in self
+            .entries
+            .iter()
+            .filter(|entry| entry.identity.role == ApiRole::Service)
+        {
+            let namespace = service.identity.tenant.as_str();
+            for other in &self.entries {
+                let tenant = other.identity.tenant.as_str();
+                let inside = namespace_member(namespace, tenant).is_some();
+                if other.identity.role == ApiRole::Service {
+                    if inside || namespace_member(tenant, namespace).is_some() {
+                        bail!("service key namespaces '{namespace}' and '{tenant}' must not nest");
+                    }
+                } else if tenant == namespace || (inside && other.identity.is_admin()) {
+                    bail!(
+                        "API key tenant '{tenant}' lies inside service key namespace '{namespace}'"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -817,6 +955,11 @@ pub struct Config {
     pub share_token_ttl_secs: u64,
     pub share_connect_timeout_ms: u64,
     pub share_idle_timeout_secs: u64,
+    /// Client request headers a private share forwards to the guest. `None`
+    /// (TARIT_SHARE_PRIVATE_FORWARD_HEADERS unset) forwards every header except
+    /// the gateway's control set, `Authorization` and `Cookie`; `Some` forwards
+    /// exactly the listed headers (still never the control set).
+    pub share_private_forward_headers: Option<std::sync::Arc<[axum::http::HeaderName]>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1100,6 +1243,14 @@ impl Config {
             share_connect_timeout_ms_raw.as_deref(),
             share_idle_timeout_secs_raw.as_deref(),
         )?;
+        let share_private_forward_headers = env::var_os("TARIT_SHARE_PRIVATE_FORWARD_HEADERS")
+            .map(|raw| {
+                parse_share_forward_headers(raw.to_str().context(
+                    "TARIT_SHARE_PRIVATE_FORWARD_HEADERS must contain valid header names",
+                )?)
+            })
+            .transpose()?
+            .map(Into::into);
 
         if production_mode {
             if !image_admission_policy.require_signature {
@@ -1177,6 +1328,7 @@ impl Config {
             share_token_ttl_secs,
             share_connect_timeout_ms,
             share_idle_timeout_secs,
+            share_private_forward_headers,
         })
     }
 }
@@ -1247,8 +1399,35 @@ impl fmt::Debug for Config {
             .field("share_token_ttl_secs", &self.share_token_ttl_secs)
             .field("share_connect_timeout_ms", &self.share_connect_timeout_ms)
             .field("share_idle_timeout_secs", &self.share_idle_timeout_secs)
+            .field(
+                "share_private_forward_headers",
+                &self.share_private_forward_headers,
+            )
             .finish()
     }
+}
+
+/// Parse a comma-separated header allowlist for private shares. An empty
+/// value forwards no client headers. Headers the gateway always strips or
+/// rebuilds cannot be listed.
+fn parse_share_forward_headers(raw: &str) -> Result<Vec<axum::http::HeaderName>> {
+    let mut names = Vec::new();
+    for item in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
+        let name = axum::http::HeaderName::from_bytes(item.as_bytes()).with_context(|| {
+            format!("TARIT_SHARE_PRIVATE_FORWARD_HEADERS contains an invalid header name '{item}'")
+        })?;
+        if crate::share_gateway::never_forwarded_request_header(&name) {
+            bail!("TARIT_SHARE_PRIVATE_FORWARD_HEADERS cannot forward '{name}'; the share gateway always strips or rebuilds it");
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 type ShareConfig = (
@@ -1900,7 +2079,8 @@ fn load_api_keys(file_config: Option<&FileConfig>) -> Result<ApiKeyRegistry> {
         bail!("configure at least one API key with TARIT_API_KEY, TARIT_API_KEYS, or [api_keys] in TARIT_CONFIG");
     }
 
-    ApiKeyRegistry::from_plaintext_entries(entries)
+    Ok(ApiKeyRegistry::from_plaintext_entries(entries)?
+        .with_service_shell_access(env_bool_checked("TARIT_SERVICE_SHELL_ACCESS", false)?))
 }
 
 fn parse_api_keys_env(raw: &str) -> Result<Vec<(String, String, ApiRole, usize)>> {
@@ -2101,6 +2281,14 @@ fn quota_from_config(max_vms: usize) -> Option<usize> {
     } else {
         Some(max_vms)
     }
+}
+
+/// The tenant's name below `namespace`, when it is `<namespace>.<name>`.
+fn namespace_member<'a>(namespace: &str, tenant: &'a str) -> Option<&'a str> {
+    tenant
+        .strip_prefix(namespace)?
+        .strip_prefix('.')
+        .filter(|name| !name.is_empty())
 }
 
 fn validate_tenant_id(tenant: &str) -> Result<()> {
@@ -2592,6 +2780,164 @@ mod tests {
         assert_eq!(admin.role, ApiRole::Admin);
         assert_eq!(admin.max_vms, None);
         assert!(registry.resolve("missing").is_none());
+    }
+
+    fn service_registry() -> ApiKeyRegistry {
+        let parsed = parse_api_keys_env(
+            "user-key:tenant-a:user:3,admin-key:default:admin,service-key:svc:service:2",
+        )
+        .unwrap();
+        ApiKeyRegistry::from_plaintext_entries(parsed).unwrap()
+    }
+
+    #[test]
+    fn service_key_acts_only_for_a_named_tenant_in_its_namespace() {
+        let registry = service_registry();
+        let service = registry.resolve("service-key").unwrap();
+        assert_eq!(service.role, ApiRole::Service);
+        assert!(!service.is_admin());
+
+        let alice = registry
+            .resolve_acting("service-key", &[b"svc.alice"])
+            .unwrap();
+        assert_eq!(alice.tenant, "svc.alice");
+        assert_eq!(alice.role, ApiRole::Service);
+        assert!(!alice.is_admin());
+        // The service key's quota applies to each tenant it acts for.
+        assert_eq!(alice.max_vms, Some(2));
+        // Usage and audit rows are scoped to the tenant, not shared by the key.
+        let bob = registry
+            .resolve_acting("service-key", &[b"svc.bob"])
+            .unwrap();
+        assert_eq!(
+            alice.api_key_id,
+            format!("service:{}/svc.alice", service.api_key_id)
+        );
+        assert_ne!(alice.api_key_id, bob.api_key_id);
+
+        let refused = |headers: &[&[u8]]| registry.resolve_acting("service-key", headers);
+        assert!(matches!(refused(&[]), Err(OrchError::Forbidden(_))));
+        for outside in [&b"svc"[..], b"svc.", b"svcx.alice", b"tenant-a", b"default"] {
+            assert!(
+                matches!(refused(&[outside]), Err(OrchError::Forbidden(_))),
+                "{}",
+                String::from_utf8_lossy(outside)
+            );
+        }
+        for malformed in [&b"svc.a/b"[..], b"svc.a b", b"", b"svc.\xff"] {
+            assert!(matches!(
+                refused(&[malformed]),
+                Err(OrchError::BadRequest(_))
+            ));
+        }
+        assert!(matches!(
+            refused(&[b"svc.alice", b"svc.alice"]),
+            Err(OrchError::BadRequest(_))
+        ));
+        assert!(matches!(
+            registry.resolve_acting("missing", &[b"svc.alice"]),
+            Err(OrchError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn admin_and_user_keys_always_act_as_themselves() {
+        let registry = service_registry();
+        for key in ["user-key", "admin-key"] {
+            assert_eq!(
+                registry.resolve_acting(key, &[]).unwrap(),
+                registry.resolve(key).unwrap()
+            );
+            assert_eq!(
+                registry.resolve_acting(key, &[b"svc.alice"]).unwrap(),
+                registry.resolve(key).unwrap()
+            );
+        }
+        assert!(matches!(
+            registry.resolve_acting("missing", &[]),
+            Err(OrchError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn service_namespaces_must_not_overlap_other_keys() {
+        for raw in [
+            "user-key:svc:user,service-key:svc:service",
+            "admin-key:svc.ops:admin,service-key:svc:service",
+            "one:svc:service,two:svc.inner:service",
+        ] {
+            let parsed = parse_api_keys_env(raw).unwrap();
+            assert!(
+                ApiKeyRegistry::from_plaintext_entries(parsed).is_err(),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "user-key:svc.alice:user,service-key:svc:service",
+            "user-key:svc-other:user,service-key:svc:service",
+            "one:svc:service,two:svc:service",
+            "one:svc:service,two:other:service",
+        ] {
+            let parsed = parse_api_keys_env(raw).unwrap();
+            assert!(
+                ApiKeyRegistry::from_plaintext_entries(parsed).is_ok(),
+                "{raw}"
+            );
+        }
+        assert!("SERVICE".parse::<ApiRole>().unwrap() == ApiRole::Service);
+        assert!("owner".parse::<ApiRole>().is_err());
+    }
+
+    #[test]
+    fn native_shells_are_off_for_service_tenants_unless_enabled() {
+        let registry = service_registry();
+        let alice = registry
+            .resolve_acting("service-key", &[b"svc.alice"])
+            .unwrap();
+        let user = registry.resolve("user-key").unwrap();
+        let admin = registry.resolve("admin-key").unwrap();
+
+        assert!(matches!(
+            registry.ensure_native_shell(&alice),
+            Err(OrchError::Forbidden(_))
+        ));
+        assert!(registry.ensure_native_shell(&user).is_ok());
+        assert!(registry.ensure_native_shell(&admin).is_ok());
+        assert!(!registry.native_shell_allowed_for_owner("svc.alice", None));
+        assert!(registry.native_shell_allowed_for_owner("tenant-a", None));
+        assert!(registry.native_shell_allowed_for_owner("default", None));
+        assert_eq!(registry.service_namespace("svc.alice"), Some("svc"));
+        assert_eq!(registry.service_namespace("tenant-a"), None);
+
+        let revoked = ApiKeyRegistry::default();
+        assert!(!revoked.native_shell_allowed_for_owner(&alice.tenant, Some(&alice.api_key_id)));
+
+        let enabled = service_registry().with_service_shell_access(true);
+        assert!(enabled.ensure_native_shell(&alice).is_ok());
+        assert!(enabled.native_shell_allowed_for_owner("svc.alice", None));
+    }
+
+    #[test]
+    fn share_forward_headers_parse_as_a_strict_allowlist() {
+        let names = parse_share_forward_headers(" X-App-Token, authorization ,,x-app-token")
+            .unwrap()
+            .into_iter()
+            .map(|name| name.as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["x-app-token", "authorization"]);
+        assert!(parse_share_forward_headers("").unwrap().is_empty());
+        for refused in [
+            "x-api-key",
+            "x-tarit-share-token",
+            "x-tarit-on-behalf-of",
+            "host",
+            "connection",
+            "proxy-authorization",
+            "x-forwarded-for",
+            "bad header",
+        ] {
+            assert!(parse_share_forward_headers(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

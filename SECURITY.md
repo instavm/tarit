@@ -75,6 +75,18 @@ API and drives one VMM per microVM over a Unix-domain socket. It is responsible
 for tenant isolation, API-key authentication, per-tenant network and egress
 policy, and resource accounting across a fleet.
 
+API keys have three roles. `admin` keys are fully trusted and bypass tenant
+ownership on some routes. `user` keys act as their own tenant. `service` keys
+let a fronting platform act for one tenant per request, named in
+`X-Tarit-On-Behalf-Of`. Such a request gets that tenant's ownership checks and
+quota. Taritd refuses a service request that omits the header or needs admin privileges.
+Native exec, PTY and SSH are refused for service tenants unless the operator
+enables them, and private shares strip the caller's `Authorization` and
+`Cookie` unless an operator allowlist names them (see
+`orch/docs/CONFIGURATION.md`). A service key can still act for every tenant in
+its namespace, so keep it, like admin keys, on a private, authenticated path to
+the API listener.
+
 Reports about the guest-to-host boundary (seccomp or jailer escapes, egress
 bypass, virtio parsing bugs) and cross-tenant isolation failures in the control
 plane are the highest priority.
