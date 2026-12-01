@@ -13,6 +13,35 @@ fn filter_count(status: &str) -> u32 {
     field(status, "Seccomp_filters:").unwrap().parse().unwrap()
 }
 
+fn is_user_worker(stat: &str) -> bool {
+    const PF_USER_WORKER: u32 = 0x00004000;
+    // Field 2 (comm) can contain spaces and ')'. Field 3 follows its final ')'.
+    let (_, fields) = stat.rsplit_once(')').expect("missing comm in task stat");
+    let flags: u32 = fields
+        .split_ascii_whitespace()
+        .nth(9 - 3)
+        .expect("missing flags in task stat")
+        .parse()
+        .expect("invalid flags in task stat");
+    flags & PF_USER_WORKER != 0
+}
+
+#[test]
+fn identifies_user_workers_by_stat_flags() {
+    assert!(is_user_worker("42 (a ) b) S 1 2 3 0 -1 16385 0"));
+    assert!(!is_user_worker(
+        "42 (kvm-nx-lpage-re) S 1 2 3 0 16384 1 16384"
+    ));
+}
+
+fn read_task_file(path: std::path::PathBuf) -> Option<String> {
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => Some(contents),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => None,
+        Err(e) => panic!("read {}: {e}", path.display()),
+    }
+}
+
 fn assert_threads_confined(pid: u32, main_depth: u32, expected: &[&str]) {
     let inherited = filter_count(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -20,11 +49,15 @@ fn assert_threads_confined(pid: u32, main_depth: u32, expected: &[&str]) {
         let mut seen = Vec::new();
         let mut problems = Vec::new();
         for entry in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
-            let path = entry.unwrap().path().join("status");
-            let status = match std::fs::read_to_string(path) {
-                Ok(status) => status,
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => continue,
-                Err(e) => panic!("read VMM thread status: {e}"),
+            let task = entry.unwrap().path();
+            let Some(stat) = read_task_file(task.join("stat")) else {
+                continue;
+            };
+            if is_user_worker(&stat) {
+                continue;
+            }
+            let Some(status) = read_task_file(task.join("status")) else {
+                continue;
             };
             let name = field(&status, "Name:").unwrap();
             // Count only filters added by the VMM. A transient new thread
