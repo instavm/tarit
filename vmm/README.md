@@ -66,27 +66,34 @@ bound:
 - `crates/vmm-devices/tests/robustness/`: virtqueue walking (`vqueue.rs`),
   virtio-blk requests and CoW overlay headers (`blk.rs`), virtio-net and vsock
   packets (`net_vsock.rs`), MMIO register writes on every transport (`mmio.rs`),
-  and restore of saved device and UART state (`restore.rs`). Known failures are
-  `#[ignore]`d regression tests in `findings.rs`.
+  and restore of saved device and UART state (`restore.rs`).
 - `crates/vmm-snapshot/tests/robustness.rs`: device-state blob, snapshot
   validation and diff application.
 - `../proto/tests/robustness.rs`: the chunk-integrity manifest (also the
   live-snapshot sidecar) and PTY frames.
 
-They run with the normal `cargo test`, at case counts chosen to keep CI fast.
-For a longer run, raise the count per property with `PROPTEST_CASES`, and run
-release builds for speed:
+They run with the normal `cargo test` (about 30 s for all three in a debug
+build). `PROPTEST_CASES=<n>` sets every property to `n` cases, including the
+slow ones whose defaults are deliberately low, so use a release build:
 
 ```sh
 cd vmm
-PROPTEST_CASES=20000 cargo test --release -p vmm-devices -p vmm-snapshot --test robustness
-cd ../proto && PROPTEST_CASES=20000 cargo test --release --test robustness
-# Known failures, with their panic messages:
-cd ../vmm && RUST_BACKTRACE=1 cargo test -p vmm-devices --test robustness findings -- --ignored
+# About 3 minutes on an arm64 Mac:
+PROPTEST_CASES=3000 cargo test --release -p vmm-devices -p vmm-snapshot --test robustness
+cd ../proto && PROPTEST_CASES=50000 cargo test --release --test robustness   # seconds
 ```
 
-A failing property prints its shrunk input; turn it into a test in
-`findings.rs` before excluding it from the property.
+Known failures in `findings.rs` are `#[ignore]`d and also need an opt-in,
+because the KVM CI job runs every ignored test:
+
+```sh
+cd vmm
+TARIT_ROBUSTNESS_FINDINGS=1 RUST_BACKTRACE=1 \
+  cargo test -p vmm-devices --test robustness findings -- --ignored
+```
+
+A failing property prints its shrunk input. Add it to `findings.rs` before
+excluding it from the property.
 
 ## Current limits
 

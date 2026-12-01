@@ -23,6 +23,15 @@ use vmm_devices::virtio::regs::reg;
 use vmm_devices::virtio::vqueue::{desc_flags, Descriptor, VirtQueueProcessor};
 use vmm_memory_backend::GuestMemory;
 
+/// Findings run only when asked for (see the module comment).
+fn opted_in() -> bool {
+    let on = std::env::var_os("TARIT_ROBUSTNESS_FINDINGS").is_some_and(|v| v == "1");
+    if !on {
+        eprintln!("skipped: set TARIT_ROBUSTNESS_FINDINGS=1 to run known robustness findings");
+    }
+    on
+}
+
 /// Run `f` on its own thread; report whether it returned within `limit`.
 /// A looping call is left running (the test process exits after the run).
 fn finishes_within(limit: Duration, f: impl FnOnce() + Send + 'static) -> bool {
@@ -80,10 +89,18 @@ fn net_rx_guest(second: Option<Descriptor>, avail_idx: u16) -> (Arc<VirtioNetMmi
 /// never advances past it and the call never returns: the net worker thread
 /// spins holding the RX processor lock for any frame bigger than the good
 /// buffers. Found by `net_vsock::net_tx_and_rx_survive_malformed_rings` and
-/// `mmio::net_registers`. `rx_from_vnet_tap` (Linux) has the same exit test.
+/// `mmio::net_registers`.
+///
+/// Not executed here (by reading the code): `rx_from_vnet_tap`, the Linux
+/// vnet-header path, ends its loop on the same `publish_used` result; the
+/// net worker's `pause()` then times out and fails the device (snapshot
+/// fails), and `stop()` joins the worker thread, which would not return.
 #[test]
 #[ignore = "finding: virtio-net mergeable RX spins forever on a malformed chain"]
 fn net_mergeable_rx_with_malformed_chain_terminates() {
+    if !opted_in() {
+        return;
+    }
     let bad = Descriptor {
         addr: BUFFERS + 0x100,
         len: 16,
@@ -106,6 +123,9 @@ fn net_mergeable_rx_with_malformed_chain_terminates() {
 #[test]
 #[ignore = "finding: virtio-net mergeable RX spins forever when avail idx runs past the ring"]
 fn net_mergeable_rx_with_avail_idx_past_ring_terminates() {
+    if !opted_in() {
+        return;
+    }
     // Every ring slot names the good 16-byte chain: 8 peeked chains hold
     // 128 bytes, short of the frame, and the 9th published entry is never
     // peeked.
@@ -163,12 +183,16 @@ pub fn balloon_state_is_short(state: &VirtioBalloonMmioState) -> bool {
 /// `Persist::restore` (used by controller.rs for the balloon trailer)
 /// stores both vectors as decoded. The next QUEUE_NOTIFY indexes
 /// `processors[queue_index]`: "index out of bounds: the len is 1 but the
-/// index is 1" at balloon.rs (process_queue), on the vCPU thread that
-/// handles the guest's MMIO exit. virtio-mem rejects the same shape in
+/// index is 1" at balloon.rs:303 (process_queue). The balloon has no
+/// ioeventfd (controller.rs registers them for blk, net and vsock only), so
+/// the kick is handled on the vCPU thread that took the MMIO exit. virtio-mem rejects the same shape in
 /// `validate_layout`. Found by `restore::balloon::edited_saved_state`.
 #[test]
 #[ignore = "finding: balloon restore with fewer processors than queues panics on kick"]
 fn balloon_restore_with_short_processor_list_rejects_or_survives() {
+    if !opted_in() {
+        return;
+    }
     let state = short_balloon_state();
     // The snapshot bytes as the controller would decode them.
     let bytes = postcard::to_allocvec(&state).unwrap();
@@ -188,6 +212,9 @@ fn balloon_restore_with_short_processor_list_rejects_or_survives() {
 #[test]
 #[ignore = "observation: unbudgeted EVENT_IDX re-check runs as long as the guest keeps publishing"]
 fn event_idx_recheck_is_bounded_without_a_budget() {
+    if !opted_in() {
+        return;
+    }
     let calls = event_idx_refill_calls(200_000);
     assert!(calls <= 65_536, "{calls} chains in one call");
 }
@@ -199,6 +226,9 @@ fn event_idx_recheck_is_bounded_without_a_budget() {
 #[test]
 #[ignore = "observation: process_queue writes a status byte into a 0-length descriptor"]
 fn copying_entry_point_respects_zero_length_status_descriptor() {
+    if !opted_in() {
+        return;
+    }
     let mem = guest_memory();
     let rings = Rings::fixed(4);
     write_descriptor(
