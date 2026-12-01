@@ -42,6 +42,11 @@ jobs:
           test "$(uname -m)" = x86_64
           test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
           sudo -n true
+          test -c /dev/userfaultfd || sudo modprobe userfaultfd
+          test -c /dev/userfaultfd
+          test "$(sysctl -n vm.unprivileged_userfaultfd)" = 0
+          sudo -u nobody test ! -r /dev/userfaultfd
+          sudo -u nobody test ! -w /dev/userfaultfd
           findmnt -n -o FSTYPE /mnt/reflink | grep -qx xfs
           # Where the VMM's snapshot and suspend files go (TMPDIR, else /tmp).
           echo "/tmp: $(findmnt -n -o SOURCE,FSTYPE --target "${TMPDIR:-/tmp}")"
@@ -114,7 +119,7 @@ jobs:
         run: |
           sudo -E env "PATH=$HOME/.cargo/bin:$PATH" cargo test --locked --workspace --no-fail-fast \
             --features vmm-core/kvm \
-            --features vmm-core/boot \
+            --features vmm/boot \
             --features vmm-memory-backend/kvm \
             --features vmm-integration/kvm \
             -- --include-ignored --skip perf_gates_comprehensive

@@ -1,21 +1,12 @@
 //! seccomp-BPF profile compilation.
 //!
-//! seccomp-BPF via `seccompiler`: minimal per-thread syscall
-//! allowlists for vCPU vs device threads. The guest pokes virtio queues =
-//! the VMM processes attacker-controlled data with `unsafe` Rust, so a
-//! tight syscall filter is essential.
-//!
-//! Tested by attempting disallowed syscalls from vCPU/device threads and
-//! asserting the process is killed/denied.
-//!
-//! This module owns the *profile data model* (which syscalls each thread
-//! kind may call). The actual `seccompiler` BPF compilation is Linux-only;
-//! on non-Linux the model is unit-testable as data.
+//! Serializable baseline and thread-role profiles. Linux compiles these
+//! allowlists to BPF in `seccomp`.
 
 use crate::seccomp::{SeccompProfile, ThreadKind};
 use serde::{Deserialize, Serialize};
 
-/// A pre-baked profile set for the whole VMM (vCPU thread + device thread).
+/// Built-in profiles for the VMM and its threads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmmSeccompProfiles {
     pub vcpu: SeccompProfile,
@@ -24,26 +15,45 @@ pub struct VmmSeccompProfiles {
     pub block: SeccompProfile,
     #[serde(default = "SeccompProfile::vsock")]
     pub vsock: SeccompProfile,
+    #[serde(default = "SeccompProfile::vmm")]
+    pub vmm: SeccompProfile,
+    #[serde(default = "SeccompProfile::uffd")]
+    pub uffd: SeccompProfile,
+    #[serde(default = "SeccompProfile::helper")]
+    pub helper: SeccompProfile,
+    #[serde(default = "SeccompProfile::boot_vcpu")]
+    pub boot_vcpu: SeccompProfile,
+    #[serde(default = "SeccompProfile::watchdog")]
+    pub watchdog: SeccompProfile,
+    #[serde(default = "SeccompProfile::irqfd")]
+    pub irqfd: SeccompProfile,
+    #[serde(default = "SeccompProfile::signal")]
+    pub signal: SeccompProfile,
+    #[serde(default = "SeccompProfile::pty")]
+    pub pty: SeccompProfile,
+    #[serde(default = "SeccompProfile::rpc")]
+    pub rpc: SeccompProfile,
+    #[serde(default = "SeccompProfile::coordinator")]
+    pub coordinator: SeccompProfile,
 }
 
 impl VmmSeccompProfiles {
-    /// The minimal, conservative profile set for a microVM VMM.
-    ///
-    /// vCPU thread: the KVM_RUN path — ioctls, futex, signal return.
-    /// Device thread: epoll, read/write on pre-opened fds, and eventfd.
-    /// Block thread: poll and storage I/O on pre-opened descriptors only.
-    /// Vsock thread: the device profile plus AF_UNIX stream creation.
-    ///
-    /// Both threads share a small common set (rt_sigprocmask, sched_yield,
-    /// futex, clock_gettime, rt_sigreturn, exit, exit_group). Production
-    /// profiles are tighter and kernel-version-dependent; this is the
-    /// scaffold shape.
     pub fn minimal() -> Self {
         Self {
             vcpu: SeccompProfile::vcpu(),
             device: SeccompProfile::device(),
             block: SeccompProfile::block(),
             vsock: SeccompProfile::vsock(),
+            vmm: SeccompProfile::vmm(),
+            uffd: SeccompProfile::uffd(),
+            helper: SeccompProfile::helper(),
+            boot_vcpu: SeccompProfile::boot_vcpu(),
+            watchdog: SeccompProfile::watchdog(),
+            irqfd: SeccompProfile::irqfd(),
+            signal: SeccompProfile::signal(),
+            pty: SeccompProfile::pty(),
+            rpc: SeccompProfile::rpc(),
+            coordinator: SeccompProfile::coordinator(),
         }
     }
 
@@ -54,6 +64,16 @@ impl VmmSeccompProfiles {
             ThreadKind::Device => &self.device,
             ThreadKind::Block => &self.block,
             ThreadKind::Vsock => &self.vsock,
+            ThreadKind::Vmm => &self.vmm,
+            ThreadKind::Uffd => &self.uffd,
+            ThreadKind::Helper => &self.helper,
+            ThreadKind::BootVcpu => &self.boot_vcpu,
+            ThreadKind::Watchdog => &self.watchdog,
+            ThreadKind::Irqfd => &self.irqfd,
+            ThreadKind::Signal => &self.signal,
+            ThreadKind::Pty => &self.pty,
+            ThreadKind::Rpc => &self.rpc,
+            ThreadKind::Coordinator => &self.coordinator,
         }
     }
 }
@@ -61,16 +81,14 @@ impl VmmSeccompProfiles {
 /// Validate that a profile's allowlist doesn't include obviously-dangerous
 /// syscalls. Returns the list of *rejected* entries (empty = OK).
 ///
-/// The denylist encodes the "tight syscall filter" intent: the jailed
-/// VMM should never be able to fork, exec, ptrace, mount, or open by path
-/// after seccomp is installed.
+/// Lifecycle profiles need path access, and spawning profiles use an
+/// argument-filtered clone. Only their built-in exceptions pass this audit.
 pub fn audit_profile(profile: &SeccompProfile) -> Vec<String> {
     let deny = [
         "execve",
         "execveat",
         "fork",
         "vfork",
-        "clone",
         "clone3",
         "ptrace",
         "mount",
@@ -78,26 +96,11 @@ pub fn audit_profile(profile: &SeccompProfile) -> Vec<String> {
         "pivot_root",
         "chroot",
         "chdir",
-        "open",
-        "openat",
-        "openat2",
         "creat",
-        "unlink",
-        "unlinkat",
-        "rename",
-        "renameat",
-        "renameat2",
-        "mkdir",
-        "mkdirat",
-        "rmdir",
         "symlink",
         "symlinkat",
-        "link",
-        "linkat",
         "mknod",
         "mknodat",
-        "chmod",
-        "fchmodat",
         "chown",
         "fchownat",
         "setuid",
@@ -119,10 +122,22 @@ pub fn audit_profile(profile: &SeccompProfile) -> Vec<String> {
         "finit_module",
         "delete_module",
     ];
+    let lifecycle = matches!(profile.kind, ThreadKind::Vmm | ThreadKind::Coordinator);
+    let spawns_threads = lifecycle || matches!(profile.kind, ThreadKind::Rpc | ThreadKind::Pty);
     profile
         .allow
         .iter()
-        .filter(|s| deny.contains(&s.as_str()))
+        .filter(|s| match s.as_str() {
+            "clone" => !spawns_threads,
+            "open" | "openat" | "openat2" | "unlink" | "unlinkat" | "rename" | "renameat"
+            | "renameat2" | "mkdir" | "mkdirat" | "rmdir" | "link" | "linkat" | "chmod"
+            | "fchmodat" => {
+                let teardown = matches!(profile.kind, ThreadKind::Rpc | ThreadKind::Signal)
+                    && matches!(s.as_str(), "unlink" | "unlinkat" | "rmdir");
+                !lifecycle && !teardown
+            }
+            name => deny.contains(&name),
+        })
         .cloned()
         .collect()
 }
@@ -172,8 +187,25 @@ mod tests {
 
     #[test]
     fn audit_passes_clean_profile() {
-        let p = SeccompProfile::vcpu();
-        assert!(audit_profile(&p).is_empty());
+        let p = VmmSeccompProfiles::minimal();
+        for profile in [
+            &p.vmm,
+            &p.coordinator,
+            &p.vcpu,
+            &p.device,
+            &p.block,
+            &p.vsock,
+            &p.uffd,
+            &p.helper,
+            &p.rpc,
+            &p.pty,
+            &p.signal,
+            &p.irqfd,
+            &p.boot_vcpu,
+            &p.watchdog,
+        ] {
+            assert!(audit_profile(profile).is_empty(), "{:?}", profile.kind);
+        }
     }
 
     #[test]

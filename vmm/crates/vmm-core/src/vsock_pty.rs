@@ -93,7 +93,12 @@ fn spawn_copy_thread(
 ) -> io::Result<JoinHandle<io::Result<u64>>> {
     std::thread::Builder::new()
         .name(name.into())
-        .spawn(move || copy_stream(reader, writer, wake))
+        .spawn(move || {
+            vmm_jailer::seccomp::SeccompProfile::helper()
+                .install()
+                .map_err(|e| io::Error::other(format!("install PTY relay sandbox: {e}")))?;
+            copy_stream(reader, writer, wake)
+        })
 }
 
 fn join_copy_thread(handle: JoinHandle<io::Result<u64>>) -> io::Result<()> {

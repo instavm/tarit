@@ -14,6 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use vmm_core::controller::VmmController;
+use vmm_jailer::seccomp::SeccompProfile;
 
 /// Maximum accepted length-prefixed JSON frame size.
 ///
@@ -44,7 +45,11 @@ pub fn read_frame_unbounded(stream: &mut UnixStream) -> std::io::Result<Vec<u8>>
     Ok(body)
 }
 
-fn read_frame_with_timeout(stream: &mut UnixStream, timeout: Duration) -> std::io::Result<Vec<u8>> {
+/// Read a size-limited frame before the given deadline.
+pub fn read_frame_with_timeout(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> std::io::Result<Vec<u8>> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "timeout overflow"))?;
@@ -342,27 +347,15 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
                 policy: EgressPolicy { rules },
                 allow_existing,
             };
-            // Only program real netfilter rules when we're isolated in a per-VM
-            // network namespace (set by `serve --netns`); otherwise the output
-            // hook's default-drop would take out the host's own egress. Without
-            // enforcement we stay compile-only (validate + report) so the
-            // orchestrator still gets a rule count and the call is a safe no-op.
+            // Compile-only clients use the rule count. An enforcement request
+            // must report an error if the VMM cannot apply it.
             let enforce = std::env::var("VMM_EGRESS_ENFORCE").as_deref() == Ok("1");
             if enforce {
-                match vmm_net::live_egress::apply_egress_update(&update) {
-                    Ok(result) => {
-                        log::info!("egress: applied {} rules via nft", result.rules_applied);
-                        ApiResponse::EgressUpdated {
-                            rules_applied: result.rules_applied,
-                            enforced: true,
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("egress apply failed: {e}");
-                        ApiResponse::Err {
-                            msg: format!("egress apply failed: {e}"),
-                        }
-                    }
+                // The jailed VMM has dropped CAP_NET_ADMIN. taritd applies
+                // policy on the host; attempting to spawn nft here is fatal.
+                ApiResponse::Err {
+                    msg: "apply egress through the orchestrator; the jailed VMM cannot run nft"
+                        .into(),
                 }
             } else {
                 let result = compile_egress_update(&update);
@@ -440,7 +433,7 @@ pub fn serve_with_controller(socket_path: &str, controller: VmmController) -> st
     // Handle SIGTERM/SIGINT: on shutdown, stop the VM cleanly (vCPU threads,
     // net loops, fds) and unlink the socket, so the orchestrator never leaves
     // an orphaned guest or a stale socket behind.
-    install_shutdown_handler(controller.clone(), socket_path.to_string());
+    install_shutdown_handler(controller.clone(), socket_path.to_string())?;
     // Keep mutations ordered, with at most one complete frame waiting in memory.
     // Guest exec can block this worker for the full guest command timeout.
     let (control_tx, control_rx) = std::sync::mpsc::sync_channel(1);
@@ -448,11 +441,15 @@ pub fn serve_with_controller(socket_path: &str, controller: VmmController) -> st
     std::thread::Builder::new()
         .name("api-control".into())
         .spawn(move || {
+            SeccompProfile::coordinator().install_or_exit();
             for (stream, request) in control_rx {
                 serve_request(stream, request, &control_controller);
             }
         })?;
     log::info!("api listening on {socket_path}");
+    SeccompProfile::rpc()
+        .install()
+        .map_err(std::io::Error::other)?;
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
@@ -492,7 +489,10 @@ pub fn serve_with_controller(socket_path: &str, controller: VmmController) -> st
             let controller = controller.clone();
             if let Err(e) = std::thread::Builder::new()
                 .name("api-attach-pty".into())
-                .spawn(move || serve_attach_pty(stream, controller, cols, rows, shell))
+                .spawn(move || {
+                    SeccompProfile::pty().install_or_exit();
+                    serve_attach_pty(stream, controller, cols, rows, shell)
+                })
             {
                 log::warn!("attach_pty thread spawn: {e}");
             }
@@ -740,38 +740,28 @@ fn peer_credentials(stream: &UnixStream) -> std::io::Result<libc::ucred> {
     Ok(credentials)
 }
 
-/// Install a SIGTERM/SIGINT handler that tears the VM down cleanly.
-///
-/// The signals are blocked process-wide (so they never interrupt the accept
-/// loop or a vCPU thread's KVM_RUN) and handled on a dedicated thread that
-/// `sigwait`s for them. Threads spawned later (the vCPU + net-io threads)
-/// inherit the block mask, so only this thread reacts to the signal.
-fn install_shutdown_handler(controller: std::sync::Arc<VmmController>, socket_path: String) {
-    let set = match shutdown_signal_set() {
-        Ok(set) => set,
-        Err(e) => {
-            log::warn!("shutdown signal set: {e}");
-            return;
-        }
-    };
-    // SAFETY: `set` was initialized by `sigemptyset`/`sigaddset`, and the
-    // third argument is null because the previous mask is intentionally ignored.
+/// Block shutdown signals before starting any VM threads. The signal waiter
+/// consumes them with sigwait, including during standalone restore.
+pub fn block_shutdown_signals() -> std::io::Result<()> {
+    let set = shutdown_signal_set()?;
+    // SAFETY: set is initialized and the previous mask is not needed.
     let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
     if rc != 0 {
-        log::warn!("pthread_sigmask: {}", std::io::Error::from_raw_os_error(rc));
-        return;
+        return Err(std::io::Error::from_raw_os_error(rc));
     }
+    Ok(())
+}
 
+fn install_shutdown_handler(
+    controller: std::sync::Arc<VmmController>,
+    socket_path: String,
+) -> std::io::Result<()> {
+    block_shutdown_signals()?;
+    let wait_set = shutdown_signal_set()?;
     std::thread::Builder::new()
         .name("vmm-shutdown".into())
         .spawn(move || {
-            let wait_set = match shutdown_signal_set() {
-                Ok(set) => set,
-                Err(e) => {
-                    log::warn!("shutdown signal set: {e}");
-                    return;
-                }
-            };
+            SeccompProfile::signal().install_or_exit();
             let mut sig: libc::c_int = 0;
             // SAFETY: `wait_set` is a valid initialized signal set, and `sig`
             // is a valid out-pointer for the signal number returned by sigwait.
@@ -783,8 +773,8 @@ fn install_shutdown_handler(controller: std::sync::Arc<VmmController>, socket_pa
             }
             graceful_teardown(&controller, &socket_path);
             std::process::exit(0);
-        })
-        .ok();
+        })?;
+    Ok(())
 }
 
 fn shutdown_signal_set() -> std::io::Result<libc::sigset_t> {
