@@ -7328,8 +7328,11 @@ esac
             "10.1.0.0/16".parse().unwrap(),
             "10.2.3.4/32".parse().unwrap(),
         ]);
+        // Both halves of the address space: as broad as a tenant policy gets,
+        // without making this check depend on how nft lists a /0 prefix.
         let policy = EgressPolicy {
-            allowlist: normalize_egress_allowlist(&["0.0.0.0/0".into()]).unwrap(),
+            allowlist: normalize_egress_allowlist(&["0.0.0.0/1".into(), "128.0.0.0/1".into()])
+                .unwrap(),
             allow_existing: true,
         };
         // The namespace has only loopback, which stands in for the uplink.
