@@ -1368,9 +1368,7 @@ impl VmmController {
 
         let serial_evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK)
             .map_err(|e| VmmError::Kvm(format!("EventFd: {e}")))?;
-        if let Err(e) = kvm_vm.register_irqfd(&serial_evt, 4) {
-            log::warn!("serial irqfd (gsi=4): {e}");
-        }
+        kvm_vm.register_irqfd(&serial_evt, 4)?;
         let serial = Arc::new(vmm_devices::serial::Serial::new(
             serial_evt
                 .try_clone()
@@ -2790,10 +2788,8 @@ impl VmmController {
                 // channel. For the first real command only, allow that channel
                 // a short bounded grace period. Empty commands are readiness
                 // probes and deliberately keep using the short UART protocol.
-                if !command.is_empty() {
-                    let remaining = timeout.saturating_sub(start.elapsed());
-                    let _ = vx.wait_for_initial_connection(remaining.min(Duration::from_secs(2)));
-                }
+                let remaining = timeout.saturating_sub(start.elapsed());
+                let _ = vx.wait_for_initial_connection(remaining.min(Duration::from_secs(2)));
                 let remaining = timeout.saturating_sub(start.elapsed());
                 match vx.exec(command, remaining) {
                     Some(Ok(r)) => {
@@ -2807,9 +2803,13 @@ impl VmmController {
                         log::warn!("vsock exec failed: {e}");
                         return Err(VmmError::Device(format!("vsock exec failed: {e}")));
                     }
-                    None => {} // no guest connection / disabled → serial
+                    None => log::info!("exec falling back to serial: no vsock guest connection"),
                 }
+            } else {
+                log::info!("exec falling back to serial: no vsock exec channel");
             }
+        } else if !command.is_empty() {
+            log::info!("exec using serial: vsock disabled by VMM_VSOCK_EXEC");
         }
 
         // Check if we have a running VM with a serial channel.
@@ -8558,9 +8558,7 @@ fn build_running_vm(
 
     let serial_evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK)
         .map_err(|e| VmmError::Kvm(format!("EventFd: {e}")))?;
-    if let Err(e) = kvm_vm.register_irqfd(&serial_evt, 4) {
-        log::warn!("serial irqfd (gsi=4): {e}");
-    }
+    kvm_vm.register_irqfd(&serial_evt, 4)?;
     let mut serial_dev = vmm_devices::serial::Serial::new(
         serial_evt
             .try_clone()
