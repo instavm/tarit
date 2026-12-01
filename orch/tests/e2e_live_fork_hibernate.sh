@@ -152,6 +152,15 @@ assert r["exit_code"] == 0, r
 assert expected in r.get("stdout", ""), r
 ' "$expected"
 }
+expect_restore_refusal() {
+  python3 -c '
+import json,sys
+result=json.load(sys.stdin)
+assert result["status"] == "failed", result
+assert result["exit_code"] is None, result
+assert result.get("error") == "VM operation failed", result
+'
+}
 vmm_pids_for_id() {
   local id=$1
   pgrep -f -- "${VMM} serve .*--socket ${DIR}/sockets/${id}\.sock" || true
@@ -557,14 +566,7 @@ ERROR_BODY="$DIR/corrupt-error.json"
 STATUS=$(curl -sS --max-time 90 -o "$ERROR_BODY" -w '%{http_code}' -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
   -d "{\"vm_id\":\"$CORRUPT_ID\",\"command\":\"true\",\"timeout_ms\":30000}" "$BASE_URL/v1/execute")
 [ "$STATUS" = 200 ] || { echo "FAIL: corrupt resume returned HTTP $STATUS"; cat "$ERROR_BODY"; exit 1; }
-python3 - "$ERROR_BODY" <<'PY'
-import json,sys
-with open(sys.argv[1]) as body:
-    result=json.load(body)
-assert result["status"] == "failed", result
-assert result["exit_code"] is None, result
-assert result.get("error") == "VM operation failed", result
-PY
+expect_restore_refusal <"$ERROR_BODY"
 [ -z "$(vmm_pids_for_id "$CORRUPT_ID")" ] || { echo "FAIL: corrupt snapshot booted a VMM"; exit 1; }
 grep -q 'snapshot integrity failure at chunk ' "$DIR/taritd.log" || {
   echo "FAIL: corrupted RAM was not rejected by the authenticated UFFD handler" >&2
@@ -708,8 +710,13 @@ if [ "${TARIT_TEST_SHARE:-0}" = 1 ]; then
   expect_exec "$RECOVERY_ID" 'echo parent-alive' parent-alive
   api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate" | grep -q '"status":"hibernated"'
   share_token=$(api -X POST "$BASE_URL/v1/shares/$SHARE_ID/tokens" | json_field token)
-  if exec_request "$RECOVERY_ID" 'echo premature' >/dev/null ||
-    api -H 'Content-Type: application/json' -d '{"cols":80,"rows":24}' "$BASE_URL/v1/vms/$RECOVERY_ID/pty/sessions" >/dev/null ||
+  if exec_request "$RECOVERY_ID" 'echo premature' >"$DIR/missing-hook-exec.json"; then
+    expect_restore_refusal <"$DIR/missing-hook-exec.json"
+  else
+    # curl -f reports an HTTP refusal with 22. Surface transport failures.
+    [ "$?" -eq 22 ]
+  fi
+  if api -H 'Content-Type: application/json' -d '{"cols":80,"rows":24}' "$BASE_URL/v1/vms/$RECOVERY_ID/pty/sessions" >/dev/null ||
     python3 "$ROOT/orch/tests/ssh_pty_test.py" "$DIR/ssh-client-ed25519" "$SSH_PORT" "$RECOVERY_ID" 127.0.0.1 ||
     share_request >/dev/null; then
     echo 'FAIL: guest without required hook admitted ingress' >&2
