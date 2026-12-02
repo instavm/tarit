@@ -8857,6 +8857,15 @@ impl VmmSupervisor {
             .map_err(|e| OrchError::Vmm(e.to_string()))
     }
 
+    /// Open a guest agent session on a running VM. The returned stream is a
+    /// relay to the agent; see `tarit_proto::agent` for what to send on it.
+    pub fn attach_agent(&self, id: Uuid) -> Result<UnixStream, OrchError> {
+        let client = self.client_for(id)?;
+        client
+            .attach_agent()
+            .map_err(|e| OrchError::Vmm(e.to_string()))
+    }
+
     pub fn is_running(&self, id: Uuid) -> bool {
         self.running
             .lock()

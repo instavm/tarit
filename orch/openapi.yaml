@@ -496,6 +496,152 @@ components:
         updated_at:
           type: string
           format: date-time
+    ExecRequest:
+      type: object
+      description: A command to run in a VM. Give exactly one of `command` and `argv`.
+      additionalProperties: false
+      properties:
+        command:
+          type: string
+          description: A shell command line, run with `sh -c`.
+        argv:
+          type: array
+          maxItems: 1024
+          items:
+            type: string
+          description: An exact argument vector, run without a shell. `argv[0]` is looked up in `PATH`.
+        env:
+          type: object
+          additionalProperties:
+            type: string
+          description: Environment variables added to the command's environment.
+        cwd:
+          type: string
+          description: Absolute working directory. The command fails to start with 404 if it does not exist.
+        stdin:
+          type: string
+          description: Text written to the command's standard input, which is then closed. Without `stdin` or `stdin_base64` standard input is `/dev/null`.
+        stdin_base64:
+          type: string
+          format: byte
+          description: Standard input as base64, for bytes that are not text. Not with `stdin`.
+        timeout_ms:
+          type: integer
+          minimum: 1
+          maximum: 3600000
+          default: 30000
+          description: Time the command may run before its whole process group is killed. A buffered request also rejects values above the server's API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default 180000); a streamed request does not.
+        uid:
+          type: integer
+          minimum: 0
+          description: Numeric user id to run as. Defaults to the agent's user, root.
+        gid:
+          type: integer
+          minimum: 0
+          description: Numeric group id to run as.
+        background:
+          type: boolean
+          default: false
+          description: Start the command and return once it is running, without waiting for it. It keeps running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be streamed.
+        log_path:
+          type: string
+          description: Absolute path a background command's output is appended to. Discarded when absent. Only with `background`.
+        stream:
+          type: boolean
+          default: false
+          description: "Send output as server-sent events while the command runs. `Accept: text/event-stream` selects the same."
+    ExecResult:
+      type: object
+      required: [exit_code, stdout, stderr, stdout_truncated, stderr_truncated, duration_ms, pid, timed_out]
+      properties:
+        exit_code:
+          type: [integer, "null"]
+          description: The command's exit status, or 128 plus the signal number if a signal ended it. `null` when the command timed out or was started in the background.
+        stdout:
+          type: string
+          description: Standard output, with bytes that are not UTF-8 replaced by U+FFFD. At most 4 MiB; see `stdout_truncated`.
+        stderr:
+          type: string
+        stdout_truncated:
+          type: boolean
+          description: The command wrote more than 4 MiB to standard output and the rest was dropped. Stream the request, or redirect to a file and read that, to get all of it.
+        stderr_truncated:
+          type: boolean
+        duration_ms:
+          type: integer
+        pid:
+          type: [integer, "null"]
+          description: Process id of the command in the guest. It leads its own process group.
+        timed_out:
+          type: boolean
+          description: The command ran past `timeout_ms` and was killed. Output it produced before that is still returned.
+    FileEntry:
+      type: object
+      required: [name, type, size, mode, uid, gid]
+      properties:
+        name:
+          type: string
+          description: Name within the listed directory. Empty in a stat result.
+        type:
+          type: string
+          enum: [file, dir, symlink, other]
+        size:
+          type: integer
+          format: int64
+        mode:
+          type: string
+          description: Permission bits in octal, such as `0644`.
+          example: "0644"
+        uid:
+          type: integer
+        gid:
+          type: integer
+        modified_at:
+          type: [string, "null"]
+          format: date-time
+    FileList:
+      type: object
+      required: [path, entries]
+      properties:
+        path:
+          type: string
+        entries:
+          type: array
+          description: Sorted by name. `.` and `..` are not included. Symbolic links are reported as links, not followed.
+          items:
+            $ref: "#/components/schemas/FileEntry"
+    FileWriteResult:
+      type: object
+      required: [path, bytes_written]
+      properties:
+        path:
+          type: string
+        bytes_written:
+          type: integer
+          format: int64
+    MakeDirRequest:
+      type: object
+      required: [path]
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+        parents:
+          type: boolean
+          default: false
+          description: Create missing parent directories, and succeed if the directory already exists.
+        mode:
+          type: string
+          description: Permission bits in octal. Defaults to `0755`.
+    MoveFileRequest:
+      type: object
+      required: [from, to]
+      additionalProperties: false
+      properties:
+        from:
+          type: string
+        to:
+          type: string
     PtySessionResponse:
       type: object
       required: [pty_id, vm_id, cols, rows, created_at]
@@ -562,7 +708,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, exec, attach_pty, ssh_attempt, update_egress, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -1058,6 +1204,375 @@ paths:
           description: VM not found
         "409":
           description: VM is not running or paused
+  /v1/vms/{id}/exec:
+    post:
+      operationId: execVm
+      summary: Run a command in a VM
+      description: |
+        Runs one command and returns its output and exit code, or streams them as server-sent events.
+        Any number of commands and file transfers run in one VM at the same time, and a snapshot or fork
+        can be taken while they run. A hibernated VM is woken first.
+
+        A command that exits non-zero or runs out of time is still a 200: read `exit_code` and `timed_out`.
+        A command that could not be started (missing `cwd`, unknown user) is a 4xx.
+
+        When streamed, the response is `text/event-stream` with these events, each carrying a JSON object:
+        `start` (`pid`), then any number of `stdout` and `stderr` (`data`), then exactly one of
+        `exit` (`exit_code`, `timed_out`, `duration_ms`) and `error` (`error`). Closing the connection
+        kills the command.
+
+        The command leads its own process group, and that group is killed on timeout or disconnect.
+        After the command exits, output from processes it left behind is collected until they go quiet
+        (at most 2 seconds), so `server &` returns promptly; use `background` to start a long-lived process.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecRequest"
+      responses:
+        "200":
+          description: The finished command, or its event stream
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecResult"
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          description: The request is invalid, or a buffered `timeout_ms` exceeds the API request deadline
+        "404":
+          description: VM not found, or `cwd` does not exist
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates this API
+        "429":
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
+  /v1/vms/{id}/files:
+    get:
+      operationId: readVmFile
+      summary: Read a file from a VM
+      description: Returns the bytes of a regular file, or a range of them. The body is streamed, so a file of any size can be read. A hibernated VM is woken first.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: path
+          in: query
+          required: true
+          description: Absolute path inside the guest.
+          schema:
+            type: string
+        - name: offset
+          in: query
+          description: Byte offset to start at.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: length
+          in: query
+          description: Most bytes to return. To the end of the file when absent.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: File contents
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: The path is not absolute, or names a directory or another non-regular file
+        "404":
+          description: VM or file not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates this API
+        "429":
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
+    put:
+      operationId: writeVmFile
+      summary: Write a file in a VM
+      description: |
+        Replaces the file with the request body. The body is streamed and is not subject to the JSON body
+        limit; it is bounded by `TARIT_FILE_MAX_BYTES` (default 512 MiB).
+
+        The content is written beside the target and renamed over it, so a reader sees the old file or the
+        new one, never part of each, and an upload that fails leaves the old file in place. An existing
+        file keeps its mode and owner unless `mode`, `uid` or `gid` say otherwise. A symbolic link is
+        written through, not replaced.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: path
+          in: query
+          required: true
+          description: Absolute path inside the guest.
+          schema:
+            type: string
+        - name: mode
+          in: query
+          description: Permission bits in octal, such as `0644`. A new file defaults to `0644`.
+          schema:
+            type: string
+        - name: parents
+          in: query
+          description: Create missing parent directories.
+          schema:
+            type: boolean
+            default: false
+        - name: uid
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+        - name: gid
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: File written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileWriteResult"
+        "400":
+          description: The path or mode is invalid, the path names a directory, or the body ended early
+        "404":
+          description: VM not found, or the parent directory does not exist and `parents` was not set
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates this API
+        "429":
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
+    delete:
+      operationId: deleteVmFile
+      summary: Remove a file or directory in a VM
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: path
+          in: query
+          required: true
+          description: Absolute path inside the guest.
+          schema:
+            type: string
+        - name: recursive
+          in: query
+          description: Remove a directory and everything in it. Does not cross into other mounted filesystems. `/` is always refused.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "204":
+          description: Removed
+        "400":
+          description: The path is invalid, or is `/`
+        "404":
+          description: VM or path not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates this API
+        "429":
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
+  /v1/vms/{id}/files/list:
+    get:
+      operationId: listVmFiles
+      summary: List a directory in a VM
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: path
+          in: query
+          required: true
+          description: Absolute path inside the guest.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Directory entries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileList"
+        "400":
+          description: The path is not absolute or is not a directory
+        "404":
+          description: VM or directory not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates this API
+        "429":
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
+  /v1/vms/{id}/files/stat:
+    get:
+      operationId: statVmFile
+      summary: Describe one path in a VM
+      description: Type, size, mode and owner of the path itself. A symbolic link is described, not followed.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: path
+          in: query
+          required: true
+          description: Absolute path inside the guest.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The path's entry, with an empty `name`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileEntry"
+        "400":
+          description: The path is not absolute
+        "404":
+          description: VM or path not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates this API
+        "429":
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
+  /v1/vms/{id}/files/mkdir:
+    post:
+      operationId: makeVmDir
+      summary: Create a directory in a VM
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MakeDirRequest"
+      responses:
+        "204":
+          description: Created
+        "400":
+          description: The path or mode is invalid
+        "404":
+          description: VM not found, or the parent directory does not exist and `parents` was not set
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates this API
+        "429":
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
+  /v1/vms/{id}/files/move:
+    post:
+      operationId: moveVmFile
+      summary: Rename a file or directory in a VM
+      description: A `rename(2)` inside the guest. It replaces an existing file at `to` and fails across filesystems.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MoveFileRequest"
+      responses:
+        "204":
+          description: Renamed
+        "400":
+          description: A path is invalid
+        "404":
+          description: VM or `from` not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates this API
+        "429":
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
   /v1/vms/{id}/pty/sessions:
     post:
       operationId: createPtySession

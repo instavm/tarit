@@ -92,6 +92,8 @@ namespace and must derive the tenant ID from its own authenticated customer.
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS` | positive usize | `1024` | Node-wide active guest PTY limit, shared by WebSocket PTYs and SSH gateway channels. |
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS_PER_TENANT` | positive usize | `128` | Active guest PTY limit for one authenticated tenant. Must be less than the node-wide limit so one tenant cannot consume every slot. |
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS_PER_VM` | positive usize | `16` | Active guest PTY limit for one VM. Must not exceed the per-tenant limit. |
+| `TARIT_AGENT_SESSIONS_PER_VM` | positive usize | `32` | Commands (`POST /v1/vms/{id}/exec`) and file transfers one VM serves at once. A request past the limit returns `429`. |
+| `TARIT_FILE_MAX_BYTES` | positive u64 | `536870912` | Largest body `PUT /v1/vms/{id}/files` accepts. A larger upload returns `422` and leaves the existing file in place. |
 
 ## Warm pool
 

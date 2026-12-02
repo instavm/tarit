@@ -1040,6 +1040,9 @@ pub mod audit_action {
     pub const DELETE_BRANCH: &str = "delete_branch";
     pub const RESTORE: &str = "restore";
     pub const EXEC: &str = "exec";
+    pub const READ_FILE: &str = "read_file";
+    pub const WRITE_FILE: &str = "write_file";
+    pub const DELETE_FILE: &str = "delete_file";
     pub const ATTACH_PTY: &str = "attach_pty";
     pub const SSH_ATTEMPT: &str = "ssh_attempt";
     pub const UPDATE_EGRESS: &str = "update_egress";

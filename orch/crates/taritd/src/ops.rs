@@ -8141,6 +8141,8 @@ mod tests {
                 lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
                 terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
                 pty_registry: Arc::new(PtyRegistry::default()),
+                activity: Default::default(),
+                agent_limits: Default::default(),
                 supervisor,
                 scheduler,
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

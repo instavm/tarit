@@ -10,6 +10,20 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `POST /v1/vms/{id}/exec` runs a command with an argument vector or shell
+  line, environment, working directory, user and standard input. It returns
+  standard output and error separately, or streams them as server-sent events,
+  and can start a command in the background. Commands in one VM run
+  concurrently and no longer hold off a snapshot or fork.
+- `/v1/vms/{id}/files` reads, writes, lists, stats, creates, renames and
+  removes files in a VM. Reads and writes are streamed; a write is atomic.
+- Both need the guest agent from this release in the image: the agent gains a
+  session listener on vsock port 1021 and the VMM an `attach_agent` request.
+  An older image answers these endpoints with 422. `POST /v1/execute` is
+  unchanged.
+
 ### Changed
 
 - Live VM controls allow brief lock contention. The VM record remains readable

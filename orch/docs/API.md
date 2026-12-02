@@ -677,6 +677,117 @@ Response `200`: `ExecutionRecord`.
 
 Status codes: `200`, `401`, `403`, `404`, `500`.
 
+### `POST /v1/vms/{id}/exec`
+
+Run a command in a VM and return its output, or stream it. This is the endpoint to use for new integrations; `POST /v1/execute` remains for callers that depend on execution records.
+
+Differences from `/v1/execute`: the command takes an environment, a working directory, a user and standard input; standard output and error are separate; output can be streamed; a command can be started in the background; any number of commands run in one VM at once (up to `TARIT_AGENT_SESSIONS_PER_VM`, default 32); and a running command does not block a snapshot, fork or hibernate of the VM. A hibernated VM is woken first. No execution record is stored.
+
+Request. Every field is optional except that exactly one of `command` and `argv` is given:
+
+```json
+{
+  "command": "npm test",
+  "env": { "CI": "1" },
+  "cwd": "/work",
+  "stdin": "text",
+  "timeout_ms": 30000,
+  "uid": 1000,
+  "gid": 1000,
+  "background": false,
+  "log_path": "/tmp/server.log",
+  "stream": false
+}
+```
+
+- `command` is run with `sh -c`. `argv`, such as `["python3", "-c", "print(1)"]`, is run as given, without a shell, with `argv[0]` looked up in `PATH`.
+- `stdin` is text; `stdin_base64` carries bytes that are not text. Give at most one. Without either, standard input is `/dev/null`.
+- `cwd` and `log_path` are absolute paths. Unknown fields are rejected with `422`.
+- `timeout_ms` defaults to `30000`, at most `3600000`. A buffered request must also fit the API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default `180000`); a streamed one need not.
+- The command leads its own process group. The whole group is killed on timeout, or when a streaming client disconnects.
+- After the command exits, output from processes it left running is collected until they are quiet for 250 ms, at most 2 s. `server &` therefore returns, but the server is killed with the group when the request ends. To leave a process running, set `background`.
+- `background: true` returns as soon as the command has started, with `pid` set and `exit_code: null`. Its output is appended to `log_path`, or discarded. It takes no standard input, is not subject to `timeout_ms`, and is not counted against the per-VM limit once started.
+
+Response `200`, buffered:
+
+```json
+{
+  "exit_code": 0,
+  "stdout": "…",
+  "stderr": "",
+  "stdout_truncated": false,
+  "stderr_truncated": false,
+  "duration_ms": 412,
+  "pid": 1287,
+  "timed_out": false
+}
+```
+
+Each stream is returned up to 4 MiB; beyond that the rest is dropped and the `_truncated` flag is set. Bytes that are not UTF-8 are replaced with U+FFFD. A command that timed out returns `200` with `timed_out: true`, `exit_code: null`, and the output it produced.
+
+Response `200`, streamed (`"stream": true` or `Accept: text/event-stream`): server-sent events, each with a JSON object as data.
+
+| Event | Data |
+| --- | --- |
+| `start` | `{"pid": 1287}` |
+| `stdout`, `stderr` | `{"data": "text"}`, as the command writes it |
+| `exit` | `{"exit_code": 0, "timed_out": false, "duration_ms": 412}`; `exit_code` is `null` on timeout |
+| `error` | `{"error": "message"}` if the session failed after it started |
+
+The stream ends after `exit` or `error`. A command that cannot be started is an ordinary HTTP error in both modes.
+
+```sh
+curl -N -H "X-API-Key: $KEY" -H 'Accept: text/event-stream' \
+  -d '{"command":"for i in 1 2 3; do echo $i; sleep 1; done"}' \
+  http://127.0.0.1:8080/v1/vms/$VM/exec
+```
+
+Status codes:
+
+| Status | Meaning |
+| --- | --- |
+| `200` | The command ran (whatever its exit status), timed out, or was started in the background. |
+| `400` | Invalid request, or a buffered `timeout_ms` above the API request deadline. |
+| `401` | Missing or wrong `X-API-Key`. |
+| `403` | VM belongs to a different tenant; `uid`/`gid` refused by the guest; or native shell access is disabled for a service tenant. |
+| `404` | VM not found, or `cwd` does not exist. |
+| `409` | VM is not running and could not be woken, or it runs on another node. |
+| `422` | The image's guest agent predates this endpoint. |
+| `429` | The VM already runs its limit of concurrent commands and file transfers. |
+
+Exec and file requests are served by the node that runs the VM and are not forwarded between fleet nodes; a request to another node returns `409`.
+
+### Files: `/v1/vms/{id}/files`
+
+Paths are absolute paths in the guest, passed as the `path` query parameter (URL-encoded). All of these wake a hibernated VM, share the per-VM concurrency limit with exec, and return the exec status codes above, with `404` for a missing path, `400` for a path of the wrong kind, `403` when the guest denies access, and `409` for a conflict such as a non-empty directory.
+
+| Request | Does |
+| --- | --- |
+| `GET /v1/vms/{id}/files?path=` | Returns the bytes of a regular file as `application/octet-stream`. `offset` and `length` select a range. Streamed; no size limit. |
+| `PUT /v1/vms/{id}/files?path=` | Replaces the file with the request body. `mode` (octal, such as `0644`), `uid`, `gid`, `parents=true` to create missing directories. Returns `{"path", "bytes_written"}`. |
+| `DELETE /v1/vms/{id}/files?path=` | Removes a file or empty directory; `recursive=true` removes a tree without crossing mount points. `/` is refused. `204`. |
+| `GET /v1/vms/{id}/files/list?path=` | Returns `{"path", "entries": [FileEntry]}` sorted by name. |
+| `GET /v1/vms/{id}/files/stat?path=` | Returns one `FileEntry` with an empty `name`. A symbolic link is described, not followed. |
+| `POST /v1/vms/{id}/files/mkdir` | Body `{"path", "parents": false, "mode": "0755"}`. `204`. |
+| `POST /v1/vms/{id}/files/move` | Body `{"from", "to"}`. A `rename(2)`: replaces an existing file, fails across filesystems. `204`. |
+
+`FileEntry`:
+
+```json
+{ "name": "main.py", "type": "file", "size": 1204, "mode": "0644", "uid": 0, "gid": 0, "modified_at": "2026-01-01T00:00:00Z" }
+```
+
+`type` is `file`, `dir`, `symlink` or `other`.
+
+A write is streamed to a temporary file beside the target and renamed over it when the body is complete. Readers see the old content or the new, and an upload that fails or is cut off leaves the old file. An existing file keeps its mode and owner unless the request sets them. The body is not subject to `TARIT_API_MAX_BODY_BYTES`; it is bounded by `TARIT_FILE_MAX_BYTES` (default 512 MiB), and a larger body returns `422`. A read that fails after the first byte cannot change its status code; the connection is cut short instead, which clients report as an incomplete transfer.
+
+```sh
+curl -H "X-API-Key: $KEY" -T ./app.tar.gz "http://127.0.0.1:8080/v1/vms/$VM/files?path=/work/app.tar.gz&parents=true"
+curl -H "X-API-Key: $KEY" "http://127.0.0.1:8080/v1/vms/$VM/files?path=/work/out.json" -o out.json
+```
+
+File reads, writes and removals are recorded in the audit log as `read_file`, `write_file` and `delete_file` with the path as detail; `mkdir` and `move` are recorded as `write_file`.
+
 ### `PATCH /v1/egress/vm/{id}`
 
 Resolve owner and update the running VM's egress allowlist through the VMM.

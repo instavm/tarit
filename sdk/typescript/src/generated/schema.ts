@@ -259,6 +259,145 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/vms/{id}/exec": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run a command in a VM
+         * @description Runs one command and returns its output and exit code, or streams them as server-sent events.
+         *     Any number of commands and file transfers run in one VM at the same time, and a snapshot or fork
+         *     can be taken while they run. A hibernated VM is woken first.
+         *
+         *     A command that exits non-zero or runs out of time is still a 200: read `exit_code` and `timed_out`.
+         *     A command that could not be started (missing `cwd`, unknown user) is a 4xx.
+         *
+         *     When streamed, the response is `text/event-stream` with these events, each carrying a JSON object:
+         *     `start` (`pid`), then any number of `stdout` and `stderr` (`data`), then exactly one of
+         *     `exit` (`exit_code`, `timed_out`, `duration_ms`) and `error` (`error`). Closing the connection
+         *     kills the command.
+         *
+         *     The command leads its own process group, and that group is killed on timeout or disconnect.
+         *     After the command exits, output from processes it left behind is collected until they go quiet
+         *     (at most 2 seconds), so `server &` returns promptly; use `background` to start a long-lived process.
+         */
+        post: operations["execVm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a file from a VM
+         * @description Returns the bytes of a regular file, or a range of them. The body is streamed, so a file of any size can be read. A hibernated VM is woken first.
+         */
+        get: operations["readVmFile"];
+        /**
+         * Write a file in a VM
+         * @description Replaces the file with the request body. The body is streamed and is not subject to the JSON body
+         *     limit; it is bounded by `TARIT_FILE_MAX_BYTES` (default 512 MiB).
+         *
+         *     The content is written beside the target and renamed over it, so a reader sees the old file or the
+         *     new one, never part of each, and an upload that fails leaves the old file in place. An existing
+         *     file keeps its mode and owner unless `mode`, `uid` or `gid` say otherwise. A symbolic link is
+         *     written through, not replaced.
+         */
+        put: operations["writeVmFile"];
+        post?: never;
+        /** Remove a file or directory in a VM */
+        delete: operations["deleteVmFile"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List a directory in a VM */
+        get: operations["listVmFiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files/stat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Describe one path in a VM
+         * @description Type, size, mode and owner of the path itself. A symbolic link is described, not followed.
+         */
+        get: operations["statVmFile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a directory in a VM */
+        post: operations["makeVmDir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rename a file or directory in a VM
+         * @description A `rename(2)` inside the guest. It replaces an existing file at `to` and fails across filesystems.
+         */
+        post: operations["moveVmFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/vms/{id}/pty/sessions": {
         parameters: {
             query?: never;
@@ -1205,6 +1344,103 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        /** @description A command to run in a VM. Give exactly one of `command` and `argv`. */
+        ExecRequest: {
+            /** @description A shell command line, run with `sh -c`. */
+            command?: string;
+            /** @description An exact argument vector, run without a shell. `argv[0]` is looked up in `PATH`. */
+            argv?: string[];
+            /** @description Environment variables added to the command's environment. */
+            env?: {
+                [key: string]: string;
+            };
+            /** @description Absolute working directory. The command fails to start with 404 if it does not exist. */
+            cwd?: string;
+            /** @description Text written to the command's standard input, which is then closed. Without `stdin` or `stdin_base64` standard input is `/dev/null`. */
+            stdin?: string;
+            /**
+             * Format: byte
+             * @description Standard input as base64, for bytes that are not text. Not with `stdin`.
+             */
+            stdin_base64?: string;
+            /**
+             * @description Time the command may run before its whole process group is killed. A buffered request also rejects values above the server's API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default 180000); a streamed request does not.
+             * @default 30000
+             */
+            timeout_ms: number;
+            /** @description Numeric user id to run as. Defaults to the agent's user, root. */
+            uid?: number;
+            /** @description Numeric group id to run as. */
+            gid?: number;
+            /**
+             * @description Start the command and return once it is running, without waiting for it. It keeps running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be streamed.
+             * @default false
+             */
+            background: boolean;
+            /** @description Absolute path a background command's output is appended to. Discarded when absent. Only with `background`. */
+            log_path?: string;
+            /**
+             * @description Send output as server-sent events while the command runs. `Accept: text/event-stream` selects the same.
+             * @default false
+             */
+            stream: boolean;
+        };
+        ExecResult: {
+            /** @description The command's exit status, or 128 plus the signal number if a signal ended it. `null` when the command timed out or was started in the background. */
+            exit_code: number | null;
+            /** @description Standard output, with bytes that are not UTF-8 replaced by U+FFFD. At most 4 MiB; see `stdout_truncated`. */
+            stdout: string;
+            stderr: string;
+            /** @description The command wrote more than 4 MiB to standard output and the rest was dropped. Stream the request, or redirect to a file and read that, to get all of it. */
+            stdout_truncated: boolean;
+            stderr_truncated: boolean;
+            duration_ms: number;
+            /** @description Process id of the command in the guest. It leads its own process group. */
+            pid: number | null;
+            /** @description The command ran past `timeout_ms` and was killed. Output it produced before that is still returned. */
+            timed_out: boolean;
+        };
+        FileEntry: {
+            /** @description Name within the listed directory. Empty in a stat result. */
+            name: string;
+            /** @enum {string} */
+            type: "file" | "dir" | "symlink" | "other";
+            /** Format: int64 */
+            size: number;
+            /**
+             * @description Permission bits in octal, such as `0644`.
+             * @example 0644
+             */
+            mode: string;
+            uid: number;
+            gid: number;
+            /** Format: date-time */
+            modified_at?: string | null;
+        };
+        FileList: {
+            path: string;
+            /** @description Sorted by name. `.` and `..` are not included. Symbolic links are reported as links, not followed. */
+            entries: components["schemas"]["FileEntry"][];
+        };
+        FileWriteResult: {
+            path: string;
+            /** Format: int64 */
+            bytes_written: number;
+        };
+        MakeDirRequest: {
+            path: string;
+            /**
+             * @description Create missing parent directories, and succeed if the directory already exists.
+             * @default false
+             */
+            parents: boolean;
+            /** @description Permission bits in octal. Defaults to `0755`. */
+            mode?: string;
+        };
+        MoveFileRequest: {
+            from: string;
+            to: string;
+        };
         PtySessionResponse: {
             /** Format: uuid */
             pty_id: string;
@@ -1241,7 +1477,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "exec" | "attach_pty" | "ssh_attempt" | "update_egress" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -2019,6 +2255,612 @@ export interface operations {
             };
             /** @description VM is not running or paused */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    execVm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExecRequest"];
+            };
+        };
+        responses: {
+            /** @description The finished command, or its event stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecResult"];
+                    "text/event-stream": string;
+                };
+            };
+            /** @description The request is invalid, or a buffered `timeout_ms` exceeds the API request deadline */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found, or `cwd` does not exist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readVmFile: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+                /** @description Byte offset to start at. */
+                offset?: number;
+                /** @description Most bytes to return. To the end of the file when absent. */
+                length?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description File contents */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description The path is not absolute, or names a directory or another non-regular file */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or file not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    writeVmFile: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+                /** @description Permission bits in octal, such as `0644`. A new file defaults to `0644`. */
+                mode?: string;
+                /** @description Create missing parent directories. */
+                parents?: boolean;
+                uid?: number;
+                gid?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description File written */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileWriteResult"];
+                };
+            };
+            /** @description The path or mode is invalid, the path names a directory, or the body ended early */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found, or the parent directory does not exist and `parents` was not set */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteVmFile: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+                /** @description Remove a directory and everything in it. Does not cross into other mounted filesystems. `/` is always refused. */
+                recursive?: boolean;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The path is invalid, or is `/` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or path not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listVmFiles: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Directory entries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileList"];
+                };
+            };
+            /** @description The path is not absolute or is not a directory */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or directory not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    statVmFile: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The path's entry, with an empty `name` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileEntry"];
+                };
+            };
+            /** @description The path is not absolute */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or path not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    makeVmDir: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MakeDirRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The path or mode is invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found, or the parent directory does not exist and `parents` was not set */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    moveVmFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveFileRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A path is invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or `from` not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

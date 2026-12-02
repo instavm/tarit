@@ -17,9 +17,16 @@ from .create_volume_request import CreateVolumeRequest
 from .create_volume_request_provider import CreateVolumeRequestProvider
 from .egress_policy import EgressPolicy
 from .error_body import ErrorBody
+from .exec_request import ExecRequest
+from .exec_request_env import ExecRequestEnv
+from .exec_result import ExecResult
 from .execute_request import ExecuteRequest
 from .execution_record import ExecutionRecord
 from .execution_record_status import ExecutionRecordStatus
+from .file_entry import FileEntry
+from .file_entry_type import FileEntryType
+from .file_list import FileList
+from .file_write_result import FileWriteResult
 from .fork_execution_path import ForkExecutionPath
 from .fork_metrics import ForkMetrics
 from .fork_snapshot_metrics import ForkSnapshotMetrics
@@ -35,6 +42,8 @@ from .health_status_checks import HealthStatusChecks
 from .health_status_status import HealthStatusStatus
 from .list_pty_sessions_response_200 import ListPtySessionsResponse200
 from .list_ssh_keys_response_200 import ListSshKeysResponse200
+from .make_dir_request import MakeDirRequest
+from .move_file_request import MoveFileRequest
 from .patch_vm_egress_policy_body import PatchVmEgressPolicyBody
 from .patch_vm_egress_policy_response_200 import PatchVmEgressPolicyResponse200
 from .probe_status import ProbeStatus
@@ -89,9 +98,16 @@ __all__ = (
     "CreateVolumeRequestProvider",
     "EgressPolicy",
     "ErrorBody",
+    "ExecRequest",
+    "ExecRequestEnv",
+    "ExecResult",
     "ExecuteRequest",
     "ExecutionRecord",
     "ExecutionRecordStatus",
+    "FileEntry",
+    "FileEntryType",
+    "FileList",
+    "FileWriteResult",
     "ForkExecutionPath",
     "ForkMetrics",
     "ForkSnapshotMetrics",
@@ -107,6 +123,8 @@ __all__ = (
     "HealthStatusStatus",
     "ListPtySessionsResponse200",
     "ListSshKeysResponse200",
+    "MakeDirRequest",
+    "MoveFileRequest",
     "PatchVmEgressPolicyBody",
     "PatchVmEgressPolicyResponse200",
     "ProbeStatus",

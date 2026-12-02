@@ -1,3 +1,5 @@
+mod activity;
+mod agent_session;
 mod api;
 mod audit;
 mod autoscale;
@@ -15,6 +17,7 @@ mod ops;
 mod peer;
 mod peer_tls;
 mod pty;
+mod sandbox_api;
 mod scheduler;
 mod share_gateway;
 mod shares;
@@ -27,7 +30,7 @@ mod warmpool;
 use anyhow::Context;
 use api::{router, AppState};
 use clap::Parser;
-use config::{Config, PtyConnectionLimits};
+use config::{AgentLimits, Config, PtyConnectionLimits};
 use peer::PeerClient;
 use scheduler::Scheduler;
 use std::collections::{HashMap, HashSet};
@@ -97,7 +100,8 @@ async fn main() -> anyhow::Result<()> {
         )?;
         let config = Config::from_env().context("load config")?;
         let pty_limits = PtyConnectionLimits::from_env().context("load PTY connection limits")?;
-        run_server(config, preflight_taps, pty_limits).await
+        let agent_limits = AgentLimits::from_env().context("load guest agent limits")?;
+        run_server(config, preflight_taps, pty_limits, agent_limits).await
     } else {
         cli::run_client(cli).await
     }
@@ -234,6 +238,7 @@ async fn run_server(
     mut config: Config,
     preflight_taps: Vec<String>,
     pty_limits: PtyConnectionLimits,
+    agent_limits: AgentLimits,
 ) -> anyhow::Result<()> {
     tracing::info!(
         listen = %config.listen,
@@ -632,6 +637,8 @@ async fn run_server(
         lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
         terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
         pty_registry: Arc::new(pty::PtyRegistry::new(pty_limits)),
+        activity: Arc::new(activity::VmActivity::new(agent_limits.sessions_per_vm)),
+        agent_limits,
         supervisor: Arc::clone(&supervisor),
         scheduler: scheduler.clone(),
         peer: Arc::new(peer),
@@ -2262,9 +2269,14 @@ mod tests {
         config.net_state_path = root.join("net-state.json");
         config.ssh_gateway_host_key_path = root.join("ssh-host");
 
-        let error = run_server(config, Vec::new(), PtyConnectionLimits::default())
-            .await
-            .unwrap_err();
+        let error = run_server(
+            config,
+            Vec::new(),
+            PtyConnectionLimits::default(),
+            AgentLimits::default(),
+        )
+        .await
+        .unwrap_err();
 
         assert!(error
             .to_string()
@@ -2848,6 +2860,8 @@ mod tests {
             lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
             terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
             pty_registry: Arc::new(pty::PtyRegistry::default()),
+            activity: Default::default(),
+            agent_limits: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

@@ -8,6 +8,7 @@ AuditEventAction = Literal[
     "create_volume",
     "delete",
     "delete_branch",
+    "delete_file",
     "delete_snapshot",
     "delete_volume",
     "exec",
@@ -15,6 +16,7 @@ AuditEventAction = Literal[
     "hibernate",
     "issue_share_token",
     "pause",
+    "read_file",
     "restore",
     "resume",
     "revoke_share",
@@ -25,6 +27,7 @@ AuditEventAction = Literal[
     "update_branch",
     "update_egress",
     "update_share",
+    "write_file",
 ]
 
 AUDIT_EVENT_ACTION_VALUES: set[AuditEventAction] = {
@@ -35,6 +38,7 @@ AUDIT_EVENT_ACTION_VALUES: set[AuditEventAction] = {
     "create_volume",
     "delete",
     "delete_branch",
+    "delete_file",
     "delete_snapshot",
     "delete_volume",
     "exec",
@@ -42,6 +46,7 @@ AUDIT_EVENT_ACTION_VALUES: set[AuditEventAction] = {
     "hibernate",
     "issue_share_token",
     "pause",
+    "read_file",
     "restore",
     "resume",
     "revoke_share",
@@ -52,6 +57,7 @@ AUDIT_EVENT_ACTION_VALUES: set[AuditEventAction] = {
     "update_branch",
     "update_egress",
     "update_share",
+    "write_file",
 }
 
 

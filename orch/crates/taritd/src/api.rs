@@ -257,6 +257,9 @@ pub struct AppState {
     /// the best-effort background writer.
     pub(crate) audit_outbox: Arc<dyn audit::DurableAuditOutbox>,
     pub(crate) pty_registry: Arc<crate::pty::PtyRegistry>,
+    /// Use of each VM: bounds its guest agent sessions and dates its last use.
+    pub(crate) activity: Arc<crate::activity::VmActivity>,
+    pub(crate) agent_limits: crate::config::AgentLimits,
     pub supervisor: Arc<VmmSupervisor>,
     pub scheduler: Arc<Scheduler>,
     pub peer: Arc<PeerClient>,
@@ -744,6 +747,29 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/vms/{id}/pty/sessions/{pty_id}/resize",
             post(crate::pty::resize_session),
+        )
+        .route("/v1/vms/{id}/exec", post(crate::sandbox_api::exec_vm))
+        .route(
+            "/v1/vms/{id}/files",
+            get(crate::sandbox_api::read_file)
+                .put(crate::sandbox_api::write_file)
+                .delete(crate::sandbox_api::remove_file),
+        )
+        .route(
+            "/v1/vms/{id}/files/list",
+            get(crate::sandbox_api::list_files),
+        )
+        .route(
+            "/v1/vms/{id}/files/stat",
+            get(crate::sandbox_api::stat_file),
+        )
+        .route(
+            "/v1/vms/{id}/files/mkdir",
+            post(crate::sandbox_api::make_dir),
+        )
+        .route(
+            "/v1/vms/{id}/files/move",
+            post(crate::sandbox_api::move_file),
         )
         .route("/v1/vms/{id}/pause", post(pause_vm))
         .route("/v1/vms/{id}/suspend", post(suspend_vm))
@@ -8541,7 +8567,7 @@ pub(crate) mod tests {
         test_state_with_audit().0
     }
 
-    fn test_state_with_audit() -> (AppState, tokio::sync::mpsc::Receiver<StoreWrite>) {
+    pub(crate) fn test_state_with_audit() -> (AppState, tokio::sync::mpsc::Receiver<StoreWrite>) {
         let test_root = PathBuf::from(format!("target/taritd-api-test-{}", unsafe {
             libc::geteuid()
         }));
@@ -8625,6 +8651,8 @@ pub(crate) mod tests {
                 lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
                 terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
                 pty_registry: Arc::new(PtyRegistry::default()),
+                activity: Default::default(),
+                agent_limits: Default::default(),
                 supervisor: Arc::new(VmmSupervisor::new(config.clone())),
                 scheduler: Arc::new(Scheduler::new(config)),
                 peer: Arc::new(PeerClient::new("peer-secret".into())),
@@ -8637,7 +8665,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn test_runtime() -> tokio::runtime::Runtime {
+    pub(crate) fn test_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -8670,7 +8698,7 @@ pub(crate) mod tests {
         state.vm_cache.write().unwrap().insert(id, record);
     }
 
-    async fn request_json(
+    pub(crate) async fn request_json(
         app: Router,
         method: &str,
         uri: &str,
@@ -8729,7 +8757,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    async fn response_json(response: Response) -> serde_json::Value {
+    pub(crate) async fn response_json(response: Response) -> serde_json::Value {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&body).unwrap()
     }
