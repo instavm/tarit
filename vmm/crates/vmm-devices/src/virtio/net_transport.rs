@@ -532,15 +532,27 @@ impl VirtioNetMmio {
     /// packet bytes) assemble the contiguous packet and `write(tap_fd, ...)`.
     /// Called either from the MMIO QUEUE_NOTIFY path (test/diagnostic) or
     /// from the I/O loop when a TX kick EventFd fires.
+    ///
+    /// Runs passes until none reports work left. A pass reports that only
+    /// after completing a chain, and with well-formed rings only the driver
+    /// can publish more, so this ends when the driver stops publishing (as
+    /// one unbounded pass did before passes were bounded).
     pub fn process_tx_queue(&self) -> Result<usize, MmioError> {
-        self.process_tx().map(|(packets, _)| packets)
+        let mut packets = 0;
+        loop {
+            let (sent, more) = self.process_tx()?;
+            packets += sent;
+            if !more {
+                return Ok(packets);
+            }
+        }
     }
 
     /// One bounded TX pass for the I/O loop. True when the pass stopped at
     /// the queue processor's one-ring bound with chains still published:
     /// under EVENT_IDX the guest will not kick for them, so the loop must
     /// run TX again itself.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn process_tx_pass(&self) -> Result<bool, MmioError> {
         self.process_tx().map(|(_, more)| more)
     }
@@ -2106,6 +2118,81 @@ mod tests {
         fn now_ns(&self) -> u64 {
             self.now_ns.load(Ordering::Relaxed)
         }
+    }
+
+    /// A TX queue of `count` one-descriptor packets at fixed addresses, with
+    /// EVENT_IDX negotiated and the used ring at `used`.
+    fn tx_queue(count: u16, used: u64) -> (VirtioNetMmio, Arc<GuestMemoryMmap>) {
+        const DESC: u64 = 0x10_0000;
+        const AVAIL: u64 = 0x10_1000;
+        const PKT: u64 = 0x10_3000;
+        let mem = new_mem();
+        let dev = VirtioNetMmio::new(6, [0; 6]);
+        dev.set_guest_memory(mem.clone());
+        negotiate(&dev, net_features::RING_EVENT_IDX);
+        for i in 0..16u64 {
+            mem.write_obj(
+                Descriptor {
+                    addr: PKT + i * 0x100,
+                    len: (VIRTIO_NET_HDR_LEN + 4) as u32,
+                    flags: 0,
+                    next: 0,
+                },
+                GuestAddress(DESC + i * 16),
+            )
+            .unwrap();
+            mem.write_obj(i as u16, GuestAddress(AVAIL + 4 + i * 2))
+                .unwrap();
+        }
+        mem.write_obj(
+            AvailRing {
+                flags: 0,
+                idx: count,
+            },
+            GuestAddress(AVAIL),
+        )
+        .unwrap();
+        configure_net_queue(&dev, QUEUE_TX as u32, DESC, AVAIL, used);
+        (dev, mem)
+    }
+
+    /// With EVENT_IDX a driver does not kick for packets it publishes while
+    /// the device finishes a pass. When that happens after a full ring, the
+    /// direct (QUEUE_NOTIFY) path must still send them in the same call.
+    #[test]
+    fn direct_tx_sends_packets_published_after_a_full_ring() {
+        const AVAIL: u64 = 0x10_1000;
+        const USED: u64 = 0x10_2000;
+        let (dev, mem) = tx_queue(8, USED);
+        let cfg = dev.queue_config(QUEUE_TX).unwrap().unwrap();
+        let mut processor = VirtQueueProcessor::new(cfg);
+        // At each of the first two rechecks the driver reuses the 8
+        // completed descriptors for 8 more packets: 24 in all.
+        let guest = mem.clone();
+        let mut refills = 0u16;
+        processor.on_recheck = Some(Box::new(move || {
+            if refills < 2 {
+                refills += 1;
+                guest
+                    .write_obj(8 + 8 * refills, GuestAddress(AVAIL + 2))
+                    .unwrap();
+            }
+        }));
+        *dev.tx_processor.lock().unwrap() = Some(processor);
+        dev.mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, 4)
+            .unwrap();
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 24);
+    }
+
+    /// Queue areas that overlap are not processed, and a worker pass on
+    /// them reports no work left, so the I/O loop does not kick itself.
+    #[test]
+    fn tx_pass_on_overlapping_queue_areas_reports_no_work() {
+        const AVAIL: u64 = 0x10_1000;
+        let (dev, _mem) = tx_queue(2, AVAIL);
+        assert!(!dev.process_tx_pass().unwrap());
+        let processor = dev.tx_processor.lock().unwrap();
+        assert_eq!(processor.as_ref().unwrap().avail_idx(), 0);
     }
 
     fn configure_net_queue(dev: &VirtioNetMmio, queue_idx: u32, desc: u64, avail: u64, used: u64) {
