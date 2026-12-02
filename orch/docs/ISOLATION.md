@@ -59,6 +59,10 @@ it opened for that VM. Unjailed development VMs use the configured host
   including after a host binary upgrade. Older jails without a staged binary
   retain the configured-executable recovery check. Relaunch those VMs to
   apply the new launch controls.
+- Path-based security profiles such as AppArmor attach to the path of the
+  executed file. A jailed VMM runs `<TARIT_VM_JAIL_BASE>/tarit-<vm id>/vmm`, so
+  a profile written for the installed path (for example `/usr/local/bin/vmm`)
+  does not apply to it; attach the profile to `<TARIT_VM_JAIL_BASE>/tarit-*/vmm`.
 - The VMM unshares its mount, UTS and IPC namespaces, makes mounts recursively
   private, pivots into the jail and detaches the old root. Its separate PID
   and network namespaces and unique UID/GID are required in production.
