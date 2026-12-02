@@ -475,16 +475,46 @@ fn terminal_record(state: &AppState, id: Uuid, status: VmStatus) -> Result<VmRec
     Ok(record)
 }
 
-async fn register_creating_record(state: &AppState, record: VmRecord) -> Result<(), OrchError> {
-    let id = record.id;
-    set_lifecycle_state(
-        state,
-        id,
+/// Claim the id of a VM being created or restored. Insert-only: an id that
+/// already has a record or a lifecycle (another VM's, possibly another
+/// tenant's) is refused before anything is written, so the failed attempt's
+/// cleanup finds nothing of that VM to undo.
+fn claim_new_vm_id(state: &AppState, record: &VmRecord) -> Result<(), OrchError> {
+    let cached = state
+        .vm_cache
+        .read()
+        .map_err(|_| OrchError::Internal("vm cache".into()))?
+        .contains_key(&record.id);
+    let mut lifecycle = state
+        .lifecycle
+        .lock()
+        .map_err(|_| OrchError::Internal("lifecycle state lock poisoned".into()))?;
+    if cached || lifecycle.contains_key(&record.id) {
+        return Err(OrchError::Conflict(format!(
+            "VM {} already exists",
+            record.id
+        )));
+    }
+    lifecycle.insert(
+        record.id,
         LifecycleState::Creating {
             record: record.clone(),
             phase: CreatingPhase::CacheVisible,
         },
-    )?;
+    );
+    Ok(())
+}
+
+async fn register_creating_record(state: &AppState, record: VmRecord) -> Result<(), OrchError> {
+    claim_new_vm_id(state, &record)?;
+    register_claimed_creating_record(state, record).await
+}
+
+async fn register_claimed_creating_record(
+    state: &AppState,
+    record: VmRecord,
+) -> Result<(), OrchError> {
+    let id = record.id;
     commit_vm_record(state, record.clone())?;
     persist_vm_record(state, record.clone()).await?;
     set_lifecycle_state(
@@ -511,7 +541,9 @@ async fn register_warm_creating_record(
     record: VmRecord,
 ) -> Result<(), OrchError> {
     let id = record.id;
-    let Err(error) = register_creating_record(state, record).await else {
+    // A refused claim wrote nothing, so there is nothing to roll back.
+    claim_new_vm_id(state, &record)?;
+    let Err(error) = register_claimed_creating_record(state, record).await else {
         return Ok(());
     };
 
@@ -1422,13 +1454,17 @@ fn creating_record(
     }
 }
 
+/// `created_at` is the attempt's own incarnation. Only a lifecycle this
+/// attempt registered is failed; a VM that already held the id is left alone.
 async fn fail_create_or_restore(
     state: &AppState,
     id: Uuid,
+    created_at: Timestamp,
     cause: OrchError,
 ) -> Result<(), OrchError> {
-    if lifecycle_state(state, id)?.is_none() {
-        return Err(cause);
+    match lifecycle_state(state, id)? {
+        Some(lifecycle) if lifecycle.record().created_at == created_at => {}
+        _ => return Err(cause),
     }
     if is_shutdown_rejection(&cause) {
         return rollback_shutdown_rejected_lifecycle(state, id, None, cause).await;
@@ -1888,7 +1924,7 @@ async fn create_local_owned(
     let ticket = match ticket {
         Ok(ticket) => ticket,
         Err(error) => {
-            fail_create_or_restore(state, id, error).await?;
+            fail_create_or_restore(state, id, now, error).await?;
             unreachable!("failed lifecycle helper always returns an error")
         }
     };
@@ -1928,7 +1964,7 @@ async fn create_local_owned(
     record.startup_path = Some(VmStartupPath::Cold);
     if let Err(error) = update_creating_record(state, record.clone()).await {
         state.supervisor.abort_unstarted_boot(&ticket).await;
-        fail_create_or_restore(state, id, error).await?;
+        fail_create_or_restore(state, id, now, error).await?;
         unreachable!("failed lifecycle helper always returns an error")
     }
     if task.is_cancelled() {
@@ -1950,7 +1986,7 @@ async fn create_local_owned(
             if state.supervisor.has_retained_boot(id) {
                 return Err(error);
             }
-            fail_create_or_restore(state, id, error).await?;
+            fail_create_or_restore(state, id, now, error).await?;
             unreachable!("failed lifecycle helper always returns an error")
         }
         Ok(Ok(booted)) => booted,
@@ -1961,7 +1997,7 @@ async fn create_local_owned(
             if state.supervisor.has_retained_boot(id) {
                 return Err(error);
             }
-            fail_create_or_restore(state, id, error).await?;
+            fail_create_or_restore(state, id, now, error).await?;
             unreachable!("failed lifecycle helper always returns an error")
         }
     };
@@ -2386,7 +2422,7 @@ async fn restore_local_owned(
         let ticket = match ticket {
             Ok(ticket) => ticket,
             Err(error) => {
-                fail_create_or_restore(state, id, error).await?;
+                fail_create_or_restore(state, id, now, error).await?;
                 unreachable!("failed lifecycle helper always returns an error")
             }
         };
@@ -2440,7 +2476,7 @@ async fn restore_local_owned(
                 if state.supervisor.has_retained_boot(id) {
                     return Err(error);
                 }
-                fail_create_or_restore(state, id, error).await?;
+                fail_create_or_restore(state, id, now, error).await?;
                 unreachable!("failed lifecycle helper always returns an error")
             }
             Ok(Ok(booted)) => booted,
@@ -2451,7 +2487,7 @@ async fn restore_local_owned(
                 if state.supervisor.has_retained_boot(id) {
                     return Err(error);
                 }
-                fail_create_or_restore(state, id, error).await?;
+                fail_create_or_restore(state, id, now, error).await?;
                 unreachable!("failed lifecycle helper always returns an error")
             }
         };
@@ -4015,21 +4051,21 @@ pub async fn snapshot_local_for_fork(
     child_id: Uuid,
 ) -> Result<ForkSnapshotOutcome, OrchError> {
     crate::api::ensure_vm_ancestry_owner(tenant, &get_local(state, source_id)?)?;
-    if let Some(existing) = state
+    // The caller chose `child_id`, so it is never used as the snapshot's id:
+    // a retry finds its snapshot by the child binding, and every snapshot
+    // bound to another source or owner gets the same answer.
+    let bound = state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .get_snapshot_by_id(child_id)
+        .list_ephemeral_snapshots_for_vm(child_id)
         .map_err(crate::api::store_err)?
-    {
-        if existing.owner_key.as_deref() != Some(tenant) {
-            return Err(OrchError::Forbidden(
-                "fork snapshot belongs to another tenant".into(),
-            ));
-        }
-        if existing.vm_id != source_id || existing.ephemeral_owner_vm_id != Some(child_id) {
+        .into_iter()
+        .find(|snapshot| snapshot.vm_id != child_id);
+    if let Some(existing) = bound {
+        if existing.owner_key.as_deref() != Some(tenant) || existing.vm_id != source_id {
             return Err(OrchError::Conflict(format!(
-                "fork artifact {child_id} is already bound to another operation"
+                "fork child {child_id} is already bound to another operation"
             )));
         }
         return Ok(ForkSnapshotOutcome {
@@ -4049,7 +4085,7 @@ pub async fn snapshot_local_for_fork(
         state,
         source_id,
         Some(child_id),
-        Some(child_id),
+        None,
         SnapshotMode::ResumeRunning,
     )
     .await
@@ -7918,11 +7954,13 @@ mod tests {
         )
         .unwrap();
         state.supervisor.reserve_existing_for_test(id);
+        let created_at = vm_get(&state, id).unwrap().created_at;
 
         let error = test_runtime()
             .block_on(fail_create_or_restore(
                 &state,
                 id,
+                created_at,
                 OrchError::Overloaded {
                     message: "taritd is shutting down".into(),
                     retry_after_secs: 1,
@@ -9303,6 +9341,42 @@ mod tests {
         }
     }
 
+    /// A caller picks a fork's child id, so it must not double as the id of
+    /// the fork's snapshot: naming another tenant's snapshot id gets the same
+    /// answer as any unused id and leaves that snapshot alone, and a retried
+    /// fork still finds the snapshot bound to its child.
+    #[test]
+    fn a_fork_child_id_is_not_a_snapshot_id() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let source = insert_running_vm(&state);
+        let foreign = crate::api::tests::snapshot_fixture(&state, "tenant-b", false);
+        let runtime = test_runtime();
+        let fork = |child_id: Uuid| {
+            runtime
+                .block_on(snapshot_local_for_fork(&state, source, "test", child_id))
+                .map(|outcome| outcome.path)
+        };
+        let unused = fork(Uuid::new_v4()).expect_err("no runtime to capture");
+        let named_after_foreign = fork(foreign.snapshot_id).expect_err("no runtime to capture");
+        assert_eq!(format!("{named_after_foreign:?}"), format!("{unused:?}"));
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_snapshot_by_id(foreign.snapshot_id)
+                .unwrap(),
+            Some(foreign)
+        );
+
+        let child = Uuid::new_v4();
+        let mut bound = crate::api::tests::snapshot_fixture(&state, "test", true);
+        bound.vm_id = source;
+        bound.ephemeral_owner_vm_id = Some(child);
+        state.store.lock().unwrap().insert_snapshot(&bound).unwrap();
+        assert_eq!(fork(child).unwrap(), bound.path);
+    }
+
     #[test]
     fn snapshot_delete_refuses_snapshots_something_still_needs() {
         let (state, _writes) = test_state_with_durable_writer();
@@ -9710,6 +9784,151 @@ mod tests {
             assert!(!state.supervisor.has_retained_boot(id));
         }
         assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Hibernated);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A peer restore names its destination id. When that id already belongs
+    /// to a VM (here another tenant's), the restore fails and its cleanup must
+    /// leave that VM exactly as it was: a hibernated VM keeps its record and
+    /// wake image, a running one its record, lifecycle and reservation.
+    #[test]
+    fn a_restore_onto_an_existing_vm_id_fails_without_touching_that_vm() {
+        use sha2::Digest as _;
+
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let root = PathBuf::from(format!("target/restore-id-collision-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot_path = root.join("tenant-a.snap");
+        let header = [0_u8; 32];
+        let memory = b"tenant-a RAM image";
+        std::fs::write(&snapshot_path, [&header[..], &memory[..]].concat()).unwrap();
+        let manifest = tarit_proto::IntegrityManifest {
+            chunk_size: tarit_proto::INTEGRITY_CHUNK_SIZE,
+            artifacts: vec![
+                tarit_proto::ArtifactIntegrity {
+                    kind: tarit_proto::ArtifactKind::SnapshotMetadata,
+                    len: header.len() as u64,
+                    chunk_hashes: vec![sha2::Sha256::digest(header).into()],
+                },
+                tarit_proto::ArtifactIntegrity {
+                    kind: tarit_proto::ArtifactKind::Ram,
+                    len: memory.len() as u64,
+                    chunk_hashes: vec![sha2::Sha256::digest(memory).into()],
+                },
+            ],
+            working_set: Vec::new(),
+        };
+        let manifest_path = PathBuf::from(format!("{}.integrity", snapshot_path.display()));
+        std::fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
+        let now = Timestamp::now();
+        let snapshot = |path: String, owner: &str, vm_id: Uuid| tarit_store::SnapshotRecord {
+            snapshot_id: Uuid::new_v4(),
+            path,
+            overlay_path: None,
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.into()),
+            api_key_id: None,
+            vm_id,
+            ephemeral_owner_vm_id: None,
+            memory_mib: Some(256),
+            vcpus: Some(1),
+            kernel_path: Some("kernel".into()),
+            rootfs_path: None,
+            rootfs_read_only: None,
+            cmdline: Some("console=ttyS0".into()),
+            content_digest: Some(image::sha256_regular_file(&manifest_path).unwrap()),
+            size_bytes: Some((header.len() + memory.len()) as u64),
+            created_at: now,
+        };
+        state
+            .store
+            .lock()
+            .unwrap()
+            .insert_snapshot(&snapshot(
+                snapshot_path.display().to_string(),
+                "tenant-a",
+                Uuid::new_v4(),
+            ))
+            .unwrap();
+
+        // Tenant B's VMs, one hibernated on a wake image and one running.
+        let victim = |status: VmStatus| {
+            let id = insert_running_vm(&state);
+            let mut cache = state.vm_cache.write().unwrap();
+            let record = cache.get_mut(&id).unwrap();
+            record.owner_key = Some("tenant-b".into());
+            record.status = status;
+            record.revision = 2;
+            record.created_at = now - time::SignedDuration::minutes(5);
+            let record = record.clone();
+            state.store.lock().unwrap().insert_vm(&record).unwrap();
+            record
+        };
+        let hibernated = victim(VmStatus::Hibernated);
+        let wake_path = root.join("tenant-b-wake.snap").display().to_string();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .insert_snapshot(&snapshot(wake_path.clone(), "tenant-b", hibernated.id))
+                .unwrap();
+            store
+                .upsert_hibernation(&tarit_store::HibernationRecord {
+                    vm_id: hibernated.id,
+                    owner_key: "tenant-b".into(),
+                    snapshot_path: wake_path.clone(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+        let running = victim(VmStatus::Running);
+        set_lifecycle_state(
+            &state,
+            running.id,
+            LifecycleState::Running {
+                record: running.clone(),
+            },
+        )
+        .unwrap();
+        state.supervisor.reserve_existing_for_test(running.id);
+
+        let runtime = test_runtime();
+        for victim in [&hibernated, &running] {
+            runtime
+                .block_on(restore_local_with_target(
+                    &state,
+                    &snapshot_path.display().to_string(),
+                    Some(victim.id),
+                    Some("tenant-a".into()),
+                    Some("key-a".into()),
+                    None,
+                ))
+                .expect_err("a restore onto a taken id must fail");
+            assert_eq!(&vm_get(&state, victim.id).unwrap(), victim);
+            assert_eq!(
+                &state.store.lock().unwrap().get_vm(victim.id).unwrap(),
+                victim
+            );
+        }
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_hibernation("tenant-b", hibernated.id)
+                .unwrap()
+                .snapshot_path,
+            wake_path,
+            "the hibernated VM keeps its wake image"
+        );
+        assert!(lifecycle_state(&state, hibernated.id).unwrap().is_none());
+        assert!(matches!(
+            lifecycle_state(&state, running.id).unwrap(),
+            Some(LifecycleState::Running { record }) if record == running
+        ));
+        assert!(state.scheduler.is_reserved(running.id));
+        assert!(!state.scheduler.is_reserved(hibernated.id));
         std::fs::remove_dir_all(root).unwrap();
     }
 

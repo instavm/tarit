@@ -813,8 +813,23 @@ impl Store {
 
     /// Record ownership of a node-local snapshot file. `INSERT OR REPLACE` so a
     /// path that is re-snapshotted keeps a single current owner record.
+    /// `OR REPLACE` would also delete another row holding the same unique
+    /// `snapshot_id`, so a row of another owner makes the insert fail instead.
     pub fn insert_snapshot(&self, snap: &SnapshotRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let id_owner = tx
+            .query_row(
+                "SELECT owner_key FROM snapshots WHERE snapshot_id = ?1 AND path <> ?2",
+                params![snap.snapshot_id.to_string(), snap.path],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        if id_owner.is_some_and(|owner| owner != snap.owner_key) {
+            return Err(StoreError::Conflict(
+                "snapshot identity belongs to another tenant".into(),
+            ));
+        }
+        tx.execute(
             "INSERT OR REPLACE INTO snapshots (
                path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
                kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest, size_bytes,
@@ -840,6 +855,7 @@ impl Store {
                 snap.snapshot_id.to_string(),
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -4859,6 +4875,59 @@ mod tests {
             store.bind_snapshot_ephemeral_owner(&replaced.path, Uuid::new_v4()),
             Err(StoreError::Conflict(_))
         ));
+    }
+
+    /// `snapshot_id` is unique, so `INSERT OR REPLACE` would delete whichever
+    /// row already holds the id. Another tenant's row must make the insert
+    /// fail instead; the same tenant may still move its id to a new path.
+    #[test]
+    fn snapshot_insert_never_replaces_another_tenants_snapshot_id() {
+        let store = Store::open(":memory:").unwrap();
+        let owned = SnapshotRecord {
+            snapshot_id: Uuid::new_v4(),
+            path: "/run/tarit/tenant-a.snap".into(),
+            overlay_path: None,
+            host_id: "node0".into(),
+            owner_key: Some("tenant-a".into()),
+            api_key_id: None,
+            vm_id: Uuid::new_v4(),
+            ephemeral_owner_vm_id: None,
+            memory_mib: Some(256),
+            vcpus: Some(1),
+            kernel_path: None,
+            rootfs_path: None,
+            rootfs_read_only: None,
+            cmdline: None,
+            content_digest: None,
+            size_bytes: Some(1),
+            created_at: Timestamp::now(),
+        };
+        store.insert_snapshot(&owned).unwrap();
+        let foreign = SnapshotRecord {
+            path: "/run/tarit/tenant-b.snap".into(),
+            owner_key: Some("tenant-b".into()),
+            vm_id: Uuid::new_v4(),
+            ..owned.clone()
+        };
+        assert!(matches!(
+            store.insert_snapshot(&foreign),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(
+            store.get_snapshot(&owned.path).unwrap(),
+            Some(owned.clone())
+        );
+        assert_eq!(store.get_snapshot(&foreign.path).unwrap(), None);
+
+        let moved = SnapshotRecord {
+            path: "/run/tarit/tenant-a-localized.snap".into(),
+            ..owned.clone()
+        };
+        store.insert_snapshot(&moved).unwrap();
+        assert_eq!(
+            store.get_snapshot_by_id(owned.snapshot_id).unwrap(),
+            Some(moved)
+        );
     }
 
     #[test]
