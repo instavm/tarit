@@ -40,21 +40,42 @@ Production mode also refuses to start without `TARIT_DENY_EGRESS_CIDRS`, the
 operator's list of infrastructure ranges no guest may reach (see
 [Network boundary](#network-boundary)).
 
-The launch boundary:
+For cold boot and restore, taritd starts the launcher with an empty environment.
+It copies only `RUST_LOG` (env_logger), `VMM_VSOCK_EXEC` (exec transport) and
+`VMM_KERNEL_HUGEPAGES` (kernel load tuning) when set. It sets `TMPDIR=/tmp`
+inside the jail and supplies `VMM_KVM_FD` and `VMM_TAP_FDS` only for devices
+it opened for that VM. Unjailed development VMs use the configured host
+`TMPDIR`. Builds with `test-failpoints` also pass the VMM test controls
+`TARIT_TEST_UFFD_HANDLER_FAILURE`, `TARIT_TEST_UFFD_MAPPING_EVENT` and
+`TARIT_TEST_LIVE_SNAPSHOT_FAIL_PHASE`.
 
-- allocate a unique nonzero UID/GID and a private PID, mount and network
-  namespace for every VM;
-- create a root-owned, non-writable jail root and bind/pre-open `/dev/kvm`, the
-  kernel/initramfs and base disks read-only, with only the VM overlay and
-  runtime/snapshot directory writable by the VM identity;
-- map the host control socket to an in-jail path and rewrite every Create,
-  Restore and snapshot asset path so chroot cannot turn it into a missing or
-  host-relative path;
-- apply mandatory cgroup v2 CPU, memory, swap, PIDs and I/O limits before guest
-  code runs, then verify the child is in the intended cgroup and namespaces;
-- retain mount, namespace, pidfd and artifact ownership in the supervisor until
-  confirmed process exit, then unmount and remove them in a retryable cleanup
-  path.
+- A Linux pre-exec hook marks every fd above stderr close-on-exec with
+  `close_range(CLOSE_RANGE_CLOEXEC)`, then clears that flag for the exact KVM,
+  TAP and volume fds. A kernel that cannot apply the sweep fails the launch.
+- taritd copies the configured VMM into the root-owned jail, verifies the copy
+  against the source SHA-256 through an open descriptor, and grants execute
+  permission. The launch executes that copy through the verified jail
+  directory descriptor. The source must be a regular executable, or a link
+  owned by root to one that only root can write. taritd refuses to start when
+  the jail base is on a `noexec` mount. The
+  copy has its own inode and stays in place until teardown. Recovery checks that inode,
+  including after a host binary upgrade. Older jails without a staged binary
+  retain the configured-executable recovery check. Relaunch those VMs to
+  apply the new launch controls.
+- Path-based security profiles such as AppArmor attach to the path of the
+  executed file. A jailed VMM runs `<TARIT_VM_JAIL_BASE>/tarit-<vm id>/vmm`, so
+  a profile written for the installed path (for example `/usr/local/bin/vmm`)
+  does not apply to it; attach the profile to `<TARIT_VM_JAIL_BASE>/tarit-*/vmm`.
+- The VMM unshares its mount, UTS and IPC namespaces, makes mounts recursively
+  private, pivots into the jail and detaches the old root. Its separate PID
+  and network namespaces and unique UID/GID are required in production.
+  The child and waiting launcher have a soft and hard NOFILE ceiling of 4096.
+  A lower inherited soft limit is kept, not raised. Each PTY session holds
+  about seven descriptors, so a VM can serve several hundred sessions.
+- The jail contains staged boot assets and VM-owned runtime and scratch
+  directories. taritd pre-opens `/dev/kvm` outside the jail and rewrites the
+  control socket, disk, and snapshot paths for the new root. VM processes
+  enter the configured cgroup before running guest code.
 
 Partial staging must fail the VM spawn. Falling back to an unjailed process is
 never a production recovery path. The privilege-dropped launcher remains in the

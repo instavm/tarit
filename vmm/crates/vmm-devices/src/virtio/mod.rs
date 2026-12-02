@@ -35,3 +35,8 @@ pub use vqueue::{Descriptor, QueueConfig, UsedElem, VirtQueueProcessor};
 pub use vsock::VirtioVsockMmio;
 
 pub mod mem;
+
+#[cfg(target_os = "linux")]
+mod irq;
+#[cfg(target_os = "linux")]
+pub use irq::signal_irq;

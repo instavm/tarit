@@ -33,8 +33,8 @@ Tarit has two trust boundaries.
 
 **Guest to host (the VMM, `vmm/`).** The guest is untrusted and assumed hostile.
 The boundary is crossed via virtio devices (block, net, vsock, serial), MMIO, and
-shared guest memory. KVM provides the CPU and memory boundary. On top of that the
-host applies defense in depth, in two tiers:
+shared guest memory. KVM provides the CPU and memory boundary. The host applies
+the following additional controls.
 
 - Enforced on the standard orchestrated path: restrictive Unix-socket
   permissions with `SO_PEERCRED` checks, fail-closed seccomp on every VMM
@@ -51,19 +51,13 @@ host applies defense in depth, in two tiers:
   DNS or TLS policy, so a control plane in front of it must reject such
   policies instead of approximating them. Details are in
   [orch/docs/ISOLATION.md](orch/docs/ISOLATION.md#network-boundary).
-- Available as an opt-in hardened mode (`vmm serve --jail`): chroot, privilege
-  drop to an unprivileged uid/gid, mount namespaces, optional entry into an
-  explicit network namespace, and cgroup placement. Without `--netns`, the VMM
-  remains in the caller's network namespace. The legacy `--seccomp` flag is
-  accepted in jail mode. The built-in filters apply in both modes. This mode fails closed if a
-  required confinement step cannot be applied.
-
-The standard `taritd` launch path does not yet stage and start every VMM through
-that jail. Production mode therefore remains disabled for hostile multi-tenant
-workloads until unique per-VM uid/gid jails, private staged assets, namespaces,
-and mandatory resource controls are wired end to end. KVM and the worker-thread
-filters are important boundaries, but they are not a categorical guarantee that
-a compromised guest cannot affect the host.
+- taritd starts the VMM with an explicit environment allowlist. On Linux only
+  stdio and the VM's selected KVM, TAP and volume descriptors survive exec.
+- Production mode requires a per-VM jail. Cold boot and restore execute a
+  SHA-256-verified private copy of the VMM. The namespace child pivots into
+  the jail, detaches the old mount tree and drops privileges. Both the child
+  and its waiting launcher have a hard open-file limit of at most 4096.
+  Jail setup fails closed. The per-thread seccomp filters remain mandatory.
 
 The evidence and remaining release blockers are tracked in
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
