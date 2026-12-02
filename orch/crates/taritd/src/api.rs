@@ -3135,6 +3135,12 @@ async fn fork_vm(
             ))
             .into());
         }
+        if operation.status == ForkOperationStatus::Failed {
+            return Err(OrchError::Conflict(format!(
+                "fork child {child_id} failed; use a new child id"
+            ))
+            .into());
+        }
         match get_vm_for_fork_replay(&state, &identity, child_id).await {
             Ok(child) => {
                 ensure_vm_ancestry_owner(&identity.tenant, &child)?;
@@ -6382,52 +6388,74 @@ pub(crate) mod tests {
             serde_json::json!({"id": child_id}),
         ));
         assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    }
 
-        let failed_source = Uuid::new_v4();
-        let failed_child = Uuid::new_v4();
-        let failed_operation = ForkOperationRecord {
-            child_vm_id: failed_child,
-            source_vm_id: failed_source,
+    #[test]
+    fn failed_local_fork_replays_as_conflict_only_for_its_owner_and_source() {
+        let state = test_state();
+        let source = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let now = Timestamp::now();
+        let operation = ForkOperationRecord {
+            child_vm_id: child,
+            source_vm_id: source,
             owner_key: "tenant-a".into(),
-            source_host_id: state_check.config.host_id.clone(),
-            target_host_id: state_check.config.host_id.clone(),
-            target_boot_session_id: Some(state_check.config.host_session_id),
+            source_host_id: state.config.host_id.clone(),
+            target_host_id: state.config.host_id.clone(),
+            target_boot_session_id: Some(state.config.host_session_id),
             status: ForkOperationStatus::Preparing,
             child_created_at: None,
-            created_at: Timestamp::now(),
-            updated_at: Timestamp::now(),
+            created_at: now,
+            updated_at: now,
         };
-        state_check
+        state
             .store
             .lock()
             .unwrap()
-            .claim_fork_operation(
-                &failed_operation,
-                3,
-                Timestamp::now() + time::SignedDuration::minutes(1),
-            )
+            .claim_fork_operation(&operation, 3, now + time::SignedDuration::minutes(1))
             .unwrap();
-        insert_vm(&state_check, failed_child, "tenant-a", VmStatus::Error);
-        let failed_replay = rt.block_on(request_json(
-            app,
-            "POST",
-            &format!("/v1/vms/{failed_source}/fork"),
-            "tenant-a-key",
-            serde_json::json!({"id": failed_child}),
-        ));
-        assert_eq!(failed_replay.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let app = router(state.clone());
+        let rt = test_runtime();
+        let replay = |source, key| {
+            rt.block_on(request_json(
+                app.clone(),
+                "POST",
+                &format!("/v1/vms/{source}/fork"),
+                key,
+                serde_json::json!({"id": child}),
+            ))
+        };
+
+        insert_vm(&state, child, "tenant-a", VmStatus::Creating);
         assert_eq!(
-            state_check
-                .store
-                .lock()
-                .unwrap()
-                .get_fork_operation(failed_child)
-                .unwrap()
-                .unwrap()
-                .status,
-            ForkOperationStatus::Preparing,
-            "an errored child must not be committed by retry recovery"
+            replay(source, "tenant-a-key").status(),
+            StatusCode::SERVICE_UNAVAILABLE
         );
+        let mut record = state.store.lock().unwrap().get_vm(child).unwrap();
+        record.status = VmStatus::Error;
+        record.revision += 1;
+        record.updated_at = Timestamp::now();
+        state.store.lock().unwrap().insert_vm(&record).unwrap();
+        state.vm_cache.write().unwrap().insert(child, record);
+        for _ in 0..2 {
+            let response = replay(source, "tenant-a-key");
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = rt
+                .block_on(to_bytes(response.into_body(), usize::MAX))
+                .unwrap();
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains("use a new child id"));
+        }
+        assert_eq!(replay(source, "admin-key").status(), StatusCode::NOT_FOUND);
+        let response = replay(Uuid::new_v4(), "tenant-a-key");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = rt
+            .block_on(to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .contains("bound to source"));
     }
 
     #[test]
