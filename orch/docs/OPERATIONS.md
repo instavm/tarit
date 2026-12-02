@@ -5,6 +5,13 @@ This guide covers building, running, clustering, load balancing, deployment help
 ## Requirements
 
 - Linux host with KVM for actually running microVMs.
+- Linux 5.11 or newer to launch any VMM: taritd marks inherited descriptors
+  close-on-exec with `close_range(CLOSE_RANGE_CLOEXEC)`. Jailed VMMs also call
+  `open_tree`, `move_mount` and `pivot_root`, so a syscall filter on the
+  service must permit them, and `TARIT_VM_JAIL_BASE` must be on a filesystem
+  mounted without `noexec`. Every directory above it must be owned by root
+  (or taritd's user) and not writable by other users; sticky directories such
+  as `/tmp` are accepted. taritd refuses to start otherwise.
 - Linux 6.1 or newer with `/dev/userfaultfd` accessible to the VMM for lazy
   restore. On older kernels authenticated snapshots (every snapshot restore
   through the API) and explicit lazy restores fail; other restores use the

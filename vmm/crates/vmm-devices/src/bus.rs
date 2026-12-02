@@ -19,6 +19,8 @@ pub enum BusError {
 pub enum MmioError {
     #[error("no device mapped at 0x{0:x}")]
     Unmapped(u64),
+    #[error("signal virtio irqfd: {0}")]
+    Interrupt(#[source] std::io::Error),
     #[error("device rejected the access")]
     Device,
 }

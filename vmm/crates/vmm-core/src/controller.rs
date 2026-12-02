@@ -502,6 +502,23 @@ impl VmmController {
         Ok(device.test_delayed_services())
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        feature = "boot",
+        feature = "test-failpoints"
+    ))]
+    pub fn test_block_device(&self, index: usize) -> Arc<vmm_devices::virtio::VirtioBlkMmio> {
+        self.lock()
+            .as_ref()
+            .unwrap()
+            .running
+            .as_ref()
+            .unwrap()
+            .blk_devices[index]
+            .clone()
+    }
+
     /// Pause and immediately resume only the vCPUs. Used to prove that a slow
     /// storage backend cannot occupy the KVM execution/control thread.
     #[cfg(all(
@@ -1351,9 +1368,7 @@ impl VmmController {
 
         let serial_evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK)
             .map_err(|e| VmmError::Kvm(format!("EventFd: {e}")))?;
-        if let Err(e) = kvm_vm.register_irqfd(&serial_evt, 4) {
-            log::warn!("serial irqfd (gsi=4): {e}");
-        }
+        kvm_vm.register_irqfd(&serial_evt, 4)?;
         let serial = Arc::new(vmm_devices::serial::Serial::new(
             serial_evt
                 .try_clone()
@@ -2801,10 +2816,8 @@ impl VmmController {
                 // channel. For the first real command only, allow that channel
                 // a short bounded grace period. Empty commands are readiness
                 // probes and deliberately keep using the short UART protocol.
-                if !command.is_empty() {
-                    let remaining = timeout.saturating_sub(start.elapsed());
-                    let _ = vx.wait_for_initial_connection(remaining.min(Duration::from_secs(2)));
-                }
+                let remaining = timeout.saturating_sub(start.elapsed());
+                let _ = vx.wait_for_initial_connection(remaining.min(Duration::from_secs(2)));
                 let remaining = timeout.saturating_sub(start.elapsed());
                 match vx.exec(command, remaining) {
                     Some(Ok(r)) => {
@@ -2818,9 +2831,13 @@ impl VmmController {
                         log::warn!("vsock exec failed: {e}");
                         return Err(VmmError::Device(format!("vsock exec failed: {e}")));
                     }
-                    None => {} // no guest connection / disabled → serial
+                    None => log::info!("exec falling back to serial: no vsock guest connection"),
                 }
+            } else {
+                log::info!("exec falling back to serial: no vsock exec channel");
             }
+        } else if !command.is_empty() {
+            log::info!("exec using serial: vsock disabled by VMM_VSOCK_EXEC");
         }
 
         // Check if we have a running VM with a serial channel.
@@ -8574,9 +8591,7 @@ fn build_running_vm(
 
     let serial_evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK)
         .map_err(|e| VmmError::Kvm(format!("EventFd: {e}")))?;
-    if let Err(e) = kvm_vm.register_irqfd(&serial_evt, 4) {
-        log::warn!("serial irqfd (gsi=4): {e}");
-    }
+    kvm_vm.register_irqfd(&serial_evt, 4)?;
     let mut serial_dev = vmm_devices::serial::Serial::new(
         serial_evt
             .try_clone()
@@ -8812,7 +8827,9 @@ fn build_running_vm(
     // LAPIC is installed, so restore cannot overwrite an injected config IRQ.
     // Replay saved pending causes even when there was no target override.
     if let Some(device) = memory_device.as_ref() {
-        device.reassert_pending_interrupt();
+        device
+            .reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert virtio-mem interrupt: {error}")))?;
     }
 
     // Notify only after the restored vCPUs are live. Injecting a GED edge into
@@ -8843,18 +8860,24 @@ fn build_running_vm(
     // without a new one the guest waits on that I/O forever. Raise every
     // still-pending device interrupt again now that the vCPUs run.
     for blk in &blks {
-        blk.reassert_pending_interrupt();
+        blk.reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert block interrupt: {error}")))?;
     }
     for net in &net_devices {
-        net.reassert_pending_interrupt();
+        net.reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert network interrupt: {error}")))?;
     }
     if let Some((dev, _)) = &vsock_reset {
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert vsock interrupt: {error}")))?;
     }
     if let Some(balloon) = &balloon_device {
-        balloon.reassert_pending_interrupt();
+        balloon
+            .reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert balloon interrupt: {error}")))?;
     }
-    rng.reassert_pending_interrupt();
+    rng.reassert_pending_interrupt()
+        .map_err(|error| VmmError::Device(format!("reassert RNG interrupt: {error}")))?;
     serial.reassert_pending_interrupt();
 
     Ok(RunningVm {
@@ -9070,7 +9093,10 @@ impl LevelIrqResample {
                     }
                     let _ = resample_evt.read();
                     if pending() {
-                        let _ = irq_evt.write(1);
+                        if let Err(error) = vmm_devices::virtio::signal_irq(&irq_evt) {
+                            log::error!("virtio IRQ resample failed: {error}");
+                            break;
+                        }
                     }
                 }
             })
