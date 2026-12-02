@@ -2314,6 +2314,27 @@ pub async fn exec_local(
         .map_err(|e| OrchError::Internal(format!("join: {e}")))?
 }
 
+/// Confirm, after taking a VM's live runtime handle, that its record is
+/// still the owner and incarnation the caller authorised. A mismatch answers
+/// like a VM the caller does not own.
+pub(crate) fn ensure_authorised_incarnation(
+    state: &AppState,
+    authorised: &VmRecord,
+) -> Result<(), OrchError> {
+    match get_local(state, authorised.id) {
+        Ok(current)
+            if current.owner_key == authorised.owner_key
+                && current.created_at == authorised.created_at =>
+        {
+            Ok(())
+        }
+        _ => Err(OrchError::NotFound(format!(
+            "vm {} not found",
+            authorised.id
+        ))),
+    }
+}
+
 fn ensure_vm_incarnation(expected: &VmRecord, current: &VmRecord) -> Result<(), OrchError> {
     if expected.id != current.id
         || expected.owner_key != current.owner_key

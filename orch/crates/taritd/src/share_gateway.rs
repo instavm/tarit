@@ -1145,6 +1145,8 @@ fn local_target(
         .supervisor
         .acquire_network_lease(share.vm_id)
         .map_err(|_| GatewayError::Unavailable)?;
+    // The lease pins the live runtime; it must still serve the record above.
+    crate::ops::ensure_authorised_incarnation(state, &vm).map_err(|_| GatewayError::NotFound)?;
     let target = UpstreamTarget::from_net(lease.allocation(), share.guest_port)?;
     Ok((target, lease))
 }

@@ -604,14 +604,9 @@ async fn attach_authorized_pty(
     // PTY to that record's owner too.
     authorize_vm_owner(state, auth).await?;
 
-    crate::ops::ensure_active_local_for_owner(state, auth.vm_id, &auth.owner_key).await?;
-
-    let supervisor = Arc::clone(&state.supervisor);
-    let vm_id = auth.vm_id;
-    let stream =
-        tokio::task::spawn_blocking(move || supervisor.attach_pty(vm_id, cols, rows, shell))
-            .await
-            .map_err(|e| OrchError::Internal(format!("attach PTY join: {e}")))??;
+    let authorised =
+        crate::ops::ensure_active_local_for_owner(state, auth.vm_id, &auth.owner_key).await?;
+    let stream = crate::pty::attach_bound_pty(state, authorised, cols, rows, shell).await?;
     Ok((stream, permit))
 }
 
@@ -1075,6 +1070,25 @@ mod tests {
 
         assert!(matches!(auth, server::Auth::Accept));
         assert_eq!(handler.auth.as_ref().unwrap().owner_key, "test-owner");
+    }
+
+    #[test]
+    fn queued_ssh_attach_is_bound_to_the_authorised_vm() {
+        let state = test_state();
+        let id = Uuid::new_v4();
+        insert_vm_record(&state, id, "tenant-a");
+        let auth = authenticated("tenant-a", id);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let authorised = runtime.block_on(async {
+            authorize_vm_owner(&state, &auth).await.unwrap();
+            crate::ops::ensure_active_local_for_owner(&state, id, &auth.owner_key)
+                .await
+                .unwrap()
+        });
+        crate::pty::check_attach_refuses_reassigned_id(&state, authorised, &runtime);
     }
 
     fn authenticated(tenant: &str, vm_id: Uuid) -> Authenticated {

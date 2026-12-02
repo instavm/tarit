@@ -8873,14 +8873,19 @@ impl VmmSupervisor {
         provisioner.apply_egress(&alloc, &allowlist, allow_existing)
     }
 
+    /// `still_authorised` runs after the live runtime is looked up and before
+    /// its socket is opened. A live runtime never moves to another VM record,
+    /// so a record check here binds the attach to that runtime.
     pub fn attach_pty(
         &self,
         id: Uuid,
         cols: u16,
         rows: u16,
         shell: Option<String>,
+        still_authorised: impl FnOnce() -> Result<(), OrchError>,
     ) -> Result<UnixStream, OrchError> {
         let client = self.client_for(id)?;
+        still_authorised()?;
         client
             .attach_pty(cols, rows, shell)
             .map_err(|e| OrchError::Vmm(e.to_string()))
