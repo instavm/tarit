@@ -2489,12 +2489,16 @@ static int resolve_final_links(const char *path, char out[PATH_MAX]) {
         return -1;
     }
     memcpy(out, path, len + 1);
-    for (int depth = 0; depth < 40; depth++) {
+    for (int followed = 0; ; followed++) {
         char target[PATH_MAX];
         ssize_t n = readlink(out, target, sizeof(target));
         if (n < 0) {
             /* Not a link, or nothing there: the caller's own open reports it. */
             return errno == EINVAL || errno == ENOENT ? 0 : -1;
+        }
+        if (followed == 40) {
+            errno = ELOOP;
+            return -1;
         }
         if (n == 0 || (size_t)n >= sizeof(target)) {
             errno = n == 0 ? ENOENT : ENAMETOOLONG;
@@ -2517,8 +2521,6 @@ static int resolve_final_links(const char *path, char out[PATH_MAX]) {
         }
         memcpy(out, joined, (size_t)written + 1);
     }
-    errno = ELOOP;
-    return -1;
 }
 
 /* Tell the session parent why the command could not be started. */

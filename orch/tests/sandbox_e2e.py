@@ -239,8 +239,20 @@ def stage_files(run: Run) -> None:
 
     sbx.run("ln -s b/moved.txt /work/a/link", check=True)
     files.write("/work/a/link", "via link\n")
-    run.check(files.stat("/work/a/link").type == "symlink", "a write to a symbolic link keeps the link")
+    run.check(files.stat("/work/a/link").type == "symlink", "stat reports the symbolic link after a write")
+    link_target = sbx.run("readlink /work/a/link").stdout.strip()
+    run.check(link_target == "b/moved.txt", "a write to a symbolic link keeps the link", link_target)
     run.check(files.read_text("/work/a/b/moved.txt") == "via link\n", "and replaces the file it points at")
+
+    sbx.run(
+        'target=b/moved.txt; for i in $(seq 1 41); do ln -s "$target" "link$i" || exit 1; target=link$i; done',
+        cwd="/work/a",
+        check=True,
+    )
+    files.write("/work/a/link40", "forty hops")
+    run.check(files.read_text("/work/a/b/moved.txt") == "forty hops", "a write follows 40 symbolic links")
+    run.refused(400, "a write through 41 symbolic links", lambda: files.write("/work/a/link41", "too far"))
+    run.check(files.read_text("/work/a/b/moved.txt") == "forty hops", "the refused write keeps the target intact")
 
     with tempfile.TemporaryDirectory() as scratch:
         local = os.path.join(scratch, "up.bin")
