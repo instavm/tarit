@@ -2669,6 +2669,7 @@ pub async fn hibernate_local(
 ) -> Result<VmRecord, OrchError> {
     let current = ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
     crate::api::ensure_vm_ancestry_owner(&identity.tenant, &current)?;
+    ensure_hook_for_wake(state, &identity.tenant, &current).await?;
     let worker_state = state.clone();
     let identity = identity.clone();
     // An HTTP timeout must not abandon a paused guest or a durable wake path.
@@ -2677,6 +2678,42 @@ pub async fn hibernate_local(
         hibernate_local_owned(&worker_state, id, &identity, &task).await
     })
     .await
+}
+
+/// Hibernation tears down the only running copy, and with a required hook
+/// every wake of a guest without one fails. Refuse instead of stranding it.
+/// The probe checks only for a regular, executable, non-symlink file; an
+/// inconclusive probe (no shell, timeout) refuses too. Ownership and mode
+/// checks, an outdated agent and a hook that fails when run are not caught.
+async fn ensure_hook_for_wake(
+    state: &AppState,
+    tenant: &str,
+    vm: &VmRecord,
+) -> Result<(), OrchError> {
+    const PROBE: &str =
+        r#"p=/usr/libexec/tarit/post-fork; [ -f "$p" ] && [ ! -L "$p" ] && [ -x "$p" ]"#;
+    const PROBE_TIMEOUT_MS: u64 = 10_000;
+    if !state.config.require_post_fork_hook {
+        return Ok(());
+    }
+    let deadline = exec_gate_deadline(&state.config, PROBE_TIMEOUT_MS);
+    let (code, ..) = exec_local(
+        state,
+        tenant,
+        vm,
+        PROBE.into(),
+        PROBE_TIMEOUT_MS,
+        Some(deadline),
+    )
+    .await?;
+    if code != 0 {
+        return Err(OrchError::Conflict(format!(
+            "VM {} has no executable post-fork hook, which every wake requires; \
+             install it before hibernating",
+            vm.id
+        )));
+    }
+    Ok(())
 }
 
 async fn hibernate_local_owned(
@@ -8309,6 +8346,63 @@ mod tests {
             },
         );
         id
+    }
+
+    #[test]
+    fn required_hook_refuses_to_hibernate_a_guest_that_could_not_wake() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let (mut state, _writes) = test_state_with_durable_writer();
+        state.config.require_post_fork_hook = true;
+        let id = insert_running_vm(&state);
+        let socket = PathBuf::from(format!(
+            "/tmp/taritd-hook-probe-{}-{id}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // Answer exactly one request: the probe, reporting a missing hook.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut length = [0_u8; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut body = vec![0; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut body).unwrap();
+            let request: tarit_vmm_client::ApiRequest = serde_json::from_slice(&body).unwrap();
+            let encoded = serde_json::to_vec(&tarit_vmm_client::ApiResponse::Exec {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+            })
+            .unwrap();
+            stream
+                .write_all(&(encoded.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&encoded).unwrap();
+            request
+        });
+        state
+            .supervisor
+            .install_test_control_runtime(id, socket.clone());
+        let identity = crate::config::ApiIdentity {
+            tenant: "test".into(),
+            role: ApiRole::User,
+            max_vms: None,
+            api_key_id: "test".into(),
+        };
+        let error = test_runtime()
+            .block_on(hibernate_local(&state, id, &identity))
+            .expect_err("a guest without the required hook must keep running");
+        assert!(matches!(error, OrchError::Conflict(_)), "{error}");
+        assert!(matches!(
+            server.join().unwrap(),
+            tarit_vmm_client::ApiRequest::Exec { .. }
+        ));
+        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+        assert!(state.supervisor.is_running(id));
+        let _ = std::fs::remove_file(&socket);
     }
 
     #[test]

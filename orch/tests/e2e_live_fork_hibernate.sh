@@ -702,12 +702,21 @@ if [ "${TARIT_TEST_SHARE:-0}" = 1 ]; then
     'test ! -e /run/tarit/cached-token && grep -q "^repaired:" /run/tarit/mixed-userspace-token && test -e /run/tarit/mixed-hook-started' \
     ''
   # An ACK from an image without the required hook must never admit a
-  # child or wake the source, including via the already-authorized share.
+  # child. Hibernating it would discard the only copy no wake can admit.
   expect_exec "$RECOVERY_ID" 'rm -f /usr/libexec/tarit/post-fork' ''
   fork_status=$(curl -sS --max-time 90 -o "$DIR/missing-hook-fork.json" -w '%{http_code}' \
     -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/fork")
   [[ "$fork_status" =~ ^[45][0-9][0-9]$ ]]
   expect_exec "$RECOVERY_ID" 'echo parent-alive' parent-alive
+  hibernate_status=$(curl -sS --max-time 90 -o "$DIR/missing-hook-hibernate.json" -w '%{http_code}' \
+    -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate")
+  [ "$hibernate_status" = 409 ] || { echo "FAIL: hook-less hibernate returned HTTP $hibernate_status" >&2; exit 1; }
+  expect_exec "$RECOVERY_ID" 'echo still-running' still-running
+  # A hook that is installed but fails passes that check. Its wakes must still
+  # refuse every ingress, including the already-authorized share.
+  expect_exec "$RECOVERY_ID" \
+    "printf '%s\\n' '#!/bin/sh' 'exit 1' > /usr/libexec/tarit/post-fork; chmod 0755 /usr/libexec/tarit/post-fork" \
+    ''
   api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate" | grep -q '"status":"hibernated"'
   share_token=$(api -X POST "$BASE_URL/v1/shares/$SHARE_ID/tokens" | json_field token)
   if exec_request "$RECOVERY_ID" 'echo premature' >"$DIR/missing-hook-exec.json"; then
