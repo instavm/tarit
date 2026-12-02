@@ -21,7 +21,9 @@ By default the PID-namespace wait parent also has to pass the full check.
 On this revision it waits outside the jail (vmm/src/main.rs:1402-1417,
 executor.rs:175-207). For churn on that fixture, --check-wait-launcher
 checks the wait parent's actual confinement contract and still requires
-the full VMM checks on its namespace PID 1 child.
+the full VMM checks on its namespace PID 1 child. Under the soak_phases
+driver, set TARIT_SOAK_VMM_CHECK_WAIT_LAUNCHER=1 (and
+TARIT_SOAK_VMM_TEST_FAILPOINTS=1 for --test-failpoints) instead.
 """
 from __future__ import annotations
 
@@ -67,6 +69,12 @@ def setup(ctx: Gate) -> None:
     assert sys.platform == "linux" and os.geteuid() == 0, "requires root on the Linux KVM host"
     assert Path(ctx.database).is_file(), f"missing taritd database: {ctx.database}"
     assert Path(ctx.vmm).is_file(), f"missing configured VMM: {ctx.vmm}"
+    # Under the soak_phases driver there is no per-phase command line; the
+    # flags of main() come from the environment instead.
+    if not hasattr(ctx, "vmm_check_wait_launcher"):
+        ctx.vmm_check_wait_launcher = os.environ.get("TARIT_SOAK_VMM_CHECK_WAIT_LAUNCHER") == "1"
+    if not hasattr(ctx, "vmm_test_failpoints"):
+        ctx.vmm_test_failpoints = os.environ.get("TARIT_SOAK_VMM_TEST_FAILPOINTS") == "1"
     ctx._vmm_invariants = Run()
 
 
