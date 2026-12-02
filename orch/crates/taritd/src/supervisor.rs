@@ -147,6 +147,11 @@ fn open_inherited_kvm() -> Result<File, OrchError> {
 
 fn vmm_command(program: &Path, jailed: bool) -> Command {
     let mut command = Command::new(program);
+    // Each VMM leads its own process group, so a signal sent to taritd's group
+    // (Ctrl-C in a terminal, or a supervisor that signals the group) cannot
+    // stop VMs that taritd would otherwise leave running across a restart.
+    // taritd still stops a VMM directly, by pidfd or PID.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     command.env_clear();
     // serve uses env_logger and supports these two device/boot tuning switches.
     for name in [
