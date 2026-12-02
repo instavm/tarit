@@ -13,6 +13,10 @@ See [BUILD-AND-API.md](BUILD-AND-API.md) for the full CLI reference.
 - An ext4 rootfs image for userspace boot.
 - Root or the needed capabilities for KVM, TAP devices, network namespaces, cgroups, and jailing.
 - For OCI image conversion: `skopeo`, `umoci`, and `e2fsprogs`.
+- For lazy (UFFD) restore: Linux 6.1 or newer with `/dev/userfaultfd` that the
+  VMM can open (a jailed VMM opens it before dropping privileges). On older
+  kernels authenticated snapshots and explicit lazy restores fail; other
+  restores use the mapped or eager path.
 
 Build the binary on the Linux host:
 
