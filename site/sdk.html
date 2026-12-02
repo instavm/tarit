@@ -66,9 +66,11 @@ const tarit = new TaritClient({
 
 const { data: vm } = await tarit.raw.POST("/v1/vms", { body: { memory_mib: 256, vcpus: 1 } });
 const result = await tarit.execute(vm!.id, "uname -a");
-const child = await tarit.fork(vm!.id);
+const { vm: child } = await tarit.fork(vm!.id);
 
-await tarit.raw.DELETE("/v1/vms/{id}", { params: { path: { id: vm!.id } } });
+for (const id of [child.id, vm!.id]) {
+  await tarit.raw.DELETE("/v1/vms/{id}", { params: { path: { id } } });
+}
 </code></pre>
 <p><code>tarit.raw</code> is an <a href="https://openapi-ts.dev/openapi-fetch/">openapi-fetch</a>
 client typed from the spec.</p>
@@ -85,8 +87,11 @@ client typed from the spec.</p>
 <h2 id="deadlines">Deadlines</h2>
 <p>A deadline stops the client from waiting. It does not cancel the work on the
 server. When <code>execute</code> runs out of time it raises
-<code>TaritDeadlineExceeded</code> with the execution id, and
-<code>wait_execution</code> picks it up again without running the command twice.
+<code>TaritDeadlineExceeded</code>. If the server had already answered the
+submission, the error carries the execution id, and <code>wait_execution</code>
+picks it up again without running the command twice. If the deadline passed
+before that answer, the id is <code>None</code> (<code>undefined</code> in
+TypeScript) and the command may still have been accepted.
 When <code>fork</code> runs out of time the error carries the child id, so you can
 look the child up, delete it, or retry with the same id.</p>
 

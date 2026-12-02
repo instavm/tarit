@@ -55,8 +55,9 @@ VM's policy allows it.</p>
   hibernate the VM between turns.</dd>
   <dt>Reinforcement learning environments</dt>
   <dd>Build an environment once, snapshot it, and start every episode from that
-  snapshot. Fork a running environment to branch rollouts from one state. A
-  checkpoint after the first pauses the guest only for memory that changed.</dd>
+  snapshot. Fork a running environment to branch rollouts from one state. An
+  incremental checkpoint pauses the guest only for memory that changed since the
+  last one.</dd>
   <dt>Code execution services</dt>
   <dd>Take a VM from a warm pool, run the code, delete the VM.</dd>
 </dl>
@@ -97,8 +98,10 @@ with TaritClient("http://127.0.0.1:8080", os.environ["TARIT_API_KEY"]) as tarit:
 <h2 id="why">Why Tarit</h2>
 <p>Tarit treats the snapshot as its core operation. Warm pools, fork, hibernate
 and checkpoints are all a snapshot and a restore.</p>
-<p>After the first checkpoint, the guest pauses only for the memory it changed,
-and every checkpoint still restores on its own. A restore loads memory as the
+<p>An incremental full snapshot (<code>--base</code>) pauses the guest only for
+the memory it changed since the previous snapshot, and the result still restores
+on its own. A diff snapshot is smaller, but restoring it needs every snapshot
+before it in the chain. A restore loads memory as the
 guest needs it and checks each chunk against a SHA-256 manifest. Clones of one
 snapshot get fresh entropy, a new boot ID and their own address before they run
 anything.</p>
