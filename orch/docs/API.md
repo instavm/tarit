@@ -17,6 +17,29 @@ Error responses from public handlers use:
 { "error": "message" }
 ```
 
+Some errors add a machine-readable `code` next to `error`. Clients should
+ignore codes they do not recognise; a body without `code` is the plain error
+above. The only code so far is `busy`:
+
+```json
+{ "error": "conflict: VM <id> is busy with another operation", "code": "busy" }
+```
+
+### Busy VM
+
+Each VM has one operation gate. Snapshot, fork (on the source VM), balloon
+reads and updates, pause, suspend, resume, hibernate, egress-policy updates
+and the live `/status` probe wait for it briefly: up to 100 ms or a quarter
+of the API request timeout, whichever is shorter. A synchronous execute waits
+until it would outlive the API request deadline. If another operation still
+holds the gate, the request returns `409` with `"code": "busy"` and leaves the
+VM unchanged. Retry after the current operation finishes. A snapshot or fork
+holds the source's gate for its whole capture, typically hundreds of
+milliseconds, so concurrent snapshots or forks of one VM get this answer.
+`DELETE /v1/vms/{id}` returns it too when an operation other than an exec
+holds the gate. The `error` text is unchanged from earlier releases; match on
+`code`, not on the text.
+
 The peer HMAC middleware returns a bare `401 Unauthorized` with no JSON body.
 
 API keys are configured either with legacy `TARIT_API_KEY` (tenant `default`,
@@ -424,8 +447,9 @@ Status codes: `200`, `201`, `204`, `400`, `401`, `404`, `409`, `429`, `500`. A b
 Resolve owner, stop the VM on its owner, mark the owner's local record as `stopped`, release the local scheduler slot, and remove the VM ownership row from `fleet_vms`.
 
 If an exec owns the local VM gate, DELETE requests cancellation and waits for
-the worker before teardown. DELETE returns `409` when another operation still
-holds the gate or the worker fails to release it in time.
+the worker before teardown. DELETE returns `409` with `"code": "busy"` when
+another operation still holds the gate or the worker fails to release it in
+time (see [Busy VM](#busy-vm)).
 
 Response `204`: no body.
 
@@ -447,7 +471,7 @@ explicit resume or delete instead of leaving the control plane marked running.
 Response `200`: updated `VmRecord` with `status: "paused"`.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle
-transition), `500`.
+transition, or [busy](#busy-vm)), `500`.
 
 ### `POST /v1/vms/{id}/suspend`
 
@@ -459,7 +483,7 @@ and tenant quota remain reserved.
 Response `200`: updated `VmRecord` with `status: "suspended"`.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle
-transition), `500`.
+transition, or [busy](#busy-vm)), `500`.
 
 ### `POST /v1/vms/{id}/hibernate`
 
@@ -470,8 +494,8 @@ ownership remain durable for later activation.
 
 Response `200`: updated `VmRecord` with `status: "hibernated"`.
 
-Status codes: `200`, `401`, `403`, `404`, `409` (VM is not running), `500`,
-`503` (durable artifact or peer lifecycle requirements are unavailable).
+Status codes: `200`, `401`, `403`, `404`, `409` (VM is not running, or
+[busy](#busy-vm)), `500`, `503` (durable artifact or peer lifecycle requirements are unavailable).
 
 ### `POST /v1/vms/{id}/resume`
 
@@ -484,8 +508,8 @@ not require a JSON body.
 
 Response `200`: updated `VmRecord` with `status: "running"`.
 
-Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle state),
-`429` (no placement capacity), `500`, `503` (owner or restore prerequisites are
+Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle state, or
+[busy](#busy-vm)), `429` (no placement capacity), `500`, `503` (owner or restore prerequisites are
 unavailable).
 
 ### `POST /v1/vms/{id}/snapshot`
@@ -517,7 +541,7 @@ Response `200`:
 ```
 
 Status codes: `200`, `401`, `403`, `404`, `409` (the lifecycle state does not
-support snapshots), `500`.
+support snapshots, or [busy](#busy-vm)), `500`.
 
 ### `GET /v1/snapshots`
 
@@ -635,7 +659,7 @@ Status codes:
 | `401` | Missing or wrong `X-API-Key`. |
 | `403` | VM belongs to a different tenant. |
 | `404` | VM not found. |
-| `409` | VM is not running, or stayed busy with another operation for too long. |
+| `409` | VM is not running, or stayed busy with another operation for too long (`"code": "busy"`, see [Busy VM](#busy-vm)). |
 | `500` | Owner resolution, peer, or internal failure. |
 
 ### `POST /v1/execute_async`
@@ -698,7 +722,8 @@ Response `200`:
 { "rules_applied": 1 }
 ```
 
-Status codes: `200`, `401`, `403`, `404`, `409` (VM is stopped), `500`.
+Status codes: `200`, `401`, `403`, `404`, `409` (VM is stopped, or
+[busy](#busy-vm)), `500`.
 
 ### `GET /v1/cluster`
 
@@ -797,6 +822,6 @@ Internal handlers call the same `ops::*_local` functions as public handlers, so 
 | `401` | Missing or invalid API key or peer secret. |
 | `403` | Authenticated caller is not allowed to access the tenant resource, lacks admin role, or exceeded tenant VM quota. |
 | `404` | VM, execution, owner host, or snapshot owner not found. |
-| `409` | Genuine state conflict, such as a duplicate requested VM id or an operation invalid for the current VM state. |
+| `409` | Genuine state conflict, such as a duplicate requested VM id or an operation invalid for the current VM state, or a VM busy with another operation (`"code": "busy"`, see [Busy VM](#busy-vm)). |
 | `429` | Capacity or overload backpressure. Create/restore responses include `Retry-After` in seconds. |
 | `500` | Internal, VMM, peer, store, or fleet failure. |

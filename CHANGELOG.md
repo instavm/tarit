@@ -10,6 +10,12 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- Error bodies can carry a machine-readable `code`. A `409` for a VM that stayed
+  busy with another operation now includes `"code": "busy"`; its `error` text is
+  unchanged. Retry after the current operation finishes. See [Busy VM](orch/docs/API.md#busy-vm).
+
 ### Changed
 
 - Live VM controls allow brief lock contention. The VM record remains readable

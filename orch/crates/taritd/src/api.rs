@@ -49,6 +49,7 @@ mod auth {
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
                 error: "unauthorized".into(),
+                code: None,
             }),
         )
             .into_response()
@@ -459,6 +460,7 @@ pub(crate) async fn enforce_api_traffic(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
                     error: "API handler failed".into(),
+                    code: None,
                 }),
             )
                 .into_response()
@@ -467,6 +469,7 @@ pub(crate) async fn enforce_api_traffic(
             StatusCode::GATEWAY_TIMEOUT,
             Json(ErrorBody {
                 error: "API request deadline exceeded".into(),
+                code: None,
             }),
         )
             .into_response(),
@@ -478,6 +481,7 @@ fn overloaded_response(message: &str) -> Response {
         StatusCode::TOO_MANY_REQUESTS,
         Json(ErrorBody {
             error: message.to_string(),
+            code: None,
         }),
     )
         .into_response();
@@ -517,7 +521,8 @@ impl IntoResponse for ApiError {
         }
         let status =
             StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut response = (status, Json(ErrorBody { error })).into_response();
+        let code = err.code().map(str::to_owned);
+        let mut response = (status, Json(ErrorBody { error, code })).into_response();
         if let Some(retry_after_secs) = err.retry_after_secs() {
             if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
@@ -619,6 +624,7 @@ impl IntoResponse for ShareApiError {
             status,
             Json(ErrorBody {
                 error: error.into(),
+                code: None,
             }),
         )
             .into_response()
@@ -836,6 +842,7 @@ async fn not_found() -> Response {
         StatusCode::NOT_FOUND,
         Json(ErrorBody {
             error: "not found".into(),
+            code: None,
         }),
     )
         .into_response()
@@ -7299,6 +7306,31 @@ pub(crate) mod tests {
         assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
         let value = rt.block_on(response_json(unavailable));
         assert_eq!(value["error"], "service unavailable");
+    }
+
+    #[test]
+    fn busy_vm_conflict_adds_the_busy_code_and_keeps_its_text() {
+        let rt = test_runtime();
+        let id = Uuid::new_v4();
+        let busy = ApiError(OrchError::vm_busy(id)).into_response();
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        let value = rt.block_on(response_json(busy));
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "error": format!("conflict: VM {id} is busy with another operation"),
+                "code": "busy",
+            })
+        );
+
+        // Every other error keeps the plain envelope.
+        let conflict =
+            ApiError(OrchError::Conflict(format!("VM {id} already exists"))).into_response();
+        let value = rt.block_on(response_json(conflict));
+        assert_eq!(
+            value,
+            serde_json::json!({ "error": format!("conflict: VM {id} already exists") })
+        );
     }
 
     #[test]

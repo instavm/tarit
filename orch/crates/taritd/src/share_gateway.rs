@@ -678,6 +678,7 @@ impl IntoResponse for GatewayError {
             status,
             axum::Json(ErrorBody {
                 error: error.into(),
+                code: None,
             }),
         )
             .into_response()
