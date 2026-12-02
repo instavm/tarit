@@ -10843,7 +10843,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn staged_vmm_executes_through_its_verified_directory() {
-        let root = std::env::temp_dir().join(format!("vmm-exec-{}", Uuid::new_v4()));
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/vmm-exec-{}", Uuid::new_v4()));
         let jail = root.join("jail");
         std::fs::create_dir_all(&jail).unwrap();
         std::fs::set_permissions(&jail, std::fs::Permissions::from_mode(0o755)).unwrap();
