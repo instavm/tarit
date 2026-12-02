@@ -231,6 +231,7 @@ jobs:
         if: matrix.workspace == 'orch'
         run: |
           python3 -m unittest orch/tests/test_continuous_lifecycle_soak.py
+          python3 -m unittest orch/tests/test_lifecycle_state_machine.py
           bash -n orch/tests/continuous_mixed_oci_soak.sh
 
       - name: Type-check KVM/Linux code paths
