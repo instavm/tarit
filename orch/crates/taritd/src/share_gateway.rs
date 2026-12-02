@@ -517,22 +517,32 @@ pub(crate) struct TrustedForwarding {
 enum ClientHeaders {
     /// Public shares: every other header.
     All,
-    /// Private shares without a configured allowlist: every other header
-    /// except `Authorization` and `Cookie`.
+    /// Private shares of service tenants without a configured allowlist:
+    /// every other header except `Authorization` and `Cookie`, which may be
+    /// the fronting platform's own credentials.
     WithoutCredentials,
     /// Private shares with TARIT_SHARE_PRIVATE_FORWARD_HEADERS: only these.
     Only(Arc<[HeaderName]>),
 }
 
 impl ClientHeaders {
-    fn for_share(state: &AppState, share: &ShareRecord) -> Self {
+    /// `vm_key_id` is the API key attribution of the share's VM, when known.
+    fn for_share(state: &AppState, share: &ShareRecord, vm_key_id: Option<&str>) -> Self {
         match (
             share.visibility,
             &state.config.share_private_forward_headers,
         ) {
             (ShareVisibility::Public, _) => Self::All,
-            (ShareVisibility::Private, None) => Self::WithoutCredentials,
             (ShareVisibility::Private, Some(names)) => Self::Only(Arc::clone(names)),
+            (ShareVisibility::Private, None)
+                if state
+                    .config
+                    .api_keys
+                    .involves_service(&share.owner_key, vm_key_id) =>
+            {
+                Self::WithoutCredentials
+            }
+            (ShareVisibility::Private, None) => Self::All,
         }
     }
 
@@ -713,11 +723,14 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
         let token = share_token(request.headers())?;
         let share = shares::authorize_gateway(&state, &slug, token.as_deref()).await?;
         active_request.set_visibility(ShareMetricVisibility::from(share.visibility));
+        // Legacy shares may still reference a reused UUID. Check the durable
+        // tenant before stale-host recovery can claim or wake that VM.
+        let vm_key_id = verify_share_vm_owner(&state, &share).await?;
         let forwarding = TrustedForwarding {
             peer,
             host: format!("{slug}.{domain}"),
             scheme: trusted_forwarded_scheme(request.headers()),
-            client_headers: ClientHeaders::for_share(&state, &share),
+            client_headers: ClientHeaders::for_share(&state, &share, vm_key_id.as_deref()),
         };
         let (mut parts, body) = request.into_parts();
         let activation_identity = ApiIdentity {
@@ -726,9 +739,6 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
             max_vms: None,
             api_key_id: format!("share:{}", share.id),
         };
-        // Legacy shares may still reference a reused UUID. Check the durable
-        // tenant before stale-host recovery can claim or wake that VM.
-        verify_share_vm_owner(&state, &share).await?;
         let owner = ops::resolve_owner_for_activation(&state, share.vm_id, &activation_identity)
             .await
             .map_err(|error| {
@@ -987,11 +997,18 @@ pub(crate) async fn proxy_authoritative_local_share(
         .share_domain
         .as_deref()
         .ok_or(GatewayError::Unavailable)?;
+    // The VM is local here; a VM missing from the cache fails at the proxy.
+    let vm_key_id = state
+        .vm_cache
+        .read()
+        .map_err(|_| GatewayError::Unavailable)?
+        .get(&share.vm_id)
+        .and_then(|vm| vm.api_key_id.clone());
     let forwarding = TrustedForwarding {
         peer: None,
         host: format!("{}.{}", share.slug, domain),
         scheme: trusted_forwarded_scheme(request.headers()),
-        client_headers: ClientHeaders::for_share(state, share),
+        client_headers: ClientHeaders::for_share(state, share, vm_key_id.as_deref()),
     };
     let (mut parts, body) = request.into_parts();
     if is_websocket_request(&parts) {
@@ -1137,7 +1154,11 @@ fn is_websocket_token_byte(byte: u8) -> bool {
         )
 }
 
-async fn verify_share_vm_owner(state: &AppState, share: &ShareRecord) -> Result<(), GatewayError> {
+/// Returns the VM's API key attribution.
+async fn verify_share_vm_owner(
+    state: &AppState,
+    share: &ShareRecord,
+) -> Result<Option<String>, GatewayError> {
     let vm = if let Some(fleet) = &state.fleet {
         fleet
             .get_vm(share.vm_id)
@@ -1152,7 +1173,7 @@ async fn verify_share_vm_owner(state: &AppState, share: &ShareRecord) -> Result<
     if vm.owner_key.as_deref() != Some(share.owner_key.as_str()) {
         return Err(GatewayError::NotFound);
     }
-    Ok(())
+    Ok(vm.api_key_id)
 }
 
 async fn proxy_local_http(
@@ -2721,10 +2742,13 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let (headers, uri) = received.await.unwrap();
         assert_eq!(uri, "/inspect?unrelated=keep");
-        // A private share does not pass its caller's credentials to the guest
-        // unless the operator allowlists them.
-        assert!(headers.get(AUTHORIZATION).is_none());
-        assert!(headers.get(COOKIE).is_none());
+        // Without service keys a private share forwards application
+        // credentials, as before service keys existed.
+        assert_eq!(
+            headers.get(AUTHORIZATION).unwrap(),
+            "Bearer application-credential"
+        );
+        assert_eq!(headers.get(COOKIE).unwrap(), "session=application");
         assert_eq!(headers.get("x-app-token").unwrap(), "application-token");
         assert!(headers.get("x-tarit-share-token").is_none());
         assert!(headers.get("x-api-key").is_none());
@@ -2773,6 +2797,65 @@ mod tests {
             assert_eq!(headers.get("x-other").is_some(), expect_cookie);
             assert!(headers.get("x-api-key").is_none());
             assert!(headers.get("x-tarit-share-token").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn private_shares_strip_credentials_only_when_a_service_key_is_involved() {
+        for (service_key_configured, owner, vm_key_id, stripped) in [
+            // No service involvement: application credentials pass, as before.
+            (false, "tenant-a", None, false),
+            (true, "tenant-a", Some("user-key-id"), false),
+            // The owner lies in a configured service namespace.
+            (true, "svc.alice", None, true),
+            (true, "svc.alice", Some("user-key-id"), true),
+            // The VM was created by a service request; this holds after the
+            // key is removed or on a gateway configured without it.
+            (false, "tenant-a", Some("service:abc/tenant-a"), true),
+        ] {
+            let (upstream, received) = spawn_inspecting_http_upstream().await;
+            let mut state = gateway_test_state();
+            if service_key_configured {
+                state.config.api_keys = ApiKeyRegistry::from_plaintext_entries(vec![
+                    ("tenant-a-key".into(), "tenant-a".into(), ApiRole::User, 0),
+                    ("service-key".into(), "svc".into(), ApiRole::Service, 0),
+                ])
+                .unwrap();
+            }
+            let share = install_attributed_gateway_share(
+                &state,
+                upstream,
+                ShareVisibility::Private,
+                owner,
+                vm_key_id,
+            )
+            .await;
+            let token = ShareTokenSigner::new([7; 32], Duration::from_secs(300))
+                .issue(&share, Timestamp::now())
+                .unwrap();
+            let request = Request::builder()
+                .uri("/inspect")
+                .header(HOST, SHARE_HOST)
+                .header("x-tarit-share-token", token)
+                .header(AUTHORIZATION, "Bearer caller")
+                .header(COOKIE, "session=caller")
+                .header("x-app-token", "application-token")
+                .body(Body::empty())
+                .unwrap();
+
+            let response = gateway_router(state).oneshot(request).await.unwrap();
+
+            let case = format!("{service_key_configured} {owner} {vm_key_id:?}");
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            let (headers, _) = received.await.unwrap();
+            assert_eq!(headers.get(AUTHORIZATION).is_none(), stripped, "{case}");
+            assert_eq!(headers.get(COOKIE).is_none(), stripped, "{case}");
+            assert_eq!(
+                headers.get("x-app-token").unwrap(),
+                "application-token",
+                "{case}"
+            );
+            assert!(headers.get("x-tarit-share-token").is_none(), "{case}");
         }
     }
 
@@ -3417,36 +3500,61 @@ mod tests {
 
     #[tokio::test]
     async fn remote_owner_enforces_private_share_auth_and_keeps_control_credentials_from_guest() {
-        let (upstream, received) = spawn_inspecting_http_upstream().await;
-        let cluster =
-            TestShareCluster::start_with_upstream(upstream, ShareVisibility::Private).await;
-        let token = ShareTokenSigner::new([7; 32], Duration::from_secs(300))
-            .issue(&cluster.share, Timestamp::now())
-            .unwrap();
+        // Which host sees the VM as created by a service request (on hosts
+        // configured without the service key): each one strips on its own.
+        for (ingress_attributed, owner_attributed) in [(false, false), (true, false), (false, true)]
+        {
+            let service_vm = ingress_attributed || owner_attributed;
+            let (upstream, received) = spawn_inspecting_http_upstream().await;
+            let cluster =
+                TestShareCluster::start_with_upstream(upstream, ShareVisibility::Private).await;
+            for (state, attributed) in [
+                (&cluster.client_state, ingress_attributed),
+                (&cluster.owner_state, owner_attributed),
+            ] {
+                if attributed {
+                    state
+                        .vm_cache
+                        .write()
+                        .unwrap()
+                        .get_mut(&cluster.share.vm_id)
+                        .unwrap()
+                        .api_key_id = Some("service:abc/tenant-a".into());
+                }
+            }
+            let token = ShareTokenSigner::new([7; 32], Duration::from_secs(300))
+                .issue(&cluster.share, Timestamp::now())
+                .unwrap();
 
-        let missing_token = cluster.request_through_non_owner("/inspect").await;
-        assert_eq!(missing_token.status(), StatusCode::UNAUTHORIZED);
+            let missing_token = cluster.request_through_non_owner("/inspect").await;
+            assert_eq!(missing_token.status(), StatusCode::UNAUTHORIZED);
 
-        let response = cluster
-            .request_through_non_owner_with_headers(
-                "/inspect?preserve=this",
-                &[
-                    ("x-tarit-share-token", &token),
-                    ("X-aPi-KeY", "control-secret"),
-                    ("authorization", "Bearer caller"),
-                    ("cookie", "session=caller"),
-                    ("proxy-authorization", "Basic cHJveHktc2VjcmV0"),
-                ],
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let (headers, uri) = received.await.unwrap();
-        assert_eq!(uri, "/inspect?preserve=this");
-        assert!(headers.get(AUTHORIZATION).is_none());
-        assert!(headers.get(COOKIE).is_none());
-        assert!(headers.get("x-api-key").is_none());
-        assert!(headers.get("x-tarit-share-token").is_none());
-        assert!(headers.get(PROXY_AUTHORIZATION).is_none());
+            let response = cluster
+                .request_through_non_owner_with_headers(
+                    "/inspect?preserve=this",
+                    &[
+                        ("x-tarit-share-token", &token),
+                        ("X-aPi-KeY", "control-secret"),
+                        ("authorization", "Bearer caller"),
+                        ("cookie", "session=caller"),
+                        ("proxy-authorization", "Basic cHJveHktc2VjcmV0"),
+                    ],
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let (headers, uri) = received.await.unwrap();
+            assert_eq!(uri, "/inspect?preserve=this");
+            if service_vm {
+                assert!(headers.get(AUTHORIZATION).is_none());
+                assert!(headers.get(COOKIE).is_none());
+            } else {
+                assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer caller");
+                assert_eq!(headers.get(COOKIE).unwrap(), "session=caller");
+            }
+            assert!(headers.get("x-api-key").is_none());
+            assert!(headers.get("x-tarit-share-token").is_none());
+            assert!(headers.get(PROXY_AUTHORIZATION).is_none());
+        }
     }
 
     #[tokio::test]
@@ -4071,8 +4179,21 @@ mod tests {
         upstream: SocketAddr,
         visibility: ShareVisibility,
     ) -> ShareRecord {
+        install_attributed_gateway_share(state, upstream, visibility, "tenant-a", None).await
+    }
+
+    async fn install_attributed_gateway_share(
+        state: &AppState,
+        upstream: SocketAddr,
+        visibility: ShareVisibility,
+        owner: &str,
+        vm_key_id: Option<&str>,
+    ) -> ShareRecord {
         let vm_id = Uuid::new_v4();
-        let share = gateway_share(vm_id, upstream.port(), visibility);
+        let share = ShareRecord {
+            owner_key: owner.into(),
+            ..gateway_share(vm_id, upstream.port(), visibility)
+        };
         state.supervisor.install_test_network_allocation(
             vm_id,
             NetAlloc {
@@ -4091,7 +4212,7 @@ mod tests {
                 id: vm_id,
                 host_id: state.config.host_id.clone(),
                 owner_key: Some(share.owner_key.clone()),
-                api_key_id: None,
+                api_key_id: vm_key_id.map(Into::into),
                 status: VmStatus::Running,
                 revision: 1,
                 startup_path: None,

@@ -81,8 +81,8 @@ let a fronting platform act for one tenant per request, named in
 `X-Tarit-On-Behalf-Of`. Such a request gets that tenant's ownership checks and
 quota. Taritd refuses a service request that omits the header or needs admin privileges.
 Native exec, PTY and SSH are refused for service tenants unless the operator
-enables them, and private shares strip the caller's `Authorization` and
-`Cookie` unless an operator allowlist names them (see
+enables them, and private shares of service tenants strip the caller's
+`Authorization` and `Cookie` unless an operator allowlist names them (see
 `orch/docs/CONFIGURATION.md`). A service key can still act for every tenant in
 its namespace, so keep it, like admin keys, on a private, authenticated path to
 the API listener.

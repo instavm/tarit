@@ -73,8 +73,10 @@ guest agent, so for service tenants `/v1/execute*`, PTY sessions, SSH key
 registration and the SSH gateway are refused unless
 `TARIT_SERVICE_SHELL_ACCESS=1`.
 
-A private share proxies to a guest that its customer controls as root. It
-therefore strips the caller's `Authorization` and `Cookie` by default, and
+A private share proxies to a guest that its customer controls as root. When
+the share's owner is in a service namespace or its VM was created through a
+service key, it therefore strips the caller's `Authorization` and `Cookie` by
+default, and
 `TARIT_SHARE_PRIVATE_FORWARD_HEADERS` restricts it to an exact allowlist of
 client headers. A platform relaying to its own agent through a share should
 build a fresh request carrying only the headers that agent needs.

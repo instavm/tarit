@@ -490,17 +490,23 @@ impl ApiKeyRegistry {
         Ok(())
     }
 
+    /// Whether `owner`'s VM, attributed to `vm_key_id`, is reached through a
+    /// service key: the owner lies in a service namespace, or the VM was
+    /// created by a service request.
+    pub(crate) fn involves_service(&self, owner: &str, vm_key_id: Option<&str>) -> bool {
+        // The persisted attribution also covers VMs created before service
+        // key removal, or routed to a gateway without the creating key.
+        self.service_namespace(owner).is_some()
+            || vm_key_id.is_some_and(|id| id.starts_with("service:"))
+    }
+
     /// Whether the SSH gateway may serve a VM owned by `owner`.
     pub(crate) fn native_shell_allowed_for_owner(
         &self,
         owner: &str,
         vm_key_id: Option<&str>,
     ) -> bool {
-        // The persisted attribution also covers VMs created before service
-        // key removal, or routed to a gateway without the creating key.
-        self.service_shell_access
-            || (self.service_namespace(owner).is_none()
-                && !vm_key_id.is_some_and(|id| id.starts_with("service:")))
+        self.service_shell_access || !self.involves_service(owner, vm_key_id)
     }
 
     /// Keep admin tenants and other services outside the delegation boundary.
@@ -968,7 +974,8 @@ pub struct Config {
     pub share_idle_timeout_secs: u64,
     /// Client request headers a private share forwards to the guest. `None`
     /// (TARIT_SHARE_PRIVATE_FORWARD_HEADERS unset) forwards every header except
-    /// the gateway's control set, `Authorization` and `Cookie`; `Some` forwards
+    /// the gateway's control set, and also drops `Authorization` and `Cookie`
+    /// when the share's owner or VM involves a service key; `Some` forwards
     /// exactly the listed headers (still never the control set).
     pub share_private_forward_headers: Option<std::sync::Arc<[axum::http::HeaderName]>>,
 }
