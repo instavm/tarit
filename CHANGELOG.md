@@ -25,8 +25,9 @@ versions may contain breaking changes.
   `conntrack` even with networking disabled. See [host requirements](orch/docs/OPERATIONS.md).
 - Every TAP now drops traffic to Azure WireServer (`168.63.129.16`), the guest
   pool, IPv4 link-local and the operator ranges in the new
-  `TARIT_DENY_EGRESS_CIDRS` before routing or destination NAT, whatever the
-  VM's egress allowlist, and new connections routed toward a guest are dropped.
+  `TARIT_DENY_EGRESS_CIDRS` before routing or destination NAT and again after
+  it, whatever the VM's egress allowlist, and new connections routed toward a
+  guest are dropped.
   `TARIT_PRODUCTION=1` refuses to start without `TARIT_DENY_EGRESS_CIDRS`, and
   a `TARIT_GUEST_DNS` resolver inside a denied range (the Azure-provided
   `168.63.129.16` included) is rejected at startup. Rolling back to an earlier

@@ -1003,6 +1003,7 @@ impl NetProvisioner {
         validate_complete_effective_security_policies(
             &policies,
             &self.uplink,
+            &self.denied_destinations,
             &nat,
             &forward,
             &input,
@@ -1099,9 +1100,10 @@ impl NetProvisioner {
                 alloc.tap
             )));
         }
+        let forward_guards = 5 + forward_denied_guard_cidrs(&self.denied_destinations).count();
         for (chain, kind, minimum_rules) in [
             (NFT_CHAIN, TaritdNftRuleKind::Nat, 1),
-            (NFT_FWD_CHAIN, TaritdNftRuleKind::Guard, 5),
+            (NFT_FWD_CHAIN, TaritdNftRuleKind::Guard, forward_guards),
             (NFT_INPUT_CHAIN, TaritdNftRuleKind::Input, 3),
         ] {
             let listing = command_stdout("nft", &["-a", "list", "chain", "ip", NFT_TABLE, chain])?;
@@ -1958,6 +1960,14 @@ pub(crate) fn denied_egress_destinations(operator: &[Ipv4Net]) -> Vec<Ipv4Net> {
     denied
 }
 
+/// Denied destinations that need their own forward guard. The guest pool and
+/// link-local already have one (`ForwardLateralGuard`, `ForwardLinkLocalGuard`).
+fn forward_denied_guard_cidrs(denied: &[Ipv4Net]) -> impl Iterator<Item = Ipv4Net> + '_ {
+    denied.iter().copied().filter(|cidr| {
+        nft_ipv4_daddr(*cidr) != GUEST_POOL_CIDR && nft_ipv4_daddr(*cidr) != LINK_LOCAL_CIDR
+    })
+}
+
 /// The TAP's netdev ingress chain sees each guest frame before prerouting, so
 /// its destination drops act on the address the guest chose, before routing or
 /// any DNAT can rewrite it. The TAP's own host address stays reachable for
@@ -2154,6 +2164,32 @@ fn tap_provision_argv(
             "comment".into(),
             guard_comment.clone(),
         ],
+    ]);
+    // The ingress drops judge the destination the guest wrote. These judge
+    // the one the packet is forwarded to, after any DNAT on the host, so a
+    // translation cannot carry an allowed address into a denied range.
+    argv.extend(forward_denied_guard_cidrs(denied).map(|cidr| {
+        vec![
+            "nft".into(),
+            "add".into(),
+            "rule".into(),
+            "ip".into(),
+            NFT_TABLE.into(),
+            NFT_FWD_CHAIN.into(),
+            "iifname".into(),
+            interface.clone(),
+            "ip".into(),
+            "saddr".into(),
+            alloc.guest_ip.clone(),
+            "ip".into(),
+            "daddr".into(),
+            nft_ipv4_daddr(cidr),
+            "drop".into(),
+            "comment".into(),
+            guard_comment.clone(),
+        ]
+    }));
+    argv.extend([
         vec![
             "nft".into(),
             "add".into(),
@@ -3914,6 +3950,7 @@ fn validate_security_rule_order(
                 SecurityRuleRole::ForwardSourceGuard,
                 SecurityRuleRole::ForwardLateralGuard,
                 SecurityRuleRole::ForwardLinkLocalGuard,
+                SecurityRuleRole::ForwardDeniedGuard,
                 SecurityRuleRole::ForwardUplinkGuard,
                 SecurityRuleRole::ForwardInboundGuard,
             ];
@@ -3979,6 +4016,7 @@ fn validate_security_rule_order(
 fn validate_complete_effective_security_policies(
     allocations: &[(NetAlloc, EgressPolicy)],
     uplink: &str,
+    denied: &[Ipv4Net],
     nat: &str,
     forward: &str,
     input: &str,
@@ -3988,7 +4026,7 @@ fn validate_complete_effective_security_policies(
     validate_taritd_security_chain(NFT_INPUT_CHAIN, input)?;
     for (alloc, policy) in allocations {
         validate_complete_masquerade_policy(alloc, uplink, nat)?;
-        validate_complete_forward_policy(alloc, policy, uplink, forward)?;
+        validate_complete_forward_policy(alloc, policy, uplink, denied, forward)?;
         validate_complete_input_policy(alloc, input)?;
     }
     for (chain, listing) in [
@@ -4083,6 +4121,7 @@ fn validate_complete_forward_policy(
     alloc: &NetAlloc,
     policy: &EgressPolicy,
     uplink: &str,
+    denied: &[Ipv4Net],
     listing: &str,
 ) -> Result<(), OrchError> {
     let rules = allocation_rules(NFT_FWD_CHAIN, listing, alloc)?;
@@ -4140,6 +4179,18 @@ fn validate_complete_forward_policy(
         };
         guard_positions.push(position);
     }
+    for cidr in forward_denied_guard_cidrs(denied) {
+        guard_positions.push(exactly_one_rule(
+            alloc,
+            &rules,
+            SecurityRuleRole::ForwardDeniedGuard,
+            &format!(
+                "iifname {tap} ip saddr {} ip daddr {} drop",
+                alloc.guest_ip,
+                nft_ipv4_daddr(cidr)
+            ),
+        )?);
+    }
 
     let mut expected_allows = Vec::with_capacity(policy.allowlist.len());
     let mut seen_allows = BTreeSet::new();
@@ -4190,6 +4241,7 @@ fn validate_complete_forward_policy(
                 SecurityRuleRole::ForwardSourceGuard
                     | SecurityRuleRole::ForwardLateralGuard
                     | SecurityRuleRole::ForwardLinkLocalGuard
+                    | SecurityRuleRole::ForwardDeniedGuard
                     | SecurityRuleRole::ForwardUplinkGuard
                     | SecurityRuleRole::ForwardInboundGuard
                     | SecurityRuleRole::EgressStateful
@@ -4320,6 +4372,7 @@ enum SecurityRuleRole {
     ForwardSourceGuard,
     ForwardLateralGuard,
     ForwardLinkLocalGuard,
+    ForwardDeniedGuard,
     ForwardUplinkGuard,
     ForwardInboundGuard,
     InputSourceGuard,
@@ -4371,6 +4424,11 @@ fn valid_taritd_security_rule(
             Some(SecurityRuleRole::ForwardLinkLocalGuard)
         }
         (NFT_FWD_CHAIN, TaritdNftRuleKind::Guard)
+            if valid_denied_guard_rule(rule, &tap, &alloc.guest_ip) =>
+        {
+            Some(SecurityRuleRole::ForwardDeniedGuard)
+        }
+        (NFT_FWD_CHAIN, TaritdNftRuleKind::Guard)
             if valid_any_uplink_guard_rule(rule, &tap, &alloc.guest_ip) =>
         {
             Some(SecurityRuleRole::ForwardUplinkGuard)
@@ -4414,6 +4472,23 @@ fn valid_taritd_security_rule(
         }
         _ => None,
     }
+}
+
+/// A forward drop of one denied destination. Any canonical CIDR is recognized,
+/// so a rule written under an earlier `TARIT_DENY_EGRESS_CIDRS` can still be
+/// reclaimed; `validate_complete_forward_policy` requires the current list.
+fn valid_denied_guard_rule(rule: &str, tap: &str, guest_ip: &str) -> bool {
+    let words = rule.split_whitespace().collect::<Vec<_>>();
+    matches!(
+        words.as_slice(),
+        ["iifname", interface, "ip", "saddr", source, "ip", "daddr", cidr, "drop"]
+            if *interface == tap
+                && *source == guest_ip
+                && parse_ipv4_egress_cidr(cidr, cidr)
+                    .ok()
+                    .map(nft_ipv4_daddr)
+                    .is_some_and(|canonical| canonical == *cidr)
+    )
 }
 
 fn valid_any_uplink_guard_rule(rule: &str, tap: &str, guest_ip: &str) -> bool {
@@ -5122,6 +5197,44 @@ esac
                     "ip",
                     "saddr",
                     "172.16.0.2",
+                    "ip",
+                    "daddr",
+                    "10.1.0.0/16",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
+                    "iifname",
+                    "\"insta0\"",
+                    "ip",
+                    "saddr",
+                    "172.16.0.2",
+                    "ip",
+                    "daddr",
+                    "168.63.129.16",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
+                    "iifname",
+                    "\"insta0\"",
+                    "ip",
+                    "saddr",
+                    "172.16.0.2",
                     "oifname",
                     "!=",
                     "\"eth0\"",
@@ -5364,6 +5477,25 @@ esac
                     "ip",
                     "daddr",
                     "169.254.0.0/16",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
+                    "iifname",
+                    "\"insta0\"",
+                    "ip",
+                    "saddr",
+                    "172.16.0.2",
+                    "ip",
+                    "daddr",
+                    "168.63.129.16",
                     "drop",
                     "comment",
                     "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
@@ -5884,6 +6016,7 @@ esac
         assert!(validate_complete_effective_security_policies(
             &[(alloc.clone(), policy.clone())],
             "eth0",
+            &[],
             &nat,
             &legacy_forward,
             &input,
@@ -5892,6 +6025,7 @@ esac
         validate_complete_effective_security_policies(
             &[(alloc, policy)],
             "eth0",
+            &[],
             &nat,
             &forward,
             &input,
@@ -6287,6 +6421,7 @@ case "${0##*/}:$*" in
       echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 12"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 13"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 18"
+      echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 26"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 14"
       echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 19"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 15"
@@ -6852,6 +6987,7 @@ case "${0##*/}:$*" in
       echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 12"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 15"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 24"
+      echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 26"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 16"
       echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 25"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 19"
@@ -6869,7 +7005,7 @@ case "${0##*/}:$*" in
     ;;
   "nft:delete rule ip taritd_nat post handle 11") touch "$TARIT_TEST_FAKE_STATE.policy7-nat-cleaned" ;;
   "nft:delete rule ip taritd_nat vm_egress handle 12") touch "$TARIT_TEST_FAKE_STATE.policy7-guard-cleaned" ;;
-  "nft:delete rule ip taritd_nat vm_egress handle 15"|"nft:delete rule ip taritd_nat vm_egress handle 16"|"nft:delete rule ip taritd_nat vm_egress handle 24") touch "$TARIT_TEST_FAKE_STATE.policy7-guard-cleaned" ;;
+  "nft:delete rule ip taritd_nat vm_egress handle 15"|"nft:delete rule ip taritd_nat vm_egress handle 16"|"nft:delete rule ip taritd_nat vm_egress handle 24"|"nft:delete rule ip taritd_nat vm_egress handle 26") touch "$TARIT_TEST_FAKE_STATE.policy7-guard-cleaned" ;;
   "nft:delete rule ip taritd_nat vm_egress handle 19") touch "$TARIT_TEST_FAKE_STATE.policy7-egress-cleaned" ;;
   "nft:delete rule ip taritd_nat vm_egress handle 13") touch "$TARIT_TEST_FAKE_STATE.policy8-guard-cleaned" ;;
   "nft:delete rule ip taritd_nat vm_input handle 14") touch "$TARIT_TEST_FAKE_STATE.policy7-input-cleaned" ;;
@@ -7529,6 +7665,7 @@ esac
         validate_complete_effective_security_policies(
             &[(alloc.clone(), policy)],
             "lo",
+            &denied,
             &chain(NFT_CHAIN),
             &chain(NFT_FWD_CHAIN),
             &chain(NFT_INPUT_CHAIN),
@@ -7784,6 +7921,7 @@ forward_rules() {
   echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 11"
   echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 12"
   echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 14"
+  echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 16"
   echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 13"
   echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 15"
   if [ -e "$TARIT_TEST_STATE.replaced" ]; then
@@ -8060,6 +8198,98 @@ esac
         assert_eq!(maximum.load(Ordering::SeqCst), 1);
     }
 
+    /// The listing nft would print for `plan` in `chain`, one rule per line.
+    fn generated_chain_listing(plan: &[Vec<String>], chain: &str) -> String {
+        plan.iter()
+            .filter(|argv| argv.get(3).is_some_and(|family| family == "ip"))
+            .filter(|argv| argv.get(5).is_some_and(|name| name == chain))
+            .enumerate()
+            .map(|(index, argv)| format!("{} # handle {}\n", argv[6..].join(" "), index + 1))
+            .collect()
+    }
+
+    #[test]
+    fn translated_destinations_are_checked_against_the_current_deny_list() {
+        let alloc = NetAlloc::for_idx(7);
+        let configured = denied_egress_destinations(&["10.1.0.0/16".parse().unwrap()]);
+        let policy = EgressPolicy {
+            allowlist: normalize_egress_allowlist(&["0.0.0.0/0".into()]).unwrap(),
+            allow_existing: true,
+        };
+        let listings = |denied: &[Ipv4Net]| {
+            let mut plan = tap_provision_argv(&alloc, "eth0", None, denied);
+            plan.push(masquerade_nft_argv(&alloc, "eth0"));
+            plan.extend(
+                egress_policy_argv(&alloc, &policy.allowlist, policy.allow_existing).unwrap(),
+            );
+            (
+                generated_chain_listing(&plan, NFT_CHAIN),
+                generated_chain_listing(&plan, NFT_FWD_CHAIN),
+                generated_chain_listing(&plan, NFT_INPUT_CHAIN),
+            )
+        };
+        let validate = |denied: &[Ipv4Net], (nat, forward, input): &(String, String, String)| {
+            validate_complete_effective_security_policies(
+                &[(alloc.clone(), policy.clone())],
+                "eth0",
+                denied,
+                nat,
+                forward,
+                input,
+            )
+        };
+
+        let current = listings(&configured);
+        validate(&configured, &current).unwrap();
+        // WireServer and every operator range get a forward drop on the
+        // translated destination, ahead of the broadest allow.
+        for daddr in ["10.1.0.0/16", "168.63.129.16"] {
+            let guard = format!(
+                "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr {daddr} drop comment {}",
+                nft_quote(&guard_comment(&alloc))
+            );
+            let guard = current.1.find(&guard).unwrap();
+            let allow = current.1.find("ip daddr 0.0.0.0/0 accept").unwrap();
+            assert!(guard < allow, "{}", current.1);
+        }
+
+        // Rules written under an earlier deny list are recognized, so recovery
+        // can delete them, but they never pass as the current policy.
+        let earlier = listings(&denied_egress_destinations(&[]));
+        assert!(earlier
+            .1
+            .lines()
+            .all(|line| is_recognized_taritd_rule(NFT_FWD_CHAIN, line)));
+        assert!(validate(&configured, &earlier).is_err());
+        let different = listings(&denied_egress_destinations(&["10.2.0.0/16"
+            .parse()
+            .unwrap()]));
+        assert!(different
+            .1
+            .lines()
+            .all(|line| is_recognized_taritd_rule(NFT_FWD_CHAIN, line)));
+        assert!(validate(&configured, &different).is_err());
+        assert!(validate(&denied_egress_destinations(&[]), &current).is_err());
+
+        // A denied-range drop is not accepted under any other tag.
+        let retagged = current.1.replacen(
+            &format!(
+                "ip daddr 168.63.129.16 drop comment {}",
+                nft_quote(&guard_comment(&alloc))
+            ),
+            &format!(
+                "ip daddr 168.63.129.16 drop comment {}",
+                nft_quote(&egress_comment(&alloc))
+            ),
+            1,
+        );
+        assert!(validate(
+            &configured,
+            &(current.0.clone(), retagged, current.2.clone())
+        )
+        .is_err());
+    }
+
     #[test]
     fn complete_policy_validation_rejects_each_missing_reordered_or_duplicated_rule() {
         let alloc = NetAlloc::for_idx(7);
@@ -8071,6 +8301,7 @@ esac
         assert!(validate_complete_effective_security_policies(
             &[(alloc.clone(), policy.clone())],
             "eth0",
+            &[],
             &nat,
             &forward,
             &input,
@@ -8113,6 +8344,7 @@ esac
                 validate_complete_effective_security_policies(
                     &[(alloc.clone(), policy.clone())],
                     "eth0",
+                    &[],
                     &nat,
                     &candidate_forward,
                     &candidate_input,
@@ -8154,6 +8386,7 @@ esac
                 validate_complete_effective_security_policies(
                     &[(alloc.clone(), policy.clone())],
                     "eth0",
+                    &[],
                     &nat,
                     &candidate_forward,
                     &candidate_input,
@@ -8208,6 +8441,7 @@ esac
                 validate_complete_effective_security_policies(
                     &[(alloc.clone(), policy.clone())],
                     "eth0",
+                    &[],
                     &nat,
                     &candidate_forward,
                     &candidate_input,
@@ -8232,6 +8466,7 @@ esac
             validate_complete_effective_security_policies(
                 &[(alloc.clone(), policy.clone())],
                 "eth0",
+                &[],
                 &nat,
                 &wrong_guard_uplink,
                 &input,
@@ -8244,6 +8479,7 @@ esac
             validate_complete_effective_security_policies(
                 &[(alloc, policy)],
                 "eth0",
+                &[],
                 &wrong_nat_uplink,
                 &forward,
                 &input,

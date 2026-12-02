@@ -723,6 +723,32 @@ cleanup_expected_uplink() {
     awk '/ dev / { for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
 }
 
+# The denied destinations that get their own forward guard on the translated
+# destination: WireServer and every TARIT_DENY_EGRESS_CIDRS range, in the
+# order taritd programs them, a /32 listed as a bare address.
+forward_denied_guard_daddrs() {
+  python3 -c '
+import ipaddress
+import sys
+
+guarded = {ipaddress.IPv4Network("172.16.0.0/16"), ipaddress.IPv4Network("169.254.0.0/16")}
+operator = [cidr.strip() for cidr in sys.argv[1].split(",") if cidr.strip()]
+denied = {ipaddress.IPv4Network(cidr) for cidr in ["168.63.129.16/32"] + operator}
+for network in sorted(denied - guarded, key=lambda n: (int(n.network_address), n.prefixlen)):
+    print(network.network_address if network.prefixlen == 32 else network)
+' "${TARIT_DENY_EGRESS_CIDRS:-}"
+}
+
+# A forward drop of one denied destination under any deny list, so cleanup can
+# remove rules written before TARIT_DENY_EGRESS_CIDRS changed.
+any_denied_guard_rule() {
+  local rule=$1 tap=$2 guest=$3 tag=$4 daddr
+  daddr=${rule#"iifname \"$tap\" ip saddr $guest ip daddr "}
+  daddr=${daddr%" drop comment \"taritd-guard $tag\""}
+  [[ "$rule" == "iifname \"$tap\" ip saddr $guest ip daddr $daddr drop comment \"taritd-guard $tag\"" &&
+    "$daddr" =~ ^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$ ]]
+}
+
 recognized_managed_cleanup_rule() {
   local chain=$1 line=$2 tap=$3 tag=$4 guest=$5 uplink=$6 rule
   [[ "$line" =~ \#\ handle\ [0-9]+$ ]] || return 1
@@ -736,6 +762,7 @@ recognized_managed_cleanup_rule() {
       [[ "$rule" == "iifname \"$tap\" ip saddr != $guest counter drop comment \"taritd-guard $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest ip daddr 172.16.0.0/16 drop comment \"taritd-guard $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest ip daddr 169.254.0.0/16 drop comment \"taritd-guard $tag\"" ]] ||
+        any_denied_guard_rule "$rule" "$tap" "$guest" "$tag" ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest oifname != \"$uplink\" drop comment \"taritd-guard $tag\"" ]] ||
         [[ "$rule" == "oifname \"$tap\" ct state new drop comment \"taritd-guard $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest ct state established,related accept comment \"taritd-egress $tag\"" ]] ||
@@ -1207,7 +1234,7 @@ assert_known_tarit_tap() {
 }
 
 assert_closed_tarit_chain_for_tap() {
-  local listing=$1 chain=$2 tap=$3 vm_id=$4 guest=$5 uplink=$6 line rule comment
+  local listing=$1 chain=$2 tap=$3 vm_id=$4 guest=$5 uplink=$6 line rule comment daddr
   while IFS= read -r line; do
     line=$(normalize_nft_rule "$line")
     [[ "$line" == "table "* || "$line" == "chain "* || "$line" == "}" ||
@@ -1229,6 +1256,14 @@ assert_closed_tarit_chain_for_tap() {
     comment=${line#* comment \"}
     comment=${comment%%\"*}
     rule=$(normalize_nft_counter "$rule")
+    daddr=${rule#"iifname \"$tap\" ip saddr $guest ip daddr "}
+    daddr=${daddr%" drop"}
+    if [ "$chain" = vm_egress ] &&
+      [ "$rule" = "iifname \"$tap\" ip saddr $guest ip daddr $daddr drop" ] &&
+      [ "$comment" = "taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap" ] &&
+      forward_denied_guard_daddrs | grep -Fx -- "$daddr" >/dev/null; then
+      continue
+    fi
     case "$chain:$rule:$comment" in
       "vm_egress:iifname \"$tap\" ip saddr != $guest counter drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest ip daddr 172.16.0.0/16 drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
@@ -1315,7 +1350,7 @@ assert_input_rule_order() {
 }
 
 assert_recovered_policy() {
-  local vm_id=$1 tap=$2 guest=$3 slot=${2#insta} forward input nat
+  local vm_id=$1 tap=$2 guest=$3 slot=${2#insta} forward input nat daddr
   local uplink=$4
   [ "$(sysctl -n "net.ipv6.conf.$tap.disable_ipv6")" = 1 ] ||
     fail "recovered TAP permits IPv6: $tap"
@@ -1326,6 +1361,9 @@ assert_recovered_policy() {
   require_rule "$forward" "iifname \"$tap\" ip saddr != $guest counter"
   require_rule "$forward" "iifname \"$tap\" ip saddr $guest ip daddr 172.16.0.0/16 drop"
   require_rule "$forward" "iifname \"$tap\" ip saddr $guest ip daddr 169.254.0.0/16 drop"
+  while IFS= read -r daddr; do
+    require_rule "$forward" "iifname \"$tap\" ip saddr $guest ip daddr $daddr drop"
+  done < <(forward_denied_guard_daddrs)
   require_rule "$forward" "iifname \"$tap\" ip saddr $guest oifname != \"$uplink\" drop"
   require_rule "$forward" "oifname \"$tap\" ct state new drop"
   assert_egress_rule_order "$forward" "$tap" "$guest" "$vm_id"
@@ -1571,6 +1609,31 @@ assert_recovered_policy "$VM_B" "$TAP_B" "$GUEST_B" "$UPLINK"
   fail "restart left the prior-owner sentinel policy installed"
 expect_guest_success "$VM_A" "$GUEST_CURL"
 expect_guest_success "$VM_B" "$GUEST_CURL"
+
+# The forward chain checks the translated destination too. For one restart the
+# reachable test endpoint becomes an infrastructure range, and the host
+# rewrites an allowed address to it. Guest A's allowlist admits the translated
+# destination, so only the forward guard can refuse the connection.
+nft add table ip "$BOUNDARY_NAT_TABLE"
+nft add chain ip "$BOUNDARY_NAT_TABLE" pre \
+  '{ type nat hook prerouting priority -100 ; policy accept ; }'
+nft add rule ip "$BOUNDARY_NAT_TABLE" pre \
+  iifname "$TAP_A" ip daddr "$BOUNDARY_CONTROL_IP" tcp dport "$EGRESS_TEST_PORT" dnat to "$EGRESS_TEST_IP"
+expect_guest_success "$VM_A" "timeout 8 nc -z -w 5 $BOUNDARY_CONTROL_IP $EGRESS_TEST_PORT"
+DENY_EGRESS_CIDRS_BASE=$TARIT_DENY_EGRESS_CIDRS
+stop_taritd
+export TARIT_DENY_EGRESS_CIDRS="$DENY_EGRESS_CIDRS_BASE,$EGRESS_TEST_IP/32"
+start_taritd
+assert_recovered_policy "$VM_A" "$TAP_A" "$GUEST_A" "$UPLINK"
+expect_guest_denial "$VM_A" "timeout 8 nc -z -w 5 $BOUNDARY_CONTROL_IP $EGRESS_TEST_PORT"
+stop_taritd
+export TARIT_DENY_EGRESS_CIDRS=$DENY_EGRESS_CIDRS_BASE
+start_taritd
+assert_recovered_policy "$VM_A" "$TAP_A" "$GUEST_A" "$UPLINK"
+assert_recovered_policy "$VM_B" "$TAP_B" "$GUEST_B" "$UPLINK"
+expect_guest_success "$VM_A" "timeout 8 nc -z -w 5 $BOUNDARY_CONTROL_IP $EGRESS_TEST_PORT"
+remove_boundary_fixtures || fail "could not remove the translation test NAT table"
+expect_guest_success "$VM_A" "$GUEST_CURL"
 
 delete_vm "$VM_A"
 OLD_VM_A=$VM_A

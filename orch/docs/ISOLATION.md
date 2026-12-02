@@ -83,8 +83,11 @@ IPv4 packets addressed to:
 
 The ingress hook runs before prerouting, so the drop is decided on the
 destination the guest wrote, before routing and before any destination NAT on
-the host can replace it. Egress allowlists are evaluated later, in the forward
-chain, and only for packets that passed these drops: an allowlist entry that
+the host can replace it. The forward chain then drops the same ranges again on
+the destination after any destination NAT, ahead of the egress allowlist, so a
+host rule that rewrites an allowed address cannot carry guest traffic into a
+denied range. Egress allowlists are evaluated in the forward chain only for
+packets that passed both sets of drops: an allowlist entry that
 covers a denied range (`0.0.0.0/0` included) is accepted by the API but opens
 nothing inside it. Entries entirely inside link-local are still rejected with
 `400`; entries inside an operator range are not, so the API does not disclose

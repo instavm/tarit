@@ -287,8 +287,9 @@ When enabled, `taritd`:
    chain drops, before routing or destination NAT, every packet addressed to the
    `172.16.0.0/16` VM pool, IPv4 link-local `169.254.0.0/16` (cloud instance
    metadata), Azure WireServer `168.63.129.16` or a range in
-   `TARIT_DENY_EGRESS_CIDRS`, whatever the allowlist. The forward guards let
-   guest traffic leave only through the detected uplink and drop every new
+   `TARIT_DENY_EGRESS_CIDRS`, whatever the allowlist; the forward chain drops
+   the same ranges again on the destination after any DNAT. The forward
+   guards let guest traffic leave only through the detected uplink and drop every new
    connection routed toward the tap; established and related return traffic
    remains allowed. See [ISOLATION.md](ISOLATION.md#network-boundary).
 10. Appends a Linux `ip=` kernel command-line fragment so the guest configures `eth0`.
