@@ -748,6 +748,10 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/pty/sessions/{pty_id}/resize",
             post(crate::pty::resize_session),
         )
+        .route(
+            "/v1/vms/{id}/idle-policy",
+            get(crate::idle::get_idle_policy).put(crate::idle::put_idle_policy),
+        )
         .route("/v1/vms/{id}/exec", post(crate::sandbox_api::exec_vm))
         .route(
             "/v1/vms/{id}/files",
@@ -1963,6 +1967,9 @@ async fn create_vm_impl(
     let egress = req.egress.take();
     if let Some(egress) = &egress {
         crate::net::normalize_tenant_egress_allowlist(&egress.allowlist)?;
+    }
+    if let Some(secs) = req.idle_timeout_secs {
+        crate::idle::validate_idle_timeout(secs)?;
     }
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
@@ -3458,6 +3465,21 @@ async fn fork_vm(
                     "failed to remove fork child whose egress policy could not be inherited");
             }
             return Err(error);
+        }
+        // The child also keeps the source's idle timeout. Both policies are
+        // on this node only when the source runs here; a fork from another
+        // node starts without one.
+        if let (None, Some(source_owner)) = (&source_host, source.owner_key.as_deref()) {
+            if let Err(error) = crate::idle::inherit_idle_timeout(
+                &state,
+                source_id,
+                source_owner,
+                child_id,
+                &identity.tenant,
+            ) {
+                tracing::warn!(vm = %child_id, %error,
+                    "fork child did not inherit its source's idle timeout");
+            }
         }
         audit::record(
             &state,
@@ -6895,6 +6917,7 @@ pub(crate) mod tests {
             cmdline: None,
             volumes: Vec::new(),
             egress: None,
+            idle_timeout_secs: None,
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -7553,6 +7576,7 @@ pub(crate) mod tests {
             cmdline: None,
             volumes: Vec::new(),
             egress: None,
+            idle_timeout_secs: None,
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),

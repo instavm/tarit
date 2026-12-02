@@ -259,6 +259,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/vms/{id}/idle-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a VM's idle timeout and how long it has been idle */
+        get: operations["getVmIdlePolicy"];
+        /**
+         * Set or clear a VM's idle timeout
+         * @description A VM with an idle timeout is hibernated once nothing has used it for that long, and is woken by
+         *     the next exec, file, PTY, SSH or share request. Hibernation keeps the VM's memory and disk, so
+         *     processes continue where they stopped.
+         *
+         *     Use is what the API can see: a command or file transfer in progress, an open PTY or SSH
+         *     connection, a share request or tunnel being proxied, and any request that reaches the VM. A
+         *     process inside the guest with none of those open does not keep the VM awake; it is frozen with
+         *     the VM and continues on wake. Setting the policy counts as use.
+         *
+         *     The timeout survives hibernation and is inherited by forks of the VM made on the same node.
+         */
+        put: operations["setVmIdlePolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/vms/{id}/exec": {
         parameters: {
             query?: never;
@@ -1171,6 +1201,8 @@ export interface components {
                 /** @default false */
                 allow_existing: boolean;
             };
+            /** @description Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`. */
+            idle_timeout_secs?: number;
         };
         VmVolumeAttachmentRequest: {
             /** Format: uuid */
@@ -1344,6 +1376,20 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        IdlePolicy: {
+            /** Format: uuid */
+            vm_id: string;
+            /** @description Seconds without use after which the VM is hibernated. `null` when it is never hibernated for being idle. */
+            idle_timeout_secs: number | null;
+            /** @description A command, file transfer, PTY, SSH session or share request is open on the VM right now. */
+            in_use: boolean;
+            /** @description Seconds since the VM was last used. `null` while it is in use or not running. */
+            idle_secs: number | null;
+        };
+        IdlePolicyRequest: {
+            /** @description Seconds without use after which the VM is hibernated. `null` or absent turns idle hibernation off. */
+            idle_timeout_secs?: number | null;
+        };
         /** @description A command to run in a VM. Give exactly one of `command` and `argv`. */
         ExecRequest: {
             /** @description A shell command line, run with `sh -c`. */
@@ -1477,7 +1523,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -2254,6 +2300,117 @@ export interface operations {
                 content?: never;
             };
             /** @description VM is not running or paused */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmIdlePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Idle policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdlePolicy"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    setVmIdlePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IdlePolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated idle policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdlePolicy"];
+                };
+            };
+            /** @description `idle_timeout_secs` is outside 5 to 2592000 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (these requests are not forwarded between nodes) */
             409: {
                 headers: {
                     [name: string]: unknown;

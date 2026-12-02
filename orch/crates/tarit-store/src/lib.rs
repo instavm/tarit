@@ -434,6 +434,12 @@ impl Store {
                created_at TEXT NOT NULL,
                updated_at TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS vm_idle_policies (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               idle_timeout_secs INTEGER NOT NULL CHECK (idle_timeout_secs > 0),
+               updated_at TEXT NOT NULL
+             );
              CREATE INDEX IF NOT EXISTS usage_outbox_unsent ON usage_outbox(sent);
              CREATE INDEX IF NOT EXISTS audit_outbox_unsent ON audit_outbox(sent);
              CREATE INDEX IF NOT EXISTS usage_outbox_window_end ON usage_outbox(window_end);
@@ -1714,6 +1720,81 @@ impl Store {
             ));
         }
         Ok(())
+    }
+
+    /// The idle timeout of one VM, if it has one.
+    pub fn get_idle_timeout(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<u64>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT idle_timeout_secs FROM vm_idle_policies
+                 WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| sql_i64_to_u64(row.get(0)?, 0, "invalid idle timeout"),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Set or, with `None`, clear a VM's idle timeout. A row that belongs to
+    /// another tenant is left alone and reported as a conflict.
+    pub fn set_idle_timeout(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        idle_timeout_secs: Option<u64>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let Some(secs) = idle_timeout_secs else {
+            self.conn.execute(
+                "DELETE FROM vm_idle_policies WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+            return Ok(());
+        };
+        if secs == 0 {
+            return Err(StoreError::Conflict("idle timeout must be positive".into()));
+        }
+        let changed = self.conn.execute(
+            "INSERT INTO vm_idle_policies (vm_id, owner_key, idle_timeout_secs, updated_at)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(vm_id) DO UPDATE SET
+               idle_timeout_secs = excluded.idle_timeout_secs,
+               updated_at = excluded.updated_at
+             WHERE vm_idle_policies.owner_key = excluded.owner_key",
+            params![
+                vm_id.to_string(),
+                owner_key,
+                u64_to_sql_i64(secs)?,
+                now.to_rfc3339(),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict(
+                "idle policy belongs to another tenant".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every VM with an idle timeout: `(vm_id, owner_key, idle_timeout_secs)`.
+    pub fn list_idle_timeouts(&self) -> Result<Vec<(Uuid, String, u64)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id, owner_key, idle_timeout_secs FROM vm_idle_policies")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            Ok((
+                parse_uuid_col(&vm_id, 0)?,
+                row.get::<_, String>(1)?,
+                sql_i64_to_u64(row.get(2)?, 2, "invalid idle timeout")?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     pub fn delete_egress_policy(&self, owner_key: &str, vm_id: Uuid) -> Result<(), StoreError> {
@@ -5928,6 +6009,38 @@ mod tests {
         store
             .update_egress_policy("second", id, 1, &[], false, Timestamp::now())
             .unwrap();
+    }
+
+    #[test]
+    fn idle_timeout_is_tenant_scoped_and_clearable() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = Uuid::new_v4();
+        let now = Timestamp::now();
+        assert_eq!(store.get_idle_timeout("tenant-a", vm).unwrap(), None);
+        store
+            .set_idle_timeout("tenant-a", vm, Some(300), now)
+            .unwrap();
+        store
+            .set_idle_timeout("tenant-a", vm, Some(60), now)
+            .unwrap();
+        assert_eq!(store.get_idle_timeout("tenant-a", vm).unwrap(), Some(60));
+        // Another tenant can neither read, replace nor clear it.
+        assert_eq!(store.get_idle_timeout("tenant-b", vm).unwrap(), None);
+        assert!(matches!(
+            store.set_idle_timeout("tenant-b", vm, Some(5), now),
+            Err(StoreError::Conflict(_))
+        ));
+        store.set_idle_timeout("tenant-b", vm, None, now).unwrap();
+        assert_eq!(
+            store.list_idle_timeouts().unwrap(),
+            vec![(vm, "tenant-a".to_string(), 60)]
+        );
+        assert!(matches!(
+            store.set_idle_timeout("tenant-a", vm, Some(0), now),
+            Err(StoreError::Conflict(_))
+        ));
+        store.set_idle_timeout("tenant-a", vm, None, now).unwrap();
+        assert!(store.list_idle_timeouts().unwrap().is_empty());
     }
 
     #[test]

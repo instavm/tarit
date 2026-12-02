@@ -858,7 +858,16 @@ pub struct CreateVmRequest {
     /// `PATCH /v1/egress/vm/{id}`. Without it a networked VM can reach nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<EgressUpdateRequest>,
+    /// Hibernate the VM once it has gone this long unused. It wakes on the
+    /// next request. Never, when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
 }
+
+/// Shortest and longest idle timeout a VM can be given. Below the minimum a
+/// VM would hibernate between two steps of one task.
+pub const MIN_IDLE_TIMEOUT_SECS: u64 = 5;
+pub const MAX_IDLE_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
 
 fn default_memory_mib() -> u64 {
     256
@@ -1046,6 +1055,7 @@ pub mod audit_action {
     pub const ATTACH_PTY: &str = "attach_pty";
     pub const SSH_ATTEMPT: &str = "ssh_attempt";
     pub const UPDATE_EGRESS: &str = "update_egress";
+    pub const UPDATE_IDLE_POLICY: &str = "update_idle_policy";
     pub const CREATE_SHARE: &str = "create_share";
     pub const UPDATE_SHARE: &str = "update_share";
     pub const REVOKE_SHARE: &str = "revoke_share";

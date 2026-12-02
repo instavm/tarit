@@ -23,6 +23,10 @@ versions may contain breaking changes.
   session listener on vsock port 1021 and the VMM an `attach_agent` request.
   An older image answers these endpoints with 422. `POST /v1/execute` is
   unchanged.
+- A VM can be given an idle timeout (`idle_timeout_secs` on create, or
+  `PUT /v1/vms/{id}/idle-policy`). It is hibernated once nothing has used it
+  for that long and wakes on the next request. The fleet schema gains a
+  nullable `fleet_hibernations.idle_timeout_secs` column, added on startup.
 
 ### Changed
 

@@ -8,6 +8,7 @@ mod cluster;
 mod config;
 mod disk;
 mod gateway;
+mod idle;
 mod image;
 mod internal;
 mod metrics;
@@ -743,6 +744,7 @@ async fn run_server(
     );
     let vm_exit_reconciler = spawn_vm_exit_reconciler(state.clone(), shutdown_rx.clone());
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
+    let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
@@ -756,6 +758,7 @@ async fn run_server(
             outbox_flusher,
             Some(vm_exit_reconciler),
             Some(artifact_gc),
+            Some(idle_reaper),
             Some(artifact_repair),
             Some(shutdown_signal_task),
         ],

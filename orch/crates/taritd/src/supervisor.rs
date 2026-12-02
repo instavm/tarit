@@ -8394,6 +8394,15 @@ impl VmmSupervisor {
             .ok_or_else(|| OrchError::Conflict(format!("vm {id} has no active network")))
     }
 
+    /// Whether traffic is being proxied to the VM right now: every share
+    /// request and tunnel holds a network lease for as long as it lasts.
+    pub(crate) fn network_lease_active(&self, id: Uuid) -> bool {
+        self.network_leases
+            .lock()
+            .map(|leases| leases.get(&id).is_some_and(|lease| lease.active > 0))
+            .unwrap_or(true)
+    }
+
     pub(crate) fn acquire_network_lease(
         self: &Arc<Self>,
         id: Uuid,

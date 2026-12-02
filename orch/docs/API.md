@@ -473,6 +473,38 @@ Response `200`: updated `VmRecord` with `status: "hibernated"`.
 Status codes: `200`, `401`, `403`, `404`, `409` (VM is not running), `500`,
 `503` (durable artifact or peer lifecycle requirements are unavailable).
 
+### Idle timeout: `/v1/vms/{id}/idle-policy`
+
+A VM with an idle timeout is hibernated once nothing has used it for that long, and is woken by the next request that needs it: exec, files, a PTY or SSH connection, or a share. Hibernation keeps memory and disk, so the VM continues where it stopped. While hibernated it holds no RAM or CPU on the host.
+
+Set the timeout when creating the VM (`"idle_timeout_secs": 300` in `POST /v1/vms`) or later:
+
+```sh
+curl -X PUT -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"idle_timeout_secs": 300}' http://127.0.0.1:8080/v1/vms/$VM/idle-policy
+```
+
+`idle_timeout_secs` is between `5` and `2592000` (30 days); `null` turns idle hibernation off. `GET` and `PUT` both return:
+
+```json
+{ "vm_id": "uuid", "idle_timeout_secs": 300, "in_use": false, "idle_secs": 42 }
+```
+
+What counts as use:
+
+- a command (`/exec`, `/v1/execute`) or file transfer in progress,
+- an open PTY or SSH connection,
+- a share request or WebSocket being proxied to the VM,
+- any request that reaches the VM, and setting the policy itself.
+
+A process running inside the guest with none of those open does not keep the VM awake. It is frozen with the VM and continues when the VM wakes, so a long background job should be given a timeout longer than the job, or polled.
+
+An idle VM is hibernated within about a second of its timeout passing. A request that arrives while it is being hibernated waits and then wakes it; it is never served by a VM that is going away. If hibernation fails (for example, no room for the snapshot) the VM keeps running and the attempt is retried after a minute. Each idle hibernation is recorded in the audit log as `hibernate` with `idle_secs` and `idle_timeout_secs` in the detail.
+
+The timeout survives hibernation and wake, including a wake on another fleet node, and is inherited by a fork made on the node that runs the source. A VM restored from a snapshot or branch starts without one. The policy is served by the node that runs the VM; a request to another node returns `409`.
+
+Status codes: `200`, `400` (out of range), `401`, `403`, `404`, `409`.
+
 ### `POST /v1/vms/{id}/resume`
 
 Resolve the owner and resume a paused or suspended VM. A hibernated VM is

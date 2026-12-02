@@ -382,6 +382,18 @@ impl PtyRegistry {
         sessions.retain(|_, session| session.vm_id != vm_id);
     }
 
+    /// PTY and SSH connections open on the VM right now.
+    pub(crate) fn vm_connections(&self, vm_id: Uuid) -> usize {
+        self.active_connections
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .by_vm
+            .get(&vm_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn try_acquire_connection(
         &self,
         tenant: &str,

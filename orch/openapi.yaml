@@ -224,6 +224,11 @@ components:
             allow_existing:
               type: boolean
               default: false
+        idle_timeout_secs:
+          type: integer
+          minimum: 5
+          maximum: 2592000
+          description: Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
     VmVolumeAttachmentRequest:
       type: object
       additionalProperties: false
@@ -496,6 +501,31 @@ components:
         updated_at:
           type: string
           format: date-time
+    IdlePolicy:
+      type: object
+      required: [vm_id, idle_timeout_secs, in_use, idle_secs]
+      properties:
+        vm_id:
+          type: string
+          format: uuid
+        idle_timeout_secs:
+          type: [integer, "null"]
+          description: Seconds without use after which the VM is hibernated. `null` when it is never hibernated for being idle.
+        in_use:
+          type: boolean
+          description: A command, file transfer, PTY, SSH session or share request is open on the VM right now.
+        idle_secs:
+          type: [integer, "null"]
+          description: Seconds since the VM was last used. `null` while it is in use or not running.
+    IdlePolicyRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        idle_timeout_secs:
+          type: [integer, "null"]
+          minimum: 5
+          maximum: 2592000
+          description: Seconds without use after which the VM is hibernated. `null` or absent turns idle hibernation off.
     ExecRequest:
       type: object
       description: A command to run in a VM. Give exactly one of `command` and `argv`.
@@ -708,7 +738,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -1204,6 +1234,76 @@ paths:
           description: VM not found
         "409":
           description: VM is not running or paused
+  /v1/vms/{id}/idle-policy:
+    get:
+      operationId: getVmIdlePolicy
+      summary: Get a VM's idle timeout and how long it has been idle
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Idle policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdlePolicy"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (these requests are not forwarded between nodes)
+    put:
+      operationId: setVmIdlePolicy
+      summary: Set or clear a VM's idle timeout
+      description: |
+        A VM with an idle timeout is hibernated once nothing has used it for that long, and is woken by
+        the next exec, file, PTY, SSH or share request. Hibernation keeps the VM's memory and disk, so
+        processes continue where they stopped.
+
+        Use is what the API can see: a command or file transfer in progress, an open PTY or SSH
+        connection, a share request or tunnel being proxied, and any request that reaches the VM. A
+        process inside the guest with none of those open does not keep the VM awake; it is frozen with
+        the VM and continues on wake. Setting the policy counts as use.
+
+        The timeout survives hibernation and is inherited by forks of the VM made on the same node.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IdlePolicyRequest"
+      responses:
+        "200":
+          description: Updated idle policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdlePolicy"
+        "400":
+          description: "`idle_timeout_secs` is outside 5 to 2592000"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (these requests are not forwarded between nodes)
   /v1/vms/{id}/exec:
     post:
       operationId: execVm

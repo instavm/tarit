@@ -26,6 +26,7 @@ AuditEventAction = Literal[
     "suspend",
     "update_branch",
     "update_egress",
+    "update_idle_policy",
     "update_share",
     "write_file",
 ]
@@ -56,6 +57,7 @@ AUDIT_EVENT_ACTION_VALUES: set[AuditEventAction] = {
     "suspend",
     "update_branch",
     "update_egress",
+    "update_idle_policy",
     "update_share",
     "write_file",
 }

@@ -803,6 +803,9 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                     store
                         .delete_egress_policy(owner_key, id)
                         .map_err(crate::api::store_err)?;
+                    store
+                        .set_idle_timeout(owner_key, id, None, Timestamp::now())
+                        .map_err(crate::api::store_err)?;
                     // A scale-to-zero VM has no supervisor runtime to clean,
                     // but its durable hibernation relation still owns the
                     // snapshot binding. Remove it as part of the retryable
@@ -1394,10 +1397,59 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     let state = state.clone();
     let req = req.clone();
     let worker_state = state.clone();
-    run_supervised_lifecycle(&state, id, move |task| async move {
+    let idle_timeout_secs = req.idle_timeout_secs;
+    if let Some(secs) = idle_timeout_secs {
+        crate::idle::validate_idle_timeout(secs)?;
+    }
+    let record = run_supervised_lifecycle(&state, id, move |task| async move {
         create_local_owned(&worker_state, &req, id, &task).await
     })
-    .await
+    .await?;
+    // The policy lives on the node that runs the VM, which is this one
+    // whether the request arrived here or was placed here by a peer.
+    if let (Some(secs), Some(owner)) = (idle_timeout_secs, record.owner_key.as_deref()) {
+        if let Err(error) = set_idle_timeout_local(&state, record.id, owner, Some(secs)) {
+            // All or nothing, like a create-time egress policy.
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose idle timeout could not be stored");
+            }
+            return Err(error);
+        }
+    }
+    Ok(record)
+}
+
+/// The VM's idle timeout in seconds, if it has one.
+pub(crate) fn idle_timeout_local(
+    state: &AppState,
+    id: Uuid,
+    owner_key: &str,
+) -> Result<Option<u64>, OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_idle_timeout(owner_key, id)
+        .map_err(crate::api::store_err)
+}
+
+/// Set or clear the VM's idle timeout. Setting it counts as use, so the VM
+/// gets a full timeout from now.
+pub(crate) fn set_idle_timeout_local(
+    state: &AppState,
+    id: Uuid,
+    owner_key: &str,
+    idle_timeout_secs: Option<u64>,
+) -> Result<(), OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .set_idle_timeout(owner_key, id, idle_timeout_secs, Timestamp::now())
+        .map_err(crate::api::store_err)?;
+    state.activity.touch(id);
+    Ok(())
 }
 
 /// The spawn configuration a warm VM must have to serve `req`, or `None` when
@@ -2312,6 +2364,9 @@ pub async fn exec_local(
     gate_deadline: Option<tokio::time::Instant>,
 ) -> Result<(i32, String, String, u64), OrchError> {
     let vm_id = expected_vm.id;
+    // In use from before the wake until the command ends, so an idle
+    // timeout cannot hibernate the VM under a queued or running command.
+    let _in_use = state.activity.begin(vm_id);
     ensure_active_local_owned(state, vm_id, None, Some(expected_vm)).await?;
     let gate = state.supervisor.operation_gate(vm_id)?;
     let operation = lock_operation_gate(gate, vm_id, gate_deadline).await?;
@@ -2399,11 +2454,15 @@ pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
         })??;
     if worker_converged {
         if let Some(owner) = policy_owner.as_deref() {
-            state
+            let store = state
                 .store
                 .lock()
-                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+            store
                 .delete_egress_policy(owner, id)
+                .map_err(crate::api::store_err)?;
+            store
+                .set_idle_timeout(owner, id, None, Timestamp::now())
                 .map_err(crate::api::store_err)?;
         }
         return Ok(());
@@ -2677,13 +2736,28 @@ pub async fn hibernate_local(
     id: Uuid,
     identity: &crate::config::ApiIdentity,
 ) -> Result<VmRecord, OrchError> {
+    hibernate_local_if(state, id, identity, None).await
+}
+
+/// A check made once hibernation holds the VM's gates. Returning false
+/// abandons the hibernation before the guest is touched.
+pub(crate) type HibernateCondition = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Hibernate, but only if `condition` still holds once no request can be
+/// activating the VM. Refused with a conflict when it does not.
+pub(crate) async fn hibernate_local_if(
+    state: &AppState,
+    id: Uuid,
+    identity: &crate::config::ApiIdentity,
+    condition: Option<HibernateCondition>,
+) -> Result<VmRecord, OrchError> {
     ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
     let worker_state = state.clone();
     let identity = identity.clone();
     // An HTTP timeout must not abandon a paused guest or a durable wake path.
     // DELETE and shutdown already wait for supervisor-owned lifecycle workers.
     run_supervised_lifecycle(state, id, move |task| async move {
-        hibernate_local_owned(&worker_state, id, &identity, &task).await
+        hibernate_local_owned(&worker_state, id, &identity, &task, condition).await
     })
     .await
 }
@@ -2693,6 +2767,7 @@ async fn hibernate_local_owned(
     id: Uuid,
     identity: &crate::config::ApiIdentity,
     task: &OwnedTaskControl,
+    condition: Option<HibernateCondition>,
 ) -> Result<VmRecord, OrchError> {
     // Activation cleanup must not retire the newly captured wake image before
     // prepare_hibernation has installed its durable binding.
@@ -2700,6 +2775,11 @@ async fn hibernate_local_owned(
     let _activation = activation.lock().await;
     let _operation = lock_live_operation_gate(state, id).await?;
     let current = ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
+    if condition.is_some_and(|holds| !holds()) {
+        return Err(OrchError::Conflict(format!(
+            "VM {id} came into use before it could be hibernated"
+        )));
+    }
     // Check revision exhaustion before pausing or persisting a wake path.
     let record = terminal_record(state, id, VmStatus::Hibernated)?;
     if let Err(error) = prepare_hibernation(state, id, &current, identity).await {
@@ -2826,6 +2906,7 @@ async fn finish_hibernation(state: &AppState, id: Uuid) -> Result<(), OrchError>
                 owner_key: owner_key.clone(),
                 artifact_id: snapshot.snapshot_id,
                 egress_policy: get_egress_policy_local(state, id, owner_key)?,
+                idle_timeout_secs: idle_timeout_local(state, id, owner_key)?,
                 created_at: hibernation.created_at,
                 updated_at: hibernation.updated_at,
             })
@@ -3006,6 +3087,9 @@ pub async fn recover_hibernated_on_stale_owner(
         store
             .upsert_recovered_egress_policy(&durable.egress_policy)
             .map_err(crate::api::store_err)?;
+        store
+            .set_idle_timeout(&owner_key, id, durable.idle_timeout_secs, Timestamp::now())
+            .map_err(crate::api::store_err)?;
     }
     commit_vm_record(state, claimed.clone())?;
     refresh_running_lifecycle(state, &claimed)?;
@@ -3159,14 +3243,19 @@ async fn ensure_active_local_owned(
     if let Some(expected) = expected_vm {
         ensure_vm_incarnation(expected, &current)?;
     }
-    if current.status == VmStatus::Hibernated {
-        resume_hibernated_local_locked(state, id, false).await
+    let active = if current.status == VmStatus::Hibernated {
+        resume_hibernated_local_locked(state, id, false).await?
     } else {
         if current.status == VmStatus::Running {
             cleanup_hibernation_snapshots_for_vm(state, id).await?;
         }
-        Ok(current)
-    }
+        current
+    };
+    // Every way into a VM passes here. Stamping the use while the gate is
+    // held means an idle hibernation, which rechecks under the same gate,
+    // can never slip in between this caller's activation and its use.
+    state.activity.touch(id);
+    Ok(active)
 }
 
 async fn resume_hibernated_local(
@@ -6715,10 +6804,22 @@ mod tests {
         assert!(!socket.exists());
     }
 
+    /// What asks for the hibernation under test.
+    #[derive(Clone, Copy, PartialEq)]
+    enum HibernateTrigger {
+        /// `POST /v1/vms/{id}/hibernate`.
+        Request,
+        /// The idle reaper, for a VM past its idle timeout.
+        IdleTimeout,
+        /// A conditional hibernation whose condition fails under the gates.
+        ConditionFails,
+    }
+
     fn check_hibernation_capture(
         fault: Option<LifecycleFault>,
         fail_snapshot: bool,
         delete_during_capture: bool,
+        trigger: HibernateTrigger,
     ) {
         use std::io::{Read, Write};
         use std::os::unix::fs::OpenOptionsExt;
@@ -6850,7 +6951,7 @@ mod tests {
                     let worker_state = request_state.clone();
                     run_supervised_lifecycle(&request_state, id, move |task| async move {
                         task_tx.send(Arc::clone(&task)).unwrap();
-                        hibernate_local_owned(&worker_state, id, &identity, &task).await
+                        hibernate_local_owned(&worker_state, id, &identity, &task, None).await
                     })
                     .await
                 });
@@ -6861,9 +6962,48 @@ mod tests {
                     .expect("DELETE must converge despite the failed capture");
                 request.await.expect("hibernate waiter must complete")
             } else {
-                hibernate_local(&state, id, &identity).await
+                match trigger {
+                    HibernateTrigger::Request => hibernate_local(&state, id, &identity).await,
+                    HibernateTrigger::IdleTimeout => {
+                        set_idle_timeout_local(&state, id, "test", Some(5)).unwrap();
+                        let mut retry_after = Vec::new();
+                        // Setting the timeout counted as use: nothing is due.
+                        crate::idle::reap_idle(&state, &mut retry_after).await;
+                        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+                        state
+                            .activity
+                            .age_for_test(std::time::Duration::from_secs(6));
+                        crate::idle::reap_idle(&state, &mut retry_after).await;
+                        assert!(retry_after.is_empty());
+                        get_local(&state, id)
+                    }
+                    HibernateTrigger::ConditionFails => {
+                        hibernate_local_if(&state, id, &identity, Some(Arc::new(|| false))).await
+                    }
+                }
             }
         });
+        if trigger == HibernateTrigger::ConditionFails {
+            // Refused before the guest was touched: still running, never
+            // paused, and nothing captured.
+            assert!(matches!(result, Err(OrchError::Conflict(_))), "{result:?}");
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+            assert!(state
+                .store
+                .lock()
+                .unwrap()
+                .get_hibernation("test", id)
+                .is_err());
+            state.supervisor.stop_vm(id).unwrap();
+            server.join().unwrap();
+            let requests = requests_rx.into_iter().collect::<Vec<_>>();
+            assert!(
+                matches!(requests.as_slice(), [tarit_vmm_client::ApiRequest::Stop]),
+                "{requests:?}"
+            );
+            std::fs::remove_file(&scratch).unwrap();
+            return;
+        }
         if fail_snapshot {
             assert!(result
                 .unwrap_err()
@@ -6998,7 +7138,17 @@ mod tests {
 
     #[test]
     fn hibernation_stays_paused_until_stop() {
-        check_hibernation_capture(None, false, false);
+        check_hibernation_capture(None, false, false, HibernateTrigger::Request);
+    }
+
+    #[test]
+    fn an_idle_vm_past_its_timeout_is_hibernated_by_the_reaper() {
+        check_hibernation_capture(None, false, false, HibernateTrigger::IdleTimeout);
+    }
+
+    #[test]
+    fn a_conditional_hibernation_is_refused_before_the_guest_is_paused() {
+        check_hibernation_capture(None, false, false, HibernateTrigger::ConditionFails);
     }
 
     #[test]
@@ -7008,18 +7158,18 @@ mod tests {
             LifecycleFault::SQLite,
             LifecycleFault::CacheCommit,
         ] {
-            check_hibernation_capture(Some(fault), false, false);
+            check_hibernation_capture(Some(fault), false, false, HibernateTrigger::Request);
         }
     }
 
     #[test]
     fn failed_hibernation_capture_resumes_the_source() {
-        check_hibernation_capture(None, true, false);
+        check_hibernation_capture(None, true, false, HibernateTrigger::Request);
     }
 
     #[test]
     fn delete_during_failed_hibernation_capture_converges_without_resume() {
-        check_hibernation_capture(None, true, true);
+        check_hibernation_capture(None, true, true, HibernateTrigger::Request);
     }
 
     #[test]
@@ -7169,6 +7319,7 @@ mod tests {
             cmdline: None,
             volumes: Vec::new(),
             egress: None,
+            idle_timeout_secs: None,
         };
 
         let by_image = runtime
@@ -7775,6 +7926,7 @@ mod tests {
                 cmdline: None,
                 volumes: Vec::new(),
                 egress: None,
+                idle_timeout_secs: None,
             },
         );
         let id = Uuid::new_v4();
@@ -7810,6 +7962,7 @@ mod tests {
                         cmdline: None,
                         volumes: Vec::new(),
                         egress: None,
+                        idle_timeout_secs: None,
                     },
                 )
                 .await
