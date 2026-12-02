@@ -3060,8 +3060,7 @@ static void session_list_dir(int fd, const struct session_request *req) {
 
 static void session_stat(int fd, const struct session_request *req) {
     struct stat st;
-    /* Follow links, but still describe a link whose target is missing. */
-    if (req->path == NULL || (stat(req->path, &st) < 0 && lstat(req->path, &st) < 0)) {
+    if (req->path == NULL || lstat(req->path, &st) < 0) {
         send_session_error(fd, req->path == NULL ? EINVAL : errno, "stat");
         return;
     }

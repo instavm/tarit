@@ -365,6 +365,11 @@ static struct outcome *path_op(uint8_t op, const char *path, const char *path2, 
     return run(&b);
 }
 
+static void assert_stat_is_link(const char *path) {
+    struct outcome *o = path_op(SESSION_OP_STAT, path, NULL, 0);
+    assert(o->ok && o->out_len == 31 && o->out[0] == 'l');
+}
+
 static void test_files(const char *dir) {
     char path[PATH_MAX], other[PATH_MAX], sub[PATH_MAX];
     snprintf(path, sizeof(path), "%s/a/b/hello.txt", dir);
@@ -415,14 +420,17 @@ static void test_files(const char *dir) {
      * the link. */
     snprintf(other, sizeof(other), "%s/link", dir);
     assert(symlink(path, other) == 0);
+    assert(stat(path, &st) == 0);
+    ino_t old_inode = st.st_ino;
     o = write_file(other, "via link", 0, -1);
     assert(o->ok);
     assert(lstat(other, &st) == 0 && S_ISLNK(st.st_mode));
+    assert_stat_is_link(other);
     read_whole(path, text, sizeof(text));
     assert(strcmp(text, "via link") == 0);
     /* The target is replaced the way a regular file is: it keeps its mode,
      * and an upload the host abandons leaves its contents. */
-    assert(stat(path, &st) == 0 && (st.st_mode & 07777) == 0600);
+    assert(stat(path, &st) == 0 && st.st_ino != old_inode && (st.st_mode & 07777) == 0600);
     open_begin(&b, SESSION_OP_WRITE_FILE);
     open_text(&b, SESSION_FIELD_PATH, other);
     s = start_session(&b);
@@ -444,6 +452,7 @@ static void test_files(const char *dir) {
     assert(o->ok && o->ok_value == 8);
     assert(lstat(other, &st) == 0 && S_ISLNK(st.st_mode));
     assert(lstat(chained, &st) == 0 && S_ISLNK(st.st_mode));
+    assert_stat_is_link(chained);
     read_whole(path, text, sizeof(text));
     assert(strcmp(text, "two hops") == 0);
     assert(unlink(chained) == 0);
@@ -460,6 +469,7 @@ static void test_files(const char *dir) {
     char missing[PATH_MAX];
     snprintf(missing, sizeof(missing), "%s/a/b/made-by-link", dir);
     assert(symlink(missing, other) == 0);
+    assert_stat_is_link(other);
     open_begin(&b, SESSION_OP_WRITE_FILE);
     open_text(&b, SESSION_FIELD_PATH, other);
     s = start_session(&b);
@@ -469,9 +479,17 @@ static void test_files(const char *dir) {
     o = write_file(other, "created", 0, -1);
     assert(o->ok && o->ok_value == 7);
     assert(lstat(other, &st) == 0 && S_ISLNK(st.st_mode));
+    assert_stat_is_link(other);
     read_whole(missing, text, sizeof(text));
     assert(strcmp(text, "created") == 0);
     assert(unlink(missing) == 0);
+    assert(unlink(other) == 0);
+
+    /* A link to a directory can be inspected, but a file write fails. */
+    assert(symlink(sub, other) == 0);
+    o = write_file(other, "x", 0, -1);
+    assert(o->failed && o->error == (uint32_t)EISDIR);
+    assert_stat_is_link(other);
     assert(unlink(other) == 0);
 
     o = path_op(SESSION_OP_STAT, path, NULL, 0);
