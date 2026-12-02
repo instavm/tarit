@@ -91,5 +91,30 @@ class BusyRetryTests(unittest.TestCase):
             gate.request_through_busy("POST", "/v1/vms/x/snapshot", {}, {200, 409})
 
 
+
+class SnapshotResponseTest(unittest.TestCase):
+    ID = "00000000-0000-0000-0000-00000000000a"
+    PARENT = "00000000-0000-0000-0000-00000000000b"
+
+    def test_first_snapshot_answers_only_its_id(self) -> None:
+        MODULE.Gate.check_snapshot_response({"snapshot_id": self.ID})
+
+    def test_later_snapshot_may_name_its_parent(self) -> None:
+        MODULE.Gate.check_snapshot_response(
+            {"snapshot_id": self.ID, "parent_snapshot_id": self.PARENT}
+        )
+
+    def test_anything_else_still_fails(self) -> None:
+        for row in (
+            {},
+            {"parent_snapshot_id": self.PARENT},
+            {"snapshot_id": self.ID, "name": "unexpected"},
+            {"snapshot_id": self.ID, "parent_snapshot_id": self.PARENT, "path": "/x"},
+            {"snapshot_id": self.ID, "parent_snapshot_id": "not-a-uuid"},
+            {"snapshot_id": self.ID, "parent_snapshot_id": self.ID},
+        ):
+            with self.subTest(row=row), self.assertRaises((AssertionError, ValueError)):
+                MODULE.Gate.check_snapshot_response(row)
+
 if __name__ == "__main__":
     unittest.main()
