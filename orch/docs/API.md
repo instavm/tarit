@@ -996,26 +996,109 @@ File reads, writes and removals are recorded in the audit log as `read_file`, `w
 
 ### `PATCH /v1/egress/vm/{id}`
 
-Resolve owner and update the running VM's egress allowlist through the VMM.
+Replace the VM's egress allowlist. A networked VM can reach only what its
+allowlist names; without one it can reach nothing. taritd enforces the policy
+on the host with nftables, outside the guest.
 
 Request:
 
 ```json
 {
-  "allowlist": ["10.0.0.0/8:443/tcp"],
+  "allowlist": ["api.github.com:443", "pypi.org:443", "1.1.1.1:53/udp", "10.0.0.0/8:443/tcp"],
   "allow_existing": true
 }
 ```
 
-`allow_existing` defaults to `false`. Entries entirely inside IPv4 link-local `169.254.0.0/16` are rejected with `400`: the host always drops that range.
+Each entry is a destination, optionally followed by `:port` and `/tcp` or
+`/udp` (TCP when only a port is given; every port and protocol when there is
+no port):
+
+| Destination | Example | Notes |
+|---|---|---|
+| IPv4 address or CIDR | `10.0.0.0/8:443/tcp` | Entries entirely inside link-local `169.254.0.0/16` are rejected: the host always drops that range. |
+| Host name | `api.github.com:443` | Fully qualified ASCII name. No wildcards. At most 16 per policy. |
+
+A policy holds at most 256 rules, and a host name counts as 12. `allow_existing`
+(default `false`) keeps connections that are already established.
 
 Response `200`:
 
 ```json
-{ "rules_applied": 1 }
+{ "rules_applied": 4 }
 ```
 
-Status codes: `200`, `401`, `403`, `404`, `409` (VM is stopped), `500`.
+Status codes: `200`, `400` (bad rule, or no host networking), `401`, `403`,
+`404`, `409` (VM is stopped), `500`.
+
+The same policy can be given as `egress` on `POST /v1/vms`, and read or
+replaced with compare-and-swap at `GET`/`PUT /v1/vms/{id}/egress-policy`. It
+survives hibernation and is inherited by forks.
+
+#### Host names
+
+taritd resolves each host name and allows the public IPv4 addresses it
+resolves to. The stored policy keeps the name; the addresses follow it.
+
+- Names are resolved with the resolvers the guests are given
+  (`TARIT_GUEST_DNS`), or the host's resolver when none are configured, when
+  the policy is set, when the VM wakes, and every
+  `TARIT_EGRESS_DNS_REFRESH_SECS` (default 30) while it runs.
+- An address stays allowed for `TARIT_EGRESS_DNS_HOLD_SECS` (default 3600)
+  after a lookup last returned it, and at most the 12 most recently seen
+  addresses of a name are kept.
+- A name never opens a private, loopback, link-local or other special-purpose
+  address, whatever its DNS zone answers. Allow those by CIDR.
+- A name that does not resolve allows nothing.
+- The guest resolves names itself, so the policy must also let it reach its
+  resolver, for example `1.1.1.1:53/udp`.
+- When a name's addresses change, the VM's rules are replaced, which holds its
+  traffic for a moment.
+
+The guest and taritd resolve independently. A name served from a large
+rotating address pool can give the guest an address taritd has not seen yet,
+and that connection is refused until the next refresh. For such destinations
+allow the provider's published CIDRs. Connections are matched by address, so a
+name also opens any other site hosted on the same address and port.
+
+### `GET /v1/vms/{id}/egress-policy/resolved`
+
+Show what the VM's policy allows right now. Use it to find out why a
+connection from a VM is refused.
+
+Response `200`:
+
+```json
+{
+  "vm_id": "uuid",
+  "revision": 2,
+  "allow_existing": true,
+  "rules": [
+    { "rule": "1.1.1.1:53/udp", "kind": "address" },
+    {
+      "rule": "api.github.com:443/tcp",
+      "kind": "domain",
+      "addresses": ["140.82.112.5", "140.82.113.6"],
+      "resolved_at": "2026-12-02T10:15:00Z"
+    },
+    {
+      "rule": "internal.example.com:443/tcp",
+      "kind": "domain",
+      "addresses": [],
+      "error": "resolved to no public IPv4 address"
+    }
+  ],
+  "applied": ["1.1.1.1:53/udp", "140.82.112.5:443/tcp", "140.82.113.6:443/tcp"],
+  "refresh_interval_secs": 30,
+  "hold_secs": 3600
+}
+```
+
+`applied` lists the address rules installed on the host and is present only
+while the VM runs with host networking. `error` is the last lookup failure of
+a name; addresses from earlier lookups stay listed until they expire.
+
+Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
+this request is not forwarded between nodes).
 
 ### `GET /v1/cluster`
 

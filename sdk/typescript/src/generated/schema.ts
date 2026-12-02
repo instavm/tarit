@@ -838,14 +838,48 @@ export interface paths {
         };
         /**
          * Read durable desired egress policy
-         * @description Returns the tenant-scoped policy that survives hibernation. A VM with no explicit policy has revision 1 and default-deny semantics.
+         * @description Returns the tenant-scoped policy that survives hibernation, as declared (host names are returned as names). A VM with no explicit policy has revision 1 and default-deny semantics.
          */
         get: operations["getVmEgressPolicy"];
         /**
          * Compare-and-swap durable desired egress policy
-         * @description Persists the policy before applying it. For a hibernated VM it is installed during network provisioning before the resumed guest starts.
+         * @description Persists the policy before applying it. For a hibernated VM it is installed during network provisioning before the resumed guest starts. Entries use the grammar described for PATCH /v1/egress/vm/{id}, host names included.
          */
         put: operations["setVmEgressPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/egress-policy/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Show what a VM's egress policy allows right now
+         * @description For each allowlist entry that names a host: the addresses it currently opens, when it last
+         *     resolved, and the last lookup error if there was one. `applied` lists the address rules
+         *     installed on the host for a running VM. Use it to find out why a connection from a VM is
+         *     refused.
+         *
+         *     The server resolves host names with the resolvers the guests are given (`TARIT_GUEST_DNS`),
+         *     or the host's resolver when none are configured, every `refresh_interval_secs`. An address
+         *     stays allowed for `hold_secs` after a lookup last returned it. A name never opens a private,
+         *     loopback, link-local or other special-purpose address; allow those by CIDR. A name that does
+         *     not resolve allows nothing.
+         *
+         *     The guest resolves names on its own, so the policy must also let it reach its resolver
+         *     (for example `1.1.1.1:53/udp`). A name served from a large rotating address pool can give
+         *     the guest an address the server has not seen yet; that connection is refused until the next
+         *     refresh. For such destinations allow the provider's published CIDRs.
+         */
+        get: operations["getVmResolvedEgressPolicy"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -1198,6 +1232,39 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        ResolvedEgressRule: {
+            /** @description The allowlist entry as stored in the policy. */
+            rule: string;
+            /** @enum {string} */
+            kind: "address" | "domain";
+            /** @description For a host name, the IPv4 addresses it currently opens. */
+            addresses?: string[];
+            /**
+             * Format: date-time
+             * @description When the host name last resolved to at least one public address.
+             */
+            resolved_at?: string;
+            /** @description Why the last lookup of the host name failed. Addresses from earlier lookups stay allowed until they expire. */
+            error?: string;
+        };
+        ResolvedEgressPolicy: {
+            /** Format: uuid */
+            vm_id: string;
+            /**
+             * Format: uint64
+             * @description Revision of the stored policy this describes.
+             */
+            revision: number;
+            allow_existing: boolean;
+            /** @description One entry per allowlist entry, in the policy's order. */
+            rules: components["schemas"]["ResolvedEgressRule"][];
+            /** @description The address rules installed on the host. Present only while the VM runs with orchestrator-provisioned networking. */
+            applied?: string[];
+            /** Format: uint64 */
+            refresh_interval_secs: number;
+            /** Format: uint64 */
+            hold_secs: number;
+        };
         /** @description Tenant-safe VM record. Host identity, filesystem paths, VMM socket, process id, boot arguments, and ownership metadata are never exposed. */
         VmRecord: {
             /** Format: uuid */
@@ -1253,7 +1320,7 @@ export interface components {
             rootfs_path?: string;
             cmdline?: string;
             volumes?: components["schemas"]["VmVolumeAttachmentRequest"][];
-            /** @description Egress policy applied as the VM is created, in the same form as PATCH /v1/egress/vm/{id}. Without one, a networked VM can reach nothing. Invalid policies are rejected before anything is created; if the policy cannot be applied, the VM is removed and the create fails. */
+            /** @description Egress policy applied as the VM is created, in the same form as PATCH /v1/egress/vm/{id}, host names included. Without one, a networked VM can reach nothing. Invalid policies are rejected before anything is created; if the policy cannot be applied, the VM is removed and the create fails. */
             egress?: {
                 allowlist: string[];
                 /** @default false */
@@ -4307,7 +4374,11 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** @description Egress allow rules, for example "10.0.0.0/8:443/tcp". */
+                    /**
+                     * @description Egress allow rules. Each is an IPv4 address or CIDR, or a host name, optionally followed by `:port` and `/tcp` or `/udp` (TCP when only a port is given): `10.0.0.0/8:443/tcp`, `1.1.1.1:53/udp`, `api.github.com:443`.
+                     *
+                     *     A host name is resolved by the server and allows the public IPv4 addresses it resolves to; see `GET /v1/vms/{id}/egress-policy/resolved`. At most 16 host names, no wildcards, and each counts as 12 rules toward the limit of 256.
+                     */
                     allowlist: string[];
                     /** @default false */
                     allow_existing?: boolean;
@@ -4458,6 +4529,56 @@ export interface operations {
                 content?: never;
             };
             /** @description Revision mismatch or invalid lifecycle state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmResolvedEgressPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The policy as enforced */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolvedEgressPolicy"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
             409: {
                 headers: {
                     [name: string]: unknown;

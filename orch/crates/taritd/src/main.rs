@@ -8,6 +8,7 @@ mod cli;
 mod cluster;
 mod config;
 mod disk;
+mod egress_names;
 mod gateway;
 mod idle;
 mod image;
@@ -641,6 +642,10 @@ async fn run_server(
         pty_registry: Arc::new(pty::PtyRegistry::new(pty_limits)),
         activity: Arc::new(activity::VmActivity::new(agent_limits.sessions_per_vm)),
         agent_limits,
+        egress_names: Arc::new(egress_names::EgressNames::new(
+            Arc::new(egress_names::DnsLookup::new(&config.guest_dns)),
+            egress_names::EgressDnsLimits::from_env().context("load egress DNS settings")?,
+        )),
         supervisor: Arc::clone(&supervisor),
         scheduler: scheduler.clone(),
         peer: Arc::new(peer),
@@ -746,6 +751,7 @@ async fn run_server(
     let vm_exit_reconciler = spawn_vm_exit_reconciler(state.clone(), shutdown_rx.clone());
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
     let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
+    let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
@@ -760,6 +766,7 @@ async fn run_server(
             Some(vm_exit_reconciler),
             Some(artifact_gc),
             Some(idle_reaper),
+            Some(egress_refresher),
             Some(artifact_repair),
             Some(shutdown_signal_task),
         ],
@@ -2866,6 +2873,7 @@ mod tests {
             pty_registry: Arc::new(pty::PtyRegistry::default()),
             activity: Default::default(),
             agent_limits: Default::default(),
+            egress_names: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

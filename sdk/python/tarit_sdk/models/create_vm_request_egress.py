@@ -13,9 +13,9 @@ T = TypeVar("T", bound="CreateVmRequestEgress")
 
 @_attrs_define
 class CreateVmRequestEgress:
-    """Egress policy applied as the VM is created, in the same form as PATCH /v1/egress/vm/{id}. Without one, a networked
-    VM can reach nothing. Invalid policies are rejected before anything is created; if the policy cannot be applied, the
-    VM is removed and the create fails.
+    """Egress policy applied as the VM is created, in the same form as PATCH /v1/egress/vm/{id}, host names included.
+    Without one, a networked VM can reach nothing. Invalid policies are rejected before anything is created; if the
+    policy cannot be applied, the VM is removed and the create fails.
 
         Attributes:
             allowlist (list[str]):

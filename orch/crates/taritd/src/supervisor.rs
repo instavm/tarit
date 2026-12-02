@@ -8823,6 +8823,13 @@ impl VmmSupervisor {
         })
     }
 
+    /// The address rules currently installed for a running VM, as the
+    /// network layer recorded them. `None` without provisioned networking.
+    pub(crate) fn applied_egress(&self, id: Uuid) -> Option<Vec<String>> {
+        let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
+        self.net.as_ref()?.applied_egress(&alloc)
+    }
+
     pub fn update_egress(
         &self,
         id: Uuid,

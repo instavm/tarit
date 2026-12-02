@@ -34,8 +34,8 @@ class CreateVmRequest:
             cmdline (str | Unset):
             volumes (list[VmVolumeAttachmentRequest] | Unset):
             egress (CreateVmRequestEgress | Unset): Egress policy applied as the VM is created, in the same form as PATCH
-                /v1/egress/vm/{id}. Without one, a networked VM can reach nothing. Invalid policies are rejected before anything
-                is created; if the policy cannot be applied, the VM is removed and the create fails.
+                /v1/egress/vm/{id}, host names included. Without one, a networked VM can reach nothing. Invalid policies are
+                rejected before anything is created; if the policy cannot be applied, the VM is removed and the create fails.
             idle_timeout_secs (int | Unset): Hibernate the VM once nothing has used it for this many seconds; it wakes on
                 the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
     """

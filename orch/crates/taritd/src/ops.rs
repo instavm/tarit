@@ -3529,6 +3529,18 @@ async fn resume_hibernated_local_locked(
         }
     };
     let data_volumes = attached_volume_spawn_config(state, &owner_key, id).await?;
+    // The network is provisioned with the policy already in place, so host
+    // names are resolved to addresses before the VM is started.
+    let effective_egress = match desired_egress.as_ref() {
+        Some(policy) => {
+            let names = Arc::clone(&state.egress_names);
+            let declared = policy.allowlist.clone();
+            tokio::task::spawn_blocking(move || names.resolve(&declared))
+                .await
+                .map_err(|join| OrchError::Internal(format!("resolve egress names: {join}")))?
+        }
+        None => Vec::new(),
+    };
     let restore_config = VmSpawnConfig {
         boot_memory_mib: None,
         target_memory_mib: None,
@@ -3538,10 +3550,7 @@ async fn resume_hibernated_local_locked(
         rootfs_path: snapshot.rootfs_path.clone().map(Into::into),
         cmdline: cmdline.clone(),
         read_only: restored_rootfs_read_only(snapshot.rootfs_read_only),
-        egress_allowlist: desired_egress
-            .as_ref()
-            .map(|policy| policy.allowlist.clone())
-            .unwrap_or_default(),
+        egress_allowlist: effective_egress.clone(),
         egress_allow_existing: desired_egress
             .as_ref()
             .is_some_and(|policy| policy.allow_existing),
@@ -3625,10 +3634,7 @@ async fn resume_hibernated_local_locked(
                 rootfs_path: publication_record.rootfs_path.clone().map(Into::into),
                 cmdline: publication_record.cmdline.clone(),
                 read_only: publication_record.rootfs_read_only,
-                egress_allowlist: desired_egress
-                    .as_ref()
-                    .map(|policy| policy.allowlist.clone())
-                    .unwrap_or_default(),
+                egress_allowlist: effective_egress,
                 egress_allow_existing: desired_egress
                     .as_ref()
                     .is_some_and(|policy| policy.allow_existing),
@@ -5039,6 +5045,47 @@ pub async fn egress_local(
     Ok(policy.allowlist.len())
 }
 
+/// Bring the host's rules for a running VM in line with what its policy's
+/// host names resolve to now. The stored policy and its revision do not
+/// change. Returns whether the rules were replaced.
+///
+/// Replacing rules briefly holds the VM's traffic (see
+/// `NetProvisioner::apply_egress`), so this does nothing when the addresses
+/// are the ones already applied.
+pub(crate) async fn refresh_egress_names_local(
+    state: &AppState,
+    id: Uuid,
+    owner_key: &str,
+) -> Result<bool, OrchError> {
+    // Same gates, in the same order, as a policy update.
+    let activation = activation_gate(state, id)?;
+    let activation_guard = activation.lock_owned().await;
+    let vm = vm_get(state, id)?;
+    if vm.status != VmStatus::Running || vm.owner_key.as_deref() != Some(owner_key) {
+        return Ok(false);
+    }
+    let operation = lock_live_operation_gate(state, id).await?;
+    let policy = get_egress_policy_local(state, id, owner_key)?;
+    let effective = state.egress_names.expand(&policy.allowlist);
+    // Without a provisioned network there are no rules to follow the names.
+    let Some(applied) = state.supervisor.applied_egress(id) else {
+        return Ok(false);
+    };
+    if applied == effective {
+        return Ok(false);
+    }
+    let supervisor = Arc::clone(&state.supervisor);
+    let allow_existing = policy.allow_existing;
+    tokio::task::spawn_blocking(move || {
+        let _activation = activation_guard;
+        let _operation = operation;
+        supervisor.update_egress(id, effective, allow_existing)
+    })
+    .await
+    .map_err(|join| OrchError::Internal(format!("egress refresh join: {join}")))??;
+    Ok(true)
+}
+
 pub fn get_egress_policy_local(
     state: &AppState,
     id: Uuid,
@@ -5092,7 +5139,7 @@ pub async fn put_egress_policy_local(
     } else {
         Some(lock_live_operation_gate(state, id).await?)
     };
-    let allowlist = crate::net::normalize_tenant_egress_allowlist(&allowlist)?;
+    let allowlist = crate::egress_names::normalize_declared(&allowlist)?;
     let now = Timestamp::now();
     if vm.status != VmStatus::Hibernated {
         let current = get_egress_policy_local(state, id, owner_key)?;
@@ -5116,7 +5163,13 @@ pub async fn put_egress_policy_local(
                 &current,
                 &allowlist,
                 allow_existing,
-                |rules, existing| state.supervisor.update_egress(id, rules.to_vec(), existing),
+                // The stored policy keeps host names; the host is given the
+                // addresses they resolve to (this thread may block on DNS).
+                |rules, existing| {
+                    state
+                        .supervisor
+                        .update_egress(id, state.egress_names.resolve(rules), existing)
+                },
                 || {
                     state
                         .store
@@ -8790,6 +8843,7 @@ mod tests {
                 pty_registry: Arc::new(PtyRegistry::default()),
                 activity: Default::default(),
                 agent_limits: Default::default(),
+                egress_names: Default::default(),
                 supervisor,
                 scheduler,
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

@@ -1631,6 +1631,18 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Every stored egress policy, of every tenant.
+    pub fn list_egress_policies(&self) -> Result<Vec<EgressPolicyRecord>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT vm_id, owner_key, revision, allowlist_json, allow_existing,
+                    created_at, updated_at
+             FROM vm_egress_policies",
+        )?;
+        let rows = statement.query_map([], row_to_egress_policy)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Persist a desired policy with compare-and-swap semantics. A missing row
     /// behaves as the implicit default-deny revision 1 resource, so the first
     /// update must expect revision 1 and creates revision 2.

@@ -36,6 +36,11 @@ versions may contain breaking changes.
 - `POST /v1/vms/{id}/rollback` returns a running VM to one of its snapshots in
   place, keeping its id, egress policy, shares and idle timeout. Single node
   only.
+- Egress allowlist entries can name a host (`api.github.com:443`). taritd
+  resolves the name, allows the public IPv4 addresses it resolves to, and
+  follows them as they change. `GET /v1/vms/{id}/egress-policy/resolved` shows
+  what each entry currently opens. `TARIT_EGRESS_DNS_REFRESH_SECS` and
+  `TARIT_EGRESS_DNS_HOLD_SECS` tune it.
 
 ### Changed
 

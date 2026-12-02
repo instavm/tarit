@@ -260,6 +260,8 @@ pub struct AppState {
     /// Use of each VM: bounds its guest agent sessions and dates its last use.
     pub(crate) activity: Arc<crate::activity::VmActivity>,
     pub(crate) agent_limits: crate::config::AgentLimits,
+    /// Resolves the host names in egress policies; see `crate::egress_names`.
+    pub(crate) egress_names: Arc<crate::egress_names::EgressNames>,
     pub supervisor: Arc<VmmSupervisor>,
     pub scheduler: Arc<Scheduler>,
     pub peer: Arc<PeerClient>,
@@ -810,6 +812,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/vms/{id}/egress-policy",
             get(get_egress_policy).put(put_egress_policy),
+        )
+        .route(
+            "/v1/vms/{id}/egress-policy/resolved",
+            get(crate::egress_names::get_resolved_egress),
         )
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
@@ -1974,7 +1980,7 @@ async fn create_vm_impl(
     // applied once the VM exists, wherever it was placed.
     let egress = req.egress.take();
     if let Some(egress) = &egress {
-        crate::net::normalize_tenant_egress_allowlist(&egress.allowlist)?;
+        crate::egress_names::normalize_declared(&egress.allowlist)?;
     }
     if let Some(secs) = req.idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
@@ -8735,6 +8741,7 @@ pub(crate) mod tests {
                 pty_registry: Arc::new(PtyRegistry::default()),
                 activity: Default::default(),
                 agent_limits: Default::default(),
+                egress_names: Default::default(),
                 supervisor: Arc::new(VmmSupervisor::new(config.clone())),
                 scheduler: Arc::new(Scheduler::new(config)),
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

@@ -54,6 +54,9 @@ from .probe_status_status import ProbeStatusStatus
 from .pty_session_response import PtySessionResponse
 from .resize_pty_session_body import ResizePtySessionBody
 from .resize_pty_session_response_200 import ResizePtySessionResponse200
+from .resolved_egress_policy import ResolvedEgressPolicy
+from .resolved_egress_rule import ResolvedEgressRule
+from .resolved_egress_rule_kind import ResolvedEgressRuleKind
 from .restore_branch_request import RestoreBranchRequest
 from .restore_request import RestoreRequest
 from .rollback_request import RollbackRequest
@@ -139,6 +142,9 @@ __all__ = (
     "PtySessionResponse",
     "ResizePtySessionBody",
     "ResizePtySessionResponse200",
+    "ResolvedEgressPolicy",
+    "ResolvedEgressRule",
+    "ResolvedEgressRuleKind",
     "RestoreBranchRequest",
     "RestoreRequest",
     "RollbackRequest",
