@@ -25,9 +25,14 @@ TAP_B=
 TAP_C=
 IPV6_FORWARDING=
 IPV4_FORWARDING=
-BOUNDARY_NAT_TABLE=e2e_egress_boundary
-BOUNDARY_VETH=tarite2e0
-BOUNDARY_NS=
+# Boundary fixtures carry this run's PID, and cleanup removes only what this
+# run created, so it never deletes an operator's table, interface or namespace.
+BOUNDARY_NAT_TABLE="e2e_egress_boundary_$$"
+BOUNDARY_NAT_CREATED=0
+BOUNDARY_VETH="te2e$$"
+BOUNDARY_VETH_CREATED=0
+BOUNDARY_NS="tarit-e2e-$$"
+BOUNDARY_NS_CREATED=0
 VM_IDS=()
 VM_TAPS=()
 VMM_PIDS=()
@@ -968,18 +973,38 @@ delete_recorded_vms() {
   done
 }
 
+# `nft create` and `ip ... add` fail when the name exists, so a flag is set
+# only for a fixture this run made.
+create_boundary_nat_table() {
+  nft create table ip "$BOUNDARY_NAT_TABLE" ||
+    fail "could not create boundary test table $BOUNDARY_NAT_TABLE"
+  BOUNDARY_NAT_CREATED=1
+}
+
 remove_boundary_fixtures() {
   local failed=0
-  if nft list table ip "$BOUNDARY_NAT_TABLE" >/dev/null 2>&1; then
-    nft delete table ip "$BOUNDARY_NAT_TABLE" || failed=1
+  if [ "$BOUNDARY_NAT_CREATED" -eq 1 ]; then
+    if nft delete table ip "$BOUNDARY_NAT_TABLE"; then
+      BOUNDARY_NAT_CREATED=0
+    else
+      failed=1
+    fi
   fi
   # Delete the host end first: that removes the pair at once, whereas the
   # kernel tears a deleted namespace's devices down later.
-  if ip link show "$BOUNDARY_VETH" >/dev/null 2>&1; then
-    ip link del "$BOUNDARY_VETH" || failed=1
+  if [ "$BOUNDARY_VETH_CREATED" -eq 1 ]; then
+    if ip link del "$BOUNDARY_VETH"; then
+      BOUNDARY_VETH_CREATED=0
+    else
+      failed=1
+    fi
   fi
-  if [ -n "$BOUNDARY_NS" ] && ip netns list | awk '{ print $1 }' | grep -Fx -- "$BOUNDARY_NS" >/dev/null; then
-    ip netns del "$BOUNDARY_NS" || failed=1
+  if [ "$BOUNDARY_NS_CREATED" -eq 1 ]; then
+    if ip netns del "$BOUNDARY_NS"; then
+      BOUNDARY_NS_CREATED=0
+    else
+      failed=1
+    fi
   fi
   return "$failed"
 }
@@ -1552,7 +1577,7 @@ print(network.network_address + (1 if network.num_addresses > 1 else 0))
 ' "$TARIT_DENY_EGRESS_CIDRS") || fail "could not derive a probe address from TARIT_DENY_EGRESS_CIDRS"
 set_egress "$VM_A" '["0.0.0.0/0"]'
 expect_guest_success "$VM_A" "$GUEST_CURL"
-nft add table ip "$BOUNDARY_NAT_TABLE"
+create_boundary_nat_table
 nft add chain ip "$BOUNDARY_NAT_TABLE" pre \
   '{ type nat hook prerouting priority -100 ; policy accept ; }'
 for probe in "$BOUNDARY_CONTROL_IP" 168.63.129.16 169.254.169.254 "$BOUNDARY_DENIED_IP" "$GUEST_B"; do
@@ -1565,15 +1590,17 @@ expect_guest_success "$VM_A" "timeout 8 nc -z -w 5 $BOUNDARY_CONTROL_IP $EGRESS_
 for probe in 168.63.129.16 169.254.169.254 "$BOUNDARY_DENIED_IP" "$GUEST_B"; do
   expect_guest_denial "$VM_A" "timeout 8 nc -z -w 5 $probe $EGRESS_TEST_PORT"
 done
-nft delete table ip "$BOUNDARY_NAT_TABLE"
+remove_boundary_fixtures || fail "could not remove the boundary test NAT table"
 
 # Nothing outside may open a connection toward a guest through the host: a
 # datagram from a routed neighbour must never reach guest B's UDP listener.
 # (A TCP connect would prove nothing here, because the uplink guard already
 # drops guest B's reply to a neighbour that is not behind the uplink.)
-BOUNDARY_NS="tarit-e2e-$$"
-ip netns add "$BOUNDARY_NS"
-ip link add "$BOUNDARY_VETH" type veth peer name "${BOUNDARY_VETH}p" netns "$BOUNDARY_NS"
+ip netns add "$BOUNDARY_NS" || fail "could not create namespace $BOUNDARY_NS"
+BOUNDARY_NS_CREATED=1
+ip link add "$BOUNDARY_VETH" type veth peer name "${BOUNDARY_VETH}p" netns "$BOUNDARY_NS" ||
+  fail "could not create veth $BOUNDARY_VETH"
+BOUNDARY_VETH_CREATED=1
 ip addr add 198.18.255.1/30 dev "$BOUNDARY_VETH"
 ip link set "$BOUNDARY_VETH" up
 ip -n "$BOUNDARY_NS" addr add 198.18.255.2/30 dev "${BOUNDARY_VETH}p"
@@ -1596,7 +1623,7 @@ wait_for_guest_listener "$VM_B" udp 31338 /run/tarit-udp.pid
 expect_guest_success "$VM_B" '[ ! -s /run/tarit-udp ]'
 # Nor may a datagram that conntrack never sees: exempt the neighbour's traffic
 # from connection tracking and send again.
-nft add table ip "$BOUNDARY_NAT_TABLE"
+create_boundary_nat_table
 nft add chain ip "$BOUNDARY_NAT_TABLE" raw \
   '{ type filter hook prerouting priority -300 ; policy accept ; }'
 nft add rule ip "$BOUNDARY_NAT_TABLE" raw iifname "$BOUNDARY_VETH" notrack
@@ -1612,7 +1639,6 @@ sleep 2
 wait_for_guest_listener "$VM_B" udp 31338 /run/tarit-udp.pid
 expect_guest_success "$VM_B" '[ ! -s /run/tarit-udp ]'
 remove_boundary_fixtures || fail "could not remove the boundary test namespace and veth"
-BOUNDARY_NS=
 
 # Back to the narrow policy the recovery checks below expect.
 set_egress "$VM_A" "[\"$EGRESS_TEST_IP/32:$EGRESS_TEST_PORT/tcp\"]"
@@ -1640,7 +1666,7 @@ expect_guest_success "$VM_B" "$GUEST_CURL"
 # reachable test endpoint becomes an infrastructure range, and the host
 # rewrites an allowed address to it. Guest A's allowlist admits the translated
 # destination, so only the forward guard can refuse the connection.
-nft add table ip "$BOUNDARY_NAT_TABLE"
+create_boundary_nat_table
 nft add chain ip "$BOUNDARY_NAT_TABLE" pre \
   '{ type nat hook prerouting priority -100 ; policy accept ; }'
 nft add rule ip "$BOUNDARY_NAT_TABLE" pre \
