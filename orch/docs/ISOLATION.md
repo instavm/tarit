@@ -117,9 +117,11 @@ those as CIDRs: the result would silently stop matching when the addresses
 change and would admit every other site on a shared address.
 
 Also enforced per TAP: only ARP and IPv4 frames are accepted (IPv6 and every
-other EtherType are dropped), the source address must be the guest's own, guest
-traffic may leave only through the detected uplink, and a guest cannot open a
-connection to the host.
+other EtherType are dropped), the source address must be the guest's own
+(checked in the ingress chain, before the host reassembles IPv4 fragments, so a
+guest cannot inject fragments under another guest's address), guest traffic may
+leave only through the detected uplink, and a guest cannot open a connection to
+the host.
 
 Rolling back to a taritd release without these rules needs a drained node: an
 older binary does not recognize the newer ingress and forward rules and fails

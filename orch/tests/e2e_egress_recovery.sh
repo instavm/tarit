@@ -651,6 +651,18 @@ if quoted:
     raise SystemExit(1)
 if token:
     tokens.append("".join(token))
+# The source check counts its drops; ignore the running totals.
+index = 0
+while index + 4 < len(tokens):
+    if (
+        tokens[index] == "counter"
+        and tokens[index + 1] == "packets"
+        and tokens[index + 2].isdigit()
+        and tokens[index + 3] == "bytes"
+        and tokens[index + 4].isdigit()
+    ):
+        del tokens[index + 1:index + 5]
+    index += 1
 
 comment = f"\"taritd-ingress slot={slot} vm={vm_id} tap={tap}\""
 # The destinations every TAP drops before routing or DNAT: the built-in ranges
@@ -665,11 +677,13 @@ denied = sorted(
     key=lambda network: (int(network.network_address), network.prefixlen),
 )
 host_ip = str(ipaddress.IPv4Address("172.16.0.0") + int(slot) * 4 + 1)
+guest_ip = str(ipaddress.IPv4Address("172.16.0.0") + int(slot) * 4 + 2)
 expected = [
     ["table", "netdev", f"taritd_ingress_{slot}", "{"],
     ["chain", "ingress", "{"],
     ["type", "filter", "hook", "ingress", "device", f"\"{tap}\"", "priority", "filter", ";", "policy", "drop", ";"],
     ["ether", "type", "arp", "accept", "comment", comment],
+    ["ip", "saddr", "!=", guest_ip, "counter", "drop", "comment", comment],
     ["ip", "daddr", host_ip, "accept", "comment", comment],
 ]
 expected += [
@@ -1329,9 +1343,9 @@ assert_recovered_policy() {
 
 forged_source_drop_packets() {
   local tap=$1 guest=$2 packets
-  packets=$(nft -a list chain ip taritd_nat vm_egress |
-    awk -v tap="$tap" -v guest="$guest" '
-      $0 ~ ("iifname \"" tap "\"") && $0 ~ ("ip saddr != " guest) {
+  packets=$(nft -a list table netdev "taritd_ingress_${tap#insta}" |
+    awk -v guest="$guest" '
+      $0 ~ ("ip saddr != " guest " counter ") {
         for (i = 1; i <= NF; i++) {
           if ($(i - 1) == "counter" && $i == "packets") {
             print $(i + 1)
@@ -1395,8 +1409,8 @@ wait_for_guest_listener "$VM_B" udp 31338 /run/tarit-udp.pid
 expect_guest_success "$VM_B" '[ ! -s /run/tarit-udp ]'
 expect_guest_denial "$VM_A" "ping -c 1 -W 2 $GUEST_B"
 
-# The source guard counter proves a forged packet is dropped in the host
-# forwarding path even though the forged source cannot have a return route.
+# The TAP ingress source check counts the forged packet, so it is dropped
+# before reassembly and routing, not merely for lack of a return route.
 expect_guest_success "$VM_A" 'ip addr add 172.16.255.250/32 dev eth0'
 FORGED_DROPS_BEFORE=$(forged_source_drop_packets "$TAP_A" "$GUEST_A")
 expect_guest_denial "$VM_A" "ping -I 172.16.255.250 -c 1 -W 2 $EGRESS_TEST_IP"
