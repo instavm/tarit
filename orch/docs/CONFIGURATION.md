@@ -92,6 +92,8 @@ namespace and must derive the tenant ID from its own authenticated customer.
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS` | positive usize | `1024` | Node-wide active guest PTY limit, shared by WebSocket PTYs and SSH gateway channels. |
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS_PER_TENANT` | positive usize | `128` | Active guest PTY limit for one authenticated tenant. Must be less than the node-wide limit so one tenant cannot consume every slot. |
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS_PER_VM` | positive usize | `16` | Active guest PTY limit for one VM. Must not exceed the per-tenant limit. |
+| `TARIT_AGENT_SESSIONS_PER_VM` | positive usize | `32` | Commands (`POST /v1/vms/{id}/exec`) and file transfers one VM serves at once. A request past the limit returns `429`. |
+| `TARIT_FILE_MAX_BYTES` | positive u64 | `536870912` | Largest body `PUT /v1/vms/{id}/files` accepts. A larger upload returns `422` and leaves the existing file in place. |
 
 ## Warm pool
 
@@ -200,6 +202,8 @@ The `TARIT_CONFIG` TOML schema does not define an `[autoscale]` table. Configure
 | --- | --- | --- | --- |
 | `TARIT_ENABLE_NET` | bool | `false` | Enable per-VM tap devices, `/30` addressing, and NAT. Requires host networking privileges. |
 | `TARIT_GUEST_DNS` | comma-separated IPs (at most 3) | unset | Resolvers written to networked guests' `/etc/resolv.conf` at boot and whenever a restored or forked guest's network is repaired. Requires `TARIT_ENABLE_NET=1`. Egress to them still needs an allowlist entry. An IPv4 resolver inside a range guests can never reach (the built-in ranges below or `TARIT_DENY_EGRESS_CIDRS`) is rejected at startup; that includes the Azure-provided resolver `168.63.129.16`, so use a resolver outside those ranges. |
+| `TARIT_EGRESS_DNS_REFRESH_SECS` | integer, at least 5 | `30` | How often taritd resolves the host names in egress policies of running VMs again. The same resolvers as `TARIT_GUEST_DNS` are asked, or the host's resolver when that is unset. |
+| `TARIT_EGRESS_DNS_HOLD_SECS` | integer, at least 5 | `3600` | How long an address stays allowed after a lookup of an egress host name last returned it. Must not be shorter than the refresh interval. |
 | `TARIT_DENY_EGRESS_CIDRS` | comma-separated IPv4 CIDRs or addresses (at most 64) | unset | Infrastructure no guest may reach: the worker's own network, peered networks, management and storage endpoints. Every TAP drops these destinations, together with the built-in ranges (IPv4 link-local `169.254.0.0/16`, Azure WireServer `168.63.129.16`, the guest pool `172.16.0.0/16`), before routing or destination NAT, and no egress allowlist can open them. See [ISOLATION.md](ISOLATION.md#network-boundary). Each entry must be a network address (no host bits set); IPv6 is rejected because guests have no IPv6 path. Requires `TARIT_ENABLE_NET=1`. `TARIT_PRODUCTION=1` refuses to start when it is empty. |
 | `TARIT_NET_STATE` | path | next to `TARIT_DB` with `.net.json` appended to the DB file name | Persistent per-VM tap/IP slot state. With the default DB, this is `~/.taritd/fleet.db.net.json`. `~/` is expanded when set. |
 

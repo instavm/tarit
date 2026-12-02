@@ -2624,6 +2624,36 @@ impl VmmController {
         Err(VmmError::Kvm("AttachPty needs Linux+KVM+boot".into()))
     }
 
+    /// Relay one guest agent session between `host_stream` and the agent's
+    /// session listener. Unlike [`Self::attach_pty`] this does not probe the
+    /// agent through the serialized exec channel first: a session must be
+    /// able to start while a command occupies that channel. A guest without
+    /// the listener refuses the connection and the caller reads end of file.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    pub fn attach_agent(&self, host_stream: std::os::unix::net::UnixStream) -> Result<()> {
+        let channel = {
+            let slot = self.lock();
+            let vm = slot
+                .as_ref()
+                .ok_or_else(|| VmmError::InvalidConfig("no VM (boot first)".into()))?;
+            if vm.state != VmState::Running {
+                return Err(VmmError::InvalidConfig(format!(
+                    "agent sessions need a running VM (state: {:?})",
+                    vm.state
+                )));
+            }
+            vm.running.as_ref().and_then(|r| r.vsock_pty.clone())
+        }
+        .ok_or_else(|| VmmError::Device("vsock agent channel unavailable".into()))?;
+
+        channel.attach_agent(host_stream).map_err(VmmError::Device)
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")))]
+    pub fn attach_agent(&self, _host_stream: std::os::unix::net::UnixStream) -> Result<()> {
+        Err(VmmError::Kvm("AttachAgent needs Linux+KVM+boot".into()))
+    }
+
     /// Packet counters of each virtio-net device, in configuration order.
     /// `vcpu_kicks` counts queue notifications the guest's vCPU had to hand
     /// to the VMM itself; with every queue's kick routed to the device's I/O

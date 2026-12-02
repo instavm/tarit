@@ -600,6 +600,13 @@ impl NetProvisioner {
             .egress_policy_for(alloc)
     }
 
+    /// The allowlist currently recorded, and installed, for an allocation.
+    pub(crate) fn applied_egress(&self, alloc: &NetAlloc) -> Option<Vec<String>> {
+        self.egress_policy_for(alloc)
+            .ok()
+            .map(|policy| policy.allowlist)
+    }
+
     fn persist_egress_policy(
         &self,
         alloc: &NetAlloc,

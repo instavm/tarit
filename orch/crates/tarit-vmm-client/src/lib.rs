@@ -773,6 +773,19 @@ impl VmmClient {
         Ok(stream)
     }
 
+    /// Open a guest agent session. This opens a fresh UDS connection, sends
+    /// one `AttachAgent` request frame, then returns the stream: from here on
+    /// it is a byte relay to the guest agent, and the caller speaks
+    /// `tarit_proto::agent` over it.
+    pub fn attach_agent(&self) -> Result<UnixStream, VmmError> {
+        let mut stream = self.connect()?;
+        let body = serde_json::to_vec(&ApiRequest::AttachAgent)?;
+        write_api_frame(&mut stream, &body)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        Ok(stream)
+    }
+
     /// Restore a VM from a snapshot file into this (freshly spawned) `vmm serve`
     /// process, resuming it to a running state.
     pub fn restore(&self, snapshot_path: &str, overlay: Option<String>) -> Result<(), VmmError> {

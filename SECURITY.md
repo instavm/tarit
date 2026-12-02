@@ -47,9 +47,10 @@ the following additional controls.
   infrastructure ranges (`TARIT_DENY_EGRESS_CIDRS`, mandatory in production
   mode) before routing or destination NAT and again after it, and forwarded
   traffic toward a guest is dropped unless it answers the guest's own
-  connection. Egress policy is IPv4 CIDR only; `taritd` has no domain,
-  DNS or TLS policy, so a control plane in front of it must reject such
-  policies instead of approximating them. Details are in
+  connection. Egress policy entries are IPv4 CIDRs or host names that
+  `taritd` resolves to public addresses and matches by address; there is no
+  DNS-interception or TLS policy, and no entry opens the ranges above.
+  Details are in
   [orch/docs/ISOLATION.md](orch/docs/ISOLATION.md#network-boundary).
 - taritd starts the VMM with an explicit environment allowlist. On Linux only
   stdio and the VM's selected KVM, TAP and volume descriptors survive exec.

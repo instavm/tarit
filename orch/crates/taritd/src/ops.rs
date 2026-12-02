@@ -6,6 +6,7 @@
 //! logic (DRY). Placement/routing decisions live in `cluster`; the public
 //! handlers combine the two.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -803,6 +804,12 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                     store
                         .delete_egress_policy(owner_key, id)
                         .map_err(crate::api::store_err)?;
+                    store
+                        .set_idle_timeout(owner_key, id, None, Timestamp::now())
+                        .map_err(crate::api::store_err)?;
+                    store
+                        .set_snapshot_head(owner_key, id, None, Timestamp::now())
+                        .map_err(crate::api::store_err)?;
                     // A scale-to-zero VM has no supervisor runtime to clean,
                     // but its durable hibernation relation still owns the
                     // snapshot binding. Remove it as part of the retryable
@@ -1014,9 +1021,165 @@ pub async fn delete_snapshot_local(
             }
             Err(error) => return Err(crate::api::store_err(error)),
         }
+        // The snapshot is gone; close the tree over it. Left behind, the node
+        // is skipped by every reader, so a failure here costs nothing durable.
+        if let Err(error) = store.delete_snapshot_lineage(snapshot_id) {
+            tracing::warn!(%snapshot_id, %error, "deleted snapshot kept its lineage node");
+        }
     }
     crate::disk::delete_owned_snapshot_components(&state.config.socket_dir, &snapshot)?;
     Ok(())
+}
+
+/// A user snapshot with its place in the tenant's snapshot tree.
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotNode {
+    pub(crate) snapshot: tarit_store::SnapshotRecord,
+    /// Nearest ancestor that still exists.
+    pub(crate) parent_snapshot_id: Option<Uuid>,
+    pub(crate) name: Option<String>,
+}
+
+/// A snapshot name as stored: non-empty, bounded, and printable.
+pub(crate) fn validate_snapshot_name(name: Option<String>) -> Result<Option<String>, OrchError> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    if name.is_empty() || name.len() > tarit_types::MAX_SNAPSHOT_NAME_BYTES {
+        return Err(OrchError::BadRequest(format!(
+            "snapshot name must be 1 to {} bytes",
+            tarit_types::MAX_SNAPSHOT_NAME_BYTES
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(OrchError::BadRequest(
+            "snapshot name must not contain control characters".into(),
+        ));
+    }
+    Ok(Some(name))
+}
+
+/// User snapshots on this node visible to `tenant`, each with its parent.
+/// A parent that has since been deleted, or lives on another node, is
+/// replaced by the nearest ancestor that is listed.
+pub(crate) fn snapshot_tree_local(
+    state: &AppState,
+    tenant: Option<&str>,
+) -> Result<Vec<SnapshotNode>, OrchError> {
+    let snapshots = list_snapshots_local(state, tenant)?;
+    let lineage = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .list_snapshot_lineage(tenant)
+        .map_err(crate::api::store_err)?
+        .into_iter()
+        .map(|node| (node.snapshot_id, node))
+        .collect::<HashMap<_, _>>();
+    let listed = snapshots
+        .iter()
+        .map(|snapshot| snapshot.snapshot_id)
+        .collect::<HashSet<_>>();
+    Ok(snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let node = lineage.get(&snapshot.snapshot_id);
+            let mut parent = node.and_then(|node| node.parent_snapshot_id);
+            // Bounded by the tree's size, so a corrupt cycle cannot spin.
+            for _ in 0..lineage.len() {
+                match parent {
+                    Some(id) if !listed.contains(&id) => {
+                        parent = lineage.get(&id).and_then(|node| node.parent_snapshot_id);
+                    }
+                    _ => break,
+                }
+            }
+            SnapshotNode {
+                parent_snapshot_id: parent.filter(|id| listed.contains(id)),
+                name: node.and_then(|node| node.name.clone()),
+                snapshot,
+            }
+        })
+        .collect())
+}
+
+/// The snapshot a VM currently descends from, if it still exists here.
+pub(crate) fn snapshot_head_local(
+    state: &AppState,
+    vm: &VmRecord,
+) -> Result<Option<Uuid>, OrchError> {
+    let Some(owner_key) = vm.owner_key.as_deref() else {
+        return Ok(None);
+    };
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_snapshot_head(owner_key, vm.id)
+        .map_err(crate::api::store_err)
+}
+
+/// Record which snapshot a VM now descends from. The tree is bookkeeping
+/// beside the VM, so failing to write it never fails the operation that
+/// produced the VM.
+pub(crate) fn set_snapshot_head_local(
+    state: &AppState,
+    vm_id: Uuid,
+    owner_key: &str,
+    snapshot_id: Option<Uuid>,
+) {
+    let result = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))
+        .and_then(|store| {
+            store
+                .set_snapshot_head(owner_key, vm_id, snapshot_id, Timestamp::now())
+                .map_err(crate::api::store_err)
+        });
+    if let Err(error) = result {
+        tracing::warn!(vm = %vm_id, %error, "snapshot head was not recorded");
+    }
+}
+
+/// The snapshots a VM can be rolled back to, newest first, and its head:
+/// every snapshot taken of this VM, plus the chain of snapshots it descends
+/// from (the one it was restored or forked from, and that one's ancestors).
+pub(crate) fn vm_snapshots_local(
+    state: &AppState,
+    vm: &VmRecord,
+) -> Result<(Option<Uuid>, Vec<SnapshotNode>), OrchError> {
+    let Some(owner_key) = vm.owner_key.as_deref() else {
+        return Ok((None, Vec::new()));
+    };
+    let tree = snapshot_tree_local(state, Some(owner_key))?;
+    let head = snapshot_head_local(state, vm)?
+        .filter(|head| tree.iter().any(|node| node.snapshot.snapshot_id == *head));
+    let parents = tree
+        .iter()
+        .map(|node| (node.snapshot.snapshot_id, node.parent_snapshot_id))
+        .collect::<HashMap<_, _>>();
+    let mut ancestors = HashSet::new();
+    let mut cursor = head;
+    while let Some(id) = cursor {
+        if !ancestors.insert(id) {
+            break;
+        }
+        cursor = parents.get(&id).copied().flatten();
+    }
+    let mut snapshots = tree
+        .into_iter()
+        .filter(|node| {
+            node.snapshot.vm_id == vm.id || ancestors.contains(&node.snapshot.snapshot_id)
+        })
+        .collect::<Vec<_>>();
+    snapshots.sort_by(|a, b| {
+        b.snapshot
+            .created_at
+            .cmp(&a.snapshot.created_at)
+            .then_with(|| b.snapshot.snapshot_id.cmp(&a.snapshot.snapshot_id))
+    });
+    Ok((head, snapshots))
 }
 
 async fn cleanup_ephemeral_snapshots(
@@ -1394,10 +1557,59 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     let state = state.clone();
     let req = req.clone();
     let worker_state = state.clone();
-    run_supervised_lifecycle(&state, id, move |task| async move {
+    let idle_timeout_secs = req.idle_timeout_secs;
+    if let Some(secs) = idle_timeout_secs {
+        crate::idle::validate_idle_timeout(secs)?;
+    }
+    let record = run_supervised_lifecycle(&state, id, move |task| async move {
         create_local_owned(&worker_state, &req, id, &task).await
     })
-    .await
+    .await?;
+    // The policy lives on the node that runs the VM, which is this one
+    // whether the request arrived here or was placed here by a peer.
+    if let (Some(secs), Some(owner)) = (idle_timeout_secs, record.owner_key.as_deref()) {
+        if let Err(error) = set_idle_timeout_local(&state, record.id, owner, Some(secs)) {
+            // All or nothing, like a create-time egress policy.
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose idle timeout could not be stored");
+            }
+            return Err(error);
+        }
+    }
+    Ok(record)
+}
+
+/// The VM's idle timeout in seconds, if it has one.
+pub(crate) fn idle_timeout_local(
+    state: &AppState,
+    id: Uuid,
+    owner_key: &str,
+) -> Result<Option<u64>, OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_idle_timeout(owner_key, id)
+        .map_err(crate::api::store_err)
+}
+
+/// Set or clear the VM's idle timeout. Setting it counts as use, so the VM
+/// gets a full timeout from now.
+pub(crate) fn set_idle_timeout_local(
+    state: &AppState,
+    id: Uuid,
+    owner_key: &str,
+    idle_timeout_secs: Option<u64>,
+) -> Result<(), OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .set_idle_timeout(owner_key, id, idle_timeout_secs, Timestamp::now())
+        .map_err(crate::api::store_err)?;
+    state.activity.touch(id);
+    Ok(())
 }
 
 /// The spawn configuration a warm VM must have to serve `req`, or `None` when
@@ -2039,10 +2251,30 @@ async fn restore_local_with_policy(
         allow_degraded_fleet,
         target_memory_mib,
     };
-    run_supervised_lifecycle(&state, id, move |task| async move {
+    let head_path = snapshot_path.clone();
+    let record = run_supervised_lifecycle(&state, id, move |task| async move {
         restore_local_owned(&worker_state, &snapshot_path, id, access, &task).await
     })
-    .await
+    .await?;
+    adopt_restored_snapshot_head(&state, &record, &head_path);
+    Ok(record)
+}
+
+/// A VM restored from a user snapshot descends from it. A fork's private
+/// capture is not part of the tree; the fork handler gives the child its
+/// source's head instead.
+fn adopt_restored_snapshot_head(state: &AppState, record: &VmRecord, snapshot_path: &str) {
+    let Some(owner_key) = record.owner_key.as_deref() else {
+        return;
+    };
+    let snapshot = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.get_snapshot(snapshot_path).ok().flatten());
+    if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.ephemeral_owner_vm_id.is_none()) {
+        set_snapshot_head_local(state, record.id, owner_key, Some(snapshot.snapshot_id));
+    }
 }
 
 struct RestoreAccess {
@@ -2312,6 +2544,9 @@ pub async fn exec_local(
     gate_deadline: Option<tokio::time::Instant>,
 ) -> Result<(i32, String, String, u64), OrchError> {
     let vm_id = expected_vm.id;
+    // In use from before the wake until the command ends, so an idle
+    // timeout cannot hibernate the VM under a queued or running command.
+    let _in_use = state.activity.begin(vm_id);
     ensure_active_local_owned(state, vm_id, None, Some(expected_vm)).await?;
     let gate = state.supervisor.operation_gate(vm_id)?;
     let operation = lock_operation_gate(gate, vm_id, gate_deadline).await?;
@@ -2399,11 +2634,18 @@ pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
         })??;
     if worker_converged {
         if let Some(owner) = policy_owner.as_deref() {
-            state
+            let store = state
                 .store
                 .lock()
-                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+            store
                 .delete_egress_policy(owner, id)
+                .map_err(crate::api::store_err)?;
+            store
+                .set_idle_timeout(owner, id, None, Timestamp::now())
+                .map_err(crate::api::store_err)?;
+            store
+                .set_snapshot_head(owner, id, None, Timestamp::now())
                 .map_err(crate::api::store_err)?;
         }
         return Ok(());
@@ -2677,13 +2919,28 @@ pub async fn hibernate_local(
     id: Uuid,
     identity: &crate::config::ApiIdentity,
 ) -> Result<VmRecord, OrchError> {
+    hibernate_local_if(state, id, identity, None).await
+}
+
+/// A check made once hibernation holds the VM's gates. Returning false
+/// abandons the hibernation before the guest is touched.
+pub(crate) type HibernateCondition = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Hibernate, but only if `condition` still holds once no request can be
+/// activating the VM. Refused with a conflict when it does not.
+pub(crate) async fn hibernate_local_if(
+    state: &AppState,
+    id: Uuid,
+    identity: &crate::config::ApiIdentity,
+    condition: Option<HibernateCondition>,
+) -> Result<VmRecord, OrchError> {
     ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
     let worker_state = state.clone();
     let identity = identity.clone();
     // An HTTP timeout must not abandon a paused guest or a durable wake path.
     // DELETE and shutdown already wait for supervisor-owned lifecycle workers.
     run_supervised_lifecycle(state, id, move |task| async move {
-        hibernate_local_owned(&worker_state, id, &identity, &task).await
+        hibernate_local_owned(&worker_state, id, &identity, &task, condition).await
     })
     .await
 }
@@ -2693,6 +2950,7 @@ async fn hibernate_local_owned(
     id: Uuid,
     identity: &crate::config::ApiIdentity,
     task: &OwnedTaskControl,
+    condition: Option<HibernateCondition>,
 ) -> Result<VmRecord, OrchError> {
     // Activation cleanup must not retire the newly captured wake image before
     // prepare_hibernation has installed its durable binding.
@@ -2700,6 +2958,11 @@ async fn hibernate_local_owned(
     let _activation = activation.lock().await;
     let _operation = lock_live_operation_gate(state, id).await?;
     let current = ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
+    if condition.is_some_and(|holds| !holds()) {
+        return Err(OrchError::Conflict(format!(
+            "VM {id} came into use before it could be hibernated"
+        )));
+    }
     // Check revision exhaustion before pausing or persisting a wake path.
     let record = terminal_record(state, id, VmStatus::Hibernated)?;
     if let Err(error) = prepare_hibernation(state, id, &current, identity).await {
@@ -2826,6 +3089,7 @@ async fn finish_hibernation(state: &AppState, id: Uuid) -> Result<(), OrchError>
                 owner_key: owner_key.clone(),
                 artifact_id: snapshot.snapshot_id,
                 egress_policy: get_egress_policy_local(state, id, owner_key)?,
+                idle_timeout_secs: idle_timeout_local(state, id, owner_key)?,
                 created_at: hibernation.created_at,
                 updated_at: hibernation.updated_at,
             })
@@ -3006,6 +3270,9 @@ pub async fn recover_hibernated_on_stale_owner(
         store
             .upsert_recovered_egress_policy(&durable.egress_policy)
             .map_err(crate::api::store_err)?;
+        store
+            .set_idle_timeout(&owner_key, id, durable.idle_timeout_secs, Timestamp::now())
+            .map_err(crate::api::store_err)?;
     }
     commit_vm_record(state, claimed.clone())?;
     refresh_running_lifecycle(state, &claimed)?;
@@ -3159,14 +3426,19 @@ async fn ensure_active_local_owned(
     if let Some(expected) = expected_vm {
         ensure_vm_incarnation(expected, &current)?;
     }
-    if current.status == VmStatus::Hibernated {
-        resume_hibernated_local_locked(state, id, false).await
+    let active = if current.status == VmStatus::Hibernated {
+        resume_hibernated_local_locked(state, id, false).await?
     } else {
         if current.status == VmStatus::Running {
             cleanup_hibernation_snapshots_for_vm(state, id).await?;
         }
-        Ok(current)
-    }
+        current
+    };
+    // Every way into a VM passes here. Stamping the use while the gate is
+    // held means an idle hibernation, which rechecks under the same gate,
+    // can never slip in between this caller's activation and its use.
+    state.activity.touch(id);
+    Ok(active)
 }
 
 async fn resume_hibernated_local(
@@ -3257,6 +3529,18 @@ async fn resume_hibernated_local_locked(
         }
     };
     let data_volumes = attached_volume_spawn_config(state, &owner_key, id).await?;
+    // The network is provisioned with the policy already in place, so host
+    // names are resolved to addresses before the VM is started.
+    let effective_egress = match desired_egress.as_ref() {
+        Some(policy) => {
+            let names = Arc::clone(&state.egress_names);
+            let declared = policy.allowlist.clone();
+            tokio::task::spawn_blocking(move || names.resolve(&declared))
+                .await
+                .map_err(|join| OrchError::Internal(format!("resolve egress names: {join}")))?
+        }
+        None => Vec::new(),
+    };
     let restore_config = VmSpawnConfig {
         boot_memory_mib: None,
         target_memory_mib: None,
@@ -3266,10 +3550,7 @@ async fn resume_hibernated_local_locked(
         rootfs_path: snapshot.rootfs_path.clone().map(Into::into),
         cmdline: cmdline.clone(),
         read_only: restored_rootfs_read_only(snapshot.rootfs_read_only),
-        egress_allowlist: desired_egress
-            .as_ref()
-            .map(|policy| policy.allowlist.clone())
-            .unwrap_or_default(),
+        egress_allowlist: effective_egress.clone(),
         egress_allow_existing: desired_egress
             .as_ref()
             .is_some_and(|policy| policy.allow_existing),
@@ -3353,10 +3634,7 @@ async fn resume_hibernated_local_locked(
                 rootfs_path: publication_record.rootfs_path.clone().map(Into::into),
                 cmdline: publication_record.cmdline.clone(),
                 read_only: publication_record.rootfs_read_only,
-                egress_allowlist: desired_egress
-                    .as_ref()
-                    .map(|policy| policy.allowlist.clone())
-                    .unwrap_or_default(),
+                egress_allowlist: effective_egress,
                 egress_allow_existing: desired_egress
                     .as_ref()
                     .is_some_and(|policy| policy.allow_existing),
@@ -3420,11 +3698,25 @@ fn release_failed_activation_reservation(
     }
 }
 
+/// Path of a new unnamed user snapshot.
+#[cfg(test)]
+async fn snapshot_local(state: &AppState, id: Uuid, _diff: bool) -> Result<String, OrchError> {
+    Ok(snapshot_local_named(state, id, None).await?.snapshot.path)
+}
+
+/// Take a user snapshot and add it to the snapshot tree under the snapshot
+/// the VM currently descends from. The new snapshot becomes the VM's head.
+///
 /// Every orchestrator snapshot is a standalone full snapshot, so it can be
 /// restored, moved or deleted on its own. Capture is incremental whenever the
-/// VMM can use the runtime's last checkpoint as its base, whether or not the
-/// caller asked for `diff`, which is accepted for compatibility.
-pub async fn snapshot_local(state: &AppState, id: Uuid, _diff: bool) -> Result<String, OrchError> {
+/// VMM can use the runtime's last checkpoint as its base; the API's `diff`
+/// flag is accepted for compatibility and changes nothing.
+pub(crate) async fn snapshot_local_named(
+    state: &AppState,
+    id: Uuid,
+    name: Option<String>,
+) -> Result<SnapshotNode, OrchError> {
+    let name = validate_snapshot_name(name)?;
     // Scale-to-zero removes the supervisor gate, but not the VM. Check the
     // durable status before looking up a live-runtime gate so callers receive
     // a lifecycle conflict for hibernated VMs rather than a false 404.
@@ -3436,11 +3728,189 @@ pub async fn snapshot_local(state: &AppState, id: Uuid, _diff: bool) -> Result<S
     )?;
     ensure_no_data_volumes(state, &vm, "snapshot").await?;
     let _operation = lock_live_operation_gate(state, id).await?;
-    Ok(
-        snapshot_local_locked(state, id, None, None, SnapshotMode::ResumeRunning)
-            .await?
-            .path,
-    )
+    let path = snapshot_local_locked(state, id, None, None, SnapshotMode::ResumeRunning)
+        .await?
+        .path;
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+    let snapshot = store
+        .get_snapshot(&path)
+        .map_err(crate::api::store_err)?
+        .ok_or_else(|| OrchError::Internal("snapshot publication missing".into()))?;
+    // Recorded under the operation gate, so two snapshots of one VM chain in
+    // the order they were taken. The snapshot itself is already published;
+    // a failure here only leaves it without a parent or a name.
+    let recorded = match snapshot.owner_key.as_deref() {
+        Some(owner_key) => store
+            .record_snapshot_lineage(
+                owner_key,
+                id,
+                snapshot.snapshot_id,
+                name.as_deref(),
+                Timestamp::now(),
+            )
+            .map(|parent| (parent, name)),
+        None => Ok((None, None)),
+    };
+    let (parent_snapshot_id, name) = recorded.unwrap_or_else(|error| {
+        tracing::warn!(vm = %id, snapshot_id = %snapshot.snapshot_id, %error,
+            "snapshot was published without its lineage");
+        (None, None)
+    });
+    Ok(SnapshotNode {
+        snapshot,
+        parent_snapshot_id,
+        name,
+    })
+}
+
+/// Return a running VM to one of its snapshots, in place: same id, network
+/// policy, shares and idle timeout, with memory and disk as they were when
+/// the snapshot was taken. Everything since is discarded, and commands and
+/// terminal sessions in progress end.
+///
+/// This is a hibernation onto an image that already exists followed by a
+/// wake. Binding the snapshot as the VM's wake image before the runtime is
+/// stopped makes the whole operation resumable: after a crash or a failed
+/// start the VM is hibernated on the snapshot and starts from it on its next
+/// use.
+pub(crate) async fn rollback_local(
+    state: &AppState,
+    id: Uuid,
+    snapshot_id: Uuid,
+) -> Result<VmRecord, OrchError> {
+    let vm = ensure_vm_status(state, id, "roll back", &[VmStatus::Running])?;
+    if state.fleet.is_some() {
+        // A fleet wake image must be an artifact captured from this VM and
+        // published with it; rollback targets are not.
+        return Err(OrchError::Unprocessable(
+            "rollback is not available on a fleet node; restore the snapshot into a new VM".into(),
+        ));
+    }
+    ensure_no_data_volumes(state, &vm, "roll back").await?;
+    let worker_state = state.clone();
+    run_supervised_lifecycle(state, id, move |task| async move {
+        rollback_local_owned(&worker_state, id, snapshot_id, &task).await
+    })
+    .await
+}
+
+async fn rollback_local_owned(
+    state: &AppState,
+    id: Uuid,
+    snapshot_id: Uuid,
+    task: &OwnedTaskControl,
+) -> Result<VmRecord, OrchError> {
+    // Held across the stop and the start, so every request for the VM waits
+    // and then finds it running from the snapshot.
+    let activation = activation_gate(state, id)?;
+    let _activation = activation.lock().await;
+    hibernate_onto_snapshot(state, id, snapshot_id, task).await?;
+    resume_hibernated_local_locked(state, id, false)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(vm = %id, %snapshot_id, %error,
+                "rolled-back VM did not start; it is hibernated on the snapshot");
+        })
+}
+
+/// The first half of a rollback: stop the running VM and leave it hibernated
+/// with one of its snapshots as the wake image. Caller holds the activation
+/// gate.
+async fn hibernate_onto_snapshot(
+    state: &AppState,
+    id: Uuid,
+    snapshot_id: Uuid,
+    task: &OwnedTaskControl,
+) -> Result<(), OrchError> {
+    let owner_key = {
+        let _operation = lock_live_operation_gate(state, id).await?;
+        let current = ensure_vm_status(state, id, "roll back", &[VmStatus::Running])?;
+        let owner_key = current.owner_key.clone().ok_or_else(|| {
+            OrchError::Internal(format!("vm {id} has no tenant owner for rollback"))
+        })?;
+        let (_, candidates) = vm_snapshots_local(state, &current)?;
+        let target = candidates
+            .into_iter()
+            .find(|node| node.snapshot.snapshot_id == snapshot_id)
+            .ok_or_else(|| {
+                OrchError::NotFound(format!(
+                    "snapshot {snapshot_id} is not a snapshot of VM {id} or of a VM it descends from"
+                ))
+            })?
+            .snapshot;
+        // Everything the wake will check, checked while the VM still runs.
+        let snapshot = verify_snapshot_access(state, &target.path, Some(&owner_key), false)?;
+        verify_snapshot_artifact_ready(
+            state,
+            &snapshot,
+            state.config.image_admission_policy.require_signature,
+            false,
+        )
+        .await?;
+        crate::supervisor::verify_snapshot_integrity(&snapshot)?;
+        if snapshot.memory_mib.is_none()
+            || snapshot.vcpus.is_none()
+            || snapshot.kernel_path.is_none()
+            || snapshot.cmdline.is_none()
+            || snapshot.rootfs_path.is_some() != snapshot.overlay_path.is_some()
+        {
+            return Err(OrchError::BadRequest(
+                "snapshot predates restore metadata; create a new snapshot".into(),
+            ));
+        }
+        // Check revision exhaustion before anything is bound or stopped.
+        let record = terminal_record(state, id, VmStatus::Hibernated)?;
+        if task.is_cancelled() {
+            let _terminal_gate = state.terminal_transition_gate.lock().await;
+            return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error()).await;
+        }
+        let now = Timestamp::now();
+        {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+            // Deleting a snapshot re-checks wake bindings under this lock, so
+            // either the delete already won and the snapshot is gone here, or
+            // this binding wins and the delete is refused.
+            if store
+                .get_snapshot_by_id(snapshot_id)
+                .map_err(crate::api::store_err)?
+                .is_none()
+            {
+                return Err(OrchError::NotFound(format!(
+                    "snapshot {snapshot_id} not found"
+                )));
+            }
+            store
+                .upsert_hibernation(&tarit_store::HibernationRecord {
+                    vm_id: id,
+                    owner_key: owner_key.clone(),
+                    snapshot_path: snapshot.path.clone(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .map_err(crate::api::store_err)?;
+        }
+        // From here the snapshot is the VM's durable wake image. Stopping the
+        // runtime and publishing the hibernated record are retried as a unit.
+        let _terminal_gate = state.terminal_transition_gate.lock().await;
+        set_lifecycle_state(
+            state,
+            id,
+            LifecycleState::Hibernating {
+                record,
+                stopped_at: None,
+            },
+        )?;
+        finish_hibernation(state, id).await?;
+        owner_key
+    };
+    set_snapshot_head_local(state, id, &owner_key, Some(snapshot_id));
+    Ok(())
 }
 
 pub(crate) struct ForkSnapshotOutcome {
@@ -4575,6 +5045,47 @@ pub async fn egress_local(
     Ok(policy.allowlist.len())
 }
 
+/// Bring the host's rules for a running VM in line with what its policy's
+/// host names resolve to now. The stored policy and its revision do not
+/// change. Returns whether the rules were replaced.
+///
+/// Replacing rules briefly holds the VM's traffic (see
+/// `NetProvisioner::apply_egress`), so this does nothing when the addresses
+/// are the ones already applied.
+pub(crate) async fn refresh_egress_names_local(
+    state: &AppState,
+    id: Uuid,
+    owner_key: &str,
+) -> Result<bool, OrchError> {
+    // Same gates, in the same order, as a policy update.
+    let activation = activation_gate(state, id)?;
+    let activation_guard = activation.lock_owned().await;
+    let vm = vm_get(state, id)?;
+    if vm.status != VmStatus::Running || vm.owner_key.as_deref() != Some(owner_key) {
+        return Ok(false);
+    }
+    let operation = lock_live_operation_gate(state, id).await?;
+    let policy = get_egress_policy_local(state, id, owner_key)?;
+    let effective = state.egress_names.expand(&policy.allowlist);
+    // Without a provisioned network there are no rules to follow the names.
+    let Some(applied) = state.supervisor.applied_egress(id) else {
+        return Ok(false);
+    };
+    if applied == effective {
+        return Ok(false);
+    }
+    let supervisor = Arc::clone(&state.supervisor);
+    let allow_existing = policy.allow_existing;
+    tokio::task::spawn_blocking(move || {
+        let _activation = activation_guard;
+        let _operation = operation;
+        supervisor.update_egress(id, effective, allow_existing)
+    })
+    .await
+    .map_err(|join| OrchError::Internal(format!("egress refresh join: {join}")))??;
+    Ok(true)
+}
+
 pub fn get_egress_policy_local(
     state: &AppState,
     id: Uuid,
@@ -4628,7 +5139,7 @@ pub async fn put_egress_policy_local(
     } else {
         Some(lock_live_operation_gate(state, id).await?)
     };
-    let allowlist = crate::net::normalize_tenant_egress_allowlist(&allowlist)?;
+    let allowlist = crate::egress_names::normalize_declared(&allowlist)?;
     let now = Timestamp::now();
     if vm.status != VmStatus::Hibernated {
         let current = get_egress_policy_local(state, id, owner_key)?;
@@ -4652,7 +5163,13 @@ pub async fn put_egress_policy_local(
                 &current,
                 &allowlist,
                 allow_existing,
-                |rules, existing| state.supervisor.update_egress(id, rules.to_vec(), existing),
+                // The stored policy keeps host names; the host is given the
+                // addresses they resolve to (this thread may block on DNS).
+                |rules, existing| {
+                    state
+                        .supervisor
+                        .update_egress(id, state.egress_names.resolve(rules), existing)
+                },
                 || {
                     state
                         .store
@@ -6715,10 +7232,24 @@ mod tests {
         assert!(!socket.exists());
     }
 
+    /// What asks for the hibernation under test.
+    #[derive(Clone, Copy, PartialEq)]
+    enum HibernateTrigger {
+        /// `POST /v1/vms/{id}/hibernate`.
+        Request,
+        /// The idle reaper, for a VM past its idle timeout.
+        IdleTimeout,
+        /// A conditional hibernation whose condition fails under the gates.
+        ConditionFails,
+        /// `POST /v1/vms/{id}/rollback` to a snapshot taken just before.
+        Rollback,
+    }
+
     fn check_hibernation_capture(
         fault: Option<LifecycleFault>,
         fail_snapshot: bool,
         delete_during_capture: bool,
+        trigger: HibernateTrigger,
     ) {
         use std::io::{Read, Write};
         use std::os::unix::fs::OpenOptionsExt;
@@ -6843,6 +7374,7 @@ mod tests {
             api_key_id: "test".into(),
         };
         let runtime = test_runtime();
+        let mut rollback_target = None;
         let result = runtime.block_on(async {
             if delete_during_capture {
                 let request_state = state.clone();
@@ -6850,7 +7382,7 @@ mod tests {
                     let worker_state = request_state.clone();
                     run_supervised_lifecycle(&request_state, id, move |task| async move {
                         task_tx.send(Arc::clone(&task)).unwrap();
-                        hibernate_local_owned(&worker_state, id, &identity, &task).await
+                        hibernate_local_owned(&worker_state, id, &identity, &task, None).await
                     })
                     .await
                 });
@@ -6861,9 +7393,159 @@ mod tests {
                     .expect("DELETE must converge despite the failed capture");
                 request.await.expect("hibernate waiter must complete")
             } else {
-                hibernate_local(&state, id, &identity).await
+                match trigger {
+                    HibernateTrigger::Request => hibernate_local(&state, id, &identity).await,
+                    HibernateTrigger::IdleTimeout => {
+                        set_idle_timeout_local(&state, id, "test", Some(5)).unwrap();
+                        let mut retry_after = Vec::new();
+                        // Setting the timeout counted as use: nothing is due.
+                        crate::idle::reap_idle(&state, &mut retry_after).await;
+                        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+                        state
+                            .activity
+                            .age_for_test(std::time::Duration::from_secs(6));
+                        crate::idle::reap_idle(&state, &mut retry_after).await;
+                        assert!(retry_after.is_empty());
+                        get_local(&state, id)
+                    }
+                    HibernateTrigger::ConditionFails => {
+                        hibernate_local_if(&state, id, &identity, Some(Arc::new(|| false))).await
+                    }
+                    HibernateTrigger::Rollback => {
+                        // A user snapshot of the VM, captured the way this
+                        // fake VMM supports and entered into the tree as
+                        // `snapshot_local_named` does.
+                        let path = {
+                            let _operation = lock_live_operation_gate(&state, id).await.unwrap();
+                            snapshot_local_locked(&state, id, None, None, SnapshotMode::LeavePaused)
+                                .await
+                                .unwrap()
+                                .path
+                        };
+                        let snapshot =
+                            verify_snapshot_access(&state, &path, Some("test"), false).unwrap();
+                        assert_eq!(snapshot.ephemeral_owner_vm_id, None);
+                        state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .record_snapshot_lineage(
+                                "test",
+                                id,
+                                snapshot.snapshot_id,
+                                Some("before"),
+                                Timestamp::now(),
+                            )
+                            .unwrap();
+                        let (head, listed) = vm_snapshots_local(&state, &initial).unwrap();
+                        assert_eq!(head, Some(snapshot.snapshot_id));
+                        assert_eq!(listed.len(), 1);
+                        assert_eq!(listed[0].name.as_deref(), Some("before"));
+                        let node = listed.into_iter().next().unwrap();
+                        // A snapshot that is not one of this VM's is refused
+                        // while the VM is still untouched.
+                        let unknown = rollback_local(&state, id, Uuid::new_v4()).await;
+                        assert!(
+                            matches!(unknown, Err(OrchError::NotFound(_))),
+                            "{unknown:?}"
+                        );
+                        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+                        assert!(state.supervisor.is_running(id));
+                        let snapshot_id = node.snapshot.snapshot_id;
+                        rollback_target = Some(node.snapshot);
+                        // The stop half, exactly as `rollback_local` runs it.
+                        // The start half is the ordinary wake of a hibernated
+                        // VM, which needs a real VMM.
+                        let worker_state = state.clone();
+                        run_supervised_lifecycle(&state, id, move |task| async move {
+                            let activation = activation_gate(&worker_state, id)?;
+                            let _activation = activation.lock().await;
+                            hibernate_onto_snapshot(&worker_state, id, snapshot_id, &task).await
+                        })
+                        .await
+                        .and_then(|()| get_local(&state, id))
+                    }
+                }
             }
         });
+        if trigger == HibernateTrigger::Rollback {
+            // Between the two halves, and after a start that fails, nothing
+            // is lost: the VM is hibernated on the chosen snapshot and starts
+            // from it on its next use.
+            let snapshot = rollback_target.unwrap();
+            assert_eq!(result.unwrap().status, VmStatus::Hibernated);
+            assert_eq!(
+                state.store.lock().unwrap().get_vm(id).unwrap().status,
+                VmStatus::Hibernated
+            );
+            assert!(!state.supervisor.is_running(id));
+            assert!(!state.scheduler.is_reserved(id));
+            let wake_image = state
+                .store
+                .lock()
+                .unwrap()
+                .get_hibernation("test", id)
+                .unwrap()
+                .snapshot_path;
+            assert_eq!(wake_image, snapshot.path);
+            assert_eq!(std::fs::read(&wake_image).unwrap(), snapshot_bytes);
+            let vm = get_local(&state, id).unwrap();
+            assert_eq!(
+                snapshot_head_local(&state, &vm).unwrap(),
+                Some(snapshot.snapshot_id)
+            );
+            // The wake image cannot be deleted from under the VM.
+            let deleted = runtime.block_on(delete_snapshot_local(
+                &state,
+                Some("test"),
+                snapshot.snapshot_id,
+            ));
+            assert!(
+                matches!(deleted, Err(OrchError::Conflict(_))),
+                "{deleted:?}"
+            );
+            server.join().unwrap();
+            let requests = requests_rx.into_iter().collect::<Vec<_>>();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| matches!(
+                        request,
+                        tarit_vmm_client::ApiRequest::Snapshot { .. }
+                    ))
+                    .count(),
+                1,
+                "{requests:?}"
+            );
+            assert!(
+                matches!(requests.last(), Some(tarit_vmm_client::ApiRequest::Stop)),
+                "{requests:?}"
+            );
+            std::fs::remove_file(&wake_image).unwrap();
+            std::fs::remove_file(format!("{wake_image}.integrity")).unwrap();
+            return;
+        }
+        if trigger == HibernateTrigger::ConditionFails {
+            // Refused before the guest was touched: still running, never
+            // paused, and nothing captured.
+            assert!(matches!(result, Err(OrchError::Conflict(_))), "{result:?}");
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+            assert!(state
+                .store
+                .lock()
+                .unwrap()
+                .get_hibernation("test", id)
+                .is_err());
+            state.supervisor.stop_vm(id).unwrap();
+            server.join().unwrap();
+            let requests = requests_rx.into_iter().collect::<Vec<_>>();
+            assert!(
+                matches!(requests.as_slice(), [tarit_vmm_client::ApiRequest::Stop]),
+                "{requests:?}"
+            );
+            std::fs::remove_file(&scratch).unwrap();
+            return;
+        }
         if fail_snapshot {
             assert!(result
                 .unwrap_err()
@@ -6998,7 +7680,22 @@ mod tests {
 
     #[test]
     fn hibernation_stays_paused_until_stop() {
-        check_hibernation_capture(None, false, false);
+        check_hibernation_capture(None, false, false, HibernateTrigger::Request);
+    }
+
+    #[test]
+    fn an_idle_vm_past_its_timeout_is_hibernated_by_the_reaper() {
+        check_hibernation_capture(None, false, false, HibernateTrigger::IdleTimeout);
+    }
+
+    #[test]
+    fn a_rollback_binds_the_snapshot_as_the_wake_image_before_stopping_the_vm() {
+        check_hibernation_capture(None, false, false, HibernateTrigger::Rollback);
+    }
+
+    #[test]
+    fn a_conditional_hibernation_is_refused_before_the_guest_is_paused() {
+        check_hibernation_capture(None, false, false, HibernateTrigger::ConditionFails);
     }
 
     #[test]
@@ -7008,18 +7705,18 @@ mod tests {
             LifecycleFault::SQLite,
             LifecycleFault::CacheCommit,
         ] {
-            check_hibernation_capture(Some(fault), false, false);
+            check_hibernation_capture(Some(fault), false, false, HibernateTrigger::Request);
         }
     }
 
     #[test]
     fn failed_hibernation_capture_resumes_the_source() {
-        check_hibernation_capture(None, true, false);
+        check_hibernation_capture(None, true, false, HibernateTrigger::Request);
     }
 
     #[test]
     fn delete_during_failed_hibernation_capture_converges_without_resume() {
-        check_hibernation_capture(None, true, true);
+        check_hibernation_capture(None, true, true, HibernateTrigger::Request);
     }
 
     #[test]
@@ -7169,6 +7866,7 @@ mod tests {
             cmdline: None,
             volumes: Vec::new(),
             egress: None,
+            idle_timeout_secs: None,
         };
 
         let by_image = runtime
@@ -7775,6 +8473,7 @@ mod tests {
                 cmdline: None,
                 volumes: Vec::new(),
                 egress: None,
+                idle_timeout_secs: None,
             },
         );
         let id = Uuid::new_v4();
@@ -7810,6 +8509,7 @@ mod tests {
                         cmdline: None,
                         volumes: Vec::new(),
                         egress: None,
+                        idle_timeout_secs: None,
                     },
                 )
                 .await
@@ -8142,6 +8842,9 @@ mod tests {
                 lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
                 terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
                 pty_registry: Arc::new(PtyRegistry::default()),
+                activity: Default::default(),
+                agent_limits: Default::default(),
+                egress_names: Default::default(),
                 supervisor,
                 scheduler,
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

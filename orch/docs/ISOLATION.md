@@ -133,13 +133,16 @@ forward chain never sees, and readiness, exec, PTY and the SSH gateway go
 through the VMM over vsock. taritd creates no port forwards, and DNAT or routed ingress to a guest
 installed by anything else is unsupported and dropped by these rules.
 
-**Egress policy is IPv4 CIDR only.** An allowlist entry is
-`CIDR[:port[/tcp|udp]]`, enforced per TAP and guest source address with a final
-drop. taritd has no domain-name, DNS-interception or TLS/SNI policy. A control
-plane in front of taritd (the InstaVM API) must reject a domain-based policy
-for a VM that runs on taritd. It must not resolve names to addresses and submit
-those as CIDRs: the result would silently stop matching when the addresses
-change and would admit every other site on a shared address.
+**Egress policy.** An allowlist entry is an IPv4 `CIDR[:port[/tcp|udp]]` or a
+host name with an optional port, enforced per TAP and guest source address
+with a final drop. taritd resolves host names itself and allows only public
+addresses they resolve to; it has no DNS-interception or TLS/SNI policy, so a
+name rule matches by address: another site on a shared address is reachable
+too, and an address the guest learns before taritd's next refresh is refused
+until then ([API.md](API.md#host-names)). A control plane in front of taritd
+should pass names through rather than resolve them to CIDRs itself, which would
+silently stop matching when the addresses change. No allowlist entry, CIDR or
+name, opens the ranges dropped above.
 
 Also enforced per TAP: only ARP and IPv4 frames are accepted (IPv6 and every
 other EtherType are dropped), the source address must be the guest's own
