@@ -1360,8 +1360,10 @@ struct ServeJailOptions {
     seccomp: bool,
 }
 
+/// Open-file ceiling for the VMM. Each PTY session holds about seven
+/// descriptors, so this leaves room for several hundred sessions per VM.
 #[cfg(target_os = "linux")]
-const VMM_NOFILE: u64 = 2048;
+const VMM_NOFILE: u64 = 4096;
 
 fn serve(socket: &str, jail: ServeJailOptions, cgroup: ServeCgroupArgs) -> Result<()> {
     let ServeJailOptions {

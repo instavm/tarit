@@ -205,7 +205,7 @@ from pathlib import Path
 jail, configured, sentinel = map(Path, sys.argv[1:4])
 daemon, launcher = (Path("/proc") / pid for pid in sys.argv[4:6])
 hard = resource.prlimit(int(daemon.name), resource.RLIMIT_NOFILE)[1]
-ceiling = 2048 if hard == resource.RLIM_INFINITY else min(hard, 2048)
+ceiling = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
 parent = os.environ.get("TARIT_VM_CGROUP_PARENT")
 processes = [Path("/proc") / pid for pid in sys.argv[6].split()]
 assert len(processes) == 2 and launcher in processes, "expected a launcher and namespace child"

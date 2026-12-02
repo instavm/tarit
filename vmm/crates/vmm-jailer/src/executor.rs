@@ -873,12 +873,12 @@ mod tests {
             rlim_max: max,
         };
         for (inherited, expected) in [
-            ((256, 524_288), (256, 2048)),
+            ((256, 524_288), (256, 4096)),
             ((1024, 1024), (1024, 1024)),
-            ((524_288, 524_288), (2048, 2048)),
-            ((4096, libc::RLIM_INFINITY), (2048, 2048)),
+            ((524_288, 524_288), (4096, 4096)),
+            ((8192, libc::RLIM_INFINITY), (4096, 4096)),
         ] {
-            let got = clamp_nofile(limits(inherited.0, inherited.1), 2048);
+            let got = clamp_nofile(limits(inherited.0, inherited.1), 4096);
             assert_eq!((got.rlim_cur, got.rlim_max), expected, "{inherited:?}");
         }
     }

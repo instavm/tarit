@@ -45,7 +45,7 @@ the following additional controls.
 - Production mode requires a per-VM jail. Cold boot and restore execute a
   SHA-256-verified private copy of the VMM. The namespace child pivots into
   the jail, detaches the old mount tree and drops privileges. Both the child
-  and its waiting launcher have a hard open-file limit of at most 2048.
+  and its waiting launcher have a hard open-file limit of at most 4096.
   Jail setup fails closed. The per-thread seccomp filters remain mandatory.
 
 The evidence and remaining release blockers are tracked in
