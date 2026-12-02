@@ -1572,7 +1572,7 @@ export interface components {
              */
             stdin_base64?: string;
             /**
-             * @description Time the command may run before its whole process group is killed. A buffered request also rejects values above the server's API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default 180000); a streamed request does not.
+             * @description Time the command may run before its whole process group is killed. A buffered request also rejects values above the server's API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default 180000); a streamed or background request does not.
              * @default 30000
              */
             timeout_ms: number;

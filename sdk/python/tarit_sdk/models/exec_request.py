@@ -28,7 +28,7 @@ class ExecRequest:
         stdin_base64 (str | Unset): Standard input as base64, for bytes that are not text. Not with `stdin`.
         timeout_ms (int | Unset): Time the command may run before its whole process group is killed. A buffered request
             also rejects values above the server's API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default 180000); a
-            streamed request does not. Default: 30000.
+            streamed or background request does not. Default: 30000.
         uid (int | Unset): Numeric user id to run as. Defaults to the agent's user, root.
         gid (int | Unset): Numeric group id to run as.
         background (bool | Unset): Start the command and return once it is running, without waiting for it. It keeps

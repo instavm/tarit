@@ -293,8 +293,12 @@ pub(crate) async fn exec_vm(
         return Err(bad_request("a background command cannot be streamed").into());
     }
     // A buffered response must arrive inside the API request deadline. A
-    // stream is bounded by its own timeout instead.
-    if !stream && timeout.as_millis() as u64 > state.config.api_request_timeout_ms {
+    // stream is bounded by its own timeout instead, and a background request
+    // waits only for the command to start.
+    if !stream
+        && !spec.background
+        && timeout.as_millis() as u64 > state.config.api_request_timeout_ms
+    {
         return Err(bad_request(format!(
             "timeout_ms must not exceed the {} ms API request deadline unless the output \
              is streamed (Accept: text/event-stream)",
@@ -1004,6 +1008,11 @@ mod tests {
                 return;
             }
             send(FRAME_STARTED, &7u32.to_be_bytes());
+            if command == "daemon" {
+                // A background command: the agent reports the pid and ends
+                // the session.
+                return;
+            }
             if command == "sleep" {
                 std::thread::sleep(Duration::from_secs(5));
                 return;
@@ -1238,6 +1247,29 @@ mod tests {
             .await;
             assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
             assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 3);
+        });
+    }
+
+    #[test]
+    fn background_exec_is_not_held_to_the_request_deadline() {
+        with_vm(|app, id, served| async move {
+            // The default 30 s timeout is above this configuration's 5 s API
+            // request deadline. That bounds a buffered command, not one the
+            // request only starts.
+            let response = request_json(
+                app.clone(),
+                "POST",
+                &format!("/v1/vms/{id}/exec"),
+                "tenant-a-key",
+                serde_json::json!({ "command": "daemon", "background": true }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response_json(response).await;
+            assert_eq!(body["pid"], 7);
+            assert_eq!(body["exit_code"], serde_json::Value::Null);
+            assert_eq!(body["timed_out"], false);
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
         });
     }
 

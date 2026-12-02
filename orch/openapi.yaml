@@ -666,7 +666,7 @@ components:
           minimum: 1
           maximum: 3600000
           default: 30000
-          description: Time the command may run before its whole process group is killed. A buffered request also rejects values above the server's API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default 180000); a streamed request does not.
+          description: Time the command may run before its whole process group is killed. A buffered request also rejects values above the server's API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default 180000); a streamed or background request does not.
         uid:
           type: integer
           minimum: 0

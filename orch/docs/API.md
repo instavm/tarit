@@ -1105,7 +1105,7 @@ Request. Every field is optional except that exactly one of `command` and `argv`
 - `command` is run with `sh -c`. `argv`, such as `["python3", "-c", "print(1)"]`, is run as given, without a shell, with `argv[0]` looked up in `PATH`.
 - `stdin` is text; `stdin_base64` carries bytes that are not text. Give at most one. Without either, standard input is `/dev/null`.
 - `cwd` and `log_path` are absolute paths. Unknown fields are rejected with `422`.
-- `timeout_ms` defaults to `30000`, at most `3600000`. A buffered request must also fit the API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default `180000`); a streamed one need not.
+- `timeout_ms` defaults to `30000`, at most `3600000`. A buffered request must also fit the API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default `180000`); a streamed or background one need not.
 - The command leads its own process group. The whole group is killed on timeout, or when a streaming client disconnects.
 - After the command exits, output from processes it left running is collected until they are quiet for 250 ms, at most 2 s. `server &` therefore returns, but the server is killed with the group when the request ends. To leave a process running, set `background`.
 - `background: true` returns as soon as the command has started, with `pid` set and `exit_code: null`. Its output is appended to `log_path`, or discarded. It takes no standard input, is not subject to `timeout_ms`, and is not counted against the per-VM limit once started.
