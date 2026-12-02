@@ -112,6 +112,17 @@ impl QueueState {
         self.ready = ready && self.valid_size();
     }
 
+    /// The queue's registers as they are, ready or not.
+    fn registers(&self) -> QueueConfig {
+        QueueConfig {
+            size: self.size,
+            desc_table_addr: self.desc_table_addr,
+            avail_ring_addr: self.avail_ring_addr,
+            used_ring_addr: self.used_ring_addr,
+            ready: self.ready,
+        }
+    }
+
     fn config(&self) -> Option<QueueConfig> {
         (self.ready && self.valid_size()).then_some(QueueConfig {
             size: self.size,
@@ -573,11 +584,13 @@ impl VirtioMemMmio {
             .into_iter()
             .enumerate()
             .map(|(index, saved)| {
+                // Keep the cursor of a queue the driver had stopped, so
+                // re-enabling the same ring continues where it was; the live
+                // config replaces this one before every pass, and a device
+                // reset still starts from zero.
                 saved.and_then(|saved| {
-                    queues
-                        .get(index)?
-                        .config()
-                        .map(|config| VirtQueueProcessor::from_state(config, saved))
+                    let config = queues.get(index)?.registers();
+                    Some(VirtQueueProcessor::from_state(config, saved))
                 })
             })
             .collect();
@@ -931,6 +944,34 @@ mod tests {
         let restored = VirtioMemMmio::new(10, d.memory.clone()).unwrap();
         restored.restore_checked(d.save()).unwrap();
         assert_eq!(restored.process_queue(0), 0);
+    }
+
+    /// The cursor of a queue the driver had stopped (QueueReady 0) survives
+    /// save and restore, so re-enabling the same ring continues from it.
+    #[test]
+    fn snapshot_keeps_the_cursor_of_a_stopped_queue() {
+        let d = dev();
+        d.mmio_write(reg::QUEUE_SEL, 0, 4).unwrap();
+        d.mmio_write(reg::QUEUE_NUM, 16, 4).unwrap();
+        d.mmio_write(reg::QUEUE_DESC_LOW, 0x10_0000, 4).unwrap();
+        d.mmio_write(reg::QUEUE_DRIVER_LOW, 0x10_1000, 4).unwrap();
+        d.mmio_write(reg::QUEUE_DEVICE_LOW, 0x10_2000, 4).unwrap();
+        d.mmio_write(reg::QUEUE_READY, 1, 4).unwrap();
+        let config = d.queues.lock().unwrap()[0].config().unwrap();
+        d.processors.lock().unwrap()[0] = Some(VirtQueueProcessor::new_with_indices(config, 2, 2));
+        d.mmio_write(reg::QUEUE_READY, 0, 4).unwrap();
+        let restored = VirtioMemMmio::new(10, d.memory.clone()).unwrap();
+        restored.restore_checked(d.save()).unwrap();
+        let cursor = restored.processors.lock().unwrap()[0]
+            .as_ref()
+            .map(VirtQueueProcessor::save_state);
+        assert_eq!(
+            cursor,
+            Some(VirtQueueProcessorState {
+                last_avail_idx: 2,
+                last_used_idx: 2
+            })
+        );
     }
 
     #[test]
