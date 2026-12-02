@@ -98,6 +98,17 @@ API and drives one VMM per microVM over a Unix-domain socket. It is responsible
 for tenant isolation, API-key authentication, per-tenant network and egress
 policy, and resource accounting across a fleet.
 
+A fork inherits all captured RAM and disk, including application credentials.
+Customer-derived state and attached volumes stay with the source tenant,
+including for admin operations. Cross-tenant warm clones come only from
+operator-built, secret-free goldens. For images that carry application identity,
+set `TARIT_REQUIRE_POST_FORK_HOOK=1` on every worker and install
+`/usr/libexec/tarit/post-fork` to refresh credentials before ingress. The
+hook runs before the guest has any network egress, so it must not need the
+network. The VMM checks the acknowledgement against a fresh host-generated
+clone ID. Guest root controls the agent and hook, so an acknowledgement cannot
+attest to the contents of a customer image or authorize cross-tenant reuse.
+
 API keys have three roles. `admin` keys are fully trusted and bypass tenant
 ownership on some routes. `user` keys act as their own tenant. `service` keys
 let a fronting platform act for one tenant per request, named in

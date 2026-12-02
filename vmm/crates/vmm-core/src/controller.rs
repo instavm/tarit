@@ -2056,7 +2056,6 @@ impl VmmController {
         )
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
     #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
     pub fn restore_with_memory_target(
         &self,
@@ -2067,6 +2066,31 @@ impl VmmController {
         memory_policy: tarit_proto::RestoreMemoryPolicy,
         memory_integrity: Option<tarit_proto::MemoryIntegrity>,
         target_memory_mib: Option<u64>,
+    ) -> Result<()> {
+        self.restore_with_repair_policy(
+            snapshot_path,
+            overlay,
+            net_override,
+            volume_override,
+            memory_policy,
+            memory_integrity,
+            target_memory_mib,
+            None,
+        )
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
+    pub fn restore_with_repair_policy(
+        &self,
+        snapshot_path: &str,
+        overlay: Option<String>,
+        net_override: Option<Vec<crate::config::NetConfig>>,
+        volume_override: Option<Vec<crate::config::VolumeConfig>>,
+        memory_policy: tarit_proto::RestoreMemoryPolicy,
+        memory_integrity: Option<tarit_proto::MemoryIntegrity>,
+        target_memory_mib: Option<u64>,
+        repair: Option<tarit_proto::CloneRepairPolicy>,
     ) -> Result<()> {
         use std::time::Instant;
 
@@ -2216,6 +2240,11 @@ impl VmmController {
                 let running = build_running_vm(mem.clone(), &config, restored, entry)?;
                 (Some(running), VmState::Running)
             }
+            None if repair.is_some() => {
+                return Err(VmmError::Snapshot(
+                    "managed restore requires a live guest for identity repair".into(),
+                ));
+            }
             None if target_memory_mib.is_some() => {
                 return Err(VmmError::InvalidConfig(
                     "memory growth requires a live hotplug-ready snapshot".into(),
@@ -2249,8 +2278,11 @@ impl VmmController {
             restore_base.is_some()
         );
 
-        let mut slot = self.lock();
-        *slot = Some(VmInstance {
+        // The RPC server handles exec and PTY concurrently with restore. Keep
+        // the resumed instance private until every guest readiness check passes.
+        drop(self.lock().take());
+        let staging = VmmController::new();
+        *staging.lock() = Some(VmInstance {
             generation: next_vm_generation(),
             state,
             created_at: std::time::Instant::now(),
@@ -2267,20 +2299,15 @@ impl VmmController {
             running,
             runtime_dir,
         });
-        drop(slot);
         if resumed {
-            if let Err(error) = await_clone_repair_barrier(self)
-                .and_then(|()| self.finish_irq_registration())
-                .and_then(|()| await_memory_online(self))
-            {
-                // A clone whose kernel/userspace state was not repaired must
-                // never become externally usable. Taking the instance drops
-                // its vCPUs, devices, lazy handler, and private overlays.
-                let failed = self.lock().take();
-                drop(failed);
-                return Err(error);
-            }
+            await_clone_repair_barrier(
+                &staging,
+                repair == Some(tarit_proto::CloneRepairPolicy::RequireHook),
+            )?;
+            staging.finish_irq_registration()?;
+            await_memory_online(&staging)?;
         }
+        *self.lock() = staging.lock().take();
         log::info!(
             "VM restored in {:?} ({})",
             start.elapsed(),
@@ -2314,7 +2341,7 @@ impl VmmController {
 
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")))]
     #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
-    pub fn restore_with_memory_target(
+    pub fn restore_with_repair_policy(
         &self,
         _snapshot_path: &str,
         _overlay: Option<String>,
@@ -2323,6 +2350,7 @@ impl VmmController {
         _memory_policy: tarit_proto::RestoreMemoryPolicy,
         _memory_integrity: Option<tarit_proto::MemoryIntegrity>,
         _target_memory_mib: Option<u64>,
+        _repair: Option<tarit_proto::CloneRepairPolicy>,
     ) -> Result<()> {
         Err(VmmError::Snapshot("restore needs Linux+KVM+boot".into()))
     }
@@ -3199,12 +3227,24 @@ fn last_clone_repair_stage(stderr: &str) -> Option<&str> {
         })
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn clone_repair_acknowledged(stdout: &str, clone_id: &str, require_hook: bool) -> bool {
+    let response = if require_hook {
+        "TARIT_CLONE_REPAIR_V3_HOOK_OK"
+    } else {
+        "TARIT_CLONE_REPAIR_V3_OK"
+    };
+    stdout.split_whitespace().eq([response, clone_id])
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-fn await_clone_repair_barrier(controller: &VmmController) -> Result<()> {
+fn await_clone_repair_barrier(controller: &VmmController, require_hook: bool) -> Result<()> {
     use std::fmt::Write as _;
     use std::time::{Duration, Instant};
 
-    const RESPONSE: &str = "TARIT_CLONE_REPAIR_V3_OK";
     const TIMEOUT: Duration = Duration::from_secs(30);
 
     // Generate this after restore on the host. Guest hwrng buffers and the
@@ -3241,20 +3281,13 @@ fn await_clone_repair_barrier(controller: &VmmController) -> Result<()> {
             let host_realtime = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| VmmError::Device("host realtime is before the Unix epoch".into()))?;
-            let command = build_clone_repair_v3_command(&encoded_nonce, host_realtime);
+            let mut command = build_clone_repair_v3_command(&encoded_nonce, host_realtime);
+            if require_hook {
+                command.push_str(":hook");
+            }
             match channel.exec(&command, remaining) {
                 Some(Ok((0, stdout, _, _))) => {
-                    let mut fields = stdout.split_whitespace();
-                    let marker = fields.next();
-                    let clone_id = fields.next();
-                    let valid_id = clone_id.is_some_and(|id| {
-                        id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    });
-                    if marker == Some(RESPONSE)
-                        && valid_id
-                        && clone_id == Some(expected_clone_id.as_str())
-                        && fields.next().is_none()
-                    {
+                    if clone_repair_acknowledged(&stdout, &expected_clone_id, require_hook) {
                         log::info!("clone entropy repair barrier completed");
                         return Ok(());
                     }
@@ -9499,6 +9532,22 @@ mod tests {
         let mut truncated = encoded.clone();
         truncated.truncate(truncated.len() - 4);
         assert!(decode_state_blob(&truncated).is_none());
+    }
+
+    #[test]
+    fn repair_ack_requires_the_current_incarnation_and_requested_hook() {
+        let id = "ab".repeat(16);
+        let plain = format!("TARIT_CLONE_REPAIR_V3_OK {id}");
+        let hooked = format!("TARIT_CLONE_REPAIR_V3_HOOK_OK {id}");
+        assert!(clone_repair_acknowledged(&plain, &id, false));
+        assert!(clone_repair_acknowledged(&hooked, &id, true));
+        assert!(!clone_repair_acknowledged(&plain, &id, true));
+        assert!(!clone_repair_acknowledged(&hooked, &"cd".repeat(16), true));
+        assert!(!clone_repair_acknowledged(
+            &format!("{hooked} extra"),
+            &id,
+            true
+        ));
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]

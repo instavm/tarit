@@ -87,10 +87,10 @@ def sync_detailed(
 ) -> Response[Any | SnapshotVmResponse200]:
     """Snapshot a VM
 
-     User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses
-    the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device
-    state, and the private disk upper are captured at one atomic boundary. The response is an opaque
-    handle; paths and physical host identity remain private.
+     All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path;
+    a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper
+    are captured at one atomic boundary. The response is an opaque handle; paths and physical host
+    identity remain private.
 
     Args:
         id (UUID):
@@ -124,10 +124,10 @@ def sync(
 ) -> Any | SnapshotVmResponse200 | None:
     """Snapshot a VM
 
-     User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses
-    the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device
-    state, and the private disk upper are captured at one atomic boundary. The response is an opaque
-    handle; paths and physical host identity remain private.
+     All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path;
+    a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper
+    are captured at one atomic boundary. The response is an opaque handle; paths and physical host
+    identity remain private.
 
     Args:
         id (UUID):
@@ -156,10 +156,10 @@ async def asyncio_detailed(
 ) -> Response[Any | SnapshotVmResponse200]:
     """Snapshot a VM
 
-     User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses
-    the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device
-    state, and the private disk upper are captured at one atomic boundary. The response is an opaque
-    handle; paths and physical host identity remain private.
+     All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path;
+    a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper
+    are captured at one atomic boundary. The response is an opaque handle; paths and physical host
+    identity remain private.
 
     Args:
         id (UUID):
@@ -191,10 +191,10 @@ async def asyncio(
 ) -> Any | SnapshotVmResponse200 | None:
     """Snapshot a VM
 
-     User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses
-    the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device
-    state, and the private disk upper are captured at one atomic boundary. The response is an opaque
-    handle; paths and physical host identity remain private.
+     All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path;
+    a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper
+    are captured at one atomic boundary. The response is an opaque handle; paths and physical host
+    identity remain private.
 
     Args:
         id (UUID):

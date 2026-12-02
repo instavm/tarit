@@ -287,6 +287,7 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             }
         }
         ApiRequest::Restore {
+            repair,
             target_memory_mib,
             snapshot_path,
             memory_integrity,
@@ -294,7 +295,7 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             net,
             volumes,
             memory_policy,
-        } => match controller.restore_with_memory_target(
+        } => match controller.restore_with_repair_policy(
             &snapshot_path,
             overlay,
             net,
@@ -302,8 +303,12 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             memory_policy,
             memory_integrity,
             target_memory_mib,
+            repair,
         ) {
-            Ok(()) => ApiResponse::Restored,
+            Ok(()) => match repair {
+                Some(policy) => ApiResponse::CloneRepaired { policy },
+                None => ApiResponse::Restored,
+            },
             Err(e) => error_response(e),
         },
         ApiRequest::RepairGuestNetwork { network } => {

@@ -53,6 +53,8 @@ pub struct ImageRecord {
     /// SHA-256 of the trusted cosign public key used for verification.
     pub provenance_key_digest: Option<String>,
     pub provenance_verified_at: Option<Timestamp>,
+    /// Only the operator image builder may designate a cross-tenant base.
+    pub operator_base: bool,
     pub golden_snapshot_path: Option<String>,
     /// Command a warm golden VM of this image runs before its snapshot, so
     /// clones start with the image's runtime already read in.
@@ -254,6 +256,7 @@ impl Store {
                provenance_verified_at TEXT,
                golden_snapshot_path TEXT,
                prewarm TEXT,
+               operator_base INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY (name, tag)
              );
              CREATE TABLE IF NOT EXISTS volumes (
@@ -477,6 +480,25 @@ impl Store {
         ensure_column(&conn, "snapshots", "memory_mib", "INTEGER")?;
         ensure_column(&conn, "snapshots", "overlay_path", "TEXT")?;
         ensure_column(&conn, "images", "prewarm", "TEXT")?;
+        // Before this column, only the operator image builder and peer
+        // localization registered images; peer localization always writes
+        // `peer-<artifact id>:immutable` under `peer-boot-inputs/`. Carry the
+        // builder's rows forward once, in the same transaction that adds the
+        // column, and leave anything with either peer marker unmarked.
+        if !has_column(&conn, "images", "operator_base")? {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "ALTER TABLE images ADD COLUMN operator_base INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE images SET operator_base = 1
+                  WHERE name NOT LIKE 'peer-%'
+                    AND rootfs_path NOT LIKE '%peer-boot-inputs%'",
+                [],
+            )?;
+            tx.commit()?;
+        }
         // Every create counts its tenant's active VMs; without this the count
         // read the whole table, deleted VMs included, under the store lock.
         conn.execute_batch(
@@ -2458,8 +2480,8 @@ impl Store {
             "INSERT INTO images (
                name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                rootfs_digest, agent_digest, provenance_key_digest, provenance_verified_at,
-               golden_snapshot_path, prewarm
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+               golden_snapshot_path, prewarm, operator_base
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(name, tag) DO UPDATE SET
                rootfs_path = excluded.rootfs_path,
                created_at = excluded.created_at,
@@ -2471,7 +2493,8 @@ impl Store {
                provenance_key_digest = excluded.provenance_key_digest,
                provenance_verified_at = excluded.provenance_verified_at,
                golden_snapshot_path = excluded.golden_snapshot_path,
-               prewarm = excluded.prewarm",
+               prewarm = excluded.prewarm,
+               operator_base = excluded.operator_base",
             params![
                 image.name,
                 image.tag,
@@ -2486,6 +2509,7 @@ impl Store {
                 image.provenance_verified_at.map(|time| time.to_rfc3339()),
                 image.golden_snapshot_path,
                 image.prewarm,
+                image.operator_base,
             ],
         )?;
         Ok(())
@@ -2496,7 +2520,7 @@ impl Store {
             .query_row(
                 "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                         rootfs_digest, agent_digest, provenance_key_digest,
-                        provenance_verified_at, golden_snapshot_path, prewarm
+                        provenance_verified_at, golden_snapshot_path, prewarm, operator_base
                  FROM images WHERE name = ?1 AND tag = ?2",
                 params![name, tag],
                 row_to_image,
@@ -2513,7 +2537,7 @@ impl Store {
             .query_row(
                 "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                         rootfs_digest, agent_digest, provenance_key_digest,
-                        provenance_verified_at, golden_snapshot_path, prewarm
+                        provenance_verified_at, golden_snapshot_path, prewarm, operator_base
                  FROM images WHERE rootfs_path = ?1",
                 params![rootfs_path],
                 row_to_image,
@@ -2530,7 +2554,7 @@ impl Store {
             .query_row(
                 "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                         rootfs_digest, agent_digest, provenance_key_digest,
-                        provenance_verified_at, golden_snapshot_path, prewarm
+                        provenance_verified_at, golden_snapshot_path, prewarm, operator_base
                  FROM images WHERE source_digest = ?1 ORDER BY created_at DESC LIMIT 1",
                 params![source_digest],
                 row_to_image,
@@ -2543,7 +2567,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                     rootfs_digest, agent_digest, provenance_key_digest,
-                    provenance_verified_at, golden_snapshot_path, prewarm
+                    provenance_verified_at, golden_snapshot_path, prewarm, operator_base
              FROM images ORDER BY name, tag",
         )?;
         let rows = stmt.query_map([], row_to_image)?;
@@ -2787,8 +2811,14 @@ impl Store {
                 .query_row(
                     "SELECT owner_key, status, generation, read_only_many, read_write_once,
                             read_write_many
-                     FROM volumes WHERE id = ?1",
-                    params![attachment.volume_id.to_string()],
+                     FROM volumes WHERE id = ?1 AND EXISTS (
+                         SELECT 1 FROM vms WHERE id = ?2 AND owner_key = ?3
+                     )",
+                    params![
+                        attachment.volume_id.to_string(),
+                        attachment.vm_id.to_string(),
+                        attachment.owner_key
+                    ],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
@@ -3346,6 +3376,17 @@ fn row_to_fork_operation(row: &rusqlite::Row<'_>) -> Result<ForkOperationRecord,
     })
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for existing in columns {
+        if existing? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn ensure_column(
     conn: &Connection,
     table: &str,
@@ -3446,6 +3487,7 @@ fn row_to_image(row: &rusqlite::Row<'_>) -> Result<ImageRecord, rusqlite::Error>
             .transpose()?,
         golden_snapshot_path: row.get(11)?,
         prewarm: row.get(12)?,
+        operator_base: row.get(13)?,
     })
 }
 
@@ -4903,6 +4945,7 @@ mod tests {
             provenance_verified_at: None,
             golden_snapshot_path: Some("target/tarit-store-test/node__20.snap".into()),
             prewarm: Some("node -e 0".into()),
+            operator_base: true,
         };
 
         store.upsert_image(&image).unwrap();
@@ -5012,13 +5055,44 @@ mod tests {
                    PRIMARY KEY (name, tag));
                  INSERT INTO images VALUES ('py', '1', '/images/py.ext4',
                    '2026-11-01T00:00:00+00:00', 7, 'docker://python:3.12-slim',
-                   NULL, NULL, NULL, NULL, NULL, NULL);",
+                   NULL, NULL, NULL, NULL, NULL, NULL);
+                 INSERT INTO images VALUES
+                   ('peer-6f1c2d4e-0000-4000-8000-000000000001', 'immutable',
+                    '/images/peer-boot-inputs/rootfs-a.ext4',
+                    '2026-11-01T00:00:00+00:00', 7, 'docker://node:22', NULL, NULL,
+                    NULL, NULL, NULL, NULL),
+                   ('node', '22', '/images/peer-boot-inputs/rootfs-b.ext4',
+                    '2026-11-01T00:00:00+00:00', 7, 'docker://node:22', NULL, NULL,
+                    NULL, NULL, NULL, NULL);",
             )
             .unwrap();
         }
         let store = Store::open(path.to_str().unwrap()).unwrap();
         assert_eq!(store.get_image("py", "1").unwrap().prewarm, None);
         let mut image = store.get_image("py", "1").unwrap();
+        assert!(
+            image.operator_base,
+            "an image the operator builder registered before the column stays usable"
+        );
+        for (name, tag) in [
+            ("peer-6f1c2d4e-0000-4000-8000-000000000001", "immutable"),
+            ("node", "22"),
+        ] {
+            assert!(
+                !store.get_image(name, tag).unwrap().operator_base,
+                "a peer-localized image must never become a base: {name}:{tag}"
+            );
+        }
+        // The carry-forward happens only when the column is added.
+        image.operator_base = false;
+        store.upsert_image(&image).unwrap();
+        drop(store);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let mut image = store.get_image("py", "1").unwrap();
+        assert!(
+            !image.operator_base,
+            "a reopen must not promote images again"
+        );
         image.prewarm = Some("python3 -c pass".into());
         store.upsert_image(&image).unwrap();
         assert_eq!(
@@ -5173,6 +5247,22 @@ mod tests {
             volume_generation: 7,
             created_at: now,
         };
+        let foreign_vm = Uuid::new_v4();
+        store.insert_vm(&test_vm(foreign_vm, "tenant-b")).unwrap();
+        for mode in [
+            VolumeAttachmentMode::ReadOnly,
+            VolumeAttachmentMode::ReadWrite,
+        ] {
+            let binding = VmVolumeAttachmentRecord {
+                vm_id: foreign_vm,
+                mode,
+                ..first.clone()
+            };
+            assert!(matches!(
+                store.bind_vm_volumes(&[binding]),
+                Err(StoreError::NotFound)
+            ));
+        }
         store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
         store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
         assert_eq!(

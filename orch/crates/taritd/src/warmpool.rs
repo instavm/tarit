@@ -175,6 +175,7 @@ pub(crate) fn spawn_image_seeder(
             };
             let mut fresh = images
                 .into_iter()
+                .filter(|image| image.operator_base)
                 .filter(|image| {
                     seen.insert((
                         image.name.clone(),

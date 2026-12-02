@@ -900,6 +900,17 @@ async fn internal_create(
     // behalf of another tenant (owner_key carried in the request); everyone
     // else can only create VMs owned by their own tenant.
     if identity.role == ApiRole::Admin {
+        if !req.volumes.is_empty()
+            && req
+                .owner_key
+                .as_ref()
+                .is_some_and(|owner| owner != &identity.tenant)
+        {
+            return Err(tarit_types::OrchError::Forbidden(
+                "volume attachment requires the caller's own tenant".into(),
+            )
+            .into());
+        }
         if req.owner_key.is_none() {
             req.owner_key = Some(identity.tenant.clone());
             req.api_key_id = Some(identity.api_key_id.clone());
@@ -974,7 +985,6 @@ async fn internal_restore(
         Some(req.id),
         Some(owner_key),
         Some(api_key_id),
-        identity.is_admin(),
         req.target_memory_mib,
     )
     .await?;
@@ -986,16 +996,6 @@ fn peer_restore_attribution(
     owner_key: String,
     api_key_id: String,
 ) -> Result<(String, String), tarit_types::OrchError> {
-    // Only admins can delegate restore ownership and attribution. For other
-    // callers the wire fields remain for compatibility, not authorization.
-    if identity.is_admin() {
-        if owner_key.trim().is_empty() || api_key_id.trim().is_empty() {
-            return Err(tarit_types::OrchError::BadRequest(
-                "delegated restore requires a nonempty tenant and billing key ID".into(),
-            ));
-        }
-        return Ok((owner_key, api_key_id));
-    }
     if owner_key != identity.tenant || api_key_id != identity.api_key_id {
         return Err(tarit_types::OrchError::Forbidden(
             "restore attribution must match the forwarded caller".into(),
@@ -1010,14 +1010,14 @@ async fn internal_exec(
     Path(id): Path<Uuid>,
     Json(body): Json<InternalExecBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if let Some(Extension(identity)) = identity.as_ref() {
-        state.config.api_keys.ensure_native_shell(identity)?;
-    }
-    let vm = enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
+    let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
+    state.config.api_keys.ensure_native_shell(identity)?;
+    let vm = enforce_peer_vm_access(&state, id, Some(identity))?;
     // The peer waits on this request, so it is bound by the same deadline.
     let gate_deadline = ops::exec_gate_deadline(&state.config, body.timeout_ms);
     let (code, stdout, stderr, duration_ms) = ops::exec_local(
         &state,
+        &identity.tenant,
         &vm,
         body.command,
         body.timeout_ms,
@@ -1099,8 +1099,13 @@ async fn internal_resume(
     identity: Option<Extension<ApiIdentity>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<InternalVmRecord>, ApiError> {
-    enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
-    Ok(Json(ops::resume_local(&state, id).await?.into()))
+    let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
+    enforce_peer_vm_access(&state, id, Some(identity))?;
+    Ok(Json(
+        ops::resume_local(&state, id, &identity.tenant)
+            .await?
+            .into(),
+    ))
 }
 
 async fn internal_snapshot(
@@ -1109,7 +1114,7 @@ async fn internal_snapshot(
     Path(id): Path<Uuid>,
     Json(body): Json<InternalSnapshotBody>,
 ) -> Result<Json<PeerSnapshotResponse>, ApiError> {
-    enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
+    let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
     let (path, live_snapshot) = if let Some(child_id) = body.fork_child_id {
         if body.diff {
             return Err(tarit_types::OrchError::Unprocessable(
@@ -1117,7 +1122,7 @@ async fn internal_snapshot(
             )
             .into());
         }
-        let snapshot = ops::snapshot_local_for_fork(&state, id, child_id).await?;
+        let snapshot = ops::snapshot_local_for_fork(&state, id, &identity.tenant, child_id).await?;
         (
             snapshot.path,
             snapshot
@@ -1125,7 +1130,10 @@ async fn internal_snapshot(
                 .map(crate::api::public_fork_snapshot_metrics),
         )
     } else {
-        (ops::snapshot_local(&state, id, body.diff).await?, None)
+        (
+            ops::snapshot_local(&state, id, &identity.tenant, body.diff).await?,
+            None,
+        )
     };
     let snapshot = state
         .store
@@ -1217,22 +1225,21 @@ mod tests {
     use tarit_types::VmStatus;
 
     #[test]
-    fn peer_restore_attribution_is_bound_for_non_admins() {
-        let identity = ApiIdentity {
-            tenant: "owner".into(),
-            api_key_id: "key-id".into(),
-            role: ApiRole::User,
-            max_vms: None,
-        };
-        assert_eq!(
-            peer_restore_attribution(&identity, "owner".into(), "key-id".into()).unwrap(),
-            (identity.tenant.clone(), identity.api_key_id.clone()),
-        );
-        for (owner, key_id) in [("different-owner", "key-id"), ("owner", "different-key-id")] {
-            assert!(matches!(
-                peer_restore_attribution(&identity, owner.into(), key_id.into()),
-                Err(tarit_types::OrchError::Forbidden(_))
-            ));
+    fn peer_restore_attribution_is_bound_for_every_role() {
+        for role in [ApiRole::User, ApiRole::Admin] {
+            let identity = ApiIdentity {
+                tenant: "owner".into(),
+                api_key_id: "key-id".into(),
+                role,
+                max_vms: None,
+            };
+            assert!(peer_restore_attribution(&identity, "owner".into(), "key-id".into()).is_ok());
+            for (owner, key) in [("other", "key-id"), ("owner", "other"), ("", "")] {
+                assert!(matches!(
+                    peer_restore_attribution(&identity, owner.into(), key.into()),
+                    Err(tarit_types::OrchError::Forbidden(_))
+                ));
+            }
         }
     }
 
@@ -1297,27 +1304,6 @@ mod tests {
                     assert_eq!(response.status(), expected, "{method} {path}");
                 }
             });
-    }
-
-    #[test]
-    fn peer_restore_attribution_preserves_admin_delegation() {
-        let identity = ApiIdentity {
-            tenant: "admin".into(),
-            api_key_id: "admin-key-id".into(),
-            role: ApiRole::Admin,
-            max_vms: None,
-        };
-        assert_eq!(
-            peer_restore_attribution(&identity, "delegate".into(), "delegate-key-id".into())
-                .unwrap(),
-            ("delegate".to_string(), "delegate-key-id".to_string()),
-        );
-        for (owner, key) in [("", "key"), ("owner", "  ")] {
-            assert!(matches!(
-                peer_restore_attribution(&identity, owner.into(), key.into()),
-                Err(tarit_types::OrchError::BadRequest(_))
-            ));
-        }
     }
 
     fn signed_test_request(
@@ -1556,10 +1542,13 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
+            let body = serde_json::json!({"owner_key":"other","volumes":[{"volume_id":Uuid::new_v4(),"mode":"read_write"}]}).to_string();
+            let request = signed_router_request(&state, "POST", "/internal/v1/vms", "admin", body, "unused", false);
+            assert_eq!(internal_router(state.clone()).oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN);
             for path in ["/internal/v1/restore", "/internal/v1/restore-memory-target"] {
                 for (role, owner, key, expected) in [
-                    ("admin", " ", "key", StatusCode::BAD_REQUEST),
-                    ("admin", "owner", "", StatusCode::BAD_REQUEST),
+                    ("admin", "foreign", "test-key-id", StatusCode::FORBIDDEN),
+                    ("admin", "tenant-a", "foreign-key", StatusCode::FORBIDDEN),
                     ("user", "foreign", "test-key-id", StatusCode::FORBIDDEN),
                     ("user", "tenant-a", "foreign-key", StatusCode::FORBIDDEN),
                     ("service", "foreign", "test-key-id", StatusCode::FORBIDDEN),

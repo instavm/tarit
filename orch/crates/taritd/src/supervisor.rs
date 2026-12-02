@@ -954,7 +954,8 @@ pub struct VmSpawnConfig {
     /// Mount the rootfs read-only (shared immutable base). Set from
     /// `Config::rootfs_read_only` so warm VMs and requests agree.
     pub read_only: bool,
-    /// Desired host-enforced egress policy, installed before guest startup.
+    /// Desired host-enforced egress policy, installed before a cold boot
+    /// starts and, for a restore, only after identity repair succeeds.
     pub egress_allowlist: Vec<String>,
     pub egress_allow_existing: bool,
     pub data_volumes: Vec<VmDataVolumeConfig>,
@@ -2113,13 +2114,21 @@ pub(crate) struct VerifiedSnapshotIntegrity {
     chunk_size: u64,
 }
 
+/// An operator golden: the only VM state taritd hands to more than one tenant.
+///
+/// The type itself is the marker. Its fields are private to this module and
+/// the only constructor is [`VmmSupervisor::create_golden`], which cold-boots
+/// a warm class from an operator-provided rootfs and runs the operator's
+/// prewarm command before any tenant can reach the VM. A tenant snapshot
+/// (`SnapshotRecord`) can never become one, so customer-derived RAM or disk
+/// only restores into its own tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GoldenBundle {
+pub(crate) struct OperatorGolden {
     snapshot_path: String,
     overlay_path: Option<String>,
 }
 
-impl GoldenBundle {
+impl OperatorGolden {
     pub(crate) fn snapshot_path(&self) -> &str {
         &self.snapshot_path
     }
@@ -3688,7 +3697,7 @@ pub struct VmmSupervisor {
     /// Ready golden snapshot of each restore warm class, by the class's
     /// spawn configuration. Its files live until the class is retired or
     /// taritd shuts down.
-    goldens: Mutex<HashMap<VmSpawnConfig, GoldenBundle>>,
+    goldens: Mutex<HashMap<VmSpawnConfig, OperatorGolden>>,
     /// Warm classes taritd added on its own for VM shapes that creates ask
     /// for, with when each was last asked for.
     learned: Mutex<HashMap<VmSpawnConfig, LearnedClass>>,
@@ -6653,12 +6662,9 @@ impl VmmSupervisor {
                         ));
                     }
                 };
-                match provisioner.provision_with_owner_and_policy(
-                    id,
-                    owner,
-                    &vm_config.egress_allowlist,
-                    vm_config.egress_allow_existing,
-                ) {
+                // The guest runs before its repair is acknowledged, so it
+                // starts with no egress, as a fork child does.
+                match provisioner.provision_with_owner_and_policy(id, owner, &[], false) {
                     Ok(allocation) => Some(allocation),
                     Err(error) => {
                         drop(seeding.take());
@@ -6731,7 +6737,7 @@ impl VmmSupervisor {
         let client = VmmClient::new(&vm.socket_path).with_request_timeout(LIFECYCLE_OP_TIMEOUT);
         let restore_path = runtime.guest_snapshot.as_deref().unwrap_or(snapshot_path);
         let volume_override = runtime_volume_configs(&runtime.data_volumes);
-        if let Err(e) = client.restore_with_memory_target(
+        if let Err(e) = client.restore_with_repair_policy(
             restore_path,
             overlay.clone(),
             Some(net_override),
@@ -6739,6 +6745,11 @@ impl VmmSupervisor {
             tarit_vmm_client::RestoreMemoryPolicy::Auto,
             memory_integrity,
             vm_config.target_memory_mib,
+            Some(if self.config.require_post_fork_hook {
+                tarit_proto::CloneRepairPolicy::RequireHook
+            } else {
+                tarit_proto::CloneRepairPolicy::Identity
+            }),
         ) {
             return Err(self.cleanup_boot_failure(
                 id,
@@ -6753,12 +6764,30 @@ impl VmmSupervisor {
         // The restored snapshot stays in place while the VM runs (in the jail
         // when jailed), so the first checkpoint can use it as its base.
         vm.set_checkpoint_base(Some(restore_path.to_string()));
-        self.require_restored_guest_ready_and_network(BootedVm {
+        let booted = self.require_restored_guest_ready_and_network(BootedVm {
             id,
             vm,
             control: ticket.control,
             completion: ticket.completion,
-        })
+        })?;
+        // Repair is acknowledged and the guest network verified: only now
+        // may a wake regain its saved egress. A failure tears the restore
+        // down, leaving the VM to its caller's retry, like a failed repair.
+        if let (Some((allowlist, allow_existing)), Some(provisioner), Some(allocation)) = (
+            egress_after_repair(vm_config),
+            self.net.as_ref(),
+            booted.vm.net.as_ref(),
+        ) {
+            if let Err(error) = provisioner.apply_egress(allocation, allowlist, allow_existing) {
+                return Err(self.cleanup_boot_failure(
+                    booted.id,
+                    &booted.control,
+                    &booted.vm,
+                    error,
+                ));
+            }
+        }
+        Ok(booted)
     }
 
     pub(crate) fn restore_vm(
@@ -6919,7 +6948,7 @@ impl VmmSupervisor {
     pub(crate) async fn create_golden(
         self: Arc<Self>,
         class: WarmClass,
-    ) -> Result<GoldenBundle, OrchError> {
+    ) -> Result<OperatorGolden, OrchError> {
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
         self.run_owned_task(id, SpawnPurpose::Refill, move |task| async move {
@@ -6933,7 +6962,7 @@ impl VmmSupervisor {
         id: Uuid,
         class: WarmClass,
         task: &OwnedTaskControl,
-    ) -> Result<GoldenBundle, OrchError> {
+    ) -> Result<OperatorGolden, OrchError> {
         let spec = VmSpawnConfig::from_warm_class(&self.config, &class);
         let ticket = self
             .begin_boot_with_registration(
@@ -7164,7 +7193,7 @@ impl VmmSupervisor {
             return Err(self.discard_booted_vm(booted));
         }
         self.finish_booted_vm(id, booted.control, &booted.vm)?;
-        Ok(GoldenBundle {
+        Ok(OperatorGolden {
             snapshot_path: durable_snapshot_path.display().to_string(),
             overlay_path,
         })
@@ -7174,7 +7203,7 @@ impl VmmSupervisor {
     pub(crate) async fn spawn_warm_restore(
         self: Arc<Self>,
         class: WarmClass,
-        bundle: GoldenBundle,
+        bundle: OperatorGolden,
     ) -> Result<(), OrchError> {
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
@@ -7190,7 +7219,7 @@ impl VmmSupervisor {
         self: Arc<Self>,
         id: Uuid,
         class: WarmClass,
-        bundle: GoldenBundle,
+        bundle: OperatorGolden,
         task: &OwnedTaskControl,
     ) -> Result<(), OrchError> {
         let spec = VmSpawnConfig::from_warm_class(&self.config, &class);
@@ -7354,14 +7383,14 @@ impl VmmSupervisor {
     }
 
     /// Make a warm class's golden snapshot available for on-demand restores.
-    pub(crate) fn publish_golden(&self, spec: VmSpawnConfig, bundle: GoldenBundle) {
+    pub(crate) fn publish_golden(&self, spec: VmSpawnConfig, bundle: OperatorGolden) {
         if let Ok(mut goldens) = self.goldens.lock() {
             goldens.insert(spec, bundle);
         }
     }
 
     /// The ready golden snapshot for a warm class's spawn configuration.
-    pub(crate) fn golden(&self, spec: &VmSpawnConfig) -> Option<GoldenBundle> {
+    pub(crate) fn golden(&self, spec: &VmSpawnConfig) -> Option<OperatorGolden> {
         self.goldens.lock().ok()?.get(spec).cloned()
     }
 
@@ -9062,14 +9091,19 @@ impl VmmSupervisor {
         provisioner.apply_egress(&alloc, &allowlist, allow_existing)
     }
 
+    /// `still_authorised` runs after the live runtime is looked up and before
+    /// its socket is opened. A live runtime never moves to another VM record,
+    /// so a record check here binds the attach to that runtime.
     pub fn attach_pty(
         &self,
         id: Uuid,
         cols: u16,
         rows: u16,
         shell: Option<String>,
+        still_authorised: impl FnOnce() -> Result<(), OrchError>,
     ) -> Result<UnixStream, OrchError> {
         let client = self.client_for(id)?;
+        still_authorised()?;
         client
             .attach_pty(cols, rows, shell)
             .map_err(|e| OrchError::Vmm(e.to_string()))
@@ -10749,6 +10783,16 @@ fn runtime_volume_configs(volumes: &[PreparedBlockAttachment]) -> Vec<VolumeConf
         .collect()
 }
 
+/// The saved egress a restore installs once repair is acknowledged, or `None`
+/// for the deny-all policy every restore starts in. Forks, snapshot and branch
+/// restores and warm clones carry no policy here, so they stay deny-all.
+fn egress_after_repair(vm_config: &VmSpawnConfig) -> Option<(&[String], bool)> {
+    (!vm_config.egress_allowlist.is_empty() || vm_config.egress_allow_existing).then_some((
+        vm_config.egress_allowlist.as_slice(),
+        vm_config.egress_allow_existing,
+    ))
+}
+
 fn net_config_for_allocation(allocation: &NetAlloc) -> NetConfig {
     NetConfig {
         tap: allocation.tap.clone(),
@@ -11204,6 +11248,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -11253,6 +11298,33 @@ mod tests {
             egress_allow_existing: false,
             data_volumes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_waking_guest_gets_its_saved_egress_only_after_repair() {
+        let mut wake = spawn_config(false, None);
+        wake.egress_allowlist = vec!["1.1.1.1:443/tcp".into()];
+        assert_eq!(
+            egress_after_repair(&wake),
+            Some((wake.egress_allowlist.as_slice(), false))
+        );
+        let mut established_only = spawn_config(false, None);
+        established_only.egress_allow_existing = true;
+        assert_eq!(
+            egress_after_repair(&established_only),
+            Some((&[][..], true))
+        );
+        // Fork, snapshot and branch restores and warm clones carry no saved
+        // policy, so they keep the deny-all state they repair in.
+        assert_eq!(egress_after_repair(&spawn_config(false, None)), None);
+        let warm = WarmClass::learned(1, 256, None, 1, None);
+        assert_eq!(
+            egress_after_repair(&VmSpawnConfig::from_warm_class(
+                &test_supervisor().config,
+                &warm
+            )),
+            None
+        );
     }
 
     #[test]
@@ -11723,6 +11795,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -13602,7 +13675,7 @@ mod tests {
 
     #[test]
     fn golden_bundle_restores_from_its_captured_disk_upper() {
-        let (snapshot, overlay) = GoldenBundle {
+        let (snapshot, overlay) = OperatorGolden {
             snapshot_path: "golden.ram".into(),
             overlay_path: Some("golden.cow".into()),
         }
@@ -13667,7 +13740,7 @@ mod tests {
             caller_supervisor
                 .spawn_warm_restore(
                     class,
-                    GoldenBundle {
+                    OperatorGolden {
                         snapshot_path: "golden.snap".into(),
                         overlay_path: Some("golden.cow".into()),
                     },
@@ -14564,7 +14637,7 @@ mod tests {
         let class = WarmClass::learned(1, 256, Some(PathBuf::from("/images/node")), 4, None);
         assert!(!supervisor.set_learned_prewarm(&spec, Some("node -e 0".into())));
         assert!(supervisor.learn_warm_class(spec.clone(), class, 4));
-        let bundle = |name: &str| GoldenBundle {
+        let bundle = |name: &str| OperatorGolden {
             snapshot_path: format!("target/never-created/{name}.snap"),
             overlay_path: None,
         };
@@ -14609,7 +14682,7 @@ mod tests {
             let spec = spawn_config(false, Some(PathBuf::from(format!("/images/{name}"))));
             supervisor.publish_golden(
                 spec.clone(),
-                GoldenBundle {
+                OperatorGolden {
                     snapshot_path: snapshot.display().to_string(),
                     overlay_path: Some(overlay.display().to_string()),
                 },
