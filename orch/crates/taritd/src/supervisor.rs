@@ -3891,6 +3891,7 @@ impl VmmSupervisor {
                 live_vm_ids.iter().copied(),
                 config.vm_net_quota.clone(),
                 tap_owners,
+                &config.deny_egress_cidrs,
             )?;
             tracing::info!(uplink = provisioner.uplink(), "per-VM networking enabled");
             Some(provisioner)
@@ -8640,6 +8641,15 @@ impl VmmSupervisor {
             .ok_or_else(|| OrchError::Conflict(format!("vm {id} has no active network")))
     }
 
+    /// Whether traffic is being proxied to the VM right now: every share
+    /// request and tunnel holds a network lease for as long as it lasts.
+    pub(crate) fn network_lease_active(&self, id: Uuid) -> bool {
+        self.network_leases
+            .lock()
+            .map(|leases| leases.get(&id).is_some_and(|lease| lease.active > 0))
+            .unwrap_or(true)
+    }
+
     pub(crate) fn acquire_network_lease(
         self: &Arc<Self>,
         id: Uuid,
@@ -9060,6 +9070,13 @@ impl VmmSupervisor {
         })
     }
 
+    /// The address rules currently installed for a running VM, as the
+    /// network layer recorded them. `None` without provisioned networking.
+    pub(crate) fn applied_egress(&self, id: Uuid) -> Option<Vec<String>> {
+        let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
+        self.net.as_ref()?.applied_egress(&alloc)
+    }
+
     pub fn update_egress(
         &self,
         id: Uuid,
@@ -9105,6 +9122,20 @@ impl VmmSupervisor {
         still_authorised()?;
         client
             .attach_pty(cols, rows, shell)
+            .map_err(|e| OrchError::Vmm(e.to_string()))
+    }
+
+    /// Open a guest agent session on a running VM. The returned stream is a
+    /// relay to the agent; see `tarit_proto::agent` for what to send on it.
+    pub fn attach_agent(
+        &self,
+        id: Uuid,
+        still_authorised: impl FnOnce() -> Result<(), OrchError>,
+    ) -> Result<UnixStream, OrchError> {
+        let client = self.client_for(id)?;
+        still_authorised()?;
+        client
+            .attach_agent()
             .map_err(|e| OrchError::Vmm(e.to_string()))
     }
 
@@ -11246,6 +11277,7 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -11792,6 +11824,7 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,

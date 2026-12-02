@@ -36,6 +36,9 @@ and process network namespace are enabled together. taritd keeps each TAP,
 routing policy, nftables state, and traffic control in the host namespace. It
 opens the TAP queue before launch and passes the validated descriptor to the
 VMM child after that child enters an otherwise empty network namespace.
+Production mode also refuses to start without `TARIT_DENY_EGRESS_CIDRS`, the
+operator's list of infrastructure ranges no guest may reach (see
+[Network boundary](#network-boundary)).
 
 For cold boot and restore, taritd starts the launcher with an empty environment.
 It copies only `RUST_LOG` (env_logger), `VMM_VSOCK_EXEC` (exec transport) and
@@ -78,6 +81,78 @@ Partial staging must fail the VM spawn. Falling back to an unjailed process is
 never a production recovery path. The privilege-dropped launcher remains in the
 host PID and network namespaces only to supervise the namespace child; it holds
 no Linux capabilities and does not process guest requests.
+
+## Network boundary
+
+Each networked VM has its own TAP and `/30`; there is no shared guest bridge.
+taritd programs every rule below before the TAP is brought up, again on every
+recovery while the TAP is quarantined and down, and for every slot reuse. The
+TAP's ingress table is written in one nft transaction, so a taritd that stops
+part way leaves it complete or absent, never partial. None of it is
+configurable per VM or per tenant.
+
+**Destinations no guest can reach.** Each TAP's `netdev` ingress chain drops
+IPv4 packets addressed to:
+
+- IPv4 link-local `169.254.0.0/16` (instance metadata services);
+- Azure WireServer `168.63.129.16`;
+- the guest pool `172.16.0.0/16` (every other guest and every other TAP's host
+  address; the TAP's own host address stays reachable only for replies to
+  connections the host opened);
+- every range in `TARIT_DENY_EGRESS_CIDRS`: the worker's own network, peered
+  networks, management and storage endpoints.
+
+The ingress hook runs before prerouting, so the drop is decided on the
+destination the guest wrote, before routing and before any destination NAT on
+the host can replace it. The forward chain then drops the same ranges again on
+the destination after any destination NAT, ahead of the egress allowlist, so a
+host rule that rewrites an allowed address cannot carry guest traffic into a
+denied range. Egress allowlists are evaluated in the forward chain only for
+packets that passed both sets of drops: an allowlist entry that
+covers a denied range (`0.0.0.0/0` included) is accepted by the API but opens
+nothing inside it. Entries entirely inside link-local are still rejected with
+`400`; entries inside an operator range are not, so the API does not disclose
+the operator's infrastructure ranges.
+
+`TARIT_PRODUCTION=1` refuses to start with an empty
+`TARIT_DENY_EGRESS_CIDRS`: the built-in ranges do not cover the worker's own
+network, and taritd does not guess it. List at least the worker VNet/subnet and
+every network routable from it that guests must not reach. Changing the list
+takes effect for running VMs at the next taritd restart, when recovery rebuilds
+each TAP's ingress chain and refuses to release a TAP whose chain does not
+carry exactly the configured list.
+
+**Traffic toward a guest.** The forward chain forwards to a TAP only replies
+in connections the guest opened, whatever the source. It drops packets that
+open a connection, packets conntrack classifies as invalid, packets exempted
+from connection tracking, and the original direction of any connection someone
+else opened, including one established before taritd installed these rules.
+Intended ingress does not use forwarding: the share gateway and the restore
+connectivity check reach the guest from the host's own sockets, which the
+forward chain never sees, and readiness, exec, PTY and the SSH gateway go
+through the VMM over vsock. taritd creates no port forwards, and DNAT or routed ingress to a guest
+installed by anything else is unsupported and dropped by these rules.
+
+**Egress policy.** An allowlist entry is an IPv4 `CIDR[:port[/tcp|udp]]` or a
+host name with an optional port, enforced per TAP and guest source address
+with a final drop. taritd resolves host names itself and allows only public
+addresses they resolve to; it has no DNS-interception or TLS/SNI policy, so a
+name rule matches by address: another site on a shared address is reachable
+too, and an address the guest learns before taritd's next refresh is refused
+until then ([API.md](API.md#host-names)). A control plane in front of taritd
+should pass names through rather than resolve them to CIDRs itself, which would
+silently stop matching when the addresses change. No allowlist entry, CIDR or
+name, opens the ranges dropped above.
+
+Also enforced per TAP: only ARP and IPv4 frames are accepted (IPv6 and every
+other EtherType are dropped), the source address must be the guest's own
+(checked in the ingress chain, before the host reassembles IPv4 fragments),
+guest traffic may leave only through the detected uplink, and a guest cannot
+open a connection to the host.
+
+Rolling back to a taritd release without these rules needs a drained node: an
+older binary does not recognize the newer ingress and forward rules and fails
+recovery closed instead of adopting them.
 
 ## Tenant identity for a fronting service
 

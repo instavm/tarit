@@ -1,0 +1,1278 @@
+"""One object per sandbox VM: run commands, move files, checkpoint, fork, sleep.
+
+    from tarit_sdk.sandbox import Sandbox
+
+    with Sandbox.create(idle_timeout=300, egress=["pypi.org:443"]) as sbx:
+        sbx.files.write("/work/app.py", "print('hi')", parents=True)
+        print(sbx.run("python3 /work/app.py").stdout)
+        clean = sbx.checkpoint("clean")
+        sbx.run("rm -rf /work")
+        sbx.rollback(clean)
+
+The server address and API key come from the arguments, or from ``TARIT_URL``
+and ``TARIT_API_KEY``. ``AsyncSandbox`` has the same methods for asyncio.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+from collections import abc
+from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal, Self
+from uuid import UUID
+
+import httpx
+
+from .high_level import (
+    AsyncPtyConnection,
+    AsyncTaritClient,
+    PtyConnection,
+    TaritApiError,
+    TaritClient,
+    _error_message,
+)
+
+URL_ENV = "TARIT_URL"
+API_KEY_ENV = "TARIT_API_KEY"
+
+# The server gives up on a lifecycle request after TARIT_API_REQUEST_TIMEOUT_MS (180 s unless
+# configured otherwise). Waiting a little longer lets its answer arrive instead of a client timeout.
+LIFECYCLE_TIMEOUT = 190.0
+# Added to a command's own timeout: time to wake a hibernated VM and to carry the result back.
+COMMAND_GRACE = 30.0
+DEFAULT_COMMAND_TIMEOUT = 30.0
+EGRESS_UPDATE_ATTEMPTS = 4
+
+FileType = Literal["file", "dir", "symlink", "other"]
+Command = str | Sequence[str]
+
+
+class CommandFailed(Exception):
+    """A command exited non-zero or ran out of time. ``result`` holds its output."""
+
+    def __init__(self, command: str, result: CommandResult) -> None:
+        self.command = command
+        self.result = result
+        outcome = "timed out" if result.timed_out else f"exited with status {result.exit_code}"
+        tail = result.stderr.strip()[-512:]
+        super().__init__(f"{command!r} {outcome}" + (f": {tail}" if tail else ""))
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    exit_code: int | None
+    """Exit status, or 128 plus the signal number. ``None`` when the command timed out."""
+    stdout: str
+    stderr: str
+    timed_out: bool
+    duration_ms: int
+    pid: int | None = None
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0 and not self.timed_out
+
+
+@dataclass(frozen=True)
+class Started:
+    pid: int
+
+
+@dataclass(frozen=True)
+class Stdout:
+    data: str
+
+
+@dataclass(frozen=True)
+class Stderr:
+    data: str
+
+
+@dataclass(frozen=True)
+class Exited:
+    exit_code: int | None
+    timed_out: bool
+    duration_ms: int
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0 and not self.timed_out
+
+
+ExecEvent = Started | Stdout | Stderr | Exited
+
+
+@dataclass(frozen=True)
+class FileInfo:
+    path: str
+    name: str
+    type: FileType
+    size: int
+    mode: str
+    """Permission bits in octal, such as ``0644``."""
+    uid: int
+    gid: int
+    modified_at: datetime | None
+
+    @property
+    def is_dir(self) -> bool:
+        return self.type == "dir"
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """A snapshot of a sandbox: memory, devices and disk at one instant."""
+
+    id: UUID
+    name: str | None = None
+    parent_id: UUID | None = None
+    source_vm_id: UUID | None = None
+    created_at: datetime | None = None
+    size_bytes: int | None = None
+    is_head: bool = False
+    """The sandbox currently descends from this checkpoint."""
+
+
+@dataclass(frozen=True)
+class IdleStatus:
+    timeout: int | None
+    """Seconds without use before the sandbox is hibernated. ``None``: never."""
+    in_use: bool
+    idle_for: int | None
+    """Seconds since the last use. ``None`` while in use or not running."""
+
+
+@dataclass(frozen=True)
+class EgressRule:
+    rule: str
+    kind: Literal["address", "domain"]
+    addresses: tuple[str, ...] = ()
+    """For a host name, the IPv4 addresses it opens right now."""
+    resolved_at: datetime | None = None
+    error: str | None = None
+    """Why the last lookup of a host name failed."""
+
+
+@dataclass(frozen=True)
+class Egress:
+    rules: tuple[EgressRule, ...]
+    allow_existing: bool
+    revision: int
+    applied: tuple[str, ...] | None
+    """Address rules installed on the host. ``None`` unless the sandbox is running."""
+    refresh_interval: int
+    hold: int
+
+    @property
+    def allowlist(self) -> list[str]:
+        return [rule.rule for rule in self.rules]
+
+
+@dataclass(frozen=True)
+class SandboxInfo:
+    id: UUID
+    status: str
+    memory_mib: int
+    vcpus: int
+    created_at: datetime | None
+    updated_at: datetime | None
+    startup_path: str | None = None
+
+
+# --- request and response shaping, shared by the sync and async classes ---
+
+
+def _settings(base_url: str | None, api_key: str | None) -> tuple[str, str]:
+    url = base_url or os.environ.get(URL_ENV)
+    key = api_key or os.environ.get(API_KEY_ENV)
+    if not url:
+        raise ValueError(f"pass base_url or set {URL_ENV}")
+    if not key:
+        raise ValueError(f"pass api_key or set {API_KEY_ENV}")
+    return url, key
+
+
+def _time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _uuid(value: object) -> UUID | None:
+    return UUID(value) if isinstance(value, str) else None
+
+
+def _snapshot_id(checkpoint: Checkpoint | UUID | str) -> str:
+    if isinstance(checkpoint, Checkpoint):
+        return str(checkpoint.id)
+    return str(UUID(str(checkpoint)))
+
+
+def _fail(operation: str, response: httpx.Response) -> TaritApiError:
+    return TaritApiError(operation, response.status_code, _error_message(response.content))
+
+
+def _object(operation: str, response: httpx.Response, *expected: int) -> dict[str, Any]:
+    if response.status_code not in (expected or (200,)):
+        raise _fail(operation, response)
+    body: object = response.json()
+    if not isinstance(body, dict):
+        raise TaritApiError(operation, response.status_code, "response is not a JSON object")
+    return body
+
+
+def _empty(operation: str, response: httpx.Response, *expected: int) -> None:
+    if response.status_code not in (expected or (204,)):
+        raise _fail(operation, response)
+
+
+def _info(body: Mapping[str, Any]) -> SandboxInfo:
+    return SandboxInfo(
+        id=UUID(body["id"]),
+        status=str(body["status"]),
+        memory_mib=int(body["memory_mib"]),
+        vcpus=int(body["vcpus"]),
+        created_at=_time(body.get("created_at")),
+        updated_at=_time(body.get("updated_at")),
+        startup_path=body.get("startup_path"),
+    )
+
+
+def _create_body(
+    *,
+    memory_mib: int | None,
+    vcpus: int | None,
+    image: str | None,
+    idle_timeout: int | None,
+    egress: Sequence[str] | None,
+    vm_id: UUID | str | None,
+    options: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = dict(options or {})
+    if memory_mib is not None:
+        body["memory_mib"] = memory_mib
+    if vcpus is not None:
+        body["vcpus"] = vcpus
+    if image is not None:
+        body["image"] = image
+    if idle_timeout is not None:
+        body["idle_timeout_secs"] = idle_timeout
+    if egress is not None:
+        body["egress"] = {"allowlist": list(egress)}
+    if vm_id is not None:
+        body["id"] = str(vm_id)
+    return body
+
+
+def _command_text(command: Command) -> str:
+    return command if isinstance(command, str) else " ".join(command)
+
+
+def _exec_body(
+    command: Command,
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: str | None = None,
+    stdin: str | bytes | None = None,
+    timeout: float | None = None,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if isinstance(command, str):
+        body["command"] = command
+    else:
+        body["argv"] = list(command)
+    if env:
+        body["env"] = dict(env)
+    if cwd is not None:
+        body["cwd"] = cwd
+    if isinstance(stdin, str):
+        body["stdin"] = stdin
+    elif stdin is not None:
+        body["stdin_base64"] = base64.b64encode(stdin).decode("ascii")
+    if timeout is not None:
+        if timeout <= 0:
+            raise ValueError("timeout must be greater than zero")
+        body["timeout_ms"] = max(1, round(timeout * 1000))
+    if uid is not None:
+        body["uid"] = uid
+    if gid is not None:
+        body["gid"] = gid
+    return body
+
+
+def _command_timeout(timeout: float | None) -> httpx.Timeout:
+    return httpx.Timeout((timeout or DEFAULT_COMMAND_TIMEOUT) + COMMAND_GRACE)
+
+
+def _command_result(body: Mapping[str, Any]) -> CommandResult:
+    return CommandResult(
+        exit_code=body.get("exit_code"),
+        stdout=str(body.get("stdout", "")),
+        stderr=str(body.get("stderr", "")),
+        timed_out=bool(body.get("timed_out", False)),
+        duration_ms=int(body.get("duration_ms", 0)),
+        pid=body.get("pid"),
+        stdout_truncated=bool(body.get("stdout_truncated", False)),
+        stderr_truncated=bool(body.get("stderr_truncated", False)),
+    )
+
+
+def _checked(command: Command, result: CommandResult, check: bool) -> CommandResult:
+    if check and not result.ok:
+        raise CommandFailed(_command_text(command), result)
+    return result
+
+
+class _EventStream:
+    """Turns the lines of a ``text/event-stream`` exec response into events."""
+
+    def __init__(self) -> None:
+        self._event = ""
+        self._data: list[str] = []
+        self.finished = False
+
+    def feed(self, line: str) -> ExecEvent | None:
+        if line.startswith(":"):
+            return None
+        if line:
+            field, _, value = line.partition(":")
+            value = value.removeprefix(" ")
+            if field == "event":
+                self._event = value
+            elif field == "data":
+                self._data.append(value)
+            return None
+        name, data = self._event, "\n".join(self._data)
+        self._event, self._data = "", []
+        if not name:
+            return None
+        try:
+            payload: object = json.loads(data)
+        except json.JSONDecodeError as error:
+            raise TaritApiError("exec", 200, f"malformed {name} event") from error
+        if not isinstance(payload, dict):
+            raise TaritApiError("exec", 200, f"malformed {name} event")
+        if name == "start":
+            return Started(pid=int(payload["pid"]))
+        if name == "stdout":
+            return Stdout(str(payload.get("data", "")))
+        if name == "stderr":
+            return Stderr(str(payload.get("data", "")))
+        if name == "exit":
+            self.finished = True
+            return Exited(
+                exit_code=payload.get("exit_code"),
+                timed_out=bool(payload.get("timed_out", False)),
+                duration_ms=int(payload.get("duration_ms", 0)),
+            )
+        if name == "error":
+            raise TaritApiError("exec", 200, str(payload.get("error", "command failed")))
+        return None
+
+    def end(self) -> None:
+        if not self.finished:
+            raise TaritApiError("exec", 200, "the event stream ended before the command exited")
+
+
+def _file_info(directory: str, body: Mapping[str, Any], *, path: str | None = None) -> FileInfo:
+    name = str(body.get("name", ""))
+    if path is None:
+        path = f"{directory.rstrip('/')}/{name}"
+    return FileInfo(
+        path=path,
+        name=name or path.rstrip("/").rsplit("/", 1)[-1],
+        type=body["type"],
+        size=int(body["size"]),
+        mode=str(body["mode"]),
+        uid=int(body["uid"]),
+        gid=int(body["gid"]),
+        modified_at=_time(body.get("modified_at")),
+    )
+
+
+def _write_params(path: str, mode: str | None, parents: bool, uid: int | None, gid: int | None) -> dict[str, Any]:
+    params: dict[str, Any] = {"path": path}
+    if mode is not None:
+        params["mode"] = mode
+    if parents:
+        params["parents"] = "true"
+    if uid is not None:
+        params["uid"] = uid
+    if gid is not None:
+        params["gid"] = gid
+    return params
+
+
+def _read_params(path: str, offset: int | None, length: int | None) -> dict[str, Any]:
+    params: dict[str, Any] = {"path": path}
+    if offset is not None:
+        params["offset"] = offset
+    if length is not None:
+        params["length"] = length
+    return params
+
+
+def _checkpoint(body: Mapping[str, Any], head: UUID | None = None) -> Checkpoint:
+    snapshot_id = UUID(body["snapshot_id"])
+    return Checkpoint(
+        id=snapshot_id,
+        name=body.get("name"),
+        parent_id=_uuid(body.get("parent_snapshot_id")),
+        source_vm_id=_uuid(body.get("source_vm_id")),
+        created_at=_time(body.get("created_at")),
+        size_bytes=body.get("size_bytes"),
+        is_head=snapshot_id == head,
+    )
+
+
+def _checkpoints(body: Mapping[str, Any]) -> list[Checkpoint]:
+    head = _uuid(body.get("head_snapshot_id"))
+    return [_checkpoint(item, head) for item in body.get("snapshots", [])]
+
+
+def _fork_body(count: int, keep_checkpoint: bool) -> dict[str, Any]:
+    if count < 1:
+        raise ValueError("count must be at least 1")
+    body: dict[str, Any] = {}
+    if count != 1:
+        body["count"] = count
+    if keep_checkpoint:
+        body["keep_snapshot"] = True
+    return body
+
+
+def _fork_children(body: Mapping[str, Any]) -> list[SandboxInfo]:
+    # A server from before `count` existed returns only `vm`.
+    return [_info(item) for item in body.get("vms") or [body["vm"]]]
+
+
+def _idle(body: Mapping[str, Any]) -> IdleStatus:
+    return IdleStatus(
+        timeout=body.get("idle_timeout_secs"), in_use=bool(body["in_use"]), idle_for=body.get("idle_secs")
+    )
+
+
+def _egress(body: Mapping[str, Any]) -> Egress:
+    applied = body.get("applied")
+    return Egress(
+        rules=tuple(
+            EgressRule(
+                rule=str(item["rule"]),
+                kind=item["kind"],
+                addresses=tuple(item.get("addresses") or ()),
+                resolved_at=_time(item.get("resolved_at")),
+                error=item.get("error"),
+            )
+            for item in body.get("rules", [])
+        ),
+        allow_existing=bool(body.get("allow_existing", False)),
+        revision=int(body["revision"]),
+        applied=None if applied is None else tuple(applied),
+        refresh_interval=int(body.get("refresh_interval_secs", 0)),
+        hold=int(body.get("hold_secs", 0)),
+    )
+
+
+# --- synchronous ---
+
+
+class Files:
+    """Files inside one sandbox. Paths are absolute paths in the guest."""
+
+    def __init__(self, sandbox: Sandbox) -> None:
+        self._sandbox = sandbox
+
+    def read(self, path: str, *, offset: int | None = None, length: int | None = None) -> bytes:
+        response = self._sandbox._request("GET", "/files", params=_read_params(path, offset, length))
+        if response.status_code != 200:
+            raise _fail("read file", response)
+        return response.content
+
+    def read_text(self, path: str, *, encoding: str = "utf-8") -> str:
+        return self.read(path).decode(encoding)
+
+    def download(self, path: str, local_path: str | os.PathLike[str]) -> int:
+        """Stream a guest file to a local file. Returns the number of bytes written."""
+        written = 0
+        with self._sandbox._http.stream(
+            "GET", self._sandbox._path("/files"), params={"path": path}, timeout=LIFECYCLE_TIMEOUT
+        ) as response:
+            if response.status_code != 200:
+                response.read()
+                raise _fail("read file", response)
+            with open(local_path, "wb") as out:
+                for chunk in response.iter_bytes():
+                    written += out.write(chunk)
+        return written
+
+    def write(
+        self,
+        path: str,
+        data: str | bytes | abc.Iterable[bytes],
+        *,
+        mode: str | None = None,
+        parents: bool = False,
+        uid: int | None = None,
+        gid: int | None = None,
+    ) -> int:
+        """Replace a file atomically. Returns the number of bytes written."""
+        content = data.encode() if isinstance(data, str) else data
+        response = self._sandbox._request(
+            "PUT",
+            "/files",
+            params=_write_params(path, mode, parents, uid, gid),
+            content=content,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=LIFECYCLE_TIMEOUT,
+        )
+        return int(_object("write file", response)["bytes_written"])
+
+    def upload(
+        self, local_path: str | os.PathLike[str], path: str, *, mode: str | None = None, parents: bool = False
+    ) -> int:
+        """Stream a local file into the guest. Returns the number of bytes written."""
+        with open(local_path, "rb") as source:
+            return self.write(path, iter(lambda: source.read(1 << 20), b""), mode=mode, parents=parents)
+
+    def list(self, path: str) -> list[FileInfo]:
+        body = _object("list directory", self._sandbox._request("GET", "/files/list", params={"path": path}))
+        return [_file_info(str(body.get("path", path)), entry) for entry in body["entries"]]
+
+    def stat(self, path: str) -> FileInfo:
+        body = _object("stat file", self._sandbox._request("GET", "/files/stat", params={"path": path}))
+        return _file_info("", body, path=path)
+
+    def exists(self, path: str) -> bool:
+        try:
+            self.stat(path)
+        except TaritApiError as error:
+            if error.status_code == 404:
+                return False
+            raise
+        return True
+
+    def mkdir(self, path: str, *, parents: bool = True, mode: str | None = None) -> None:
+        body: dict[str, Any] = {"path": path, "parents": parents}
+        if mode is not None:
+            body["mode"] = mode
+        _empty("make directory", self._sandbox._request("POST", "/files/mkdir", json=body))
+
+    def remove(self, path: str, *, recursive: bool = False) -> None:
+        params: dict[str, Any] = {"path": path}
+        if recursive:
+            params["recursive"] = "true"
+        _empty("remove file", self._sandbox._request("DELETE", "/files", params=params))
+
+    def move(self, source: str, destination: str) -> None:
+        response = self._sandbox._request("POST", "/files/move", json={"from": source, "to": destination})
+        _empty("move file", response)
+
+
+class Sandbox:
+    """A sandbox VM. Make one with :meth:`create`, :meth:`connect` or :meth:`restore`."""
+
+    def __init__(
+        self, vm_id: UUID | str, client: TaritClient, *, owns_client: bool = False, owns_vm: bool = False
+    ) -> None:
+        self.id = UUID(str(vm_id))
+        self.client = client
+        self.files = Files(self)
+        self._owns_client = owns_client
+        self._owns_vm = owns_vm
+        self._settings: tuple[str, str] | None = None
+
+    # construction
+
+    @classmethod
+    def _open(cls, client: TaritClient | None, base_url: str | None, api_key: str | None) -> tuple[TaritClient, bool]:
+        if client is not None:
+            return client, False
+        url, key = _settings(base_url, api_key)
+        return TaritClient(url, key), True
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        memory_mib: int | None = None,
+        vcpus: int | None = None,
+        image: str | None = None,
+        idle_timeout: int | None = None,
+        egress: Sequence[str] | None = None,
+        id: UUID | str | None = None,
+        options: Mapping[str, Any] | None = None,
+        client: TaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> Self:
+        """Start a sandbox.
+
+        ``idle_timeout`` hibernates it after that many seconds without use; the next call wakes it.
+        ``egress`` is what it may reach (``"pypi.org:443"``, ``"10.0.0.0/8"``, ``"1.1.1.1:53/udp"``);
+        without it a networked sandbox reaches nothing. ``options`` are further create fields,
+        such as ``volumes``, sent as given.
+        """
+        opened, owned = cls._open(client, base_url, api_key)
+        try:
+            body = _create_body(
+                memory_mib=memory_mib,
+                vcpus=vcpus,
+                image=image,
+                idle_timeout=idle_timeout,
+                egress=egress,
+                vm_id=id,
+                options=options,
+            )
+            response = opened.raw.get_httpx_client().post("/v1/vms", json=body, timeout=LIFECYCLE_TIMEOUT)
+            record = _object("create sandbox", response, 201, 200)
+        except BaseException:
+            if owned:
+                opened.close()
+            raise
+        return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+
+    @classmethod
+    def connect(
+        cls,
+        vm_id: UUID | str,
+        *,
+        client: TaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> Self:
+        """Attach to a sandbox that already exists. Leaving a ``with`` block does not delete it."""
+        opened, owned = cls._open(client, base_url, api_key)
+        sandbox = cls(vm_id, opened, owns_client=owned)._configured(base_url, api_key)
+        try:
+            sandbox.info()
+        except BaseException:
+            sandbox.close()
+            raise
+        return sandbox
+
+    @classmethod
+    def restore(
+        cls,
+        checkpoint: Checkpoint | UUID | str,
+        *,
+        id: UUID | str | None = None,
+        client: TaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> Self:
+        """Start a new sandbox from a checkpoint. The checkpoint's source is not touched."""
+        opened, owned = cls._open(client, base_url, api_key)
+        try:
+            body: dict[str, Any] = {"snapshot_id": _snapshot_id(checkpoint)}
+            if id is not None:
+                body["id"] = str(id)
+            response = opened.raw.get_httpx_client().post("/v1/restore", json=body, timeout=LIFECYCLE_TIMEOUT)
+            record = _object("restore sandbox", response, 201, 200)
+        except BaseException:
+            if owned:
+                opened.close()
+            raise
+        return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+
+    def _configured(self, base_url: str | None, api_key: str | None) -> Self:
+        if self._owns_client:
+            self._settings = _settings(base_url, api_key)
+        return self
+
+    def _sibling(self, vm_id: UUID) -> Self:
+        # A sandbox that opened its own connection gives each child one too, so closing or
+        # leaving one sandbox never cuts off another. A caller-supplied client is shared.
+        if self._settings is None:
+            return type(self)(vm_id, self.client, owns_vm=True)
+        child = type(self)(vm_id, TaritClient(*self._settings), owns_client=True, owns_vm=True)
+        child._settings = self._settings
+        return child
+
+    # plumbing
+
+    @property
+    def _http(self) -> httpx.Client:
+        return self.client.raw.get_httpx_client()
+
+    def _path(self, suffix: str = "") -> str:
+        return f"/v1/vms/{self.id}{suffix}"
+
+    def _request(self, method: str, suffix: str, **kwargs: Any) -> httpx.Response:
+        return self._http.request(method, self._path(suffix), **kwargs)
+
+    def _lifecycle(self, operation: str, suffix: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        response = self._request("POST", suffix, json=body, timeout=LIFECYCLE_TIMEOUT)
+        return _object(operation, response, 200, 201)
+
+    # commands
+
+    def run(
+        self,
+        command: Command,
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        stdin: str | bytes | None = None,
+        timeout: float | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+        check: bool = False,
+    ) -> CommandResult:
+        """Run a command and wait for it.
+
+        A string runs under ``sh -c``; a list is an exact argument vector. ``timeout`` is in
+        seconds (30 by default). A command that fails still returns: look at ``exit_code`` and
+        ``timed_out``, call with ``check=True`` to raise :class:`CommandFailed` instead.
+        """
+        body = _exec_body(command, env=env, cwd=cwd, stdin=stdin, timeout=timeout, uid=uid, gid=gid)
+        response = self._request("POST", "/exec", json=body, timeout=_command_timeout(timeout))
+        return _checked(command, _command_result(_object("exec", response)), check)
+
+    def stream(
+        self,
+        command: Command,
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        stdin: str | bytes | None = None,
+        timeout: float | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+    ) -> Generator[ExecEvent, None, None]:
+        """Run a command and yield its output as it is produced.
+
+        Yields :class:`Started`, then :class:`Stdout` and :class:`Stderr` chunks, then one
+        :class:`Exited`. Leaving the loop early, or calling ``close()``, kills the command.
+        """
+        body = _exec_body(command, env=env, cwd=cwd, stdin=stdin, timeout=timeout, uid=uid, gid=gid)
+        body["stream"] = True
+        events = _EventStream()
+        with self._http.stream(
+            "POST",
+            self._path("/exec"),
+            json=body,
+            headers={"Accept": "text/event-stream"},
+            timeout=_command_timeout(timeout),
+        ) as response:
+            if response.status_code != 200:
+                response.read()
+                raise _fail("exec", response)
+            for line in response.iter_lines():
+                event = events.feed(line)
+                if event is not None:
+                    yield event
+                if events.finished:
+                    return
+        events.end()
+
+    def spawn(
+        self,
+        command: Command,
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        log_path: str | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+    ) -> int:
+        """Start a long-lived command and return its process id without waiting for it.
+
+        Its output is appended to ``log_path`` in the guest, or discarded.
+        """
+        body = _exec_body(command, env=env, cwd=cwd, uid=uid, gid=gid)
+        body["background"] = True
+        if log_path is not None:
+            body["log_path"] = log_path
+        result = _command_result(_object("exec", self._request("POST", "/exec", json=body, timeout=COMMAND_GRACE)))
+        if result.pid is None:
+            raise TaritApiError("exec", 200, "the server did not report a process id")
+        return result.pid
+
+    def pty(self, *, shell: str | None = None, cols: int = 80, rows: int = 24) -> PtyConnection:
+        """Open an interactive terminal."""
+        return self.client.open_pty(self.id, shell=shell, cols=cols, rows=rows)
+
+    # state
+
+    def info(self) -> SandboxInfo:
+        return _info(_object("get sandbox", self._request("GET", "")))
+
+    @property
+    def status(self) -> str:
+        """``running``, ``hibernated``, ``paused``, ... Asks the server each time."""
+        return self.info().status
+
+    def hibernate(self) -> SandboxInfo:
+        """Write the sandbox to disk and free its memory and CPU. The next call wakes it."""
+        return _info(self._lifecycle("hibernate sandbox", "/hibernate"))
+
+    def resume(self) -> SandboxInfo:
+        """Wake a hibernated sandbox, or continue a paused one."""
+        return _info(self._lifecycle("resume sandbox", "/resume"))
+
+    def pause(self) -> SandboxInfo:
+        """Stop the vCPUs and keep memory resident."""
+        return _info(self._lifecycle("pause sandbox", "/pause"))
+
+    def idle(self) -> IdleStatus:
+        return _idle(_object("get idle policy", self._request("GET", "/idle-policy")))
+
+    def set_idle_timeout(self, seconds: int | None) -> IdleStatus:
+        """Hibernate after this many seconds without use. ``None`` turns it off."""
+        response = self._request("PUT", "/idle-policy", json={"idle_timeout_secs": seconds})
+        return _idle(_object("set idle policy", response))
+
+    # checkpoints and forks
+
+    def checkpoint(self, name: str | None = None) -> Checkpoint:
+        """Snapshot the running sandbox. The new checkpoint becomes its head."""
+        body = {} if name is None else {"name": name}
+        return _checkpoint({"source_vm_id": str(self.id), **self._lifecycle("checkpoint sandbox", "/snapshot", body)})
+
+    def checkpoints(self) -> list[Checkpoint]:
+        """Every checkpoint this sandbox can be rolled back to, newest first."""
+        return _checkpoints(_object("list checkpoints", self._request("GET", "/snapshots")))
+
+    def head(self) -> Checkpoint | None:
+        """The checkpoint this sandbox currently descends from."""
+        return next((item for item in self.checkpoints() if item.is_head), None)
+
+    def rollback(self, checkpoint: Checkpoint | UUID | str) -> SandboxInfo:
+        """Put this sandbox back to a checkpoint, in place. Its id and address are kept.
+
+        Everything since the checkpoint is lost, running commands included.
+        """
+        return _info(self._lifecycle("roll back sandbox", "/rollback", {"snapshot_id": _snapshot_id(checkpoint)}))
+
+    def delete_checkpoint(self, checkpoint: Checkpoint | UUID | str) -> None:
+        """Delete a checkpoint and its files. One that is already gone is not an error.
+
+        Checkpoints are kept until deleted. The server refuses one that a hibernated sandbox
+        would wake from or that a branch points at; checkpoints taken after it stay usable.
+        """
+        response = self._http.delete(f"/v1/snapshots/{_snapshot_id(checkpoint)}", timeout=LIFECYCLE_TIMEOUT)
+        _empty("delete checkpoint", response, 204, 404)
+
+    def fork(self) -> Self:
+        """Start a copy of this sandbox as it is now: memory, processes and disk."""
+        return self.fork_many(1)[0]
+
+    def fork_many(self, count: int, *, keep_checkpoint: bool = False) -> list[Self]:
+        """Start ``count`` copies from one capture of this sandbox. All of them or none.
+
+        With ``keep_checkpoint`` the capture stays as a checkpoint: it becomes the head of this
+        sandbox and of every copy, so any of them can be rolled back to the fork point.
+        """
+        body = self._lifecycle("fork sandbox", "/fork", _fork_body(count, keep_checkpoint))
+        return [self._sibling(child.id) for child in _fork_children(body)]
+
+    # egress
+
+    def egress(self) -> Egress:
+        """The egress policy, with what each host name resolves to right now."""
+        return _egress(_object("get egress policy", self._request("GET", "/egress-policy/resolved")))
+
+    def set_egress(self, allow: Sequence[str], *, allow_existing: bool = False) -> Egress:
+        """Replace what the sandbox may reach. An empty list closes it off."""
+        for attempt in range(EGRESS_UPDATE_ATTEMPTS):
+            current = _object("get egress policy", self._request("GET", "/egress-policy"))
+            body = {
+                "expected_revision": current["revision"],
+                "allowlist": list(allow),
+                "allow_existing": allow_existing,
+            }
+            response = self._request("PUT", "/egress-policy", json=body, timeout=LIFECYCLE_TIMEOUT)
+            # 409 with a changed revision means someone else updated the policy in between.
+            if response.status_code != 409 or attempt == EGRESS_UPDATE_ATTEMPTS - 1:
+                _object("set egress policy", response)
+                break
+        return self.egress()
+
+    # teardown
+
+    def delete(self) -> None:
+        """Stop and remove the sandbox. A sandbox that is already gone is not an error."""
+        _empty("delete sandbox", self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)
+
+    def close(self) -> None:
+        """Close the connection this sandbox opened. The sandbox itself keeps running."""
+        if self._owns_client:
+            self.client.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        try:
+            if self._owns_vm:
+                self.delete()
+        finally:
+            self.close()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({str(self.id)!r})"
+
+
+# --- asyncio ---
+
+
+class AsyncFiles:
+    """Files inside one sandbox. Paths are absolute paths in the guest."""
+
+    def __init__(self, sandbox: AsyncSandbox) -> None:
+        self._sandbox = sandbox
+
+    async def read(self, path: str, *, offset: int | None = None, length: int | None = None) -> bytes:
+        response = await self._sandbox._request("GET", "/files", params=_read_params(path, offset, length))
+        if response.status_code != 200:
+            raise _fail("read file", response)
+        return response.content
+
+    async def read_text(self, path: str, *, encoding: str = "utf-8") -> str:
+        return (await self.read(path)).decode(encoding)
+
+    async def write(
+        self,
+        path: str,
+        data: str | bytes | abc.AsyncIterator[bytes],
+        *,
+        mode: str | None = None,
+        parents: bool = False,
+        uid: int | None = None,
+        gid: int | None = None,
+    ) -> int:
+        """Replace a file atomically. Returns the number of bytes written."""
+        content = data.encode() if isinstance(data, str) else data
+        response = await self._sandbox._request(
+            "PUT",
+            "/files",
+            params=_write_params(path, mode, parents, uid, gid),
+            content=content,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=LIFECYCLE_TIMEOUT,
+        )
+        return int(_object("write file", response)["bytes_written"])
+
+    async def list(self, path: str) -> list[FileInfo]:
+        body = _object("list directory", await self._sandbox._request("GET", "/files/list", params={"path": path}))
+        return [_file_info(str(body.get("path", path)), entry) for entry in body["entries"]]
+
+    async def stat(self, path: str) -> FileInfo:
+        body = _object("stat file", await self._sandbox._request("GET", "/files/stat", params={"path": path}))
+        return _file_info("", body, path=path)
+
+    async def exists(self, path: str) -> bool:
+        try:
+            await self.stat(path)
+        except TaritApiError as error:
+            if error.status_code == 404:
+                return False
+            raise
+        return True
+
+    async def mkdir(self, path: str, *, parents: bool = True, mode: str | None = None) -> None:
+        body: dict[str, Any] = {"path": path, "parents": parents}
+        if mode is not None:
+            body["mode"] = mode
+        _empty("make directory", await self._sandbox._request("POST", "/files/mkdir", json=body))
+
+    async def remove(self, path: str, *, recursive: bool = False) -> None:
+        params: dict[str, Any] = {"path": path}
+        if recursive:
+            params["recursive"] = "true"
+        _empty("remove file", await self._sandbox._request("DELETE", "/files", params=params))
+
+    async def move(self, source: str, destination: str) -> None:
+        response = await self._sandbox._request("POST", "/files/move", json={"from": source, "to": destination})
+        _empty("move file", response)
+
+
+class AsyncSandbox:
+    """Asyncio variant of :class:`Sandbox`, with the same methods."""
+
+    def __init__(
+        self, vm_id: UUID | str, client: AsyncTaritClient, *, owns_client: bool = False, owns_vm: bool = False
+    ) -> None:
+        self.id = UUID(str(vm_id))
+        self.client = client
+        self.files = AsyncFiles(self)
+        self._owns_client = owns_client
+        self._owns_vm = owns_vm
+        self._settings: tuple[str, str] | None = None
+
+    @classmethod
+    def _open(
+        cls, client: AsyncTaritClient | None, base_url: str | None, api_key: str | None
+    ) -> tuple[AsyncTaritClient, bool]:
+        if client is not None:
+            return client, False
+        url, key = _settings(base_url, api_key)
+        return AsyncTaritClient(url, key), True
+
+    @classmethod
+    async def create(
+        cls,
+        *,
+        memory_mib: int | None = None,
+        vcpus: int | None = None,
+        image: str | None = None,
+        idle_timeout: int | None = None,
+        egress: Sequence[str] | None = None,
+        id: UUID | str | None = None,
+        options: Mapping[str, Any] | None = None,
+        client: AsyncTaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> Self:
+        opened, owned = cls._open(client, base_url, api_key)
+        try:
+            body = _create_body(
+                memory_mib=memory_mib,
+                vcpus=vcpus,
+                image=image,
+                idle_timeout=idle_timeout,
+                egress=egress,
+                vm_id=id,
+                options=options,
+            )
+            http = opened.raw.get_async_httpx_client()
+            record = _object(
+                "create sandbox", await http.post("/v1/vms", json=body, timeout=LIFECYCLE_TIMEOUT), 201, 200
+            )
+        except BaseException:
+            if owned:
+                await opened.close()
+            raise
+        return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+
+    @classmethod
+    async def connect(
+        cls,
+        vm_id: UUID | str,
+        *,
+        client: AsyncTaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> Self:
+        opened, owned = cls._open(client, base_url, api_key)
+        sandbox = cls(vm_id, opened, owns_client=owned)._configured(base_url, api_key)
+        try:
+            await sandbox.info()
+        except BaseException:
+            await sandbox.close()
+            raise
+        return sandbox
+
+    @classmethod
+    async def restore(
+        cls,
+        checkpoint: Checkpoint | UUID | str,
+        *,
+        id: UUID | str | None = None,
+        client: AsyncTaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> Self:
+        opened, owned = cls._open(client, base_url, api_key)
+        try:
+            body: dict[str, Any] = {"snapshot_id": _snapshot_id(checkpoint)}
+            if id is not None:
+                body["id"] = str(id)
+            http = opened.raw.get_async_httpx_client()
+            response = await http.post("/v1/restore", json=body, timeout=LIFECYCLE_TIMEOUT)
+            record = _object("restore sandbox", response, 201, 200)
+        except BaseException:
+            if owned:
+                await opened.close()
+            raise
+        return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+
+    def _configured(self, base_url: str | None, api_key: str | None) -> Self:
+        if self._owns_client:
+            self._settings = _settings(base_url, api_key)
+        return self
+
+    def _sibling(self, vm_id: UUID) -> Self:
+        if self._settings is None:
+            return type(self)(vm_id, self.client, owns_vm=True)
+        child = type(self)(vm_id, AsyncTaritClient(*self._settings), owns_client=True, owns_vm=True)
+        child._settings = self._settings
+        return child
+
+    @property
+    def _http(self) -> httpx.AsyncClient:
+        return self.client.raw.get_async_httpx_client()
+
+    def _path(self, suffix: str = "") -> str:
+        return f"/v1/vms/{self.id}{suffix}"
+
+    async def _request(self, method: str, suffix: str, **kwargs: Any) -> httpx.Response:
+        return await self._http.request(method, self._path(suffix), **kwargs)
+
+    async def _lifecycle(self, operation: str, suffix: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        response = await self._request("POST", suffix, json=body, timeout=LIFECYCLE_TIMEOUT)
+        return _object(operation, response, 200, 201)
+
+    async def run(
+        self,
+        command: Command,
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        stdin: str | bytes | None = None,
+        timeout: float | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+        check: bool = False,
+    ) -> CommandResult:
+        body = _exec_body(command, env=env, cwd=cwd, stdin=stdin, timeout=timeout, uid=uid, gid=gid)
+        response = await self._request("POST", "/exec", json=body, timeout=_command_timeout(timeout))
+        return _checked(command, _command_result(_object("exec", response)), check)
+
+    async def stream(
+        self,
+        command: Command,
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        stdin: str | bytes | None = None,
+        timeout: float | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+    ) -> AsyncGenerator[ExecEvent, None]:
+        body = _exec_body(command, env=env, cwd=cwd, stdin=stdin, timeout=timeout, uid=uid, gid=gid)
+        body["stream"] = True
+        events = _EventStream()
+        async with self._http.stream(
+            "POST",
+            self._path("/exec"),
+            json=body,
+            headers={"Accept": "text/event-stream"},
+            timeout=_command_timeout(timeout),
+        ) as response:
+            if response.status_code != 200:
+                await response.aread()
+                raise _fail("exec", response)
+            async for line in response.aiter_lines():
+                event = events.feed(line)
+                if event is not None:
+                    yield event
+                if events.finished:
+                    return
+        events.end()
+
+    async def spawn(
+        self,
+        command: Command,
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        log_path: str | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+    ) -> int:
+        body = _exec_body(command, env=env, cwd=cwd, uid=uid, gid=gid)
+        body["background"] = True
+        if log_path is not None:
+            body["log_path"] = log_path
+        response = await self._request("POST", "/exec", json=body, timeout=COMMAND_GRACE)
+        result = _command_result(_object("exec", response))
+        if result.pid is None:
+            raise TaritApiError("exec", 200, "the server did not report a process id")
+        return result.pid
+
+    async def pty(self, *, shell: str | None = None, cols: int = 80, rows: int = 24) -> AsyncPtyConnection:
+        return await self.client.open_pty(self.id, shell=shell, cols=cols, rows=rows)
+
+    async def info(self) -> SandboxInfo:
+        return _info(_object("get sandbox", await self._request("GET", "")))
+
+    async def hibernate(self) -> SandboxInfo:
+        return _info(await self._lifecycle("hibernate sandbox", "/hibernate"))
+
+    async def resume(self) -> SandboxInfo:
+        return _info(await self._lifecycle("resume sandbox", "/resume"))
+
+    async def pause(self) -> SandboxInfo:
+        return _info(await self._lifecycle("pause sandbox", "/pause"))
+
+    async def idle(self) -> IdleStatus:
+        return _idle(_object("get idle policy", await self._request("GET", "/idle-policy")))
+
+    async def set_idle_timeout(self, seconds: int | None) -> IdleStatus:
+        response = await self._request("PUT", "/idle-policy", json={"idle_timeout_secs": seconds})
+        return _idle(_object("set idle policy", response))
+
+    async def checkpoint(self, name: str | None = None) -> Checkpoint:
+        body = {} if name is None else {"name": name}
+        taken = await self._lifecycle("checkpoint sandbox", "/snapshot", body)
+        return _checkpoint({"source_vm_id": str(self.id), **taken})
+
+    async def checkpoints(self) -> list[Checkpoint]:
+        return _checkpoints(_object("list checkpoints", await self._request("GET", "/snapshots")))
+
+    async def head(self) -> Checkpoint | None:
+        return next((item for item in await self.checkpoints() if item.is_head), None)
+
+    async def rollback(self, checkpoint: Checkpoint | UUID | str) -> SandboxInfo:
+        body = {"snapshot_id": _snapshot_id(checkpoint)}
+        return _info(await self._lifecycle("roll back sandbox", "/rollback", body))
+
+    async def delete_checkpoint(self, checkpoint: Checkpoint | UUID | str) -> None:
+        response = await self._http.delete(f"/v1/snapshots/{_snapshot_id(checkpoint)}", timeout=LIFECYCLE_TIMEOUT)
+        _empty("delete checkpoint", response, 204, 404)
+
+    async def fork(self) -> Self:
+        return (await self.fork_many(1))[0]
+
+    async def fork_many(self, count: int, *, keep_checkpoint: bool = False) -> list[Self]:
+        body = await self._lifecycle("fork sandbox", "/fork", _fork_body(count, keep_checkpoint))
+        return [self._sibling(child.id) for child in _fork_children(body)]
+
+    async def egress(self) -> Egress:
+        return _egress(_object("get egress policy", await self._request("GET", "/egress-policy/resolved")))
+
+    async def set_egress(self, allow: Sequence[str], *, allow_existing: bool = False) -> Egress:
+        for attempt in range(EGRESS_UPDATE_ATTEMPTS):
+            current = _object("get egress policy", await self._request("GET", "/egress-policy"))
+            body = {
+                "expected_revision": current["revision"],
+                "allowlist": list(allow),
+                "allow_existing": allow_existing,
+            }
+            response = await self._request("PUT", "/egress-policy", json=body, timeout=LIFECYCLE_TIMEOUT)
+            if response.status_code != 409 or attempt == EGRESS_UPDATE_ATTEMPTS - 1:
+                _object("set egress policy", response)
+                break
+        return await self.egress()
+
+    async def delete(self) -> None:
+        _empty("delete sandbox", await self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self.client.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        try:
+            if self._owns_vm:
+                await self.delete()
+        finally:
+            await self.close()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({str(self.id)!r})"

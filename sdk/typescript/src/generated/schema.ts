@@ -259,6 +259,175 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/vms/{id}/idle-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a VM's idle timeout and how long it has been idle */
+        get: operations["getVmIdlePolicy"];
+        /**
+         * Set or clear a VM's idle timeout
+         * @description A VM with an idle timeout is hibernated once nothing has used it for that long, and is woken by
+         *     the next exec, file, PTY, SSH or share request. Hibernation keeps the VM's memory and disk, so
+         *     processes continue where they stopped.
+         *
+         *     Use is what the API can see: a command or file transfer in progress, an open PTY or SSH
+         *     connection, a share request or tunnel being proxied, and any request that reaches the VM. A
+         *     process inside the guest with none of those open does not keep the VM awake; it is frozen with
+         *     the VM and continues on wake. Setting the policy counts as use.
+         *
+         *     The timeout survives hibernation and is inherited by forks of the VM made on the same node.
+         */
+        put: operations["setVmIdlePolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/exec": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run a command in a VM
+         * @description Runs one command and returns its output and exit code, or streams them as server-sent events.
+         *     Any number of commands and file transfers run in one VM at the same time, and a snapshot or fork
+         *     can be taken while they run. A hibernated VM is woken first.
+         *
+         *     A command that exits non-zero or runs out of time is still a 200: read `exit_code` and `timed_out`.
+         *     A command that could not be started (missing `cwd`, unknown user) is a 4xx.
+         *
+         *     When streamed, the response is `text/event-stream` with these events, each carrying a JSON object:
+         *     `start` (`pid`), then any number of `stdout` and `stderr` (`data`), then exactly one of
+         *     `exit` (`exit_code`, `timed_out`, `duration_ms`) and `error` (`error`). Closing the connection
+         *     kills the command.
+         *
+         *     The command leads its own process group, and that group is killed on timeout or disconnect.
+         *     After the command exits, output from processes it left behind is collected until they go quiet
+         *     (at most 2 seconds), so `server &` returns promptly; use `background` to start a long-lived process.
+         */
+        post: operations["execVm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a file from a VM
+         * @description Returns the bytes of a regular file, or a range of them. The body is streamed, so a file of any size can be read. A hibernated VM is woken first.
+         */
+        get: operations["readVmFile"];
+        /**
+         * Write a file in a VM
+         * @description Replaces the file with the request body. The body is streamed and is not subject to the JSON body
+         *     limit; it is bounded by `TARIT_FILE_MAX_BYTES` (default 512 MiB).
+         *
+         *     The content is written beside the target and renamed over it, so a reader sees the old file or the
+         *     new one, never part of each, and an upload that fails leaves the old file in place. An existing
+         *     file keeps its mode and owner unless `mode`, `uid` or `gid` say otherwise. A symbolic link is
+         *     followed: the file it points at is replaced in the same way and the link is kept.
+         */
+        put: operations["writeVmFile"];
+        post?: never;
+        /** Remove a file or directory in a VM */
+        delete: operations["deleteVmFile"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List a directory in a VM */
+        get: operations["listVmFiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files/stat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Describe one path in a VM
+         * @description Type, size, mode and owner of the path itself. A symbolic link is described, not followed.
+         */
+        get: operations["statVmFile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a directory in a VM */
+        post: operations["makeVmDir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/files/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rename a file or directory in a VM
+         * @description A `rename(2)` inside the guest. It replaces an existing file at `to` and fails across filesystems.
+         */
+        post: operations["moveVmFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/vms/{id}/pty/sessions": {
         parameters: {
             query?: never;
@@ -430,8 +599,67 @@ export interface paths {
         /**
          * Snapshot a VM
          * @description All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper are captured at one atomic boundary. The response is an opaque handle; paths and physical host identity remain private.
+         *
+         *     Snapshots form a tree. A new snapshot's parent is the snapshot its VM descended from (the one it was last restored from, rolled back to, or snapshotted at), and the new snapshot becomes the VM's head. `GET /v1/vms/{id}/snapshots` lists the part of the tree a VM can be rolled back to.
          */
         post: operations["snapshotVm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the snapshots a VM can be rolled back to
+         * @description Every snapshot taken of this VM, plus the chain of snapshots it descends from: the snapshot it
+         *     was restored or forked from, and that snapshot's ancestors. Newest first. Each entry names its
+         *     parent, so the result is the VM's part of the tenant's snapshot tree. All keys can list only
+         *     their own tenant's VMs, admin keys included.
+         */
+        get: operations["listVmSnapshots"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Return a running VM to one of its snapshots, in place
+         * @description Replaces the VM's memory and disk with those of the snapshot. The VM keeps its id, egress
+         *     policy, shares, SSH access and idle timeout. Everything the VM did since the snapshot is
+         *     discarded; take a snapshot first to be able to come back. Commands, file transfers and
+         *     terminal sessions in progress end.
+         *
+         *     The snapshot must be one of those listed by `GET /v1/vms/{id}/snapshots`. It is not consumed:
+         *     a VM can be rolled back to the same snapshot any number of times. The snapshot becomes the
+         *     VM's head, so the next snapshot of the VM branches from it.
+         *
+         *     The VM is stopped and then started from the snapshot. If the start fails, the VM is left
+         *     hibernated on the snapshot and starts from it on its next use.
+         *
+         *     Not available for a VM with data volumes attached, or on a node that is part of a fleet.
+         *     All keys can roll back only their own tenant's VMs, admin keys included. The VM starts from
+         *     the snapshot through the same identity repair as every restore before it serves anything.
+         */
+        post: operations["rollbackVm"];
         delete?: never;
         options?: never;
         head?: never;
@@ -449,7 +677,9 @@ export interface paths {
         put?: never;
         /**
          * Atomically fork a running sandbox
-         * @description Takes a bounded live snapshot of the running source, including RAM, device state, and its private disk upper at one fork point, then restores an isolated child with lazy UFFD memory and a new writable disk overlay. In fleet mode, a request received by a healthy non-owner node securely snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the configured replica policy, and starts the child on that receiving node. Placement identifiers and host paths are never caller-controlled or returned. The source and child must belong to the authenticated tenant.
+         * @description Takes a bounded live snapshot of the running source, including RAM, device state, and its private disk upper at one fork point, then restores an isolated child with lazy UFFD memory and a new writable disk overlay. In fleet mode, a request received by a healthy non-owner node securely snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the configured replica policy, and starts the child on that receiving node. Placement identifiers and host paths are never caller-controlled or returned. The source and child must belong to the authenticated tenant, admin keys included.
+         *
+         *     With `count`, one capture of the source starts that many children at once, on the node that runs the source. Either all of them are returned running or none is left behind. Each child inherits the source's egress policy and idle timeout. The capture is deleted once the children run unless `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not forwarded between nodes.
          */
         post: operations["forkVm"];
         delete?: never;
@@ -611,14 +841,48 @@ export interface paths {
         };
         /**
          * Read durable desired egress policy
-         * @description Returns the tenant-scoped policy that survives hibernation. A VM with no explicit policy has revision 1 and default-deny semantics.
+         * @description Returns the tenant-scoped policy that survives hibernation, as declared (host names are returned as names). A VM with no explicit policy has revision 1 and default-deny semantics.
          */
         get: operations["getVmEgressPolicy"];
         /**
          * Compare-and-swap durable desired egress policy
-         * @description Persists the policy before applying it. For a hibernated VM it is installed during network provisioning before the resumed guest starts.
+         * @description Persists the policy before applying it. For a hibernated VM it is installed during network provisioning before the resumed guest starts. Entries use the grammar described for PATCH /v1/egress/vm/{id}, host names included.
          */
         put: operations["setVmEgressPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/egress-policy/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Show what a VM's egress policy allows right now
+         * @description For each allowlist entry that names a host: the addresses it currently opens, when it last
+         *     resolved, and the last lookup error if there was one. `applied` lists the address rules
+         *     installed on the host for a running VM. Use it to find out why a connection from a VM is
+         *     refused.
+         *
+         *     The server resolves host names with the resolvers the guests are given (`TARIT_GUEST_DNS`),
+         *     or the host's resolver when none are configured, every `refresh_interval_secs`. An address
+         *     stays allowed for `hold_secs` after a lookup last returned it. A name never opens a private,
+         *     loopback, link-local or other special-purpose address; allow those by CIDR. A name that does
+         *     not resolve allows nothing.
+         *
+         *     The guest resolves names on its own, so the policy must also let it reach its resolver
+         *     (for example `1.1.1.1:53/udp`). A name served from a large rotating address pool can give
+         *     the guest an address the server has not seen yet; that connection is refused until the next
+         *     refresh. For such destinations allow the provider's published CIDRs.
+         */
+        get: operations["getVmResolvedEgressPolicy"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -971,6 +1235,39 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        ResolvedEgressRule: {
+            /** @description The allowlist entry as stored in the policy. */
+            rule: string;
+            /** @enum {string} */
+            kind: "address" | "domain";
+            /** @description For a host name, the IPv4 addresses it currently opens. */
+            addresses?: string[];
+            /**
+             * Format: date-time
+             * @description When the host name last resolved to at least one public address.
+             */
+            resolved_at?: string;
+            /** @description Why the last lookup of the host name failed. Addresses from earlier lookups stay allowed until they expire. */
+            error?: string;
+        };
+        ResolvedEgressPolicy: {
+            /** Format: uuid */
+            vm_id: string;
+            /**
+             * Format: uint64
+             * @description Revision of the stored policy this describes.
+             */
+            revision: number;
+            allow_existing: boolean;
+            /** @description One entry per allowlist entry, in the policy's order. */
+            rules: components["schemas"]["ResolvedEgressRule"][];
+            /** @description The address rules installed on the host. Present only while the VM runs with orchestrator-provisioned networking. */
+            applied?: string[];
+            /** Format: uint64 */
+            refresh_interval_secs: number;
+            /** Format: uint64 */
+            hold_secs: number;
+        };
         /** @description Tenant-safe VM record. Host identity, filesystem paths, VMM socket, process id, boot arguments, and ownership metadata are never exposed. */
         VmRecord: {
             /** Format: uuid */
@@ -1026,12 +1323,14 @@ export interface components {
             rootfs_path?: string;
             cmdline?: string;
             volumes?: components["schemas"]["VmVolumeAttachmentRequest"][];
-            /** @description Egress policy applied as the VM is created, in the same form as PATCH /v1/egress/vm/{id}. Without one, a networked VM can reach nothing. Invalid policies are rejected before anything is created; if the policy cannot be applied, the VM is removed and the create fails. */
+            /** @description Egress policy applied as the VM is created, in the same form as PATCH /v1/egress/vm/{id}, host names included. Without one, a networked VM can reach nothing. Invalid policies are rejected before anything is created; if the policy cannot be applied, the VM is removed and the create fails. */
             egress?: {
                 allowlist: string[];
                 /** @default false */
                 allow_existing: boolean;
             };
+            /** @description Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`. */
+            idle_timeout_secs?: number;
         };
         VmVolumeAttachmentRequest: {
             /** Format: uuid */
@@ -1083,6 +1382,31 @@ export interface components {
             /** Format: uint64 */
             memory_mib?: number;
             vcpus?: number;
+            /**
+             * Format: uuid
+             * @description The snapshot the source VM descended from when this one was taken (the one it was last restored from, rolled back to, or snapshotted at). When that snapshot has been deleted this is its nearest surviving ancestor. Absent for the first snapshot of a VM that was not restored from one.
+             */
+            parent_snapshot_id?: string;
+            /** @description The label given when the snapshot was taken. */
+            name?: string;
+        };
+        VmSnapshots: {
+            /** Format: uuid */
+            vm_id: string;
+            /**
+             * Format: uuid
+             * @description The snapshot the VM currently descends from. The next snapshot of the VM gets this one as its parent.
+             */
+            head_snapshot_id?: string;
+            /** @description Every snapshot the VM can be rolled back to, newest first. */
+            snapshots: components["schemas"]["Snapshot"][];
+        };
+        RollbackRequest: {
+            /**
+             * Format: uuid
+             * @description One of the snapshots listed by `GET /v1/vms/{id}/snapshots`.
+             */
+            snapshot_id: string;
         };
         CreateVolumeRequest: {
             /**
@@ -1123,9 +1447,13 @@ export interface components {
         ForkVmRequest: {
             /**
              * Format: uuid
-             * @description Optional child VM id; generated when omitted. Ids of deleted VMs stay reserved for TARIT_STOPPED_VM_RETENTION_HOURS (24 by default).
+             * @description Optional child VM id; generated when omitted. Ids of deleted VMs stay reserved for TARIT_STOPPED_VM_RETENTION_HOURS (24 by default). Names the child of a single fork, so it cannot be combined with `count` or `keep_snapshot`.
              */
             id?: string;
+            /** @description How many children to create; one when omitted. They all start from one capture of the source, so they are identical at the moment they start. */
+            count?: number;
+            /** @description Off when omitted. Keep the capture the children start from as a snapshot of the source. It is returned as `snapshot_id`, becomes the head of the source and of every child, and can be restored or rolled back to later. */
+            keep_snapshot?: boolean;
         };
         /** @enum {string} */
         ForkExecutionPath: "local" | "cross_node";
@@ -1172,8 +1500,16 @@ export interface components {
         ForkVmResponse: {
             /** Format: uuid */
             source_vm_id: string;
+            /** @description The child, or the first of several. */
             vm: components["schemas"]["VmRecord"];
-            /** @description Present when this request executed the fork. An idempotent replay returns the original child without fabricating new timings. */
+            /** @description Every child this request created, `vm` included. Always present from this version on; a server from before `count` existed omits it. */
+            vms?: components["schemas"]["VmRecord"][];
+            /**
+             * Format: uuid
+             * @description The snapshot the children started from, when it still exists. Present when the request set `keep_snapshot`, and when the snapshot could not be deleted afterwards.
+             */
+            snapshot_id?: string;
+            /** @description Phase timings of a single fork that this request executed. Absent for an idempotent replay and for a fork made with `count` or `keep_snapshot`. */
             metrics?: components["schemas"]["ForkMetrics"];
         };
         ExecuteRequest: {
@@ -1204,6 +1540,117 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             updated_at: string;
+        };
+        IdlePolicy: {
+            /** Format: uuid */
+            vm_id: string;
+            /** @description Seconds without use after which the VM is hibernated. `null` when it is never hibernated for being idle. */
+            idle_timeout_secs: number | null;
+            /** @description A command, file transfer, PTY, SSH session or share request is open on the VM right now. */
+            in_use: boolean;
+            /** @description Seconds since the VM was last used. `null` while it is in use or not running. */
+            idle_secs: number | null;
+        };
+        IdlePolicyRequest: {
+            /** @description Seconds without use after which the VM is hibernated. `null` or absent turns idle hibernation off. */
+            idle_timeout_secs?: number | null;
+        };
+        /** @description A command to run in a VM. Give exactly one of `command` and `argv`. */
+        ExecRequest: {
+            /** @description A shell command line, run with `sh -c`. */
+            command?: string;
+            /** @description An exact argument vector, run without a shell. `argv[0]` is looked up in `PATH`. */
+            argv?: string[];
+            /** @description Environment variables added to the command's environment. */
+            env?: {
+                [key: string]: string;
+            };
+            /** @description Absolute working directory. The command fails to start with 404 if it does not exist. */
+            cwd?: string;
+            /** @description Text written to the command's standard input, which is then closed. Without `stdin` or `stdin_base64` standard input is `/dev/null`. */
+            stdin?: string;
+            /**
+             * Format: byte
+             * @description Standard input as base64, for bytes that are not text. Not with `stdin`.
+             */
+            stdin_base64?: string;
+            /**
+             * @description Time the command may run before its whole process group is killed. A buffered request also rejects values above the server's API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default 180000); a streamed or background request does not.
+             * @default 30000
+             */
+            timeout_ms: number;
+            /** @description Numeric user id to run as. Defaults to the agent's user, root. */
+            uid?: number;
+            /** @description Numeric group id to run as. */
+            gid?: number;
+            /**
+             * @description Start the command and return once it is running, without waiting for it. It keeps running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be streamed.
+             * @default false
+             */
+            background: boolean;
+            /** @description Absolute path a background command's output is appended to. Discarded when absent. Only with `background`. */
+            log_path?: string;
+            /**
+             * @description Send output as server-sent events while the command runs. `Accept: text/event-stream` selects the same.
+             * @default false
+             */
+            stream: boolean;
+        };
+        ExecResult: {
+            /** @description The command's exit status, or 128 plus the signal number if a signal ended it. `null` when the command timed out or was started in the background. */
+            exit_code: number | null;
+            /** @description Standard output, with bytes that are not UTF-8 replaced by U+FFFD. At most 4 MiB; see `stdout_truncated`. */
+            stdout: string;
+            stderr: string;
+            /** @description The command wrote more than 4 MiB to standard output and the rest was dropped. Stream the request, or redirect to a file and read that, to get all of it. */
+            stdout_truncated: boolean;
+            stderr_truncated: boolean;
+            duration_ms: number;
+            /** @description Process id of the command in the guest. It leads its own process group. */
+            pid: number | null;
+            /** @description The command ran past `timeout_ms` and was killed. Output it produced before that is still returned. */
+            timed_out: boolean;
+        };
+        FileEntry: {
+            /** @description Name within the listed directory. Empty in a stat result. */
+            name: string;
+            /** @enum {string} */
+            type: "file" | "dir" | "symlink" | "other";
+            /** Format: int64 */
+            size: number;
+            /**
+             * @description Permission bits in octal, such as `0644`.
+             * @example 0644
+             */
+            mode: string;
+            uid: number;
+            gid: number;
+            /** Format: date-time */
+            modified_at?: string | null;
+        };
+        FileList: {
+            path: string;
+            /** @description Sorted by name. `.` and `..` are not included. Symbolic links are reported as links, not followed. */
+            entries: components["schemas"]["FileEntry"][];
+        };
+        FileWriteResult: {
+            path: string;
+            /** Format: int64 */
+            bytes_written: number;
+        };
+        MakeDirRequest: {
+            path: string;
+            /**
+             * @description Create missing parent directories, and succeed if the directory already exists.
+             * @default false
+             */
+            parents: boolean;
+            /** @description Permission bits in octal. Defaults to `0755`. */
+            mode?: string;
+        };
+        MoveFileRequest: {
+            from: string;
+            to: string;
         };
         PtySessionResponse: {
             /** Format: uuid */
@@ -1241,7 +1688,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "exec" | "attach_pty" | "ssh_attempt" | "update_egress" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -2026,6 +2473,723 @@ export interface operations {
             };
         };
     };
+    getVmIdlePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Idle policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdlePolicy"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    setVmIdlePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IdlePolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated idle policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdlePolicy"];
+                };
+            };
+            /** @description `idle_timeout_secs` is outside 5 to 2592000 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    execVm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExecRequest"];
+            };
+        };
+        responses: {
+            /** @description The finished command, or its event stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecResult"];
+                    "text/event-stream": string;
+                };
+            };
+            /** @description The request is invalid, or a buffered `timeout_ms` exceeds the API request deadline */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found, or `cwd` does not exist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readVmFile: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+                /** @description Byte offset to start at. */
+                offset?: number;
+                /** @description Most bytes to return. To the end of the file when absent. */
+                length?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description File contents */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description The path is not absolute, or names a directory or another non-regular file */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or file not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    writeVmFile: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+                /** @description Permission bits in octal, such as `0644`. A new file defaults to `0644`. */
+                mode?: string;
+                /** @description Create missing parent directories. */
+                parents?: boolean;
+                uid?: number;
+                gid?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description File written */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileWriteResult"];
+                };
+            };
+            /** @description The path or mode is invalid, the path names a directory, or the body ended early */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found, or the parent directory does not exist and `parents` was not set */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteVmFile: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+                /** @description Remove a directory and everything in it. Does not cross into other mounted filesystems. `/` is always refused. */
+                recursive?: boolean;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The path is invalid, or is `/` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or path not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listVmFiles: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Directory entries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileList"];
+                };
+            };
+            /** @description The path is not absolute or is not a directory */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or directory not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    statVmFile: {
+        parameters: {
+            query: {
+                /** @description Absolute path inside the guest. */
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The path's entry, with an empty `name` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileEntry"];
+                };
+            };
+            /** @description The path is not absolute */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or path not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    makeVmDir: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MakeDirRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The path or mode is invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found, or the parent directory does not exist and `parents` was not set */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    moveVmFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveFileRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A path is invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or `from` not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates this API */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     listPtySessions: {
         parameters: {
             query?: never;
@@ -2625,6 +3789,8 @@ export interface operations {
                      * @default false
                      */
                     diff?: boolean;
+                    /** @description A label for the snapshot, shown wherever it is listed. Names need not be unique. No control characters. */
+                    name?: string;
                 };
             };
         };
@@ -2638,8 +3804,21 @@ export interface operations {
                     "application/json": {
                         /** Format: uuid */
                         snapshot_id: string;
+                        /**
+                         * Format: uuid
+                         * @description The snapshot the VM descended from when this one was taken. Absent for the first snapshot of a VM that was not restored from one.
+                         */
+                        parent_snapshot_id?: string;
+                        name?: string;
                     };
                 };
+            };
+            /** @description `name` is empty, longer than 64 bytes, or contains control characters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Missing or invalid API key */
             401: {
@@ -2671,6 +3850,117 @@ export interface operations {
             };
             /** @description The VM's storage was too busy to pause in time; the VM is unchanged. Retry after the Retry-After header */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listVmSnapshots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's snapshots and its head */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmSnapshots"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    rollbackVm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description The VM, running from the snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmRecord"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found, or the snapshot is not one this VM can be rolled back to */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM is not running, has data volumes attached, or runs on another node */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Malformed request, or the node is part of a fleet */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2711,6 +4001,13 @@ export interface operations {
                     "application/json": components["schemas"]["ForkVmResponse"];
                 };
             };
+            /** @description `count` is outside 1 to 16, or `id` was combined with `count` or `keep_snapshot` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Missing or invalid API key */
             401: {
                 headers: {
@@ -2732,7 +4029,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Source is not running or the requested child id already exists */
+            /** @description Source is not running, the requested child id already exists, or a fork with `count` or `keep_snapshot` reached a node that does not run the source */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3080,7 +4377,11 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** @description Egress allow rules, for example "10.0.0.0/8:443/tcp". */
+                    /**
+                     * @description Egress allow rules. Each is an IPv4 address or CIDR, or a host name, optionally followed by `:port` and `/tcp` or `/udp` (TCP when only a port is given): `10.0.0.0/8:443/tcp`, `1.1.1.1:53/udp`, `api.github.com:443`.
+                     *
+                     *     A host name is resolved by the server and allows the public IPv4 addresses it resolves to; see `GET /v1/vms/{id}/egress-policy/resolved`. At most 16 host names, no wildcards, and each counts as 12 rules toward the limit of 256.
+                     */
                     allowlist: string[];
                     /** @default false */
                     allow_existing?: boolean;
@@ -3231,6 +4532,56 @@ export interface operations {
                 content?: never;
             };
             /** @description Revision mismatch or invalid lifecycle state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmResolvedEgressPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The policy as enforced */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolvedEgressPolicy"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
             409: {
                 headers: {
                     [name: string]: unknown;

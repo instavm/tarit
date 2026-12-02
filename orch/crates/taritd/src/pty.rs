@@ -383,6 +383,18 @@ impl PtyRegistry {
         sessions.retain(|_, session| session.vm_id != vm_id);
     }
 
+    /// PTY and SSH connections open on the VM right now.
+    pub(crate) fn vm_connections(&self, vm_id: Uuid) -> usize {
+        self.active_connections
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .by_vm
+            .get(&vm_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn try_acquire_connection(
         &self,
         tenant: &str,
@@ -890,7 +902,7 @@ async fn ensure_local_vm_for_pty(
         Owner::Local => {
             let vm = ops::get_local(state, vm_id)?;
             ensure_vm_access(identity, &vm)?;
-            ops::ensure_active_local_for_pty(state, &vm, &identity.tenant).await
+            ops::ensure_active_local_as(state, &vm, &identity.tenant).await
         }
         // TODO: proxy the WebSocket to the peer returned here once the internal
         // peer API grows an upgrade/stream forwarding path.

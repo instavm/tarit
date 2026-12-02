@@ -10,7 +10,51 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `POST /v1/vms/{id}/exec` runs a command with an argument vector or shell
+  line, environment, working directory, user and standard input. It returns
+  standard output and error separately, or streams them as server-sent events,
+  and can start a command in the background. Commands in one VM run
+  concurrently and no longer hold off a snapshot or fork.
+- `/v1/vms/{id}/files` reads, writes, lists, stats, creates, renames and
+  removes files in a VM. Reads and writes are streamed; a write is atomic.
+- Both need the guest agent from this release in the image: the agent gains a
+  session listener on vsock port 1021 and the VMM an `attach_agent` request.
+  An older image answers these endpoints with 422. `POST /v1/execute` is
+  unchanged.
+- A VM can be given an idle timeout (`idle_timeout_secs` on create, or
+  `PUT /v1/vms/{id}/idle-policy`). It is hibernated once nothing has used it
+  for that long and wakes on the next request. The fleet schema gains a
+  nullable `fleet_hibernations.idle_timeout_secs` column, added on startup.
+- `POST /v1/vms/{id}/fork` takes `count` (up to 16) to start several children
+  from one capture of the source, all or nothing, and `keep_snapshot` to keep
+  that capture as a snapshot. The response gains `vms` and `snapshot_id`.
+- Snapshots form a tree: `POST /v1/vms/{id}/snapshot` takes a `name` and
+  returns `parent_snapshot_id`, `GET /v1/snapshots` reports both, and
+  `GET /v1/vms/{id}/snapshots` lists the snapshots a VM can be rolled back to.
+- `POST /v1/vms/{id}/rollback` returns a running VM to one of its snapshots in
+  place, keeping its id, egress policy, shares and idle timeout. Single node
+  only.
+- Egress allowlist entries can name a host (`api.github.com:443`). taritd
+  resolves the name, allows the public IPv4 addresses it resolves to, and
+  follows them as they change. `GET /v1/vms/{id}/egress-policy/resolved` shows
+  what each entry currently opens. `TARIT_EGRESS_DNS_REFRESH_SECS` and
+  `TARIT_EGRESS_DNS_HOLD_SECS` tune it.
+- The Python and TypeScript SDKs gain `Sandbox`, one object per VM: `run`,
+  `stream` and `spawn` for commands, `files`, `checkpoint` and `rollback`,
+  `fork_many`, hibernation, idle timeout and egress. It reads `TARIT_URL` and
+  `TARIT_API_KEY` when no address or key is passed. Python also has
+  `AsyncSandbox`.
+- `orch/tests/e2e_sandbox.sh` checks exec, files, checkpoints and rollback,
+  forks, hibernation, the idle timeout and egress by host name on a KVM host,
+  through the Python SDK. `orch/docs/SANDBOX.md` walks through the same API.
+
 ### Changed
+
+- Python `TaritApiError` is a plain exception class instead of a frozen
+  dataclass, so it passes through `@contextmanager` blocks unchanged. Its
+  constructor, attributes and message are the same.
 
 - Live VM controls allow brief lock contention. The VM record remains readable
   during an exec, and live status now reports fresh VMM uptime and vCPU health
@@ -23,6 +67,20 @@ versions may contain breaking changes.
   their original host/agent pair for recovery. See the [migration steps](vmm/guest/agent/README.md).
 - Network recovery writes version 3 state. Hosts with existing Tarit TAPs need
   `conntrack` even with networking disabled. See [host requirements](orch/docs/OPERATIONS.md).
+- Every TAP now drops traffic to Azure WireServer (`168.63.129.16`), the guest
+  pool, IPv4 link-local and the operator ranges in the new
+  `TARIT_DENY_EGRESS_CIDRS` before routing or destination NAT and again after
+  it, whatever the VM's egress allowlist, and forwarded traffic toward a guest
+  is dropped unless it answers the guest's own connection.
+  `TARIT_PRODUCTION=1` refuses to start without `TARIT_DENY_EGRESS_CIDRS`, and
+  a `TARIT_GUEST_DNS` resolver inside a denied range (the Azure-provided
+  `168.63.129.16` included) is rejected at startup. taritd now validates its
+  configuration before it lowers existing TAPs, so a refused start leaves
+  running guests as a stopped taritd does. A running guest keeps the resolver
+  it booted with, so one that booted with a resolver that is now denied has no
+  DNS until it is restarted or restored. Rolling back to an earlier
+  release needs a drained node. See the
+  [network boundary](orch/docs/ISOLATION.md#network-boundary).
 
 ### Fixed
 
