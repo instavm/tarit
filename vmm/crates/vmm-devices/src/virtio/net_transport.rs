@@ -533,15 +533,29 @@ impl VirtioNetMmio {
     /// Called either from the MMIO QUEUE_NOTIFY path (test/diagnostic) or
     /// from the I/O loop when a TX kick EventFd fires.
     pub fn process_tx_queue(&self) -> Result<usize, MmioError> {
+        self.process_tx().map(|(packets, _)| packets)
+    }
+
+    /// One bounded TX pass for the I/O loop. True when the pass stopped at
+    /// the queue processor's one-ring bound with chains still published:
+    /// under EVENT_IDX the guest will not kick for them, so the loop must
+    /// run TX again itself.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn process_tx_pass(&self) -> Result<bool, MmioError> {
+        self.process_tx().map(|(_, more)| more)
+    }
+
+    /// (packets sent, work remains).
+    fn process_tx(&self) -> Result<(usize, bool), MmioError> {
         self.ensure_operational()?;
         let mem = match self.try_lock_state(&self.guest_mem, "guest_mem")?.clone() {
             Some(m) => m,
-            None => return Ok(0),
+            None => return Ok((0, false)),
         };
         let dirty = self.try_lock_state(&self.host_dirty, "host_dirty")?.clone();
         let cfg = match self.queue_config(QUEUE_TX)? {
             Some(c) => c,
-            None => return Ok(0),
+            None => return Ok((0, false)),
         };
         let tap_fd = *self.try_lock_state(&self.tap_fd, "tap_fd")?;
         // With a virtio-net header on the tap, frames (up to 64 KiB with TSO)
@@ -564,10 +578,10 @@ impl VirtioNetMmio {
 
         let mut total_pkts = 0usize;
         let mut processing_failed = false;
-        let processed = proc_guard
-            .as_mut()
-            .unwrap()
-            .process_queue_descriptors_dirty(&mem, dirty.as_ref(), |readable, _writable| {
+        let progress = proc_guard.as_mut().unwrap().process_queue_descriptors_pass(
+            &mem,
+            dirty.as_ref(),
+            |readable, _writable| {
                 // Concatenate all readable descs into one buffer; bounds-checked
                 // via vm-memory `Bytes`. The leading virtio_net_hdr bytes
                 // — drop them before sending on the tap.
@@ -618,9 +632,10 @@ impl VirtioNetMmio {
                     }
                 }
                 Some(0) // device wrote nothing back into the chain
-            });
+            },
+        );
 
-        if processed > 0
+        if progress.processed > 0
             && proc_guard
                 .as_ref()
                 .unwrap()
@@ -631,7 +646,7 @@ impl VirtioNetMmio {
         if processing_failed || self.is_failed() {
             Err(MmioError::Device)
         } else {
-            Ok(total_pkts)
+            Ok((total_pkts, progress.budget_exhausted))
         }
     }
 
