@@ -1860,6 +1860,8 @@ struct PreparedRuntime {
     guest_snapshot: Option<String>,
     data_volumes: Vec<PreparedBlockAttachment>,
     jail: Option<JailLease>,
+    /// Verified jail directory through which the staged VMM is executed.
+    vmm_directory: Option<File>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -4195,15 +4197,19 @@ impl VmmSupervisor {
                 guest_snapshot: snapshot_path.map(|path| path.display().to_string()),
                 data_volumes,
                 jail: None,
+                vmm_directory: None,
             });
         };
         let lease = jails.lease(id)?;
-        if let Err(error) = prepare_jail_layout(&lease)
+        let vmm_directory = match prepare_jail_layout(&lease)
             .and_then(|()| stage_jail_vmm(&self.config.vmm_bin, &lease.root))
         {
-            let _ = jails.release(id);
-            return Err(error);
-        }
+            Ok(directory) => directory,
+            Err(error) => {
+                let _ = jails.release(id);
+                return Err(error);
+            }
+        };
         let kernel_host = lease.root.join(JAIL_KERNEL_PATH.trim_start_matches('/'));
         if let Err(error) =
             copy_jail_asset(&vm_config.kernel_path, &kernel_host, lease.uid, lease.gid)
@@ -4262,6 +4268,7 @@ impl VmmSupervisor {
             guest_snapshot,
             data_volumes,
             jail: Some(lease),
+            vmm_directory: Some(vmm_directory),
         })
     }
 
@@ -6110,9 +6117,10 @@ impl VmmSupervisor {
                 self.shutdown_error(),
             ));
         }
-        let program = match &runtime.jail {
-            Some(jail) => Ok(jail.root.join(JAIL_VMM_BINARY)),
-            None => configured_vmm_path(&self.config.vmm_bin),
+        let program = match (&runtime.jail, &runtime.vmm_directory) {
+            (Some(_), Some(directory)) => Ok(staged_vmm_program(directory)),
+            (Some(_), None) => Err(std::io::Error::other("jailed VMM was not staged")),
+            (None, _) => configured_vmm_path(&self.config.vmm_bin),
         };
         let mut command = match program {
             Ok(program) => vmm_command(&program, runtime.jail.is_some()),
@@ -6132,6 +6140,9 @@ impl VmmSupervisor {
             .arg(&runtime.socket_argument)
             .args(&cgroup_args);
         if let Some(jail) = &runtime.jail {
+            // Keep argv[0] the staged path that process checks and operators see.
+            #[cfg(target_os = "linux")]
+            command.arg0(jail.root.join(JAIL_VMM_BINARY));
             command
                 .arg("--jail")
                 .arg(&jail.root)
@@ -9264,7 +9275,7 @@ fn prepare_jail_layout(lease: &JailLease) -> Result<(), OrchError> {
     Ok(())
 }
 
-fn stage_jail_vmm(configured: &Path, root: &Path) -> Result<(), OrchError> {
+fn stage_jail_vmm(configured: &Path, root: &Path) -> Result<File, OrchError> {
     let source = configured_vmm_path(configured)
         .map_err(|e| OrchError::Internal(format!("resolve VMM executable: {e}")))?;
     let digest = |path: &Path| {
@@ -9286,16 +9297,66 @@ fn stage_jail_vmm(configured: &Path, root: &Path) -> Result<(), OrchError> {
     let expected = digest(&source)?;
     let destination = root.join(JAIL_VMM_BINARY);
     // The jail identity must never be able to modify the image executed before privilege drop.
-    copy_jail_asset(&source, &destination, unsafe { libc::geteuid() }, unsafe {
-        libc::getegid()
-    })?;
-    if digest(&destination)? != expected {
+    let euid = unsafe { libc::geteuid() };
+    copy_jail_asset(&source, &destination, euid, unsafe { libc::getegid() })?;
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
+        .map_err(|e| OrchError::Internal(format!("chmod staged VMM executable: {e}")))?;
+    // Verify the copy through descriptors and return its directory. The launch
+    // executes `vmm` through this descriptor, so a later change to the path
+    // above the jail cannot substitute another file.
+    let invalid = |what: &str| OrchError::Internal(format!("staged VMM {what} is not private"));
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+        .map_err(|e| OrchError::Internal(format!("open VM jail {}: {e}", root.display())))?;
+    let meta = directory
+        .metadata()
+        .map_err(|e| OrchError::Internal(format!("inspect VM jail: {e}")))?;
+    if meta.uid() != euid || meta.mode() & 0o022 != 0 {
+        return Err(invalid("directory"));
+    }
+    let name = std::ffi::CString::new(JAIL_VMM_BINARY).expect("constant has no NUL");
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(OrchError::Internal(format!(
+            "open staged VMM executable: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: openat returned a new descriptor owned only here.
+    let staged = unsafe { File::from_raw_fd(fd) };
+    let meta = staged
+        .metadata()
+        .map_err(|e| OrchError::Internal(format!("inspect staged VMM executable: {e}")))?;
+    if !meta.is_file() || meta.uid() != euid || meta.mode() & 0o022 != 0 || meta.nlink() != 1 {
+        return Err(invalid("executable"));
+    }
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut &staged, &mut hasher)
+        .map_err(|e| OrchError::Internal(format!("hash staged VMM executable: {e}")))?;
+    if format!("sha256:{:x}", hasher.finalize()) != expected {
         return Err(OrchError::Internal(
             "staged VMM executable SHA-256 mismatch".into(),
         ));
     }
-    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
-        .map_err(|e| OrchError::Internal(format!("chmod staged VMM executable: {e}")))
+    Ok(directory)
+}
+
+/// Program path that executes the staged `vmm` through its verified jail
+/// directory descriptor. Path resolution happens at exec in the child, which
+/// shares the parent's descriptors; the name keeps the process name `vmm`.
+fn staged_vmm_program(directory: &File) -> PathBuf {
+    PathBuf::from(format!(
+        "/proc/self/fd/{}/{JAIL_VMM_BINARY}",
+        directory.as_raw_fd()
+    ))
 }
 
 fn copy_jail_asset(
@@ -10649,6 +10710,9 @@ mod tests {
         let b = root.join("b");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir(&b).unwrap();
+        for jail in [&a, &b] {
+            std::fs::set_permissions(jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let source = root.join("configured");
         std::fs::write(&source, b"configured VMM").unwrap();
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -10672,6 +10736,30 @@ mod tests {
         std::os::unix::fs::symlink(&source, &link).unwrap();
         assert!(stage_jail_vmm(&link, &root).is_err());
         assert!(!root.join(JAIL_VMM_BINARY).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_vmm_executes_through_its_verified_directory() {
+        let root = std::env::temp_dir().join(format!("vmm-exec-{}", Uuid::new_v4()));
+        let jail = root.join("jail");
+        std::fs::create_dir_all(&jail).unwrap();
+        std::fs::set_permissions(&jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell = std::fs::canonicalize(configured_vmm_path(Path::new("sh")).unwrap()).unwrap();
+        let directory = stage_jail_vmm(&shell, &jail).unwrap();
+        // Another file at the jail path after verification must not be run.
+        std::fs::rename(&jail, root.join("moved")).unwrap();
+        std::fs::create_dir(&jail).unwrap();
+        let other = jail.join(JAIL_VMM_BINARY);
+        std::fs::write(&other, b"#!/bin/sh\nexit 9\n").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = Command::new(staged_vmm_program(&directory))
+            .arg0("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -11228,6 +11316,7 @@ mod tests {
         let mut child = spawn_jailed_vmm_standin(&lease.root);
         let wrong_jail = root.join("other-jail");
         std::fs::create_dir(&wrong_jail).unwrap();
+        std::fs::set_permissions(&wrong_jail, std::fs::Permissions::from_mode(0o755)).unwrap();
         stage_jail_vmm(&shell, &wrong_jail).unwrap();
         let expected = ExpectedExecutable::for_runtime(&shell, Some(&wrong_jail)).unwrap();
         assert!(matches!(
