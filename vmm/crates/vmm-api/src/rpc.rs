@@ -37,7 +37,13 @@ pub fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
 /// timeout, so the CLI blocks until its own VMM answers. The frame size cap
 /// still applies.
 pub fn read_frame_unbounded(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
-    stream.set_read_timeout(None)?;
+    match stream.set_read_timeout(None) {
+        // macOS rejects socket options once the peer has closed its end, which
+        // a VMM does right after writing a fast reply. The reply is still
+        // buffered, and the reads below return it or report EOF.
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) => {}
+        result => result?,
+    }
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
     let len = validated_frame_len(len_buf)?;
@@ -1311,6 +1317,14 @@ mod tests {
         });
         assert_eq!(read_frame_unbounded(&mut reader).unwrap(), b"slow");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_frame_unbounded_reads_a_reply_from_a_closed_peer() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        write_frame(&mut writer, b"done").unwrap();
+        drop(writer);
+        assert_eq!(read_frame_unbounded(&mut reader).unwrap(), b"done");
     }
 
     #[test]
