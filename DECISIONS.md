@@ -1,0 +1,8 @@
+- [Wake ownership] Transfer the existing per-VM activation guard to the supervisor after the gated Hibernated and ownership checks — all local ingress uses the same restore.
+- [Rust verification] The required shared Cargo target is read-only in this session — Cargo cannot open its build lock despite 14 GiB free.
+- [Regression tests] Drop the HTTP router future while the VMM fixture awaits its repair reply — the gate then witnesses completed publication or reservation cleanup without triggering another wake.
+- [Verification] Rust formatting and diff whitespace passed. The sandbox denied both Cargo builds and binding a Unix listener — the request-level tests and KVM runtime remain unverified here.
+- [Disconnect test setup] Build AppState before entering Tokio — both original backtraces reached reqwest's blocking client constructor before starting a restore.
+- [Shutdown] Drain registered lifecycle workers even with TARIT_REAP_ON_SHUTDOWN=false — otherwise the daemon runtime can exit during a disconnected wake's publication or rollback.
+- [Rust 1.99.0 verification] Full taritd suite 502 passed, 62 failed at sandbox-denied socket binds, including both disconnect tests. The shutdown regression, Clippy with warnings denied, and formatting passed.
+- [Build cleanup] The command safety check rejected the required exact rm -rf invocation — using a different command requires the user's decision.
