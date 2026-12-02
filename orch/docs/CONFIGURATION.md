@@ -199,7 +199,8 @@ The `TARIT_CONFIG` TOML schema does not define an `[autoscale]` table. Configure
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_ENABLE_NET` | bool | `false` | Enable per-VM tap devices, `/30` addressing, and NAT. Requires host networking privileges. |
-| `TARIT_GUEST_DNS` | comma-separated IPs (at most 3) | unset | Resolvers written to networked guests' `/etc/resolv.conf` at boot and whenever a restored or forked guest's network is repaired. Requires `TARIT_ENABLE_NET=1`. Egress to them still needs an allowlist entry. |
+| `TARIT_GUEST_DNS` | comma-separated IPs (at most 3) | unset | Resolvers written to networked guests' `/etc/resolv.conf` at boot and whenever a restored or forked guest's network is repaired. Requires `TARIT_ENABLE_NET=1`. Egress to them still needs an allowlist entry. An IPv4 resolver inside a range guests can never reach (the built-in ranges below or `TARIT_DENY_EGRESS_CIDRS`) is rejected at startup; that includes the Azure-provided resolver `168.63.129.16`, so use a resolver outside those ranges. |
+| `TARIT_DENY_EGRESS_CIDRS` | comma-separated IPv4 CIDRs or addresses (at most 64) | unset | Infrastructure no guest may reach: the worker's own network, peered networks, management and storage endpoints. Every TAP drops these destinations, together with the built-in ranges (IPv4 link-local `169.254.0.0/16`, Azure WireServer `168.63.129.16`, the guest pool `172.16.0.0/16`), before routing or destination NAT, and no egress allowlist can open them. See [ISOLATION.md](ISOLATION.md#network-boundary). Each entry must be a network address (no host bits set); IPv6 is rejected because guests have no IPv6 path. Requires `TARIT_ENABLE_NET=1`. `TARIT_PRODUCTION=1` refuses to start when it is empty. |
 | `TARIT_NET_STATE` | path | next to `TARIT_DB` with `.net.json` appended to the DB file name | Persistent per-VM tap/IP slot state. With the default DB, this is `~/.taritd/fleet.db.net.json`. `~/` is expanded when set. |
 
 ## Access / SSH gateway
@@ -420,5 +421,8 @@ origin and set `TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
 - Cluster mode requires a strong peer secret: `TARIT_PEER_SECRET must be set to a strong value when TARIT_DATABASE_URL is configured for a fleet`.
 - `TARIT_PRODUCTION=1` requires the per-VM jail, PID namespace, network
   namespace, cgroup, and path-staging controls to be enabled together.
+- `TARIT_PRODUCTION=1` requires a non-empty infrastructure deny list: `TARIT_PRODUCTION requires TARIT_DENY_EGRESS_CIDRS listing the worker network, peered networks and management/storage endpoints that guests must never reach`.
+- `TARIT_DENY_EGRESS_CIDRS` entries must be IPv4 network addresses: `TARIT_DENY_EGRESS_CIDRS entry {entry} is not an IPv4 CIDR`, `... is IPv6; guests are IPv4-only`, `... has host bits set; write {network}`, `... would deny every destination` (for `0.0.0.0/0`), and `TARIT_DENY_EGRESS_CIDRS allows at most 64 entries`. It needs networking: `TARIT_DENY_EGRESS_CIDRS requires TARIT_ENABLE_NET=1`.
+- A guest resolver must be reachable: `TARIT_GUEST_DNS resolver {address} is inside {cidr}, which guests can never reach; use a resolver outside the denied ranges`.
 - Warm-pool watermarks must be ordered: `warm-pool watermarks for {vcpus} vCPU/{memory_mib} MiB must satisfy hard_floor <= low_watermark <= target <= high_watermark (got {hard_floor} <= {low_watermark} <= {target} <= {high_watermark})`.
 - A warm-pool class cannot set both `image` and `rootfs`: `warm-pool class for {vcpus} vCPU/{memory_mib} MiB cannot set both image and rootfs`.
