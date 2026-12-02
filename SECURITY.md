@@ -40,6 +40,17 @@ the following additional controls.
   permissions with `SO_PEERCRED` checks, fail-closed seccomp on every VMM
   thread, an nftables egress allowlist for VMs that set an egress policy, and
   per-VM cgroup v2 limits when a parent cgroup is configured.
+
+  On the same path `taritd` applies a network boundary to every networked VM,
+  independent of the VM's egress policy: each TAP drops traffic to IPv4
+  link-local, Azure WireServer, the guest pool and the operator's
+  infrastructure ranges (`TARIT_DENY_EGRESS_CIDRS`, mandatory in production
+  mode) before routing or destination NAT and again after it, and forwarded
+  traffic toward a guest is dropped unless it answers the guest's own
+  connection. Egress policy is IPv4 CIDR only; `taritd` has no domain,
+  DNS or TLS policy, so a control plane in front of it must reject such
+  policies instead of approximating them. Details are in
+  [orch/docs/ISOLATION.md](orch/docs/ISOLATION.md#network-boundary).
 - taritd starts the VMM with an explicit environment allowlist. On Linux only
   stdio and the VM's selected KVM, TAP and volume descriptors survive exec.
 - Production mode requires a per-VM jail. Cold boot and restore execute a
