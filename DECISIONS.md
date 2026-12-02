@@ -1,6 +1,0 @@
-- [base] 63580d7 on fix/fu-failed-fork-id matches harden/owner-bound-restore — edits stay in the supplied worktree.
-- [failed fork] Return 409 with a new-child-id instruction — the failed VM remains available to its owner for inspection and deletion.
-- [evidence] A preparing SQLite operation with no bound incarnation becomes failed only on a durable Error child matching its id, tenant and target host — recovery for ambiguous cases keeps its existing behavior.
-- [retention] Expire failed operation rows at the existing cutoff, including when the Error VM still exists — the VM row protects the id until deletion and pruning.
-- [verification] 26 SQLite checks passed across fresh and legacy schemas — exercised the actual migration, failure triggers, commit fence and retention statements.
-- [Rust verification] The sandbox denied Cargo writes to the required shared target with 14 GiB free — Rust test execution and Linux type-checking are unverified.
