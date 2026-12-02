@@ -19,3 +19,8 @@ on commit 18a8e9d, 2026-11-28. Copied from the run's artifacts
 
 `ttiMs` is the time from the create request to the first command returning
 exit code 0.
+
+`perf-gates.sh` sends snapshot requests over the socket with
+`capture_disks` left at its default, `false`, so the full and diff snapshot
+times cover memory and device state only. A snapshot that also captures the
+writable disks takes longer.

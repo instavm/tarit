@@ -75,7 +75,7 @@ vm() { sudo vmm --socket /tmp/vm.sock "$@"; }
 vm create --kernel guest-assets/vmlinux --rootfs guest-assets/rootfs.ext4
 until vm exec true --timeout 1000 &gt;/dev/null 2&gt;&amp;1; do sleep 0.1; done
 vm exec "uname -a"
-vm snapshot --live
+vm snapshot                    # memory, devices and the root disk
 vm stop</code></pre>
 
 <p>Many VMs with <code>taritd</code> and the Python SDK:</p>
@@ -111,15 +111,16 @@ audit records.</p>
 run <a href="https://github.com/instavm/tarit/actions/runs/46181132552">46181132552</a>.
 Azure Standard_D4ds_v6 (4 vCPUs, KVM nested in the Azure VM). Guest: 1 vCPU,
 256 MiB, Linux 6.12.96, command <code>true</code>. Release builds, 100 iterations
-each. "First command" means it has returned with exit code 0.</p>
+each. "First command" means it has returned with exit code 0. The snapshot
+rows time memory and device state only; the benchmark does not capture disks.</p>
 <div class="table-wrap"><table>
   <tr><th>Operation</th><th class="num">median</th><th class="num">p95</th><th class="num">p99</th></tr>
   <tr><td>taritd: create from the warm pool, to first command</td><td class="num">16 ms</td><td class="num">33 ms</td><td class="num">44 ms</td></tr>
   <tr><td>taritd: create with a cold boot, to first command</td><td class="num">116 ms</td><td class="num">121 ms</td><td class="num">129 ms</td></tr>
   <tr><td>vmm: boot to first command</td><td class="num">101 ms</td><td class="num">108 ms</td><td class="num">111 ms</td></tr>
   <tr><td>vmm: restore a snapshot to first command</td><td class="num">56 ms</td><td class="num">62 ms</td><td class="num">63 ms</td></tr>
-  <tr><td>vmm: diff snapshot</td><td class="num">3 ms</td><td class="num">6 ms</td><td class="num">6 ms</td></tr>
-  <tr><td>vmm: full snapshot</td><td class="num">147 ms</td><td class="num">150 ms</td><td class="num">150 ms</td></tr>
+  <tr><td>vmm: diff snapshot, without disks</td><td class="num">3 ms</td><td class="num">6 ms</td><td class="num">6 ms</td></tr>
+  <tr><td>vmm: full snapshot, without disks</td><td class="num">147 ms</td><td class="num">150 ms</td><td class="num">150 ms</td></tr>
   <tr><td>vmm: resume a suspended VM to first command</td><td class="num">75 ms</td><td class="num">85 ms</td><td class="num">87 ms</td></tr>
   <tr><td>vmm: resident memory of the VMM with its guest</td><td class="num">48 MiB</td><td class="num">49 MiB</td><td class="num">49 MiB</td></tr>
 </table></div>
@@ -141,8 +142,8 @@ guest agent and orchestrator come with it.</p>
 <div class="table-wrap"><table>
   <tr><th></th><th>Tarit</th><th>Firecracker</th></tr>
   <tr><td>Snapshot a running guest</td><td>Yes, live pre-copy</td><td>No. The VM must be <code>Paused</code></td></tr>
-  <tr><td>Diff snapshots</td><td>Restore directly</td><td>Generally merged into a full snapshot with <code>snapshot-editor</code> before resume; developer preview</td></tr>
-  <tr><td>Disks in a snapshot</td><td>Captured in the same pause</td><td>Not included; the user manages disk files</td></tr>
+  <tr><td>Diff snapshots</td><td>No merge step; the restore reads each diff back to its full snapshot</td><td>Generally merged into a full snapshot with <code>snapshot-editor</code> before resume; developer preview</td></tr>
+  <tr><td>Disks in a snapshot</td><td>Writable disks captured in the same pause as memory (regular snapshots)</td><td>Not included; the user manages disk files</td></tr>
   <tr><td>Lazy memory restore</td><td>Built in, checked per chunk with SHA-256, working set loaded ahead</td><td>The integrator writes a separate userfaultfd handler process</td></tr>
   <tr><td>Copy-on-write root disk</td><td>Per-VM overlay on a shared base</td><td>Raw image files (VMDK read-only); per-VM copies are up to the user</td></tr>
   <tr><td>Clones of one snapshot</td><td>Agent reseeds the RNG, replaces the boot ID, reapplies the network</td><td>Docs say identifiers and random state are copied; the user must make them unique</td></tr>

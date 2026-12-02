@@ -70,10 +70,10 @@
   <dt>Several kinds of snapshot</dt>
   <dd>
     <ul>
-      <li>Full: memory, device state and writable disks, captured in one pause.</li>
-      <li>Diff: only pages changed since the last snapshot. A diff chain restores without merging.</li>
+      <li>Full: memory and device state, and optionally every writable disk, captured in one pause. The <code>vmm</code> command line captures disks unless told not to.</li>
+      <li>Diff: only pages changed since the last snapshot. There is no merge step: a restore reads each diff back to its full snapshot.</li>
       <li>Incremental full (<code>--base</code>): the pause covers only changed pages; the rest is copied from the previous snapshot after the guest resumes. The result stands alone.</li>
-      <li>Live: memory is copied in rounds while the guest runs. Dirty pages come from KVM's dirty log and from a tracker for device DMA. Device threads are stopped for the final copy, which targets 500 µs.</li>
+      <li>Live: memory is copied in rounds while the guest runs. Dirty pages come from KVM's dirty log and from a tracker for device DMA. Device threads are stopped for the final copy, which targets 500 µs. It captures at most one writable disk, a volume's overlay; a plain writable root disk is not captured.</li>
     </ul>
     Full and live snapshots skip zero pages. A snapshot is synced to disk
     before it is returned.

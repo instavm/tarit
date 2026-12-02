@@ -30,8 +30,8 @@ its command line or over a Unix socket.</p>
 <div class="table-wrap"><table>
   <tr><th>Feature</th><th>Details</th></tr>
   <tr><td>Live snapshots</td><td><code>snapshot --live</code> copies memory while the guest runs, then stops it for the rest. The stop targets 500 µs. A guest that writes memory faster than it can be copied gets a longer stop, and the result reports the measured downtime.</td></tr>
-  <tr><td>Incremental snapshots</td><td><code>snapshot --base</code> pauses the guest only to write pages changed since the previous snapshot. The result is a full snapshot that restores on its own. <code>--diff</code> snapshots also restore directly.</td></tr>
-  <tr><td>Disks in snapshots</td><td>Writable disks are captured in the same pause as memory, with reflink when the filesystem has it. A snapshot can be restored after its VM is gone.</td></tr>
+  <tr><td>Incremental snapshots</td><td><code>snapshot --base</code> pauses the guest only to write pages changed since the previous snapshot. The result is a full snapshot that restores on its own. <code>--diff</code> snapshots restore without a merge step.</td></tr>
+  <tr><td>Disks in snapshots</td><td>A regular snapshot captures writable disks in the same pause as memory, with reflink when the filesystem has it. A snapshot can be restored after its VM is gone.</td></tr>
   <tr><td>Checked restore</td><td>The VMM serves memory through userfaultfd itself and checks each chunk against a SHA-256 manifest. Chunks a guest touched are loaded ahead on the next restore. Mapped and eager restores are also available.</td></tr>
   <tr><td>Copy-on-write disks</td><td>A read-only base image plus a private sparse overlay per VM.</td></tr>
   <tr><td>Guest agent</td><td>PID 1 in the guest. Runs commands and PTYs over vsock, and repairs entropy, boot ID and network after a restore.</td></tr>
@@ -58,19 +58,20 @@ for one VM, boot it and run a command:</p>
 sudo vmm serve --socket /tmp/vm.sock &amp;
 vm() { sudo vmm --socket /tmp/vm.sock "$@"; }
 
-vm create --kernel guest-assets/vmlinux --rootfs python.ext4 --mem 512 --vcpus 1
+vm create --rootfs python.ext4 --mem 512 --vcpus 1
 until vm exec true --timeout 1000 &gt;/dev/null 2&gt;&amp;1; do sleep 0.1; done
 vm exec "python3 -c 'print(6 * 7)'"
 vm stop
 </code></pre>
 <p><code>vmm pull</code> also reads <code>docker-daemon:</code> and <code>podman:</code>
-references, and does not need root.</p>
+references, and does not need root. Without <code>--kernel</code>, <code>create</code>
+uses the kernel that <code>vmm kernel install</code> put in place.</p>
 
 <h2 id="snapshots">Snapshots, restore and fork</h2>
 <pre><code>vm snapshot                   # full: memory, devices, writable disks
 vm snapshot --diff            # pages changed since the last snapshot
 vm snapshot --base last.snap  # full, but pauses only for changed pages
-vm snapshot --live            # guest keeps running until a short final stop
+vm snapshot --live            # guest keeps running; see the disk note below
 vm snapshot --memory-only     # leave disks to the caller
 
 sudo vmm --socket /tmp/vm2.sock restore --snapshot /path/to.snap
@@ -80,8 +81,11 @@ sudo vmm --socket /tmp/vm2.sock restore --snapshot /path/to.snap
   writes to its own overlay; the captured disk is never changed.</li>
   <li>A restore tracks dirty pages from the start, so the next <code>--diff</code>
   holds only what the guest changed.</li>
-  <li>Restoring the tip of a diff chain maps the base and each diff directly. It does
-  not get slower as the chain grows.</li>
+  <li>Restoring a diff reads every diff in its chain back to the full snapshot, so
+  a longer chain means more to read. A chain holds at most 1024 snapshots.</li>
+  <li><code>--live</code> captures at most one writable disk, and only a volume
+  with an overlay. A plain writable <code>--rootfs</code> is not captured; use a
+  regular snapshot when the root disk must come with it.</li>
   <li><code>--base</code> is for the checkpoint, resume, checkpoint loop: each result is
   a standalone full snapshot, so old ones can be deleted.</li>
   <li><code>vmm snapshot-verify PATH</code> checks a snapshot's header and checksums

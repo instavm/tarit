@@ -75,7 +75,7 @@ to one tenant and sees only that tenant's VMs.</p>
   <tr><td>Egress</td><td><code>PATCH /v1/egress/vm/{id}</code>, <code>GET/PUT /v1/vms/{id}/egress-policy</code></td></tr>
   <tr><td>Access</td><td>PTY sessions under <code>/v1/vms/{id}/pty</code> (WebSocket), <code>/v1/ssh-keys</code>, port shares under <code>/v1/shares</code></td></tr>
   <tr><td>Storage and memory</td><td><code>/v1/volumes</code>, <code>/v1/vms/{id}/balloon</code></td></tr>
-  <tr><td>Operations</td><td><code>/v1/usage</code>, <code>/v1/audit</code>, <code>/v1/cluster</code>, <code>/v1/warm-pool</code>; <code>/health</code>, <code>/readyz</code>, <code>/metrics</code> without a key</td></tr>
+  <tr><td>Operations</td><td><code>/v1/usage</code>, <code>/v1/audit</code>, <code>/v1/cluster</code>, <code>/v1/warm-pool</code>; <code>/metrics</code> with an admin key; <code>/health</code>, <code>/livez</code>, <code>/readyz</code> without a key</td></tr>
 </table></div>
 <p>Full reference: <a href="https://github.com/instavm/tarit/blob/main/orch/docs/API.md">orch/docs/API.md</a>
 and <a href="https://github.com/instavm/tarit/blob/main/orch/openapi.yaml">orch/openapi.yaml</a>.</p>
@@ -117,10 +117,21 @@ CIDRs with an optional port and protocol:</p>
 survives hibernation and restarts.</p>
 
 <h2 id="fleet">Fleet</h2>
-<p>Set <code>TARIT_DATABASE_URL</code> to a PostgreSQL database and the same
-<code>TARIT_PEER_SECRET</code> on every node. Any node accepts a request: creates
-go to a node with room, and other calls are forwarded to the node that owns the
-VM. Snapshots stay on the node that took them, and restores run there.</p>
+<p>Any node accepts a request: creates go to a node with room, and other calls
+are forwarded to the node that owns the VM. Snapshots stay on the node that took
+them, and restores run there. Each node needs:</p>
+<div class="table-wrap"><table>
+  <tr><th>Variable</th><th>Meaning</th></tr>
+  <tr><td><code>TARIT_DATABASE_URL</code></td><td>The shared PostgreSQL database. Setting it turns on fleet mode.</td></tr>
+  <tr><td><code>TARIT_PEER_SECRET</code></td><td>The same value on every node, at least 32 characters. Signs requests between nodes.</td></tr>
+  <tr><td><code>TARIT_HOST_ID</code></td><td>A name unique to this node.</td></tr>
+  <tr><td><code>TARIT_PEER_LISTEN</code></td><td>A separate address for requests from other nodes. Required in fleet mode.</td></tr>
+  <tr><td><code>TARIT_RPC_ADDR</code></td><td>The <code>https://</code> address other nodes use to reach this one.</td></tr>
+  <tr><td><code>TARIT_PEER_TLS_CERT</code>, <code>TARIT_PEER_TLS_KEY</code>, <code>TARIT_PEER_TLS_CLIENT_CA</code></td><td>Mutual TLS on the peer listener. Required by default, and always with <code>TARIT_PRODUCTION=1</code>.</td></tr>
+</table></div>
+<p>On an isolated development network, <code>TARIT_ALLOW_INSECURE_PEER_HTTP=1</code>
+replaces mutual TLS with plain HTTP. The peer addresses must then be loopback or
+private, and production mode refuses it.</p>
 
 <h2 id="settings">Main settings</h2>
 <div class="table-wrap"><table>
