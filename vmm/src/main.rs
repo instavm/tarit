@@ -422,10 +422,14 @@ enum Cmd {
         gid: u32,
     },
 
-    /// Check a full snapshot file's checksums without restoring it.
+    /// Check that this VMM can restore a full snapshot file, without restoring it.
     ///
-    /// Checks the header, state CRC and RAM CRC as a restore does, reading
-    /// only the RAM image's data extents, and prints one JSON line. With
+    /// Checks the header, state CRC, compatibility with this VMM build (state
+    /// and device ABI, architecture, CPU template) and RAM CRC as a restore
+    /// does, reading only the RAM image's data extents, and prints one JSON
+    /// line. Run it with a new VMM binary before an upgrade to find snapshots
+    /// that binary would refuse. It does not check the guest agent held in
+    /// RAM; that is checked when the restored guest answers readiness. With
     /// --record, also marks this version of the file verified (the
     /// `user.tarit.ram-verified` xattr), so restores of it skip the RAM scan
     /// even where they cannot write the file, such as a jail that mounts it
@@ -439,6 +443,16 @@ enum Cmd {
         #[arg(value_name = "PATH")]
         path: std::path::PathBuf,
     },
+
+    /// Print what snapshots this build reads and writes, and the guest agent
+    /// transport it requires, as one JSON line.
+    ///
+    /// Compare the output of the running and the new binary before an
+    /// upgrade: snapshots move between them only when state_abi,
+    /// device_model_abi, architecture and cpu_template_digest match, and the
+    /// new binary reads the old snapshot_version_written; guests restored
+    /// from RAM keep their agent, so agent_transport must match too.
+    Compat,
 
     /// Start the API server on a Unix socket.
     #[command(alias = "server")]
@@ -694,6 +708,7 @@ fn main() -> Result<()> {
             gid,
         ),
         Cmd::SnapshotVerify { record, path } => snapshot_verify(&path, record),
+        Cmd::Compat => compat(),
         Cmd::Serve {
             jail,
             uid,
@@ -1591,7 +1606,8 @@ fn snapshot_verify(path: &std::path::Path, record: bool) -> Result<()> {
         let verified = vmm_core::controller::verify_full_snapshot(path, record)
             .map_err(|e| anyhow::anyhow!("snapshot-verify: {e}"))?;
         println!(
-            r#"{{"verified":true,"mem_len":{},"data_bytes":{},"recorded":{},"elapsed_ms":{}}}"#,
+            r#"{{"verified":true,"compatible":true,"legacy_without_manifest":{},"mem_len":{},"data_bytes":{},"recorded":{},"elapsed_ms":{}}}"#,
+            verified.legacy_without_manifest,
             verified.mem_len,
             verified.data_bytes,
             verified.recorded,
@@ -1603,6 +1619,20 @@ fn snapshot_verify(path: &std::path::Path, record: bool) -> Result<()> {
     {
         let _ = (path, record);
         anyhow::bail!("snapshot-verify needs a Linux x86_64 build with the boot feature")
+    }
+}
+
+fn compat() -> Result<()> {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    {
+        let report = vmm_core::controller::compatibility_report()
+            .map_err(|e| anyhow::anyhow!("compat: {e}"))?;
+        println!("{}", serde_json::to_string(&report)?);
+        Ok(())
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")))]
+    {
+        anyhow::bail!("compat needs a Linux x86_64 build with the boot feature")
     }
 }
 
@@ -2060,6 +2090,15 @@ mod tests {
             _ => panic!("expected attach-pty command"),
         }
         assert_eq!(cli.socket, "/run/vmm.sock");
+    }
+
+    #[test]
+    fn cli_compat_takes_no_arguments() {
+        assert!(matches!(
+            Cli::try_parse_from(["vmm", "compat"]).unwrap().cmd,
+            Cmd::Compat
+        ));
+        assert!(Cli::try_parse_from(["vmm", "compat", "extra"]).is_err());
     }
 
     #[test]

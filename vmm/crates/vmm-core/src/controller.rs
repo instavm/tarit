@@ -21,6 +21,11 @@ const EXEC_OUTPUT_PAYLOAD_CAP: usize = EXEC_OUTPUT_CAP - EXEC_OUTPUT_TRUNCATED.l
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 const EXEC_ACC_TAIL_CAP: usize = 64 * 1024;
 
+/// Privileged exec transport the guest agent must report in its readiness
+/// reply. A snapshot whose RAM holds an agent of another transport cannot be
+/// used with this VMM, whatever its file format.
+pub const AGENT_TRANSPORT_VERSION: u32 = 2;
+
 /// A nonce binds transport compatibility to the currently executing agent,
 /// including after a RAM snapshot restore. Serial is a trusted control channel;
 /// this gate diagnoses version mismatches, not guest-root impersonation.
@@ -30,7 +35,7 @@ const EXEC_ACC_TAIL_CAP: usize = 64 * 1024;
 ))]
 fn privileged_agent_probe_reply(line: &[u8], token: &str) -> Result<bool> {
     let legacy = format!("VMM_PROBE_OK:{token}");
-    let current = format!("{legacy}:TRANSPORT=2");
+    let current = format!("{legacy}:TRANSPORT={AGENT_TRANSPORT_VERSION}");
     if line == current.as_bytes() {
         return Ok(true);
     }
@@ -7304,10 +7309,14 @@ pub struct SnapshotVerification {
     pub data_bytes: u64,
     /// Whether the file is now marked verified for restores.
     pub recorded: bool,
+    /// A version 1 file with no compatibility manifest: restores accept it,
+    /// but nothing in it proves the state ABI matches this VMM.
+    pub legacy_without_manifest: bool,
 }
 
-/// Verify a full (VMSN) snapshot file as a restore does: header, state CRC
-/// and RAM CRC. The RAM check reads only the image's data extents.
+/// Verify a full (VMSN) snapshot file as a restore does: header, state CRC,
+/// compatibility with this VMM (state ABI, architecture, CPU template) and
+/// RAM CRC. The RAM check reads only the image's data extents.
 ///
 /// With `record`, also mark this version of the file verified, under the key
 /// restores check, so a later mapped restore of it skips the RAM scan even
@@ -7332,7 +7341,15 @@ pub fn verify_full_snapshot(path: &Path, record: bool) -> Result<SnapshotVerific
             "{path_display} is not a full (VMSN) snapshot; only full snapshots can be verified"
         )));
     }
-    let (header, _) = read_full_snapshot_state(&mut file, file_len, &path_display)?;
+    let (header, state) = read_full_snapshot_state(&mut file, file_len, &path_display)?;
+    // A file with intact checksums is still useless to a VMM that cannot
+    // restore its state, so answer that too, before the RAM scan.
+    let (_, _, compatibility) = decode_state_blob(&state).ok_or_else(|| {
+        VmmError::Snapshot(format!(
+            "{path_display}: snapshot state blob is malformed or unsupported"
+        ))
+    })?;
+    validate_snapshot_compatibility(header.version, compatibility.as_ref())?;
     let layout = header.layout;
     if record && !layout.mem_offset.is_multiple_of(4096) {
         return Err(VmmError::Snapshot(format!(
@@ -7357,6 +7374,7 @@ pub fn verify_full_snapshot(path: &Path, record: bool) -> Result<SnapshotVerific
         mem_len: layout.mem_len,
         data_bytes,
         recorded: record,
+        legacy_without_manifest: compatibility.is_none(),
     })
 }
 
@@ -8122,6 +8140,44 @@ impl SnapshotCompatibility {
         }
         Ok(())
     }
+}
+
+/// What snapshots this VMM build reads and writes, and which guest agent it
+/// accepts. An orchestrator compares this between the running and the new
+/// VMM binary before an upgrade; `vmm compat` prints it.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CompatibilityReport {
+    pub vmm_version: String,
+    /// Snapshot file versions a restore accepts.
+    pub snapshot_versions_read: Vec<u16>,
+    /// Snapshot file version this build writes.
+    pub snapshot_version_written: u16,
+    /// KVM and device state ABI; a restore requires an exact match.
+    pub state_abi: u16,
+    pub device_model_abi: u16,
+    pub architecture: String,
+    pub cpu_template: String,
+    pub cpu_template_digest: String,
+    /// Guest agent privileged transport this build requires.
+    pub agent_transport: u32,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+pub fn compatibility_report() -> Result<CompatibilityReport> {
+    let current = SnapshotCompatibility::current()
+        .map_err(|error| VmmError::Snapshot(format!("compute snapshot compatibility: {error}")))?;
+    Ok(CompatibilityReport {
+        vmm_version: current.writer_version,
+        snapshot_versions_read: vec![LEGACY_SNAPSHOT_VERSION, SNAPSHOT_VERSION],
+        snapshot_version_written: SNAPSHOT_VERSION,
+        state_abi: current.state_abi,
+        device_model_abi: current.device_model_abi,
+        architecture: current.architecture,
+        cpu_template: current.cpu_template,
+        cpu_template_digest: current.cpu_template_digest,
+        agent_transport: AGENT_TRANSPORT_VERSION,
+    })
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
@@ -11726,6 +11782,24 @@ mod tests {
         let (decoded_rng_only, no_balloon, _) = decode_state_blob(&encoded).unwrap();
         assert_eq!(decoded_rng_only.rng, Some(rng_state));
         assert!(no_balloon.is_none() && decoded_rng_only.serial_runtime.is_none());
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    #[test]
+    fn compatibility_report_matches_what_restore_enforces() {
+        let report = compatibility_report().unwrap();
+        let current = SnapshotCompatibility::current().unwrap();
+        assert_eq!(report.state_abi, current.state_abi);
+        assert_eq!(report.device_model_abi, current.device_model_abi);
+        assert_eq!(report.architecture, current.architecture);
+        assert_eq!(report.cpu_template_digest, current.cpu_template_digest);
+        assert_eq!(report.snapshot_version_written, SNAPSHOT_VERSION);
+        assert!(report.snapshot_versions_read.contains(&SNAPSHOT_VERSION));
+        assert!(privileged_agent_probe_reply(
+            format!("VMM_PROBE_OK:t:TRANSPORT={}", report.agent_transport).as_bytes(),
+            "t"
+        )
+        .unwrap());
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
