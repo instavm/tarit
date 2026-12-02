@@ -23,6 +23,17 @@ use vmm_sys_util::eventfd::EventFd;
 /// Cached KVM fd — opened once, reused for every VM.
 static CACHED_KVM: std::sync::Mutex<Option<kvm_ioctls::Kvm>> = std::sync::Mutex::new(None);
 
+#[cfg(feature = "test-failpoints")]
+std::thread_local! {
+    static FAIL_SERIAL_IRQFD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Fail the next GSI 4 registration on this test's admission thread.
+#[cfg(feature = "test-failpoints")]
+pub fn test_fail_next_serial_irqfd() {
+    FAIL_SERIAL_IRQFD.set(true);
+}
+
 /// Adopt the orchestrator-opened KVM descriptor when present. Mandatory jail
 /// identities can be denied a fresh device open by host device policy even
 /// when the staged node has safe DAC ownership, so the privileged launcher
@@ -403,6 +414,10 @@ impl KvmVm {
     /// Also adds a GSI routing entry routing the GSI to the in-kernel
     /// IOAPIC.
     pub fn register_irqfd(&self, evt: &EventFd, gsi: u32) -> Result<()> {
+        #[cfg(feature = "test-failpoints")]
+        if gsi == 4 && FAIL_SERIAL_IRQFD.replace(false) {
+            return Err(VmmError::Kvm("register_irqfd(4): injected failure".into()));
+        }
         self.vm_fd
             .register_irqfd(evt, gsi)
             .map_err(|e| VmmError::Kvm(format!("register_irqfd({gsi}): {e}")))?;
@@ -807,8 +822,12 @@ impl KvmVm {
                                 val |= (b as u64) << (i * 8);
                             }
                             log::debug!("MMIO write 0x{addr:x} len={} val=0x{val:x}", data.len());
-                            if self.mmio_bus.write(addr, val, data.len() as u8).is_err() {
-                                log::warn!("unhandled MMIO write at 0x{addr:x}");
+                            match self.mmio_bus.write(addr, val, data.len() as u8) {
+                                Err(error @ vmm_devices::bus::MmioError::Interrupt(_)) => {
+                                    return Err(VmmError::Device(error.to_string()));
+                                }
+                                Err(_) => log::warn!("unhandled MMIO write at 0x{addr:x}"),
+                                Ok(()) => {}
                             }
                         }
                         VcpuExit::MmioRead(addr, data) => {
