@@ -356,8 +356,8 @@ The API server listens on a Unix domain socket and accepts **length-prefixed JSO
 [4-byte big-endian length][JSON body]
 ```
 
-Each connection handles one request → one response, except `attach_pty`, which
-switches the connection to stream framing. During a guest exec, `status` can
+Each connection handles one request → one response, except `attach_pty` and
+`attach_agent`, which switch the connection to stream framing. During a guest exec, `status` can
 read the current VM state and uptime. The VMM serializes other framed commands,
 with room for one waiting command. If that queue fills, the next command
 receives an error before it starts.
@@ -481,6 +481,14 @@ Linux network API. Restore does not require `iproute2` in the guest image.
 ```
 `cols` and `rows` are required. `shell` is optional.
 
+#### `attach_agent`: Open a guest agent session
+```json
+{ "op": "attach_agent" }
+```
+The connection becomes a relay to the guest agent for one command or file
+operation. Sessions run concurrently and do not queue behind `exec`. The frame
+protocol is described under "Agent sessions" in `docs/INTEGRATION.md`.
+
 #### `update_egress`: Update egress policy on a live VM
 ```json
 {
@@ -549,7 +557,9 @@ Bad JSON returns `{"status":"err","msg":"bad request: ..."}`. A handler panic
 is caught and returned as `{"status":"err","msg":"internal error: ..."}`.
 
 `attach_pty` returns no JSON response. After the request, the connection uses
-the PTY frame protocol described in `docs/ssh-pty.md`.
+the PTY frame protocol described in `docs/ssh-pty.md`. `attach_agent` returns
+no JSON response either; a failure to open the session arrives as one session
+`ERROR` frame.
 
 ### Client Example (Python)
 
