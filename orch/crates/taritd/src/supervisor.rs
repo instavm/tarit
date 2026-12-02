@@ -4260,6 +4260,26 @@ impl VmmSupervisor {
             });
         };
         let lease = jails.lease(id)?;
+        // Reserve the private VMM copy on the jail filesystem while it is
+        // written, so concurrent launches cannot all pass admission and then
+        // exhaust space. Once written, the copy counts as used space.
+        let vmm_bytes = configured_vmm_path(&self.config.vmm_bin)
+            .and_then(std::fs::metadata)
+            .map_or(0, |metadata| metadata.len());
+        let _staging = match self.disk_pressure.reserve_growth(
+            "VM jail staging",
+            [PathGrowth {
+                path: lease.root.clone(),
+                bytes: vmm_bytes,
+                inodes: 1,
+            }],
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                let _ = jails.release(id);
+                return Err(error);
+            }
+        };
         let vmm_directory = match prepare_jail_layout(&lease)
             .and_then(|()| stage_jail_vmm(&self.config.vmm_bin, &lease.root))
         {
