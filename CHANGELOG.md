@@ -67,6 +67,20 @@ versions may contain breaking changes.
   their original host/agent pair for recovery. See the [migration steps](vmm/guest/agent/README.md).
 - Network recovery writes version 3 state. Hosts with existing Tarit TAPs need
   `conntrack` even with networking disabled. See [host requirements](orch/docs/OPERATIONS.md).
+- Every TAP now drops traffic to Azure WireServer (`168.63.129.16`), the guest
+  pool, IPv4 link-local and the operator ranges in the new
+  `TARIT_DENY_EGRESS_CIDRS` before routing or destination NAT and again after
+  it, whatever the VM's egress allowlist, and forwarded traffic toward a guest
+  is dropped unless it answers the guest's own connection.
+  `TARIT_PRODUCTION=1` refuses to start without `TARIT_DENY_EGRESS_CIDRS`, and
+  a `TARIT_GUEST_DNS` resolver inside a denied range (the Azure-provided
+  `168.63.129.16` included) is rejected at startup. taritd now validates its
+  configuration before it lowers existing TAPs, so a refused start leaves
+  running guests as a stopped taritd does. A running guest keeps the resolver
+  it booted with, so one that booted with a resolver that is now denied has no
+  DNS until it is restarted or restored. Rolling back to an earlier
+  release needs a drained node. See the
+  [network boundary](orch/docs/ISOLATION.md#network-boundary).
 
 ### Fixed
 

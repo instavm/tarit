@@ -145,15 +145,87 @@ fn open_inherited_kvm() -> Result<File, OrchError> {
     Ok(file)
 }
 
-#[cfg(target_os = "linux")]
-fn clear_cloexec_for_child(fd: libc::c_int) -> std::io::Result<()> {
-    let descriptor_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if descriptor_flags < 0
-        || unsafe { libc::fcntl(fd, libc::F_SETFD, descriptor_flags & !libc::FD_CLOEXEC) } < 0
-    {
-        return Err(std::io::Error::last_os_error());
+fn vmm_command(program: &Path, jailed: bool) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    // serve uses env_logger and supports these two device/boot tuning switches.
+    for name in [
+        "RUST_LOG",
+        "VMM_VSOCK_EXEC",
+        "VMM_KERNEL_HUGEPAGES",
+        #[cfg(feature = "test-failpoints")]
+        "TARIT_TEST_UFFD_HANDLER_FAILURE",
+        #[cfg(feature = "test-failpoints")]
+        "TARIT_TEST_UFFD_MAPPING_EVENT",
+        #[cfg(feature = "test-failpoints")]
+        "TARIT_TEST_LIVE_SNAPSHOT_FAIL_PHASE",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
-    Ok(())
+    if jailed {
+        command.env("TMPDIR", "/tmp");
+    } else if let Some(tmp) = std::env::var_os("TMPDIR") {
+        command.env("TMPDIR", tmp);
+    }
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn inherit_vmm_fds(command: &mut Command, keep: Vec<libc::c_int>) {
+    // SAFETY: only syscalls in the forked child. CLOEXEC also preserves Rust's
+    // spawn-error pipe until exec, including when an allowlisted fd is invalid.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            for &fd in &keep {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// The pre-exec sweep needs `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11).
+/// Probe once in taritd so an older or filtered host gets this message rather
+/// than a bare errno from the child.
+#[cfg(target_os = "linux")]
+fn close_range_cloexec_supported() -> Result<(), OrchError> {
+    static PROBE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            // A range above every possible descriptor: checks the flag, changes nothing.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    u32::MAX,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().to_string())
+            }
+        })
+        .clone()
+        .map_err(|error| {
+            OrchError::Internal(format!(
+                "VMM launch requires close_range(CLOSE_RANGE_CLOEXEC), Linux 5.11 or newer, permitted by any syscall filter on taritd: {error}"
+            ))
+        })
 }
 
 /// Best-effort Stop before teardown kills the VMM. Bounded by
@@ -280,35 +352,65 @@ fn process_parent_pid(pid: u32) -> std::io::Result<u32> {
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug)]
 struct ExpectedExecutable {
+    staged: bool,
     path: PathBuf,
     device: u64,
     inode: u64,
 }
 
+fn configured_vmm_path(configured: &Path) -> std::io::Result<PathBuf> {
+    if configured.as_os_str().as_bytes().contains(&b'/') {
+        Ok(configured.to_path_buf())
+    } else {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|directory| directory.join(configured))
+            .find(|candidate| {
+                std::fs::metadata(candidate)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "configured VMM executable {} was not found in PATH",
+                        configured.display()
+                    ),
+                )
+            })
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 impl ExpectedExecutable {
+    fn for_runtime(configured: &Path, jail: Option<&Path>) -> std::io::Result<Self> {
+        if let Some(root) = jail {
+            let path = root.join(JAIL_VMM_BINARY);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta)
+                    if meta.is_file()
+                        && meta.uid() == unsafe { libc::geteuid() }
+                        && meta.mode() & 0o022 == 0
+                        && meta.nlink() == 1 =>
+                {
+                    return Ok(Self {
+                        path,
+                        device: meta.dev(),
+                        inode: meta.ino(),
+                        staged: true,
+                    });
+                }
+                Ok(_) => return Err(std::io::Error::other("invalid staged VMM executable")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // Pre-copy jail layout.
+                Err(e) => return Err(e),
+            }
+        }
+        Self::resolve(configured)
+    }
+
     fn resolve(configured: &Path) -> std::io::Result<Self> {
-        let resolved = if configured.as_os_str().as_bytes().contains(&b'/') {
-            configured.to_path_buf()
-        } else {
-            std::env::var_os("PATH")
-                .into_iter()
-                .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-                .map(|directory| directory.join(configured))
-                .find(|candidate| {
-                    std::fs::metadata(candidate)
-                        .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
-                })
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!(
-                            "configured VMM executable {} was not found in PATH",
-                            configured.display()
-                        ),
-                    )
-                })?
-        };
+        let resolved = configured_vmm_path(configured)?;
         let metadata = std::fs::metadata(&resolved)?;
         if !metadata.is_file() {
             return Err(std::io::Error::new(
@@ -320,6 +422,7 @@ impl ExpectedExecutable {
             ));
         }
         Ok(Self {
+            staged: false,
             path: std::fs::canonicalize(&resolved).unwrap_or(resolved),
             device: metadata.dev(),
             inode: metadata.ino(),
@@ -405,8 +508,8 @@ fn verified_process_cmdline(
     })?;
     let same_file = process_executable.dev() == executable.device
         && process_executable.ino() == executable.inode;
-    let same_path = if same_file {
-        true
+    let same_path = if same_file || executable.staged {
+        same_file
     } else {
         let link = std::fs::read_link(&executable_path).map_err(|error| {
             ProcessVerificationError::from_io(
@@ -442,7 +545,7 @@ fn verify_live_vmm(
     vmm_bin: &Path,
     allowed_uids: &HashSet<u32>,
 ) -> Result<(), ProcessVerificationError> {
-    let executable = ExpectedExecutable::resolve(vmm_bin).map_err(|error| {
+    let executable = ExpectedExecutable::for_runtime(vmm_bin, jail_root).map_err(|error| {
         ProcessVerificationError::from_io(
             format!("resolve configured VMM executable {}", vmm_bin.display()),
             error,
@@ -543,13 +646,13 @@ fn verify_owned_vmm(
 
     let mut allowed_uids = HashSet::from([unsafe { libc::geteuid() }]);
     allowed_uids.extend(jail_uid);
-    verify_live_vmm(pid, socket_path, Some(jail_root), vmm_bin, &allowed_uids)?;
-    let executable = ExpectedExecutable::resolve(vmm_bin).map_err(|error| {
-        ProcessVerificationError::from_io(
-            format!("resolve configured VMM executable {}", vmm_bin.display()),
-            error,
-        )
-    })?;
+    let executable =
+        ExpectedExecutable::for_runtime(vmm_bin, Some(jail_root)).map_err(|error| {
+            ProcessVerificationError::from_io(
+                format!("resolve configured VMM executable {}", vmm_bin.display()),
+                error,
+            )
+        })?;
     let cmdline = verified_process_cmdline(
         pid,
         Path::new(&format!("/proc/{pid}")),
@@ -1104,6 +1207,7 @@ struct OwnedArtifact {
 
 const JAIL_MARKER_VERSION: u32 = 1;
 const JAIL_BASE_MARKER_VERSION: u32 = 1;
+const JAIL_VMM_BINARY: &str = "vmm";
 const JAIL_SOCKET_PATH: &str = "/run/vmm.sock";
 const JAIL_KERNEL_PATH: &str = "/assets/kernel";
 const JAIL_ROOTFS_PATH: &str = "/assets/rootfs";
@@ -1150,6 +1254,8 @@ struct JailManager {
 impl JailManager {
     fn new(config: crate::config::VmJailConfig) -> Result<Self, OrchError> {
         ensure_private_jail_base(&config.base_dir)?;
+        #[cfg(target_os = "linux")]
+        ensure_exec_capable_jail_base(&config.base_dir)?;
         let mut state = JailLeaseState::default();
         for entry in std::fs::read_dir(&config.base_dir).map_err(|error| {
             OrchError::Internal(format!(
@@ -1421,6 +1527,8 @@ fn ensure_private_jail_base(path: &Path) -> Result<(), OrchError> {
     let mut directory = File::open("/").map_err(|error| {
         OrchError::Internal(format!("open filesystem root for jail base: {error}"))
     })?;
+    let mut shown = PathBuf::from("/");
+    ensure_trusted_jail_ancestor(&directory, &shown)?;
     let components = path
         .components()
         .filter_map(|component| match component {
@@ -1473,6 +1581,10 @@ fn ensure_private_jail_base(path: &Path) -> Result<(), OrchError> {
         // SAFETY: fd is a unique successful openat result and ownership moves
         // into File immediately.
         directory = unsafe { File::from_raw_fd(fd) };
+        shown.push(component);
+        if shown != path {
+            ensure_trusted_jail_ancestor(&directory, &shown)?;
+        }
     }
 
     let metadata = directory.metadata().map_err(|error| {
@@ -1492,6 +1604,55 @@ fn ensure_private_jail_base(path: &Path) -> Result<(), OrchError> {
         )));
     }
     claim_or_validate_jail_base(path, expected_uid)
+}
+
+/// Each jailed VMM runs a private copy staged in its jail, so the jail base
+/// must not be on a `noexec` mount. Refuse at startup instead of failing
+/// every create and wake.
+#[cfg(target_os = "linux")]
+fn ensure_exec_capable_jail_base(path: &Path) -> Result<(), OrchError> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        OrchError::Internal(format!("VM jail base contains NUL: {}", path.display()))
+    })?;
+    // SAFETY: statvfs writes only into the zeroed struct passed to it.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(OrchError::Internal(format!(
+            "inspect VM jail base filesystem {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    if stat.f_flag & libc::ST_NOEXEC != 0 {
+        return Err(OrchError::Internal(format!(
+            "VM jail base {} is on a noexec mount; jailed VMMs execute a verified copy staged in their jail, so choose a base on a filesystem that permits execution",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Every directory above the jail base must be owned by root or taritd's user
+/// and not writable by other users, so no other account can rename the path
+/// that taritd stages into. A sticky directory such as /tmp is accepted: other
+/// users cannot rename entries in it that they do not own.
+fn ensure_trusted_jail_ancestor(directory: &File, shown: &Path) -> Result<(), OrchError> {
+    let metadata = directory.metadata().map_err(|error| {
+        OrchError::Internal(format!(
+            "inspect VM jail base ancestor {}: {error}",
+            shown.display()
+        ))
+    })?;
+    let euid = unsafe { libc::geteuid() };
+    let owned = metadata.uid() == 0 || metadata.uid() == euid;
+    let others_can_rename = metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0;
+    if !owned || others_can_rename {
+        return Err(OrchError::Internal(format!(
+            "VM jail base ancestor {} must be owned by root or uid {euid} and not writable by other users",
+            shown.display()
+        )));
+    }
+    Ok(())
 }
 
 fn validate_jail_base_path(path: &Path) -> Result<(), OrchError> {
@@ -1787,6 +1948,8 @@ struct PreparedRuntime {
     guest_snapshot: Option<String>,
     data_volumes: Vec<PreparedBlockAttachment>,
     jail: Option<JailLease>,
+    /// Verified jail directory through which the staged VMM is executed.
+    vmm_directory: Option<File>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3719,6 +3882,7 @@ impl VmmSupervisor {
                 live_vm_ids.iter().copied(),
                 config.vm_net_quota.clone(),
                 tap_owners,
+                &config.deny_egress_cidrs,
             )?;
             tracing::info!(uplink = provisioner.uplink(), "per-VM networking enabled");
             Some(provisioner)
@@ -4122,13 +4286,49 @@ impl VmmSupervisor {
                 guest_snapshot: snapshot_path.map(|path| path.display().to_string()),
                 data_volumes,
                 jail: None,
+                vmm_directory: None,
             });
         };
         let lease = jails.lease(id)?;
-        if let Err(error) = prepare_jail_layout(&lease) {
-            let _ = jails.release(id);
-            return Err(error);
-        }
+        // Reserve the VMM, kernel, rootfs and snapshot copies on the jail
+        // filesystem while they are written, so concurrent launches cannot
+        // all pass admission and then exhaust space. Once written, the copies
+        // count as used space. Copies keep sparseness, so count allocated blocks.
+        let allocated = |path: &Path| {
+            std::fs::metadata(path).map_or(0, |metadata| metadata.blocks().saturating_mul(512))
+        };
+        let copies = [
+            configured_vmm_path(&self.config.vmm_bin).ok(),
+            Some(vm_config.kernel_path.clone()),
+            vm_config.rootfs_path.clone(),
+            snapshot_path.map(Path::to_path_buf),
+        ];
+        let copies = copies.iter().flatten();
+        let _staging = match self.disk_pressure.reserve_growth(
+            "VM jail staging",
+            [PathGrowth {
+                path: lease.root.clone(),
+                bytes: copies
+                    .clone()
+                    .fold(0_u64, |sum, path| sum.saturating_add(allocated(path))),
+                inodes: copies.count() as u64,
+            }],
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                let _ = jails.release(id);
+                return Err(error);
+            }
+        };
+        let vmm_directory = match prepare_jail_layout(&lease)
+            .and_then(|()| stage_jail_vmm(&self.config.vmm_bin, &lease.root))
+        {
+            Ok(directory) => directory,
+            Err(error) => {
+                let _ = jails.release(id);
+                return Err(error);
+            }
+        };
         let kernel_host = lease.root.join(JAIL_KERNEL_PATH.trim_start_matches('/'));
         if let Err(error) =
             copy_jail_asset(&vm_config.kernel_path, &kernel_host, lease.uid, lease.gid)
@@ -4187,6 +4387,7 @@ impl VmmSupervisor {
             guest_snapshot,
             data_volumes,
             jail: Some(lease),
+            vmm_directory: Some(vmm_directory),
         })
     }
 
@@ -6035,13 +6236,38 @@ impl VmmSupervisor {
                 self.shutdown_error(),
             ));
         }
-        let mut command = Command::new(&self.config.vmm_bin);
+        #[cfg(target_os = "linux")]
+        if let Err(error) = close_range_cloexec_supported() {
+            drop(boot_gate);
+            drop(overlay_writer.take());
+            return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
+        }
+        let program = match (&runtime.jail, &runtime.vmm_directory) {
+            (Some(_), Some(directory)) => Ok(staged_vmm_program(directory)),
+            (Some(_), None) => Err(std::io::Error::other("jailed VMM was not staged")),
+            (None, _) => configured_vmm_path(&self.config.vmm_bin),
+        };
+        let mut command = match program {
+            Ok(program) => vmm_command(&program, runtime.jail.is_some()),
+            Err(error) => {
+                drop(boot_gate);
+                drop(overlay_writer.take());
+                return Err(self.cleanup_boot_failure_without_process(
+                    id,
+                    &ticket.control,
+                    OrchError::Internal(format!("resolve VMM executable: {error}")),
+                ));
+            }
+        };
         command
             .arg("serve")
             .arg("--socket")
             .arg(&runtime.socket_argument)
             .args(&cgroup_args);
         if let Some(jail) = &runtime.jail {
+            // Keep argv[0] the staged path that process checks and operators see.
+            #[cfg(target_os = "linux")]
+            command.arg0(jail.root.join(JAIL_VMM_BINARY));
             command
                 .arg("--jail")
                 .arg(&jail.root)
@@ -6050,11 +6276,6 @@ impl VmmSupervisor {
                 .arg("--gid")
                 .arg(jail.gid.to_string())
                 .arg("--seccomp");
-            // `std::env::temp_dir()` caches the inherited TMPDIR. Once the VMM
-            // has chrooted, a host-absolute value is both unreachable and an
-            // information leak. prepare_jail_layout owns `/tmp` to the exact
-            // jail identity, so force every VMM scratch path into that tree.
-            command.env("TMPDIR", "/tmp").env_remove("XDG_RUNTIME_DIR");
             if let Some(jail_config) = &self.config.vm_jail {
                 if jail_config.pid_namespace {
                     command.arg("--pid-namespace");
@@ -6095,43 +6316,23 @@ impl VmmSupervisor {
             None
         };
         #[cfg(target_os = "linux")]
-        if let Some(file) = &inherited_kvm {
-            let raw_fd = file.as_raw_fd();
-            command.env("VMM_KVM_FD", raw_fd.to_string());
-            // SAFETY: this runs only in the VMM child and clears CLOEXEC on the
-            // exact `/dev/kvm` descriptor opened and verified above.
-            unsafe {
-                command.pre_exec(move || clear_cloexec_for_child(raw_fd));
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if let (Some(allocation), Some(fd)) = (&net_alloc, &inherited_tap) {
-            let raw_fd = fd.as_raw_fd();
-            command.env("VMM_TAP_FDS", format!("{}={raw_fd}", allocation.tap));
-            // SAFETY: this runs after fork in the VMM child. It changes only
-            // the explicitly inherited TAP descriptor before exec.
-            unsafe {
-                command.pre_exec(move || clear_cloexec_for_child(raw_fd));
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if !runtime.data_volumes.is_empty() {
-            let raw_fds = runtime
+        {
+            let mut keep = runtime
                 .data_volumes
                 .iter()
-                .map(|volume| volume.file.as_raw_fd())
+                .map(|v| v.file.as_raw_fd())
                 .collect::<Vec<_>>();
-            // SAFETY: this executes in the VMM child after fork. It changes
-            // only the verified volume descriptors retained by PreparedRuntime
-            // so they survive exec without exposing provider paths to the jail.
-            unsafe {
-                command.pre_exec(move || {
-                    for raw_fd in &raw_fds {
-                        clear_cloexec_for_child(*raw_fd)?;
-                    }
-                    Ok(())
-                });
+            if let Some(file) = &inherited_kvm {
+                let fd = file.as_raw_fd();
+                command.env("VMM_KVM_FD", fd.to_string());
+                keep.push(fd);
             }
+            if let (Some(allocation), Some(tap)) = (&net_alloc, &inherited_tap) {
+                let fd = tap.as_raw_fd();
+                command.env("VMM_TAP_FDS", format!("{}={fd}", allocation.tap));
+                keep.push(fd);
+            }
+            inherit_vmm_fds(&mut command, keep);
         }
         let child = match command
             .stdin(Stdio::null())
@@ -7463,12 +7664,26 @@ impl VmmSupervisor {
         let jail_uid = self.jail_identity(id)?.map(|(uid, _)| uid);
         let mut allowed_uids = HashSet::from([unsafe { libc::geteuid() }]);
         allowed_uids.extend(jail_uid);
-        let executable = ExpectedExecutable::resolve(&self.config.vmm_bin).map_err(|error| {
-            OrchError::Internal(format!(
-                "resolve configured VMM executable {} during VMM recovery: {error}",
-                self.config.vmm_bin.display()
-            ))
-        })?;
+        let executable =
+            ExpectedExecutable::for_runtime(&self.config.vmm_bin, jail_root.as_deref()).map_err(
+                |error| {
+                    OrchError::Internal(format!(
+                        "resolve configured VMM executable {} during VMM recovery: {error}",
+                        self.config.vmm_bin.display()
+                    ))
+                },
+            )?;
+        let legacy = if executable.staged {
+            Some(
+                ExpectedExecutable::resolve(&self.config.vmm_bin).map_err(|error| {
+                    OrchError::Internal(format!(
+                        "resolve legacy VMM executable during recovery: {error}"
+                    ))
+                })?,
+            )
+        } else {
+            None
+        };
         let mut cgroup_pids = HashSet::new();
         if let Some(cgroup) = self.exact_vm_cgroup_path(id) {
             let procs = cgroup.join("cgroup.procs");
@@ -7495,8 +7710,11 @@ impl VmmSupervisor {
         let processes = proc_pid_entries(Path::new("/proc"))
             .map_err(|error| OrchError::Internal(format!("scan /proc for owned VMMs: {error}")))?;
         for (pid, proc_dir) in processes {
-            let cmdline = match verified_process_cmdline(pid, &proc_dir, &executable, &allowed_uids)
-            {
+            let verify = |exe| verified_process_cmdline(pid, &proc_dir, exe, &allowed_uids);
+            let cmdline = match verify(&executable).or_else(|error| match legacy.as_ref() {
+                Some(exe) if matches!(error, ProcessVerificationError::Rejected(_)) => verify(exe),
+                _ => Err(error),
+            }) {
                 Ok(cmdline) => cmdline,
                 Err(error) => {
                     tracing::debug!(
@@ -9207,6 +9425,115 @@ fn prepare_jail_layout(lease: &JailLease) -> Result<(), OrchError> {
     Ok(())
 }
 
+fn stage_jail_vmm(configured: &Path, root: &Path) -> Result<File, OrchError> {
+    let source = configured_vmm_path(configured)
+        .map_err(|e| OrchError::Internal(format!("resolve VMM executable: {e}")))?;
+    let digest = |path: &Path| {
+        crate::image::sha256_regular_file(path).map_err(|e| {
+            OrchError::Internal(format!("hash VMM executable {}: {e}", path.display()))
+        })
+    };
+    let stat = |path: &Path| {
+        std::fs::symlink_metadata(path).map_err(|e| {
+            OrchError::Internal(format!("stat VMM executable {}: {e}", path.display()))
+        })
+    };
+    // A link such as /usr/local/bin/vmm -> a versioned release is staged from
+    // its target when root (or taritd's user) owns the link and the target and
+    // no one else can write the target.
+    let link = stat(&source)?;
+    let source = if link.file_type().is_symlink() {
+        let trusted = |uid: u32| uid == 0 || uid == unsafe { libc::geteuid() };
+        let target = std::fs::canonicalize(&source).map_err(|e| {
+            OrchError::Internal(format!("resolve VMM link {}: {e}", source.display()))
+        })?;
+        let meta = stat(&target)?;
+        if !trusted(link.uid()) || !trusted(meta.uid()) || meta.mode() & 0o022 != 0 {
+            return Err(OrchError::Internal(format!(
+                "configured VMM link {} and its target must be owned by root and not writable by others",
+                source.display()
+            )));
+        }
+        target
+    } else {
+        source
+    };
+    if std::fs::symlink_metadata(&source)
+        .map_err(|e| OrchError::Internal(format!("stat VMM executable {}: {e}", source.display())))?
+        .mode()
+        & 0o111
+        == 0
+    {
+        return Err(OrchError::Internal(format!(
+            "configured VMM {} is not executable",
+            source.display()
+        )));
+    }
+    let expected = digest(&source)?;
+    let destination = root.join(JAIL_VMM_BINARY);
+    // The jail identity must never be able to modify the image executed before privilege drop.
+    let euid = unsafe { libc::geteuid() };
+    copy_jail_asset(&source, &destination, euid, unsafe { libc::getegid() })?;
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
+        .map_err(|e| OrchError::Internal(format!("chmod staged VMM executable: {e}")))?;
+    // Verify the copy through descriptors and return its directory. The launch
+    // executes `vmm` through this descriptor, so a later change to the path
+    // above the jail cannot substitute another file.
+    let invalid = |what: &str| OrchError::Internal(format!("staged VMM {what} is not private"));
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+        .map_err(|e| OrchError::Internal(format!("open VM jail {}: {e}", root.display())))?;
+    let meta = directory
+        .metadata()
+        .map_err(|e| OrchError::Internal(format!("inspect VM jail: {e}")))?;
+    if meta.uid() != euid || meta.mode() & 0o022 != 0 {
+        return Err(invalid("directory"));
+    }
+    let name = std::ffi::CString::new(JAIL_VMM_BINARY).expect("constant has no NUL");
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(OrchError::Internal(format!(
+            "open staged VMM executable: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: openat returned a new descriptor owned only here.
+    let staged = unsafe { File::from_raw_fd(fd) };
+    let meta = staged
+        .metadata()
+        .map_err(|e| OrchError::Internal(format!("inspect staged VMM executable: {e}")))?;
+    if !meta.is_file() || meta.uid() != euid || meta.mode() & 0o022 != 0 || meta.nlink() != 1 {
+        return Err(invalid("executable"));
+    }
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut &staged, &mut hasher)
+        .map_err(|e| OrchError::Internal(format!("hash staged VMM executable: {e}")))?;
+    if format!("sha256:{:x}", hasher.finalize()) != expected {
+        return Err(OrchError::Internal(
+            "staged VMM executable SHA-256 mismatch".into(),
+        ));
+    }
+    Ok(directory)
+}
+
+/// Program path that executes the staged `vmm` through its verified jail
+/// directory descriptor. Path resolution happens at exec in the child, which
+/// shares the parent's descriptors; the name keeps the process name `vmm`.
+fn staged_vmm_program(directory: &File) -> PathBuf {
+    PathBuf::from(format!(
+        "/proc/self/fd/{}/{JAIL_VMM_BINARY}",
+        directory.as_raw_fd()
+    ))
+}
+
 fn copy_jail_asset(
     source_path: &Path,
     destination_path: &Path,
@@ -10516,35 +10843,154 @@ mod tests {
         assert_eq!(failed.http_status(), 500);
     }
 
+    #[test]
+    fn vmm_child_environment_is_allowlisted() {
+        const SECRET: &str = "TARIT_TEST_SENTINEL_SECRET";
+        if std::env::var_os(SECRET).is_none() {
+            // Isolate the simulated daemon environment from parallel tests.
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "supervisor::tests::vmm_child_environment_is_allowlisted",
+                ])
+                .env_clear()
+                .env(SECRET, "sentinel")
+                .env("RUST_LOG", "warn")
+                .env("TMPDIR", "/daemon/tmp")
+                .env("VMM_KVM_FD", "999")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        for (jailed, tmp) in [(true, "/tmp"), (false, "/daemon/tmp")] {
+            let output = vmm_command(Path::new("/usr/bin/env"), jailed)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let env = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>();
+            assert!(env.contains(&"RUST_LOG=warn"));
+            assert!(env.contains(&format!("TMPDIR={tmp}").as_str()));
+            assert_eq!(env.len(), 2, "unexpected environment names in VMM child");
+        }
+    }
+
+    #[test]
+    fn staged_vmm_has_verified_contents_and_a_private_inode() {
+        let root = std::env::temp_dir().join(format!("vmm-copy-{}", Uuid::new_v4()));
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        for jail in [&a, &b] {
+            std::fs::set_permissions(jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let source = root.join("configured");
+        std::fs::write(&source, b"configured VMM").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut inodes = HashSet::from([std::fs::metadata(&source).unwrap().ino()]);
+        for jail in [&a, &b] {
+            stage_jail_vmm(&source, jail).unwrap();
+            let staged = jail.join(JAIL_VMM_BINARY);
+            let meta = std::fs::metadata(&staged).unwrap();
+            assert!(inodes.insert(meta.ino()));
+            assert_eq!(meta.mode() & 0o777, 0o555);
+            assert_eq!(std::fs::read(&staged).unwrap(), b"configured VMM");
+            assert_eq!(
+                ExpectedExecutable::for_runtime(&source, Some(jail))
+                    .unwrap()
+                    .inode,
+                meta.ino()
+            );
+            assert!(stage_jail_vmm(&source, jail).is_err());
+        }
+        // An installed link to a release is staged from its target.
+        let link = root.join("symlink");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let c = root.join("c");
+        std::fs::create_dir(&c).unwrap();
+        std::fs::set_permissions(&c, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stage_jail_vmm(&link, &c).unwrap();
+        assert_eq!(
+            std::fs::read(c.join(JAIL_VMM_BINARY)).unwrap(),
+            b"configured VMM"
+        );
+        // A link whose target others can write is refused.
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(stage_jail_vmm(&link, &root).is_err());
+        assert!(!root.join(JAIL_VMM_BINARY).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn tap_descriptor_becomes_inheritable_only_in_the_vmm_child() {
-        let mut pipe_fds = [-1; 2];
+    fn staged_vmm_executes_through_its_verified_directory() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/vmm-exec-{}", Uuid::new_v4()));
+        let jail = root.join("jail");
+        std::fs::create_dir_all(&jail).unwrap();
+        std::fs::set_permissions(&jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell = std::fs::canonicalize(configured_vmm_path(Path::new("sh")).unwrap()).unwrap();
+        let directory = stage_jail_vmm(&shell, &jail).unwrap();
+        // Another file at the jail path after verification must not be run.
+        std::fs::rename(&jail, root.join("moved")).unwrap();
+        std::fs::create_dir(&jail).unwrap();
+        let other = jail.join(JAIL_VMM_BINARY);
+        std::fs::write(&other, b"#!/bin/sh\nexit 9\n").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = Command::new(staged_vmm_program(&directory))
+            .arg0("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn close_range_probe_changes_no_descriptor() {
+        let file = File::open("/dev/null").unwrap();
+        let fd = file.as_raw_fd();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        // Hosts running these tests are 5.11+, as the descriptor sweep requires.
+        close_range_cloexec_supported().unwrap();
         assert_eq!(
-            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
             0
         );
-        // SAFETY: pipe2 returned two new owned descriptors.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-        let raw_fd = read_fd.as_raw_fd();
+    }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_allowlisted_descriptors_survive_vmm_exec() {
+        let allowed = File::open("/dev/null").unwrap();
+        let unexpected = File::open("/dev/null").unwrap();
+        let keep = allowed.as_raw_fd();
+        let deny = unexpected.as_raw_fd();
         let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(format!("test -e /proc/self/fd/{raw_fd}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // SAFETY: the closure changes only the test descriptor after fork.
+        command.arg("-c").arg(format!(
+            "test -e /proc/self/fd/{keep} && test ! -e /proc/self/fd/{deny}"
+        ));
+        // Simulate an accidental inheritable fd without exposing it to parallel tests.
         unsafe {
-            command.pre_exec(move || clear_cloexec_for_child(raw_fd));
+            command.pre_exec(move || {
+                if libc::fcntl(deny, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
+        inherit_vmm_fds(&mut command, vec![keep]);
         assert!(command.status().unwrap().success());
-
-        let parent_flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFD) };
-        assert_ne!(parent_flags & libc::FD_CLOEXEC, 0);
-        drop(write_fd);
+        assert_ne!(
+            unsafe { libc::fcntl(keep, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -10782,6 +11228,7 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -10967,6 +11414,27 @@ mod tests {
     }
 
     #[test]
+    fn jail_base_requires_ancestors_other_users_cannot_rename() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/jail-base-ancestor-{}", Uuid::new_v4()));
+        let loose = root.join("loose");
+        let sticky = root.join("sticky");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::create_dir(&sticky).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let error = ensure_private_jail_base(&loose.join("jails")).unwrap_err();
+        assert!(
+            error.to_string().contains(&*loose.to_string_lossy()),
+            "{error}"
+        );
+        assert!(!loose.join("jails").exists());
+        ensure_private_jail_base(&sticky.join("jails")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn jail_base_rejects_existing_non_private_or_unclaimed_directories() {
         let root = std::env::current_dir()
             .unwrap()
@@ -11010,7 +11478,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn spawn_jailed_vmm_standin(jail_root: &Path) -> Child {
         let allowed_uids = HashSet::from([unsafe { libc::geteuid() }]);
-        let mut child = Command::new("sh")
+        let program = ExpectedExecutable::for_runtime(Path::new("sh"), Some(jail_root))
+            .unwrap()
+            .path;
+        let mut child = Command::new(program)
             .arg("-c")
             .arg("read _line")
             .arg("tarit-vmm")
@@ -11064,7 +11535,23 @@ mod tests {
         let supervisor = Arc::new(VmmSupervisor::new(config));
         let id = Uuid::new_v4();
         let lease = supervisor.jails.as_ref().unwrap().lease(id).unwrap();
+        let shell = std::fs::canonicalize(configured_vmm_path(Path::new("sh")).unwrap()).unwrap();
+        stage_jail_vmm(&shell, &lease.root).unwrap();
         let mut child = spawn_jailed_vmm_standin(&lease.root);
+        let wrong_jail = root.join("other-jail");
+        std::fs::create_dir(&wrong_jail).unwrap();
+        std::fs::set_permissions(&wrong_jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stage_jail_vmm(&shell, &wrong_jail).unwrap();
+        let expected = ExpectedExecutable::for_runtime(&shell, Some(&wrong_jail)).unwrap();
+        assert!(matches!(
+            verified_process_cmdline(
+                child.id(),
+                &PathBuf::from(format!("/proc/{}", child.id())),
+                &expected,
+                &HashSet::from([unsafe { libc::geteuid() }])
+            ),
+            Err(ProcessVerificationError::Rejected(_))
+        ));
 
         let warnings = test_runtime()
             .block_on(supervisor.readopt_running_vms(&mut []))
@@ -11260,6 +11747,7 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,

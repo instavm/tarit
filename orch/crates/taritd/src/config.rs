@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use ipnet::{IpNet, Ipv4Net};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -909,6 +910,11 @@ pub struct Config {
     /// whenever a restored or forked guest's network is repaired. Egress to
     /// them still needs an allowlist entry like any other destination.
     pub guest_dns: Vec<String>,
+    /// Infrastructure ranges no guest may reach (`TARIT_DENY_EGRESS_CIDRS`):
+    /// the worker VNet, peered networks, management and storage endpoints.
+    /// Every TAP drops them, with the built-in guards, before routing or DNAT
+    /// and whatever the VM's egress allowlist says.
+    pub deny_egress_cidrs: Vec<Ipv4Net>,
     /// Request read-only guest mount semantics (`ro` kernel cmdline). The host
     /// always opens the base image immutably and gives each VM a private CoW
     /// overlay, regardless of this setting. Env TARIT_ROOTFS_READONLY.
@@ -1185,6 +1191,12 @@ impl Config {
         if !guest_dns.is_empty() && !enable_net {
             bail!("TARIT_GUEST_DNS requires TARIT_ENABLE_NET=1");
         }
+        let deny_egress_cidrs =
+            parse_deny_egress_cidrs(std::env::var("TARIT_DENY_EGRESS_CIDRS").ok().as_deref())?;
+        if !deny_egress_cidrs.is_empty() && !enable_net {
+            bail!("TARIT_DENY_EGRESS_CIDRS requires TARIT_ENABLE_NET=1");
+        }
+        validate_guest_dns_not_denied(&guest_dns, &deny_egress_cidrs)?;
 
         let rootfs_read_only = env_bool_checked("TARIT_ROOTFS_READONLY", false)?;
 
@@ -1319,6 +1331,7 @@ impl Config {
                 &kernel,
                 &rootfs,
                 enable_net,
+                &deny_egress_cidrs,
                 vm_cgroup_parent.as_deref(),
                 vm_jail.as_ref(),
                 &vm_io_quota,
@@ -1354,6 +1367,7 @@ impl Config {
             allow_insecure_peer_http,
             enable_net,
             guest_dns,
+            deny_egress_cidrs,
             rootfs_read_only,
             metrics_expose_tenant_labels,
             api_max_in_flight,
@@ -1420,6 +1434,7 @@ impl fmt::Debug for Config {
             .field("allow_insecure_peer_http", &self.allow_insecure_peer_http)
             .field("enable_net", &self.enable_net)
             .field("guest_dns", &self.guest_dns)
+            .field("deny_egress_cidrs", &self.deny_egress_cidrs)
             .field("rootfs_read_only", &self.rootfs_read_only)
             .field(
                 "metrics_expose_tenant_labels",
@@ -1786,6 +1801,85 @@ fn parse_guest_dns(value: Option<&str>) -> Result<Vec<String>> {
     Ok(servers)
 }
 
+/// Comma-separated IPv4 networks or addresses that no guest may reach. Guests
+/// have no IPv6 path (each TAP drops every frame that is not ARP or IPv4), so
+/// only IPv4 is accepted. A network with host bits set is rejected rather than
+/// silently widened or narrowed.
+fn parse_deny_egress_cidrs(value: Option<&str>) -> Result<Vec<Ipv4Net>> {
+    const MAX_DENY_EGRESS_CIDRS: usize = 64;
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut cidrs = value
+        .split(',')
+        .map(|entry| {
+            let entry = entry.trim();
+            let cidr = match entry.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(address)) => Ipv4Net::from(address),
+                Ok(std::net::IpAddr::V6(_)) => {
+                    bail!("TARIT_DENY_EGRESS_CIDRS entry {entry:?} is IPv6; guests are IPv4-only")
+                }
+                Err(_) => match entry.parse::<IpNet>() {
+                    Ok(IpNet::V4(cidr)) => cidr,
+                    Ok(IpNet::V6(_)) => bail!(
+                        "TARIT_DENY_EGRESS_CIDRS entry {entry:?} is IPv6; guests are IPv4-only"
+                    ),
+                    Err(_) => {
+                        bail!("TARIT_DENY_EGRESS_CIDRS entry {entry:?} is not an IPv4 CIDR")
+                    }
+                },
+            };
+            if cidr != cidr.trunc() {
+                bail!(
+                    "TARIT_DENY_EGRESS_CIDRS entry {entry:?} has host bits set; write {}",
+                    cidr.trunc()
+                );
+            }
+            if cidr.prefix_len() == 0 {
+                bail!("TARIT_DENY_EGRESS_CIDRS entry {entry:?} would deny every destination");
+            }
+            Ok(cidr)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    cidrs.sort_unstable();
+    cidrs.dedup();
+    if cidrs.len() > MAX_DENY_EGRESS_CIDRS {
+        bail!("TARIT_DENY_EGRESS_CIDRS allows at most {MAX_DENY_EGRESS_CIDRS} entries");
+    }
+    Ok(cidrs)
+}
+
+/// A resolver inside a denied range would leave every guest without DNS (on
+/// Azure the default resolver is the WireServer address).
+fn validate_guest_dns_not_denied(
+    guest_dns: &[String],
+    deny_egress_cidrs: &[Ipv4Net],
+) -> Result<()> {
+    let denied = crate::net::denied_egress_destinations(deny_egress_cidrs);
+    for server in guest_dns {
+        let Ok(std::net::IpAddr::V4(address)) = server.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        if let Some(cidr) = denied.iter().find(|cidr| cidr.contains(&address)) {
+            bail!(
+                "TARIT_GUEST_DNS resolver {server} is inside {cidr}, which guests can never reach; use a resolver outside the denied ranges"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Production workers must name the infrastructure guests may never reach;
+/// the built-in guards alone do not cover the worker's own network.
+fn validate_production_egress_deny(deny_egress_cidrs: &[Ipv4Net]) -> Result<()> {
+    if deny_egress_cidrs.is_empty() {
+        bail!(
+            "TARIT_PRODUCTION requires TARIT_DENY_EGRESS_CIDRS listing the worker network, peered networks and management/storage endpoints that guests must never reach"
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_production_requirements(
     database_url: Option<&str>,
@@ -1793,6 +1887,7 @@ fn validate_production_requirements(
     kernel: &Path,
     rootfs: &Path,
     enable_net: bool,
+    deny_egress_cidrs: &[Ipv4Net],
     vm_cgroup_parent: Option<&str>,
     vm_jail: Option<&VmJailConfig>,
     vm_io_quota: &VmIoQuotaConfig,
@@ -1816,6 +1911,7 @@ fn validate_production_requirements(
     if !enable_net {
         bail!("TARIT_PRODUCTION requires TARIT_ENABLE_NET=1");
     }
+    validate_production_egress_deny(deny_egress_cidrs)?;
     let vm_jail = vm_jail.ok_or_else(|| {
         anyhow::anyhow!(
             "TARIT_PRODUCTION requires TARIT_VM_JAIL_BASE plus TARIT_VM_JAIL_UID_BASE/TARIT_VM_JAIL_GID_BASE"
@@ -3256,5 +3352,79 @@ mod tests {
         assert!(error
             .to_string()
             .contains("TARIT_VM_JAIL_NETWORK_NAMESPACE=1"));
+    }
+
+    #[test]
+    fn deny_egress_cidrs_are_canonical_ipv4_networks() {
+        assert!(parse_deny_egress_cidrs(None).unwrap().is_empty());
+        assert!(parse_deny_egress_cidrs(Some("  ")).unwrap().is_empty());
+        let cidrs = parse_deny_egress_cidrs(Some(
+            "10.1.0.0/16, 192.168.0.0/24 ,10.0.0.4,10.1.0.0/16,10.0.0.4/32",
+        ))
+        .unwrap();
+        assert_eq!(
+            cidrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["10.0.0.4/32", "10.1.0.0/16", "192.168.0.0/24"]
+        );
+
+        for (value, reason) in [
+            ("10.1.2.3/16", "has host bits set; write 10.1.0.0/16"),
+            ("fd00::/8", "is IPv6"),
+            ("::1", "is IPv6"),
+            ("storage.internal", "is not an IPv4 CIDR"),
+            ("10.0.0.0/33", "is not an IPv4 CIDR"),
+            ("0.0.0.0/0", "would deny every destination"),
+            ("10.0.0.0/8,", "is not an IPv4 CIDR"),
+            ("10.0.0.0/8 10.1.0.0/16", "is not an IPv4 CIDR"),
+        ] {
+            let error = parse_deny_egress_cidrs(Some(value))
+                .expect_err("malformed deny list must not be accepted");
+            assert!(error.to_string().contains(reason), "{value:?}: {error}");
+        }
+
+        let list = |count: u32| {
+            (0..count)
+                .map(|index| format!("10.0.{index}.0/24"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert_eq!(parse_deny_egress_cidrs(Some(&list(64))).unwrap().len(), 64);
+        let error = parse_deny_egress_cidrs(Some(&list(65)))
+            .expect_err("an unbounded deny list must not be accepted");
+        assert!(error.to_string().contains("at most 64"));
+    }
+
+    #[test]
+    fn production_refuses_an_empty_infrastructure_deny_list() {
+        let error = validate_production_egress_deny(&[])
+            .expect_err("production must not start without infrastructure deny ranges");
+        assert!(error.to_string().contains("TARIT_DENY_EGRESS_CIDRS"));
+        validate_production_egress_deny(&parse_deny_egress_cidrs(Some("10.1.0.0/16")).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn guest_resolver_inside_a_denied_range_is_rejected() {
+        // The Azure-provided resolver is the WireServer address, which guests
+        // can never reach, with or without an operator list.
+        let error = validate_guest_dns_not_denied(&["168.63.129.16".into()], &[])
+            .expect_err("an unreachable resolver must not be accepted");
+        assert!(error.to_string().contains("168.63.129.16"));
+        let operator = parse_deny_egress_cidrs(Some("10.1.0.0/16")).unwrap();
+        let error =
+            validate_guest_dns_not_denied(&["1.1.1.1".into(), "10.1.0.53".into()], &operator)
+                .expect_err("a resolver inside an operator range must not be accepted");
+        assert!(error.to_string().contains("10.1.0.53"));
+        assert!(error.to_string().contains("10.1.0.0/16"));
+        validate_guest_dns_not_denied(
+            &[
+                "1.1.1.1".into(),
+                "10.2.0.53".into(),
+                "2606:4700:4700::1111".into(),
+            ],
+            &operator,
+        )
+        .unwrap();
+        validate_guest_dns_not_denied(&[], &operator).unwrap();
     }
 }

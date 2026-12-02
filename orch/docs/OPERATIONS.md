@@ -5,6 +5,13 @@ This guide covers building, running, clustering, load balancing, deployment help
 ## Requirements
 
 - Linux host with KVM for actually running microVMs.
+- Linux 5.11 or newer to launch any VMM: taritd marks inherited descriptors
+  close-on-exec with `close_range(CLOSE_RANGE_CLOEXEC)`. Jailed VMMs also call
+  `open_tree`, `move_mount` and `pivot_root`, so a syscall filter on the
+  service must permit them, and `TARIT_VM_JAIL_BASE` must be on a filesystem
+  mounted without `noexec`. Every directory above it must be owned by root
+  (or taritd's user) and not writable by other users; sticky directories such
+  as `/tmp` are accepted. taritd refuses to start otherwise.
 - Linux 6.1 or newer with `/dev/userfaultfd` accessible to the VMM for lazy
   restore. On older kernels authenticated snapshots (every snapshot restore
   through the API) and explicit lazy restores fail; other restores use the
@@ -283,10 +290,14 @@ When enabled, `taritd`:
    restart. Version-1 state with any live allocation is rejected; only an empty or
    entirely stale version-1 file is safely migrated.
 8. Adds a per-slot nftables masquerade rule tagged with an `taritd` comment.
-9. Installs per-tap forward guards before bringing the tap up: guest traffic may
-   leave only through the detected uplink and cannot target the `172.16.0.0/16`
-   VM pool or IPv4 link-local `169.254.0.0/16` (cloud instance metadata), whatever
-   the allowlist; established and related return traffic remains allowed.
+9. Installs per-tap guards before bringing the tap up. The tap's netdev ingress
+   chain drops, before routing or destination NAT, every packet addressed to the
+   `172.16.0.0/16` VM pool, IPv4 link-local `169.254.0.0/16` (cloud instance
+   metadata), Azure WireServer `168.63.129.16` or a range in
+   `TARIT_DENY_EGRESS_CIDRS`, whatever the allowlist; the forward chain drops
+   the same ranges again on the destination after any DNAT. The forward
+   guards let guest traffic leave only through the detected uplink and forward
+   toward the tap only replies in connections the guest opened. See [ISOLATION.md](ISOLATION.md#network-boundary).
 10. Appends a Linux `ip=` kernel command-line fragment so the guest configures `eth0`.
 
 Network slot reuse requires `conntrack` from conntrack-tools (1.4.6 or later), with kernel ctnetlink and conntrack-zone support and
@@ -332,14 +343,24 @@ helper against TCP, UDP, ICMP and NAT reply tuples, including repeated cleanup
 and preservation of another guest, zone and IPv6 flow. It requires permission
 to create a network namespace; no KVM or VM guest is needed.
 
+`sudo test/net-guards-isolated.sh /absolute/path/to/the/test-binary` does the
+same for the per-TAP guards: in a private namespace it programs a TAP's ingress
+deny rules, forward and input guards, masquerade and a broad egress policy with
+the real `nft`, `ip` and `sysctl`, then checks that the kernel lists them back
+in the exact form recovery, activation and teardown compare against. Run it on
+a worker image before rolling out a taritd or nftables upgrade there: a listing
+taritd does not recognize makes recovery fail closed.
+
 Snapshot restore assigns a new host TAP allocation. Before publishing the VM,
 taritd sends a typed IPv4 repair request to the guest agent and verifies
 host-to-guest reachability. The agent applies and checks the configuration
 through the kernel, so minimal OCI images do not need `iproute2` for restore.
 
-Before loading configuration, opening a database, resolving images, or looking
-up VMs, `taritd` enumerates strict `insta<N>` names with structured `ip -j
-link` output. If any exist, it first issues a bounded, read-only conntrack query
+`taritd` first loads and validates its configuration; an invalid configuration
+stops it before it touches any TAP, so running guests keep the rules the
+previous taritd installed, as they do while taritd is stopped. Before opening a
+database, resolving images, or looking up VMs, it then enumerates strict
+`insta<N>` names with structured `ip -j link` output. If any exist, it first issues a bounded, read-only conntrack query
 in the host namespace. Missing conntrack or denied netlink access aborts startup
 without changing their networking. Once that dependency check succeeds it lowers
 the TAPs. Network-enabled provisioning also requires the same dependency check,
@@ -350,9 +371,11 @@ can still be adopted from local durable state. It then reconciles the persisted
 map with live local VM records, validates the
 required nft base-chain hooks, and atomically inserts top-of-chain forward and
 input drop quarantines for every recovered TAP. It removes Tarit-owned stale
-policy for all their slots and programs and verifies every netdev IPv4/ARP,
-source, VM-pool lateral, link-local, uplink, host-input, masquerade, and
-persisted egress policy while all TAPs remain contained.
+policy for all their slots and programs and verifies every netdev IPv4/ARP and
+denied-destination rule (the built-in ranges plus the current
+`TARIT_DENY_EGRESS_CIDRS`), source, VM-pool lateral, link-local, uplink,
+inbound, host-input, masquerade, and persisted egress policy while all TAPs
+remain contained.
 
 `taritd_nat` forward and input chains are closed Tarit ownership domains:
 every rule relevant to a recovered TAP must have a recognized Tarit comment and

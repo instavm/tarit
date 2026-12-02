@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tarit architecture</title>
+<meta name="description" content="How Tarit is built and why: processes, devices, snapshots, restore, disks, the guest agent and confinement.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+
+<header class="site">
+  <a class="name" href="./">Tarit</a>
+  <nav>
+    <a href="./">Overview</a>
+    <a href="architecture.html" aria-current="page">Architecture</a>
+    <a href="vmm.html">vmm</a>
+    <a href="taritd.html">taritd</a>
+    <a href="sdk.html">SDK</a>
+    <a href="https://github.com/instavm/tarit">GitHub</a>
+  </nav>
+</header>
+
+<h1>Architecture</h1>
+<p class="lead">How Tarit is put together, and why each part is the way it is.</p>
+
+<pre>
+   HTTP API, CLI, SSH gateway
+              |
+           taritd              placement, warm pools, network, snapshots
+         /    |    \           SQLite per node, PostgreSQL for a fleet
+   vmm serve  vmm serve  ...   one process per VM, one Unix socket each
+       |          |
+    microVM    microVM         KVM guest, own kernel, vmm-agent as PID 1
+</pre>
+
+<h2 id="parts">Parts</h2>
+<div class="table-wrap"><table>
+  <tr><th>Part</th><th>Path</th><th>What it is</th></tr>
+  <tr><td><code>vmm</code></td><td><code>vmm/</code></td><td>The VMM, built on rust-vmm crates. One process, one VM.</td></tr>
+  <tr><td><code>vmm-agent</code></td><td><code>vmm/guest/agent/</code></td><td>Static C program, PID 1 in the guest. Runs commands and PTYs, repairs clone identity.</td></tr>
+  <tr><td><code>tarit-proto</code></td><td><code>proto/</code></td><td>Every type that crosses the VMM socket. No KVM dependency.</td></tr>
+  <tr><td><code>taritd</code></td><td><code>orch/</code></td><td>HTTP API, warm pools, networking, snapshots, fleet, SSH and PTY gateways.</td></tr>
+  <tr><td>SDKs</td><td><code>sdk/</code></td><td>Python and TypeScript clients generated from <code>orch/openapi.yaml</code>.</td></tr>
+</table></div>
+
+<h2 id="decisions">Decisions</h2>
+<dl>
+  <dt>One VMM process per VM</dt>
+  <dd>A crash or a compromise stays in one process. Each process can have its own
+  uid, namespaces, cgroup and seccomp filters, and taritd can stop one VM without
+  touching the others.</dd>
+
+  <dt>A small device model</dt>
+  <dd>virtio over MMIO only: block, net, vsock, balloon, mem and rng, plus a
+  serial port. No PCI, no BIOS. The kernel is loaded as an ELF <code>vmlinux</code>
+  and entered directly in 64-bit mode, which skips the decompressor.</dd>
+
+  <dt>A wire protocol in its own crate</dt>
+  <dd>Requests are length-prefixed JSON over a per-VM Unix socket. The types live
+  in <code>tarit-proto</code>, which builds without KVM, so taritd and any other
+  control plane use the same definitions.</dd>
+
+  <dt>Snapshots underneath everything</dt>
+  <dd>Warm pools, fork, hibernate, branches and checkpoints are all a snapshot
+  and a restore. Fork is a live snapshot restored in a new VMM process rather
+  than a process fork, so each child has its own process, filters and limits.</dd>
+
+  <dt>Several kinds of snapshot</dt>
+  <dd>
+    <ul>
+      <li>Full: memory and device state, and optionally every writable disk, captured in one pause. The <code>vmm</code> command line captures disks unless told not to.</li>
+      <li>Diff: only pages changed since the last snapshot. There is no merge step: a restore reads each diff back to its full snapshot.</li>
+      <li>Incremental full (<code>--base</code>): the pause covers only changed pages; the rest is copied from the previous snapshot after the guest resumes. The result stands alone.</li>
+      <li>Live: memory is copied in rounds while the guest runs. Dirty pages come from KVM's dirty log and from a tracker for device DMA. Device threads are stopped for the final copy, which targets 500 µs. It captures at most one writable disk, a volume's overlay; a plain writable root disk is not captured.</li>
+    </ul>
+    Full and live snapshots skip zero pages. A snapshot is synced to disk
+    before it is returned.
+  </dd>
+
+  <dt>Three ways to restore memory</dt>
+  <dd>
+    <ul>
+      <li>Mapped: the RAM image is mapped <code>MAP_PRIVATE</code>. Clones of one snapshot share its pages until they write.</li>
+      <li>Lazy: the VMM handles userfaultfd itself and loads memory as the guest touches it. With an integrity manifest, each chunk is checked against its SHA-256 before the guest sees it. The chunks a guest touched are recorded and loaded ahead on the next restore.</li>
+      <li>Eager: everything is read up front.</li>
+    </ul>
+  </dd>
+
+  <dt>Copy-on-write disks</dt>
+  <dd>The block device writes to a private sparse overlay above a shared,
+  read-only base. Snapshots capture disks with reflink when the filesystem
+  supports it, and a restore always gets a new overlay, so a captured disk never
+  changes.</dd>
+
+  <dt>The guest agent ships with the VMM</dt>
+  <dd>The agent and the VMM are versioned as a pair. After a restore the agent
+  reseeds the kernel RNG, replaces the boot ID and reapplies network settings
+  before it accepts commands, so two clones of one snapshot do not share random
+  state or addresses.</dd>
+
+  <dt>Confinement in layers</dt>
+  <dd>Every VMM thread has a seccomp filter for its role. With the jail on, each
+  VMM also gets a chroot, its own uid, a PID namespace, an empty network
+  namespace with its TAP passed in as a file descriptor, and a cgroup. Guest CPUID
+  hides VMX and SVM, so a guest cannot start its own hypervisor.</dd>
+
+  <dt>Policy stays on the host</dt>
+  <dd>Each VM has its own TAP device and a <code>/30</code> address. taritd enforces
+  the egress policy with nftables on the host; outbound traffic is denied unless
+  allowed.</dd>
+
+  <dt>State in two places</dt>
+  <dd>Each node keeps its VM and execution records in SQLite. In a fleet,
+  PostgreSQL holds node membership and VM ownership; there is no gossip. Any node
+  can take a request and forward it to the owner.</dd>
+
+  <dt>Huge pages for the kernel image only</dt>
+  <dd>The kernel's load range is backed by 2 MiB pages, which shortens boot.
+  Guest RAM keeps 4 KiB pages so sparse guests do not hold whole huge pages.</dd>
+</dl>
+
+<h2 id="more">Reference</h2>
+<ul>
+  <li><a href="https://github.com/instavm/tarit/blob/main/vmm/docs/DESIGN-CHOICES.md">vmm/docs/DESIGN-CHOICES.md</a>: boot, registers, CPUID, memory layout</li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/SECURITY.md">SECURITY.md</a> and <a href="https://github.com/instavm/tarit/blob/main/orch/docs/ISOLATION.md">orch/docs/ISOLATION.md</a>: the security model and the jail</li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/PRODUCTION_READINESS.md">PRODUCTION_READINESS.md</a>: open items</li>
+</ul>
+
+<footer class="site">Tarit is an open source project by <a href="https://instavm.io">InstaVM</a>, licensed under AGPL-3.0-or-later. <a href="https://github.com/instavm/tarit">Source</a>.</footer>
+</div>
+</body>
+</html>

@@ -1211,11 +1211,17 @@ no port):
 
 | Destination | Example | Notes |
 |---|---|---|
-| IPv4 address or CIDR | `10.0.0.0/8:443/tcp` | Entries entirely inside link-local `169.254.0.0/16` are rejected: the host always drops that range. |
+| IPv4 address or CIDR | `10.0.0.0/8:443/tcp` | Entries entirely inside link-local `169.254.0.0/16` are rejected with `400`: the host always drops that range. |
 | Host name | `api.github.com:443` | Fully qualified ASCII name. No wildcards. At most 16 per policy. |
 
 A policy holds at most 256 rules, and a host name counts as 12. `allow_existing`
 (default `false`) keeps connections that are already established.
+
+The host also always drops Azure WireServer `168.63.129.16`, the guest pool
+`172.16.0.0/16` and the operator's `TARIT_DENY_EGRESS_CIDRS` ranges. An entry
+that covers them is accepted but opens nothing inside them, and a host name
+never opens them whatever it resolves to (see
+[ISOLATION.md](ISOLATION.md#network-boundary)).
 
 Response `200`:
 
