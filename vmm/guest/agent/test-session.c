@@ -411,7 +411,8 @@ static void test_files(const char *dir) {
     o = path_op(SESSION_OP_READ_FILE, "/nonexistent/file", NULL, 0);
     assert(o->failed && o->error == (uint32_t)ENOENT);
 
-    /* A symbolic link is written through, not replaced. */
+    /* A write to a symbolic link replaces the file it points at and keeps
+     * the link. */
     snprintf(other, sizeof(other), "%s/link", dir);
     assert(symlink(path, other) == 0);
     o = write_file(other, "via link", 0, -1);
@@ -419,6 +420,58 @@ static void test_files(const char *dir) {
     assert(lstat(other, &st) == 0 && S_ISLNK(st.st_mode));
     read_whole(path, text, sizeof(text));
     assert(strcmp(text, "via link") == 0);
+    /* The target is replaced the way a regular file is: it keeps its mode,
+     * and an upload the host abandons leaves its contents. */
+    assert(stat(path, &st) == 0 && (st.st_mode & 07777) == 0600);
+    open_begin(&b, SESSION_OP_WRITE_FILE);
+    open_text(&b, SESSION_FIELD_PATH, other);
+    s = start_session(&b);
+    assert(write_pty_frame(s.fd, SESSION_FRAME_DATA, "partial", 7) == 0);
+    end_session(&s);
+    read_whole(path, text, sizeof(text));
+    assert(strcmp(text, "via link") == 0);
+    assert(lstat(other, &st) == 0 && S_ISLNK(st.st_mode));
+    assert(unlink(other) == 0);
+
+    /* A relative link is resolved from the directory it is in, and a link
+     * to a link is followed to the end. */
+    char chained[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/a/b/relative", dir);
+    snprintf(chained, sizeof(chained), "%s/chained", dir);
+    assert(symlink("hello.txt", other) == 0);
+    assert(symlink("a/b/relative", chained) == 0);
+    o = write_file(chained, "two hops", 0, -1);
+    assert(o->ok && o->ok_value == 8);
+    assert(lstat(other, &st) == 0 && S_ISLNK(st.st_mode));
+    assert(lstat(chained, &st) == 0 && S_ISLNK(st.st_mode));
+    read_whole(path, text, sizeof(text));
+    assert(strcmp(text, "two hops") == 0);
+    assert(unlink(chained) == 0);
+    assert(unlink(other) == 0);
+    /* A link that points at itself is an error, not a hang. */
+    snprintf(other, sizeof(other), "%s/link", dir);
+    assert(symlink(other, other) == 0);
+    o = write_file(other, "x", 0, -1);
+    assert(o->failed && o->error == (uint32_t)ELOOP);
+    assert(unlink(other) == 0);
+
+    /* A link to nothing: a write creates the target, and an abandoned
+     * upload leaves neither a target nor a partial file. */
+    char missing[PATH_MAX];
+    snprintf(missing, sizeof(missing), "%s/a/b/made-by-link", dir);
+    assert(symlink(missing, other) == 0);
+    open_begin(&b, SESSION_OP_WRITE_FILE);
+    open_text(&b, SESSION_FIELD_PATH, other);
+    s = start_session(&b);
+    assert(write_pty_frame(s.fd, SESSION_FRAME_DATA, "partial", 7) == 0);
+    end_session(&s);
+    assert(access(missing, F_OK) < 0 && errno == ENOENT);
+    o = write_file(other, "created", 0, -1);
+    assert(o->ok && o->ok_value == 7);
+    assert(lstat(other, &st) == 0 && S_ISLNK(st.st_mode));
+    read_whole(missing, text, sizeof(text));
+    assert(strcmp(text, "created") == 0);
+    assert(unlink(missing) == 0);
     assert(unlink(other) == 0);
 
     o = path_op(SESSION_OP_STAT, path, NULL, 0);

@@ -122,7 +122,7 @@ def sync_detailed(
     The content is written beside the target and renamed over it, so a reader sees the old file or the
     new one, never part of each, and an upload that fails leaves the old file in place. An existing
     file keeps its mode and owner unless `mode`, `uid` or `gid` say otherwise. A symbolic link is
-    written through, not replaced.
+    followed: the file it points at is replaced in the same way and the link is kept.
 
     Args:
         id (UUID):
@@ -177,7 +177,7 @@ def sync(
     The content is written beside the target and renamed over it, so a reader sees the old file or the
     new one, never part of each, and an upload that fails leaves the old file in place. An existing
     file keeps its mode and owner unless `mode`, `uid` or `gid` say otherwise. A symbolic link is
-    written through, not replaced.
+    followed: the file it points at is replaced in the same way and the link is kept.
 
     Args:
         id (UUID):
@@ -227,7 +227,7 @@ async def asyncio_detailed(
     The content is written beside the target and renamed over it, so a reader sees the old file or the
     new one, never part of each, and an upload that fails leaves the old file in place. An existing
     file keeps its mode and owner unless `mode`, `uid` or `gid` say otherwise. A symbolic link is
-    written through, not replaced.
+    followed: the file it points at is replaced in the same way and the link is kept.
 
     Args:
         id (UUID):
@@ -280,7 +280,7 @@ async def asyncio(
     The content is written beside the target and renamed over it, so a reader sees the old file or the
     new one, never part of each, and an upload that fails leaves the old file in place. An existing
     file keeps its mode and owner unless `mode`, `uid` or `gid` say otherwise. A symbolic link is
-    written through, not replaced.
+    followed: the file it points at is replaced in the same way and the link is kept.
 
     Args:
         id (UUID):

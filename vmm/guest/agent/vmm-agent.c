@@ -2479,6 +2479,48 @@ static int parent_directory(const char *path, char *dir) {
     return 0;
 }
 
+/* Follows symbolic links in the last component of `path`. `out` gets a path
+ * whose last component is not a link, or does not exist. A write uses it to
+ * replace the file a link points at and keep the link. */
+static int resolve_final_links(const char *path, char out[PATH_MAX]) {
+    size_t len = strlen(path);
+    if (len == 0 || len >= PATH_MAX) {
+        errno = len == 0 ? EINVAL : ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(out, path, len + 1);
+    for (int depth = 0; depth < 40; depth++) {
+        char target[PATH_MAX];
+        ssize_t n = readlink(out, target, sizeof(target));
+        if (n < 0) {
+            /* Not a link, or nothing there: the caller's own open reports it. */
+            return errno == EINVAL || errno == ENOENT ? 0 : -1;
+        }
+        if (n == 0 || (size_t)n >= sizeof(target)) {
+            errno = n == 0 ? ENOENT : ENAMETOOLONG;
+            return -1;
+        }
+        target[n] = '\0';
+        if (target[0] == '/') {
+            memcpy(out, target, (size_t)n + 1);
+            continue;
+        }
+        char dir[PATH_MAX];
+        char joined[PATH_MAX];
+        if (parent_directory(out, dir) < 0) {
+            return -1;
+        }
+        int written = snprintf(joined, sizeof(joined), "%s/%s", dir, target);
+        if (written < 0 || (size_t)written >= sizeof(joined)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(out, joined, (size_t)written + 1);
+    }
+    errno = ELOOP;
+    return -1;
+}
+
 /* Tell the session parent why the command could not be started. */
 static void report_exec_setup_failure(int status_fd, int stage, int error) {
     int report[2] = { stage, error };
@@ -2776,6 +2818,7 @@ static void session_exec(int fd, const struct session_request *req) {
 static void session_write_file(int fd, const struct session_request *req) {
     char dir[PATH_MAX];
     char tmp[PATH_MAX];
+    char path[PATH_MAX];
     if (req->path == NULL || parent_directory(req->path, dir) < 0) {
         send_session_error(fd, errno ? errno : EINVAL, "write");
         return;
@@ -2784,15 +2827,22 @@ static void session_write_file(int fd, const struct session_request *req) {
         send_session_error(fd, errno, "create parent directories");
         return;
     }
+    /* Write to what a symbolic link points at, beside that file, so the link
+     * stays a link and its target is replaced like any other file. Opening
+     * the link itself would truncate the target before the upload is in. */
+    if (resolve_final_links(req->path, path) < 0 || parent_directory(path, dir) < 0) {
+        send_session_error(fd, errno, "write");
+        return;
+    }
     struct stat before;
-    bool existed = lstat(req->path, &before) == 0;
+    bool existed = lstat(path, &before) == 0;
     if (existed && S_ISDIR(before.st_mode)) {
         send_session_error(fd, EISDIR, "write");
         return;
     }
     /* Replace a regular file atomically, so an interrupted upload leaves the
-     * old contents. Write through anything else (a symbolic link, a device,
-     * a FIFO) instead of replacing it with a regular file. */
+     * old contents. Write through a device or a FIFO instead of replacing it
+     * with a regular file. */
     bool replace = !existed || S_ISREG(before.st_mode);
     int out = -1;
     tmp[0] = '\0';
@@ -2805,7 +2855,7 @@ static void session_write_file(int fd, const struct session_request *req) {
         (void)unlink(tmp);
         out = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     } else {
-        out = open(req->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        out = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
     }
     if (out < 0) {
         send_session_error(fd, errno, "open for writing");
@@ -2854,7 +2904,7 @@ static void session_write_file(int fd, const struct session_request *req) {
     if (close(out) < 0 && failure == 0) {
         failure = errno;
     }
-    if (failure == 0 && replace && rename(tmp, req->path) < 0) {
+    if (failure == 0 && replace && rename(tmp, path) < 0) {
         failure = errno;
     }
     if (failure != 0) {

@@ -237,6 +237,11 @@ def stage_files(run: Run) -> None:
     run.check(not files.exists("/work/a/note.txt") and files.exists("/work/a/b/moved.txt"), "a move renames the file")
     run.check(files.read_text("/work/a/b/moved.txt") == "héllo\n", "text round-trips as UTF-8")
 
+    sbx.run("ln -s b/moved.txt /work/a/link", check=True)
+    files.write("/work/a/link", "via link\n")
+    run.check(files.stat("/work/a/link").type == "symlink", "a write to a symbolic link keeps the link")
+    run.check(files.read_text("/work/a/b/moved.txt") == "via link\n", "and replaces the file it points at")
+
     with tempfile.TemporaryDirectory() as scratch:
         local = os.path.join(scratch, "up.bin")
         with open(local, "wb") as handle:
