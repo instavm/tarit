@@ -7,7 +7,7 @@ This document describes the distributed design implemented in `crates/taritd` an
 | Component | Code | Responsibility |
 | --- | --- | --- |
 | Public HTTP API | `crates/taritd/src/api.rs` | Client-facing routes, API key auth, cluster placement, owner resolution, and peer forwarding. |
-| Internal peer API | `crates/taritd/src/internal.rs` | Dedicated peer routes with session-bound HMACs and mutual TLS by default. |
+| Internal peer API | `crates/taritd/src/internal.rs` | Node-local execution routes on the dedicated peer listener, protected by mutual TLS and a request HMAC. |
 | Cluster logic | `crates/taritd/src/cluster.rs` | VM owner lookup, peer RPC lookup, placement candidate selection, ownership map maintenance. |
 | Node-local operations | `crates/taritd/src/ops.rs` | Shared local create, restore, stop, pause, resume, snapshot, exec, egress, and get operations. |
 | Peer client | `crates/taritd/src/peer.rs` | Hardened blocking HTTP client for `/internal/v1/*` calls. |
@@ -153,8 +153,8 @@ node B public API
   v
 node B peer client
   |
-  | Session-bound request HMAC over mTLS
-  | PATCH/POST/GET/DELETE https://node-a:8443/internal/v1/...
+  | mutual TLS + request HMAC (TARIT_PEER_SECRET)
+  | PATCH/POST/GET/DELETE https://node-a:8443/internal/v1/...  (node A's TARIT_PEER_LISTEN)
   v
 node A internal API
   |
@@ -263,7 +263,7 @@ Placement and `/v1/cluster` consider a node up only if the row is healthy and le
 ## Security boundaries
 
 - Public API routes require `X-API-Key`.
-- Peer routes require a session-bound HMAC derived from the shared signing key.
+- Peer routes are served only on `TARIT_PEER_LISTEN` and require a request HMAC and, in cluster mode, a client certificate that matches the source node's registered one.
 - Cluster mode refuses the built-in `dev-peer-secret`.
 - Peer URLs are not user supplied. They come from `fleet_hosts.rpc_addr`.
 - The peer HTTP client disables redirects to avoid redirect-based SSRF.

@@ -111,6 +111,7 @@ All nodes share:
 export TARIT_API_KEY='replace-with-a-long-random-token'
 export TARIT_PEER_SECRET='replace-with-a-long-random-peer-secret'
 export TARIT_DATABASE_URL='postgres://taritd:password@postgres.example:5432/taritd?sslmode=require'
+export TARIT_PEER_TLS_CLIENT_CA='/etc/taritd/peer/ca.pem'
 export TARIT_VMM_BIN='/opt/taritd/bin/vmm'
 export TARIT_KERNEL='/var/lib/taritd/vmlinux'
 export TARIT_ROOTFS='/var/lib/taritd/rootfs.ext4'
@@ -119,16 +120,23 @@ export TARIT_MAX_MEMORY_MIB='65536'
 export RUST_LOG='taritd=info,tower_http=info'
 ```
 
-On each node bind `TARIT_PEER_LISTEN` to its private IP on port 8443.
-Set `TARIT_PEER_TLS_CERT` and `TARIT_PEER_TLS_KEY` to its certificate and
-private key, and `TARIT_PEER_TLS_CLIENT_CA` to the fleet CA. The certificate
-must cover the hostname in `TARIT_RPC_ADDR`. [Configuration example](CONFIGURATION.md#one-node-of-a-three-node-cluster-with-postgresql)
+Peer requests go to a dedicated mutual-TLS listener, `TARIT_PEER_LISTEN`, which
+serves only `/internal/v1/*`. `TARIT_RPC_ADDR` is the HTTPS origin other nodes
+use to reach it. Every node needs its own certificate and key from a CA in the
+shared `TARIT_PEER_TLS_CLIENT_CA` bundle; the certificate's SAN must match its
+`TARIT_RPC_ADDR` host, and it needs both the `serverAuth` and `clientAuth`
+extended key usages. See [Configuration](CONFIGURATION.md#one-node-of-a-three-node-cluster-with-postgresql)
+for certificate rotation. For an isolated development cluster, omit the
+`TARIT_PEER_TLS_*` variables, use private `http://` origins and set
+`TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
+
+Each node must differ:
 
 | Node | Required differences |
 | --- | --- |
-| A | `TARIT_HOST_ID=node-a`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_RPC_ADDR=https://node-a.peer.example.com:8443`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-a/sockets`, `TARIT_DB=$HOME/.taritd/node-a/fleet.db` |
-| B | `TARIT_HOST_ID=node-b`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_RPC_ADDR=https://node-b.peer.example.com:8443`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-b/sockets`, `TARIT_DB=$HOME/.taritd/node-b/fleet.db` |
-| C | `TARIT_HOST_ID=node-c`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_RPC_ADDR=https://node-c.peer.example.com:8443`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-c/sockets`, `TARIT_DB=$HOME/.taritd/node-c/fleet.db` |
+| A | `TARIT_HOST_ID=node-a`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_PEER_LISTEN=10.0.1.10:8443`, `TARIT_RPC_ADDR=https://node-a.peer.example.com:8443`, `TARIT_PEER_TLS_CERT=/etc/taritd/peer/node-a.pem`, `TARIT_PEER_TLS_KEY=/etc/taritd/peer/node-a.key`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-a/sockets`, `TARIT_DB=$HOME/.taritd/node-a/fleet.db` |
+| B | `TARIT_HOST_ID=node-b`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_PEER_LISTEN=10.0.1.11:8443`, `TARIT_RPC_ADDR=https://node-b.peer.example.com:8443`, `TARIT_PEER_TLS_CERT=/etc/taritd/peer/node-b.pem`, `TARIT_PEER_TLS_KEY=/etc/taritd/peer/node-b.key`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-b/sockets`, `TARIT_DB=$HOME/.taritd/node-b/fleet.db` |
+| C | `TARIT_HOST_ID=node-c`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_PEER_LISTEN=10.0.1.12:8443`, `TARIT_RPC_ADDR=https://node-c.peer.example.com:8443`, `TARIT_PEER_TLS_CERT=/etc/taritd/peer/node-c.pem`, `TARIT_PEER_TLS_KEY=/etc/taritd/peer/node-c.key`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-c/sockets`, `TARIT_DB=$HOME/.taritd/node-c/fleet.db` |
 
 Start `./target/release/taritd` on each node. Within one heartbeat interval, every node should show in:
 
@@ -139,7 +147,7 @@ curl -sf -H "X-API-Key: $TARIT_API_KEY" http://10.0.1.10:8080/v1/cluster
 Cluster startup checks:
 
 1. `TARIT_PEER_SECRET` is the same strong value on every node. The process refuses missing or weak values when `TARIT_DATABASE_URL` is set.
-2. `TARIT_RPC_ADDR` values are reachable from all peers.
+2. `TARIT_RPC_ADDR` values reach each node's `TARIT_PEER_LISTEN` from all peers, and each peer certificate matches its `TARIT_RPC_ADDR` host.
 3. All nodes can connect to PostgreSQL with the same database URL.
 4. Each node has its own socket directory and SQLite DB path.
 5. Kernel, rootfs, and VMM binary paths are valid on every node.
@@ -525,9 +533,10 @@ Modes are `sequential`, `staggered`, `burst`, or `all`.
 | Symptom | Likely cause | What to check |
 | --- | --- | --- |
 | Startup fails with `configure at least one API key ...` | No API key configured. | Set `TARIT_API_KEY`, `TARIT_API_KEYS`, or `[api_keys]` in `TARIT_CONFIG`. |
+| Startup fails with `fleet mode requires a dedicated TARIT_PEER_LISTEN` or `fleet peer RPC requires mutual TLS ...` | Cluster mode without a peer listener or without the three `TARIT_PEER_TLS_*` variables. | Set `TARIT_PEER_LISTEN` and the peer TLS certificate, key and CA bundle, or `TARIT_ALLOW_INSECURE_PEER_HTTP=1` on an isolated development network. |
 | Startup fails with peer secret error | Cluster mode without a strong `TARIT_PEER_SECRET`, or an explicit secret shorter than 32 characters. | Set a strong `TARIT_PEER_SECRET` on every node. |
 | `401 unauthorized` on `/v1/*` | Missing or wrong `X-API-Key`. | Check client header and environment value. |
-| `401` on `/internal/v1/*` | Peer HMAC, session or identity check failed. | Check the shared signing key, clock skew, current boot session and node certificate. |
+| `401` on `/internal/v1/*` | The request HMAC does not verify, or the client certificate does not match the one the source node registered. | Ensure all nodes share the same `TARIT_PEER_SECRET` and CA bundle, and restart a node after replacing its certificate. |
 | Create returns 429 | All visible nodes are full for the admission window. Response carries `Retry-After`. | Check `/v1/cluster`, `TARIT_MAX_VMS`, max vCPUs, max memory, and stale heartbeats. |
 | Create returns 409 | A VM with the same explicit `id` already exists in the fleet. | Use a fresh id or look up the existing VM. |
 | Peer placement never happens | No PostgreSQL fleet or no healthy peers. | Check `TARIT_DATABASE_URL`, heartbeats, `rpc_addr`, and peer reachability. |

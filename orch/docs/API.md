@@ -758,10 +758,15 @@ Status codes: `200`, `401`, `500`.
 
 ## Internal peer API
 
-Fleet peers use a dedicated private listener with mutual TLS by default.
-Each request carries a short-lived HMAC bound to the request and peer
-identities. The receiver checks the boot sessions and rejects replayed
-requests. The shared key stays on the nodes. [Peer configuration](CONFIGURATION.md#cluster-and-durability)
+Internal routes are served only on the dedicated peer listener,
+`TARIT_PEER_LISTEN`, never on `TARIT_LISTEN`. In cluster mode that listener
+requires mutual TLS unless `TARIT_ALLOW_INSECURE_PEER_HTTP=1` is set for
+development. Each request uses a short-lived HMAC bound to method, path, body
+hash, nonce, source host, and target host; caller identity is signed separately
+and replay protected. The shared key is never transmitted, and the legacy
+`X-Peer-Secret` header is rejected. The client certificate must match the leaf
+certificate the source node registered for its current boot session. Keep the
+peer listener unreachable from public networks.
 
 ### Selected internal endpoints
 
