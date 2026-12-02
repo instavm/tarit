@@ -46,6 +46,9 @@ versions may contain breaking changes.
   `fork_many`, hibernation, idle timeout and egress. It reads `TARIT_URL` and
   `TARIT_API_KEY` when no address or key is passed. Python also has
   `AsyncSandbox`.
+- `orch/tests/e2e_sandbox.sh` checks exec, files, checkpoints and rollback,
+  forks, hibernation, the idle timeout and egress by host name on a KVM host,
+  through the Python SDK. `orch/docs/SANDBOX.md` walks through the same API.
 
 ### Changed
 
