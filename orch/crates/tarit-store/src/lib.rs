@@ -226,7 +226,7 @@ impl Store {
                source_host_id TEXT NOT NULL,
                target_host_id TEXT NOT NULL,
                target_boot_session_id TEXT,
-               status TEXT NOT NULL CHECK (status IN ('preparing','committed')),
+               status TEXT NOT NULL DEFAULT 'preparing' CHECK (status IN ('preparing','committed','failed')),
                child_created_at TEXT,
                created_at TEXT NOT NULL,
                updated_at TEXT NOT NULL
@@ -557,6 +557,7 @@ impl Store {
             "target_boot_session_id",
             "TEXT",
         )?;
+        migrate_fork_operations(&conn)?;
         // Retention pruning walks deleted VMs oldest first and checks that no
         // lease still points at each one.
         conn.execute_batch(
@@ -2290,6 +2291,12 @@ impl Store {
                     operation.child_vm_id
                 )));
             }
+            if existing.status == ForkOperationStatus::Failed {
+                return Err(StoreError::Conflict(format!(
+                    "fork child {} failed; use a new child id",
+                    operation.child_vm_id
+                )));
+            }
             if existing.status == ForkOperationStatus::Committed {
                 tx.commit()?;
                 return Ok(ForkOperationClaimOutcome::Committed);
@@ -2317,7 +2324,7 @@ impl Store {
             )?;
             if vm_exists {
                 return Err(StoreError::Conflict(format!(
-                    "VM {} already exists",
+                    "VM {} already exists; use a new child id",
                     operation.child_vm_id
                 )));
             }
@@ -3495,7 +3502,7 @@ impl Store {
                     SELECT 1 FROM snapshots s WHERE s.ephemeral_owner_vm_id = v.id)
                   AND NOT EXISTS (
                     SELECT 1 FROM vm_fork_operations f
-                     WHERE f.child_vm_id = v.id AND f.status <> 'committed')
+                     WHERE f.child_vm_id = v.id AND f.status = 'preparing')
                 ORDER BY v.updated_at LIMIT ?2
              )",
             params![
@@ -3506,10 +3513,9 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Delete up to `limit` committed fork records last updated before
-    /// `older_than` whose child VM row is already gone. A replayed fork of
-    /// that child id is then treated as a new fork.
-    pub fn prune_committed_fork_operations(
+    /// Prune expired failures and commits whose child is gone. A retained VM
+    /// row still fences its id after the failed operation expires.
+    pub fn prune_finished_fork_operations(
         &self,
         older_than: Timestamp,
         limit: usize,
@@ -3517,8 +3523,8 @@ impl Store {
         let deleted = self.conn.execute(
             "DELETE FROM vm_fork_operations WHERE rowid IN (
                SELECT f.rowid FROM vm_fork_operations f
-                WHERE f.status = 'committed' AND f.updated_at < ?1
-                  AND NOT EXISTS (SELECT 1 FROM vms v WHERE v.id = f.child_vm_id)
+                WHERE f.updated_at < ?1 AND (f.status = 'failed' OR (f.status = 'committed'
+                  AND NOT EXISTS (SELECT 1 FROM vms v WHERE v.id = f.child_vm_id)))
                 ORDER BY f.updated_at LIMIT ?2
              )",
             params![
@@ -3633,6 +3639,45 @@ fn row_to_fork_operation(row: &rusqlite::Row<'_>) -> Result<ForkOperationRecord,
         created_at: parse_ts(&created_at)?,
         updated_at: parse_ts(&updated_at)?,
     })
+}
+
+fn migrate_fork_operations(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let tx = conn.unchecked_transaction()?;
+    let legacy: bool = tx.query_row(
+        "SELECT instr(sql, ?1) = 0 FROM sqlite_schema WHERE name = 'vm_fork_operations'",
+        ["'failed'"],
+        |row| row.get(0),
+    )?;
+    if legacy {
+        // Replace the two-state CHECK. The retention index is recreated on open.
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS vm_fork_operations_updated;
+             ALTER TABLE vm_fork_operations RENAME COLUMN status TO old_status;
+             ALTER TABLE vm_fork_operations ADD COLUMN status TEXT NOT NULL DEFAULT 'preparing'
+               CHECK (status IN ('preparing','committed','failed'));
+             UPDATE vm_fork_operations SET status = old_status;
+             ALTER TABLE vm_fork_operations DROP COLUMN old_status;
+             UPDATE vm_fork_operations AS f
+                SET status = 'failed', child_created_at = v.created_at, updated_at = v.updated_at
+               FROM vms AS v
+              WHERE f.status = 'preparing' AND f.child_created_at IS NULL AND v.status = 'error'
+                AND f.child_vm_id = v.id AND f.owner_key = v.owner_key AND f.target_host_id = v.host_id;",
+        )?;
+    }
+    // Recording the failure in the VM write also covers process death before
+    // the fork handler can observe restore's result.
+    for (trigger, event) in [("insert", "INSERT"), ("update", "UPDATE OF status")] {
+        tx.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS fail_preparing_fork_on_{trigger}
+             AFTER {event} ON vms WHEN NEW.status = 'error' BEGIN
+               UPDATE vm_fork_operations
+                  SET status = 'failed', child_created_at = NEW.created_at, updated_at = NEW.updated_at
+                WHERE child_vm_id = NEW.id AND owner_key = NEW.owner_key AND target_host_id = NEW.host_id
+                  AND status = 'preparing' AND child_created_at IS NULL;
+             END;"
+        ))?;
+    }
+    tx.commit()
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
@@ -5089,16 +5134,96 @@ mod tests {
         store.insert_vm(&child).unwrap();
 
         let cutoff = now - time::SignedDuration::days(1);
-        assert_eq!(
-            store.prune_committed_fork_operations(cutoff, 10).unwrap(),
-            0
-        );
+        assert_eq!(store.prune_finished_fork_operations(cutoff, 10).unwrap(), 0);
         assert_eq!(store.prune_stopped_vms(cutoff, 10).unwrap(), 1);
-        assert_eq!(
-            store.prune_committed_fork_operations(cutoff, 10).unwrap(),
-            1
-        );
+        assert_eq!(store.prune_finished_fork_operations(cutoff, 10).unwrap(), 1);
         assert!(store.get_fork_operation(child.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_fork_expires_and_its_id_is_reusable_after_child_deletion() {
+        let store = Store::open(":memory:").unwrap();
+        let now = Timestamp::now();
+        let old = now - time::SignedDuration::days(2);
+        let mut child = VmRecord {
+            status: VmStatus::Error,
+            created_at: old,
+            updated_at: old,
+            ..test_vm(Uuid::new_v4(), "tenant-a")
+        };
+        let operation = ForkOperationRecord {
+            child_vm_id: child.id,
+            source_vm_id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            source_host_id: child.host_id.clone(),
+            target_host_id: child.host_id.clone(),
+            target_boot_session_id: None,
+            status: ForkOperationStatus::Preparing,
+            child_created_at: None,
+            created_at: old,
+            updated_at: old,
+        };
+        let expiry = now + time::SignedDuration::minutes(1);
+        store.claim_fork_operation(&operation, 2, expiry).unwrap();
+        store.insert_vm(&child).unwrap();
+        store.release_vm_quota("tenant-a", child.id).unwrap();
+
+        let failed = store.get_fork_operation(child.id).unwrap().unwrap();
+        assert_eq!(failed.status, ForkOperationStatus::Failed);
+        assert_eq!(failed.child_created_at, Some(child.created_at));
+        assert!(matches!(
+            store.claim_fork_operation(&operation, 2, expiry),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.commit_fork_operation(child.id, operation.source_vm_id, "tenant-a", old, now),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(store.prune_finished_fork_operations(old, 10).unwrap(), 0);
+        assert_eq!(store.prune_finished_fork_operations(now, 10).unwrap(), 1);
+        assert!(store.get_fork_operation(child.id).unwrap().is_none());
+        assert!(matches!(
+            store.claim_fork_operation(&operation, 2, expiry),
+            Err(StoreError::Conflict(_))
+        ));
+
+        child.status = VmStatus::Stopped;
+        child.revision += 1;
+        store.insert_vm(&child).unwrap();
+        assert_eq!(store.prune_stopped_vms(now, 10).unwrap(), 1);
+        assert_eq!(
+            store.claim_fork_operation(&operation, 2, expiry).unwrap(),
+            ForkOperationClaimOutcome::New
+        );
+    }
+
+    #[test]
+    fn legacy_fork_migration_recognizes_only_a_matching_errored_child() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE vm_fork_operations (
+               child_vm_id TEXT PRIMARY KEY, source_vm_id TEXT, owner_key TEXT, source_host_id TEXT,
+               target_host_id TEXT, status TEXT CHECK (status IN ('preparing','committed')),
+               child_created_at TEXT, created_at TEXT, updated_at TEXT
+             );
+             CREATE TABLE vms (id TEXT, owner_key TEXT, host_id TEXT, status TEXT, created_at TEXT, updated_at TEXT);
+             INSERT INTO vms VALUES ('a', 'owner', 'host', 'error', '1', '2'),
+                                    ('b', 'other', 'host', 'error', '1', '2'),
+                                    ('c', 'owner', 'other', 'error', '1', '2'),
+                                    ('d', 'owner', 'host', 'creating', '1', '2');
+             INSERT INTO vm_fork_operations SELECT id, 'source', 'owner', 'host', 'host',
+                    'preparing', NULL, '0', '0' FROM vms;",
+        ).unwrap();
+        migrate_fork_operations(&conn).unwrap();
+        migrate_fork_operations(&conn).unwrap();
+        let statuses: Vec<String> = conn
+            .prepare("SELECT status FROM vm_fork_operations ORDER BY child_vm_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(statuses, ["failed", "preparing", "preparing", "preparing"]);
     }
 
     #[test]
