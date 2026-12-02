@@ -144,5 +144,10 @@ while IFS='|' read -r name kernel rootfs; do
 done <<<"$CASES"
 
 [ "$completed" -gt 0 ] || { echo "FAIL: no soak cases ran" >&2; exit 1; }
+if [ -n "${TARIT_SOAK_PHASES:-}" ]; then
+  # Optional, off by default: time-bounded soak phases and host leak checks.
+  # shellcheck source=orch/tests/soak_phases/mixed_soak_phases.sh
+  . "$ROOT/orch/tests/soak_phases/mixed_soak_phases.sh"
+fi
 assert_no_test_runtime
 echo "MIXED_OCI_SOAK_PASS rounds=$completed steps_per_round=$STEPS seeds=$SEEDS"
