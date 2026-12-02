@@ -261,7 +261,9 @@ Request:
   "image": "optional registered image name[:tag]",
   "rootfs_path": "optional admin-only rootfs override, empty string means no rootfs",
   "cmdline": "optional kernel command line override",
-  "egress": { "allowlist": ["0.0.0.0/0:443/tcp", "10.0.0.2/32:53/udp"], "allow_existing": false }
+  "egress": { "allowlist": ["0.0.0.0/0:443/tcp", "10.0.0.2/32:53/udp"], "allow_existing": false },
+  "idle_timeout_secs": 300,
+  "volumes": [{ "volume_id": "uuid", "mode": "read_write" }]
 }
 ```
 
@@ -276,6 +278,8 @@ Defaults from `tarit-types` and `Config`:
 | `image` | unset; when present it resolves through the node-local image registry and cannot be combined with `rootfs_path` |
 | `rootfs_path` | `TARIT_ROOTFS`; admin-only override; empty string disables rootfs |
 | `cmdline` | default virtio block kernel cmdline when rootfs exists, otherwise `console=ttyS0 panic=1` |
+| `idle_timeout_secs` | unset: never hibernated for being idle. See [Idle timeout](#idle-timeout-v1vmsididle-policy). |
+| `volumes` | none. Up to 15 persistent volumes, each at most once. See [Volumes](#volumes-v1volumes). |
 | `egress` | unset. With `TARIT_ENABLE_NET=1` a VM can reach nothing until it has an egress policy; set one here (same form as `PATCH /v1/egress/vm/{id}`) to create the VM with it. An invalid policy is rejected with `400` before anything is created, and if it cannot be applied the new VM is removed and the create fails. |
 
 A fork inherits its source's egress policy. Networked guests get the resolvers
@@ -519,6 +523,36 @@ Response `200`: updated `VmRecord` with `status: "running"`.
 Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle state),
 `429` (no placement capacity), `500`, `503` (owner or restore prerequisites are
 unavailable).
+
+### Balloon: `/v1/vms/{id}/balloon`
+
+Ask a guest to hand memory back to the host. The target is how much guest RAM
+the virtio-balloon driver should give up, not how much the guest keeps: a
+512 MiB VM with a target of 128 MiB is left with 384 MiB to use. Setting the
+target back to `0` returns the memory to the guest.
+
+```sh
+curl -sf -X PUT -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"target_mib": 128}' "$TARIT/v1/vms/$VM/balloon"
+curl -sf -H "X-API-Key: $KEY" "$TARIT/v1/vms/$VM/balloon"
+```
+
+Both return the balloon state:
+
+```json
+{ "target_mib": 128, "actual_mib": 128, "target_pages": 32768, "actual_pages": 32768 }
+```
+
+`actual_*` is what the guest has given up so far. It follows the target as the
+guest driver inflates or deflates, so read it again rather than assuming the
+`PUT` response is final. A guest kernel without `CONFIG_VIRTIO_BALLOON` never
+moves it. The guest decides which pages to give up; there is no free-page
+reporting, so memory the guest frees later is not returned by itself.
+
+The request is routed to the node that runs the VM, and a `PUT` is audited.
+
+Status codes: `200`, `400` (target larger than the VM's `memory_mib`), `401`,
+`403` (another tenant's VM), `404`, `409` (VM is not running or paused).
 
 ### `POST /v1/vms/{id}/snapshot`
 
@@ -813,6 +847,168 @@ Status codes:
 | `429` | The snapshot-owning node has no capacity; includes `Retry-After` in seconds. |
 | `500` | Internal restore failure. |
 | `503` | The snapshot-owning node is unhealthy, stale, or unavailable. |
+
+### Branches: `/v1/branches`
+
+A branch is a named pointer to a snapshot that can be moved. Snapshots are
+immutable and identified by UUID; a branch gives one a stable name ("main",
+"after-setup") and lets a client advance that name to a newer snapshot without
+changing what it restores from. `head_artifact_id` is a `snapshot_id`.
+
+| Method and path | Does |
+| --- | --- |
+| `POST /v1/branches` | Create a branch at a snapshot. |
+| `GET /v1/branches` | List the tenant's branches. |
+| `GET /v1/branches/{id}` | Read one. |
+| `PUT /v1/branches/{id}` | Move the head to another snapshot, compare-and-swap on `revision`. |
+| `DELETE /v1/branches/{id}` | Delete the branch. The snapshot it pointed at stays. |
+| `POST /v1/branches/{id}/restore` | Start a new VM from the head. |
+| `POST /v1/branches/{id}/fork` | The same operation under another name. |
+
+Create:
+
+```json
+{
+  "name": "after-setup",
+  "head_artifact_id": "snapshot uuid",
+  "branch_id": "optional uuid, makes an identical replay idempotent",
+  "source_vm_id": "optional uuid, recorded as provenance",
+  "source_branch_id": "optional uuid, recorded as provenance"
+}
+```
+
+Response `201` (or `200` for an identical replay with the same `branch_id`):
+
+```json
+{
+  "branch_id": "uuid",
+  "name": "after-setup",
+  "head_artifact_id": "snapshot uuid",
+  "source_vm_id": "uuid",
+  "revision": 1,
+  "created_at": "2026-01-01T00:00:00Z",
+  "updated_at": "2026-01-01T00:00:00Z"
+}
+```
+
+Move the head:
+
+```json
+{ "expected_revision": 1, "head_artifact_id": "newer snapshot uuid" }
+```
+
+`409` means another writer moved it first: read the branch and retry with its
+current `revision`.
+
+Restore and fork take `{"id": "optional new vm uuid"}` and answer `201` with a
+`VmRecord`. The new VM is independent of the branch and of every other VM
+restored from it. In a fleet, a node that does not hold the snapshot copies it
+from a peer and verifies it before booting.
+
+While a branch points at a snapshot, `DELETE /v1/snapshots/{id}` refuses it
+with `409`. Move or delete the branch first.
+
+Branches and the snapshot tree are separate. The tree
+(`GET /v1/vms/{id}/snapshots`, `parent_snapshot_id`) records where each
+snapshot came from and is what rollback uses; a branch is a label a client
+manages. A VM restored from a branch starts without an idle timeout.
+
+Status codes: `200`, `201`, `204`, `400` (invalid name or revision), `401`,
+`404` (branch or snapshot unknown, or another tenant's), `409` (branch id or
+name already used, stale `expected_revision`, or the requested VM id exists),
+`429` (tenant quota or node disk pressure on restore), `503` (no healthy,
+verified copy of the snapshot is reachable).
+
+### Volumes: `/v1/volumes`
+
+A volume is a block device that outlives the VMs it is attached to. The root
+disk of a VM is private to that VM and is removed with it; a volume is created
+and deleted on its own and attached when a VM is created.
+
+| Method and path | Does |
+| --- | --- |
+| `POST /v1/volumes` | Create a volume. |
+| `GET /v1/volumes` | List the tenant's volumes. |
+| `GET /v1/volumes/{id}` | Read one. |
+| `DELETE /v1/volumes/{id}` | Delete a volume that is not attached. |
+
+Create:
+
+```json
+{
+  "name": "workspace",
+  "size_bytes": 10737418240,
+  "id": "optional uuid, makes an identical replay idempotent",
+  "provider": "local_block"
+}
+```
+
+`name` is 1 to 128 characters from `A-Z a-z 0-9 . _ -`. `size_bytes` is at
+least 1 MiB and at most the provider's limit (the schema allows up to 1 TiB).
+`local_block` is the default provider and the only one in the published
+schema. A node configured with a shared block provider
+(`TARIT_SHARED_BLOCK_PROVIDER`) also accepts that provider's name; any other
+name is refused with `422`.
+
+Response `201` (or `200` for an identical replay with the same `id`):
+
+```json
+{
+  "id": "uuid",
+  "name": "workspace",
+  "provider": "local_block",
+  "storage_class": "block",
+  "size_bytes": 10737418240,
+  "status": "available",
+  "capabilities": {
+    "read_only_many": true,
+    "read_write_once": true,
+    "read_write_many": false,
+    "snapshots": false,
+    "clones": false
+  },
+  "region": null,
+  "zone": null,
+  "generation": 1,
+  "revision": 1,
+  "created_at": "2026-01-01T00:00:00Z",
+  "updated_at": "2026-01-01T00:00:00Z"
+}
+```
+
+`status` is `creating`, `available`, `deleting` or `error`. `capabilities` is
+what the provider allows; the values above are an example. Host identity,
+device paths and provider locators are never returned.
+
+Attach volumes when creating the VM:
+
+```json
+{ "memory_mib": 512, "volumes": [{ "volume_id": "uuid", "mode": "read_write" }] }
+```
+
+`mode` is `read_only` or `read_write`. The guest sees each volume as a virtio
+block device after the root disk, in the order given: `/dev/vdb` for the
+first on the default image. A new volume is raw; make a filesystem on it from
+inside the guest. There is no attach or detach for a running VM. Deleting the
+VM releases its attachments and leaves the volumes.
+
+What a VM with volumes can and cannot do:
+
+- It is created cold; the warm pool is not used. A `local_block` volume lives
+  on the node that created it, and a VM that attaches it must be created on
+  that node (`409` elsewhere).
+- Hibernate and resume work. The attachment is kept, and a VM with a
+  `local_block` volume resumes only on the host that holds it.
+- Snapshot, fork and rollback are refused with `409`. A snapshot would capture
+  memory and the root disk but not the volume, and a fork would give two VMs
+  the same writable device.
+- A volume that a VM has attached for writing cannot be attached for writing
+  to a second VM; the create fails with `409`.
+
+Status codes: `200`, `201`, `204`, `400` (invalid name or size), `401`, `404`
+(unknown, or another tenant's), `409` (id or name already used, the volume is
+attached or being deleted, or it is pinned to another host), `422` (the
+provider is not configured on this node).
 
 ### `POST /v1/execute`
 
