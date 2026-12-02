@@ -79,6 +79,8 @@ Fixtures (optional sub-parts). REQUIRES is empty; the phase uses what exists:
                  TARIT_SOAK_SSH_HOST); the public key ``<key>.pub`` is registered.
   share          --share-url/--share-domain (env TARIT_SOAK_SHARE_URL,
                  TARIT_SOAK_SHARE_DOMAIN); the guest image needs busybox (httpd).
+                 Shares reach the guest over its network, so this sub-part
+                 also needs ``net`` and is off without it.
   net            --net (env TARIT_SOAK_NET=1), taritd with TARIT_ENABLE_NET=1;
                  --net-probe HOST:PORT (default 1.1.1.1:443) must be reachable.
   required_hook  --required-hook (env TARIT_SOAK_REQUIRED_HOOK=1), taritd with
@@ -99,8 +101,10 @@ Run (base paths: exec, resume, PTY; forks, restores, capacity), on the host:
     TARIT_LIFECYCLE_MAX_VMS=6 TARIT_LIFECYCLE_SEEDS=7 TARIT_LIFECYCLE_STEPS=40 \\
     bash orch/tests/e2e_lifecycle_state_machine.sh
 
-Adding SSH, shares and the required hook (that gate passes its environment to
-taritd and appends TARIT_LIFECYCLE_DRIVER_ARGS to the driver):
+Adding SSH and the required hook (that gate passes its environment to taritd
+and appends TARIT_LIFECYCLE_DRIVER_ARGS to the driver; the share flags below
+are accepted but the share sub-part stays off, since that gate forces
+networking off and shares need it):
 
   ssh-keygen -q -t ed25519 -N '' -f /root/soak-ssh-client
   sudo -E env TARIT_KERNEL=... TARIT_ROOTFS=... \\
@@ -489,7 +493,10 @@ class Fixtures:
         out = set()
         if self.ssh_port and self.ssh_key:
             out.add("ssh")
-        if self.share_url and self.share_domain:
+        # The share gateway proxies to the guest's TAP address
+        # (share_gateway.rs local_target -> Supervisor::acquire_network_lease),
+        # so without host networking every share answers 503.
+        if self.share_url and self.share_domain and self.net:
             out.add("share")
         if self.net:
             out.add("net")
