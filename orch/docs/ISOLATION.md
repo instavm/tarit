@@ -79,8 +79,9 @@ Only the private golden builder may produce a shared snapshot. It starts a fresh
 VM from the operator's configured base or an explicitly operator-built image,
 before tenant access. Demand can teach the pool a resource shape. A customer
 snapshot, attached data volume or peer-localized boot image cannot seed a class.
-After upgrade, rebuild named images with the operator image builder to mark
-their provenance. Configure only secret-free base disks and prewarm commands.
+On upgrade, images already registered by the operator image builder keep
+working as bases; images localized from a peer stay unmarked. Configure only
+secret-free base disks and prewarm commands.
 
 Customer snapshots, forks, branch restores and attached volumes require the
 same tenant on both sides, including for admin callers and forwarded requests.

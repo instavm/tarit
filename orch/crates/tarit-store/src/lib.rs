@@ -480,12 +480,25 @@ impl Store {
         ensure_column(&conn, "snapshots", "memory_mib", "INTEGER")?;
         ensure_column(&conn, "snapshots", "overlay_path", "TEXT")?;
         ensure_column(&conn, "images", "prewarm", "TEXT")?;
-        ensure_column(
-            &conn,
-            "images",
-            "operator_base",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
+        // Before this column, only the operator image builder and peer
+        // localization registered images; peer localization always writes
+        // `peer-<artifact id>:immutable` under `peer-boot-inputs/`. Carry the
+        // builder's rows forward once, in the same transaction that adds the
+        // column, and leave anything with either peer marker unmarked.
+        if !has_column(&conn, "images", "operator_base")? {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "ALTER TABLE images ADD COLUMN operator_base INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE images SET operator_base = 1
+                  WHERE name NOT LIKE 'peer-%'
+                    AND rootfs_path NOT LIKE '%peer-boot-inputs%'",
+                [],
+            )?;
+            tx.commit()?;
+        }
         // Every create counts its tenant's active VMs; without this the count
         // read the whole table, deleted VMs included, under the store lock.
         conn.execute_batch(
@@ -3363,6 +3376,17 @@ fn row_to_fork_operation(row: &rusqlite::Row<'_>) -> Result<ForkOperationRecord,
     })
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for existing in columns {
+        if existing? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn ensure_column(
     conn: &Connection,
     table: &str,
@@ -5031,7 +5055,15 @@ mod tests {
                    PRIMARY KEY (name, tag));
                  INSERT INTO images VALUES ('py', '1', '/images/py.ext4',
                    '2026-11-01T00:00:00+00:00', 7, 'docker://python:3.12-slim',
-                   NULL, NULL, NULL, NULL, NULL, NULL);",
+                   NULL, NULL, NULL, NULL, NULL, NULL);
+                 INSERT INTO images VALUES
+                   ('peer-6f1c2d4e-0000-4000-8000-000000000001', 'immutable',
+                    '/images/peer-boot-inputs/rootfs-a.ext4',
+                    '2026-11-01T00:00:00+00:00', 7, 'docker://node:22', NULL, NULL,
+                    NULL, NULL, NULL, NULL),
+                   ('node', '22', '/images/peer-boot-inputs/rootfs-b.ext4',
+                    '2026-11-01T00:00:00+00:00', 7, 'docker://node:22', NULL, NULL,
+                    NULL, NULL, NULL, NULL);",
             )
             .unwrap();
         }
@@ -5039,8 +5071,27 @@ mod tests {
         assert_eq!(store.get_image("py", "1").unwrap().prewarm, None);
         let mut image = store.get_image("py", "1").unwrap();
         assert!(
+            image.operator_base,
+            "an image the operator builder registered before the column stays usable"
+        );
+        for (name, tag) in [
+            ("peer-6f1c2d4e-0000-4000-8000-000000000001", "immutable"),
+            ("node", "22"),
+        ] {
+            assert!(
+                !store.get_image(name, tag).unwrap().operator_base,
+                "a peer-localized image must never become a base: {name}:{tag}"
+            );
+        }
+        // The carry-forward happens only when the column is added.
+        image.operator_base = false;
+        store.upsert_image(&image).unwrap();
+        drop(store);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let mut image = store.get_image("py", "1").unwrap();
+        assert!(
             !image.operator_base,
-            "migration must not promote old images"
+            "a reopen must not promote images again"
         );
         image.prewarm = Some("python3 -c pass".into());
         store.upsert_image(&image).unwrap();
