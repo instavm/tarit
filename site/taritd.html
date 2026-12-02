@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tarit taritd</title>
+<meta name="description" content="taritd runs Tarit microVMs on one host or a fleet behind an HTTP API.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+
+<header class="site">
+  <a class="name" href="./">Tarit</a>
+  <nav>
+    <a href="./">Overview</a>
+    <a href="architecture.html">Architecture</a>
+    <a href="vmm.html">vmm</a>
+    <a href="taritd.html" aria-current="page">taritd</a>
+    <a href="sdk.html">SDK</a>
+    <a href="https://github.com/instavm/tarit">GitHub</a>
+  </nav>
+</header>
+
+<h1>taritd</h1>
+<p class="lead"><code>taritd</code> runs Tarit VMs on one host or across a fleet,
+behind an HTTP API. It starts one <code>vmm serve</code> process per VM and talks
+to it over that VM's Unix socket.</p>
+
+<h2 id="features">What it does</h2>
+<div class="table-wrap"><table>
+  <tr><th>Feature</th><th>Details</th></tr>
+  <tr><td>Warm pools</td><td>VMs restored from a golden snapshot, kept per image and VM shape. An image can carry a command the golden runs first, so its runtime is already in memory.</td></tr>
+  <tr><td>Fork</td><td>One call forks a running VM: a live snapshot, then a restore in a new VMM process. In fleet mode the child can start on another node.</td></tr>
+  <tr><td>Hibernate</td><td>Snapshot a VM and release its CPU, memory and network slot. Resume brings it back.</td></tr>
+  <tr><td>Branches</td><td>Named snapshot heads, updated with compare-and-swap. Restore or fork from a branch.</td></tr>
+  <tr><td>Network</td><td>A TAP device and address per VM. Outbound traffic is denied unless the VM's policy allows it, enforced on the host with nftables.</td></tr>
+  <tr><td>Access</td><td>Commands (synchronous and asynchronous), PTY over WebSocket, an SSH gateway, HTTP port shares.</td></tr>
+  <tr><td>Volumes</td><td>Persistent block volumes attached at create.</td></tr>
+  <tr><td>Tenancy</td><td>API keys per tenant with VM quotas and rate limits, usage records and an audit trail.</td></tr>
+  <tr><td>Fleet</td><td>Many nodes share PostgreSQL. Any node accepts a request and forwards it to the VM's owner. An autoscaler hook runs your command.</td></tr>
+</table></div>
+
+<h2 id="run">Run one node</h2>
+<pre><code>make build &amp;&amp; sudo make install &amp;&amp; sudo make guest
+
+export TARIT_API_KEY=$(openssl rand -hex 24)
+export TARIT_VMM_BIN=$(command -v vmm)
+export TARIT_KERNEL=$PWD/guest-assets/vmlinux
+export TARIT_ROOTFS=$PWD/guest-assets/rootfs.ext4
+sudo -E taritd serve
+</code></pre>
+<p>Then, from another shell:</p>
+<pre><code>api() { curl -sS -H "X-API-Key: $TARIT_API_KEY" -H 'Content-Type: application/json' "$@"; }
+
+VM=$(api -d '{"memory_mib":256,"vcpus":1}' http://127.0.0.1:8080/v1/vms | jq -r .id)
+api -d "{\"vm_id\":\"$VM\",\"command\":\"uname -a\"}" http://127.0.0.1:8080/v1/execute
+api -X POST -d '{}' http://127.0.0.1:8080/v1/vms/$VM/fork
+api -X DELETE http://127.0.0.1:8080/v1/vms/$VM
+</code></pre>
+<p>The running server also serves its OpenAPI document at <code>/openapi.yaml</code>
+and an interactive copy at <code>/docs</code>.</p>
+
+<h2 id="api">HTTP API</h2>
+<p>Every <code>/v1</code> route takes an <code>X-API-Key</code> header. A key belongs
+to one tenant and sees only that tenant's VMs.</p>
+<div class="table-wrap"><table>
+  <tr><th>Area</th><th>Routes</th></tr>
+  <tr><td>VMs</td><td><code>POST /v1/vms</code>, <code>GET /v1/vms</code>, <code>GET /v1/vms/{id}</code>, <code>/status</code>, <code>DELETE /v1/vms/{id}</code></td></tr>
+  <tr><td>Commands</td><td><code>POST /v1/execute</code>, <code>POST /v1/execute_async</code>, <code>GET /v1/executions/{id}</code></td></tr>
+  <tr><td>Lifecycle</td><td><code>/pause</code>, <code>/resume</code>, <code>/suspend</code>, <code>/hibernate</code> under <code>/v1/vms/{id}</code></td></tr>
+  <tr><td>Snapshots</td><td><code>POST /v1/vms/{id}/snapshot</code>, <code>GET /v1/snapshots</code>, <code>DELETE /v1/snapshots/{id}</code>, <code>POST /v1/restore</code></td></tr>
+  <tr><td>Fork</td><td><code>POST /v1/vms/{id}/fork</code></td></tr>
+  <tr><td>Branches</td><td><code>/v1/branches</code>: create, list, compare-and-swap the head, restore, fork</td></tr>
+  <tr><td>Egress</td><td><code>PATCH /v1/egress/vm/{id}</code>, <code>GET/PUT /v1/vms/{id}/egress-policy</code></td></tr>
+  <tr><td>Access</td><td>PTY sessions under <code>/v1/vms/{id}/pty</code> (WebSocket), <code>/v1/ssh-keys</code>, port shares under <code>/v1/shares</code></td></tr>
+  <tr><td>Storage and memory</td><td><code>/v1/volumes</code>, <code>/v1/vms/{id}/balloon</code></td></tr>
+  <tr><td>Operations</td><td><code>/v1/usage</code>, <code>/v1/audit</code>, <code>/v1/cluster</code>, <code>/v1/warm-pool</code>; <code>/health</code>, <code>/readyz</code>, <code>/metrics</code> without a key</td></tr>
+</table></div>
+<p>Full reference: <a href="https://github.com/instavm/tarit/blob/main/orch/docs/API.md">orch/docs/API.md</a>
+and <a href="https://github.com/instavm/tarit/blob/main/orch/openapi.yaml">orch/openapi.yaml</a>.</p>
+
+<h2 id="cli">Command line</h2>
+<p>The same binary is a client. It reads <code>TARIT_BASE_URL</code> (default
+<code>http://127.0.0.1:8080</code>) and <code>TARIT_API_KEY</code>.</p>
+<pre><code>taritd image build --oci python:3.12-slim --name py312
+taritd vm create --image py312 --vcpus 1 --memory-mib 512
+taritd exec $VM "python3 -c 'print(1)'"
+taritd vm snapshot $VM
+taritd restore $SNAPSHOT_ID
+taritd pty $VM
+taritd ssh $VM
+taritd vm delete $VM
+</code></pre>
+<p>Other commands: <code>health</code>, <code>cluster</code>, <code>metrics</code>,
+<code>vm list|get|pause|resume</code>, <code>image ls|rm|gc|prewarm</code>,
+<code>ssh-key add|list|rm</code>. Run <code>taritd --help</code> for flags.</p>
+
+<h2 id="images">Images and warm pools</h2>
+<p><code>taritd image build</code> turns an OCI image into a registered root disk.
+taritd keeps a pool of ready VMs for each recent image and each VM shape in use,
+restored from a golden snapshot. A create that matches a pool takes a VM from it;
+any other create boots one.</p>
+<pre><code>taritd image prewarm py312 'python3 -c pass'
+</code></pre>
+<p>A prewarm command runs in the golden VM before its snapshot, so the files it
+reads are already in memory in every VM the pool hands out.</p>
+
+<h2 id="network">Network</h2>
+<p>With <code>TARIT_ENABLE_NET=1</code>, each VM gets a TAP device and an address.
+It can reach nothing until it has an egress policy. Rules are IPv4 addresses or
+CIDRs with an optional port and protocol:</p>
+<pre><code>api -X PATCH -d '{"allowlist":["10.0.0.0/8:443/tcp","8.8.8.8/32:53/udp"]}' \
+  http://127.0.0.1:8080/v1/egress/vm/$VM
+</code></pre>
+<p>taritd applies the policy with nftables on the host and stores it, so it
+survives hibernation and restarts.</p>
+
+<h2 id="fleet">Fleet</h2>
+<p>Set <code>TARIT_DATABASE_URL</code> to a PostgreSQL database and the same
+<code>TARIT_PEER_SECRET</code> on every node. Any node accepts a request: creates
+go to a node with room, and other calls are forwarded to the node that owns the
+VM. Snapshots stay on the node that took them, and restores run there.</p>
+
+<h2 id="settings">Main settings</h2>
+<div class="table-wrap"><table>
+  <tr><th>Variable</th><th>Default</th><th>Meaning</th></tr>
+  <tr><td><code>TARIT_API_KEY</code> / <code>TARIT_API_KEYS</code></td><td></td><td>One admin key, or <code>key:tenant:role:max_vms</code> entries</td></tr>
+  <tr><td><code>TARIT_LISTEN</code></td><td><code>0.0.0.0:8080</code></td><td>HTTP address</td></tr>
+  <tr><td><code>TARIT_VMM_BIN</code>, <code>TARIT_KERNEL</code>, <code>TARIT_ROOTFS</code></td><td></td><td>VMM binary, default kernel and root disk</td></tr>
+  <tr><td><code>TARIT_MAX_VMS</code></td><td>vCPU ceiling, at least 32</td><td>VMs on this node, warm pool included</td></tr>
+  <tr><td><code>TARIT_WARM_POOL</code></td><td><code>true</code></td><td>Keep warm pools</td></tr>
+  <tr><td><code>TARIT_ENABLE_NET</code></td><td><code>false</code></td><td>Per-VM network and egress policy</td></tr>
+  <tr><td><code>TARIT_VM_CGROUP_PARENT</code></td><td></td><td>cgroup v2 parent for per-VM CPU, memory and I/O limits</td></tr>
+  <tr><td><code>TARIT_SSH_GATEWAY</code></td><td><code>false</code></td><td>SSH gateway on <code>TARIT_SSH_GATEWAY_ADDR</code></td></tr>
+  <tr><td><code>TARIT_DATABASE_URL</code></td><td></td><td>PostgreSQL for fleet mode</td></tr>
+</table></div>
+<p>All settings: <a href="https://github.com/instavm/tarit/blob/main/orch/docs/CONFIGURATION.md">orch/docs/CONFIGURATION.md</a>.</p>
+
+<h2 id="more">Reference</h2>
+<ul>
+  <li><a href="https://github.com/instavm/tarit/blob/main/orch/docs/QUICKSTART.md">orch/docs/QUICKSTART.md</a></li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/orch/docs/OPERATIONS.md">orch/docs/OPERATIONS.md</a>: running it day to day</li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/orch/docs/ISOLATION.md">orch/docs/ISOLATION.md</a>: the VM jail</li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/orch/docs/RESILIENCE.md">orch/docs/RESILIENCE.md</a> and <a href="https://github.com/instavm/tarit/blob/main/orch/docs/AUTOSCALING.md">AUTOSCALING.md</a>: fleets</li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/orch/docs/USAGE-AND-AUDIT.md">orch/docs/USAGE-AND-AUDIT.md</a></li>
+</ul>
+
+<footer class="site">Tarit is an open source project by <a href="https://instavm.io">InstaVM</a>, licensed under AGPL-3.0-or-later. <a href="https://github.com/instavm/tarit">Source</a>.</footer>
+</div>
+</body>
+</html>

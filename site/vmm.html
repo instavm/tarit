@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tarit vmm</title>
+<meta name="description" content="The Tarit VMM: one KVM microVM per process, a command line and a Unix socket API.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+
+<header class="site">
+  <a class="name" href="./">Tarit</a>
+  <nav>
+    <a href="./">Overview</a>
+    <a href="architecture.html">Architecture</a>
+    <a href="vmm.html" aria-current="page">vmm</a>
+    <a href="taritd.html">taritd</a>
+    <a href="sdk.html">SDK</a>
+    <a href="https://github.com/instavm/tarit">GitHub</a>
+  </nav>
+</header>
+
+<h1>vmm</h1>
+<p class="lead"><code>vmm</code> runs one KVM microVM per process. You drive it from
+its command line or over a Unix socket.</p>
+
+<h2 id="features">What it does</h2>
+<div class="table-wrap"><table>
+  <tr><th>Feature</th><th>Details</th></tr>
+  <tr><td>Live snapshots</td><td><code>snapshot --live</code> copies memory while the guest runs, then stops it for the rest. The stop targets 500 µs. A guest that writes memory faster than it can be copied gets a longer stop, and the result reports the measured downtime.</td></tr>
+  <tr><td>Incremental snapshots</td><td><code>snapshot --base</code> pauses the guest only to write pages changed since the previous snapshot. The result is a full snapshot that restores on its own. <code>--diff</code> snapshots also restore directly.</td></tr>
+  <tr><td>Disks in snapshots</td><td>Writable disks are captured in the same pause as memory, with reflink when the filesystem has it. A snapshot can be restored after its VM is gone.</td></tr>
+  <tr><td>Checked restore</td><td>The VMM serves memory through userfaultfd itself and checks each chunk against a SHA-256 manifest. Chunks a guest touched are loaded ahead on the next restore. Mapped and eager restores are also available.</td></tr>
+  <tr><td>Copy-on-write disks</td><td>A read-only base image plus a private sparse overlay per VM.</td></tr>
+  <tr><td>Guest agent</td><td>PID 1 in the guest. Runs commands and PTYs over vsock, and repairs entropy, boot ID and network after a restore.</td></tr>
+  <tr><td>Container images</td><td><code>vmm pull</code> turns an OCI, Docker or Podman image into a bootable ext4 disk without root.</td></tr>
+  <tr><td>Guest kernel</td><td><code>vmm kernel install</code> installs a pinned, checksum-verified kernel.</td></tr>
+  <tr><td>Confinement</td><td>A seccomp filter per thread role, and an optional jail with chroot, dropped capabilities, namespaces and cgroup v2 limits.</td></tr>
+</table></div>
+
+<h2 id="build">Build and install</h2>
+<pre><code>make vmm               # as your own user
+sudo make install-vmm  # copies the built binary
+sudo vmm kernel install
+</code></pre>
+<p>The install targets only copy what <code>make</code> built; they never run Cargo as
+root. On macOS, <code>make VMM_FEATURES= vmm</code> builds without KVM for
+development.</p>
+
+<h2 id="first-vm">Run a VM</h2>
+<p>Turn a container image into a root disk with the guest agent, start a server
+for one VM, boot it and run a command:</p>
+<pre><code>vmm pull docker://python:3.12-slim --output python.ext4 --size 1024 \
+  --agent vmm/guest/agent/vmm-agent
+
+sudo vmm serve --socket /tmp/vm.sock &amp;
+vm() { sudo vmm --socket /tmp/vm.sock "$@"; }
+
+vm create --kernel guest-assets/vmlinux --rootfs python.ext4 --mem 512 --vcpus 1
+until vm exec true --timeout 1000 &gt;/dev/null 2&gt;&amp;1; do sleep 0.1; done
+vm exec "python3 -c 'print(6 * 7)'"
+vm stop
+</code></pre>
+<p><code>vmm pull</code> also reads <code>docker-daemon:</code> and <code>podman:</code>
+references, and does not need root.</p>
+
+<h2 id="snapshots">Snapshots, restore and fork</h2>
+<pre><code>vm snapshot                   # full: memory, devices, writable disks
+vm snapshot --diff            # pages changed since the last snapshot
+vm snapshot --base last.snap  # full, but pauses only for changed pages
+vm snapshot --live            # guest keeps running until a short final stop
+vm snapshot --memory-only     # leave disks to the caller
+
+sudo vmm --socket /tmp/vm2.sock restore --snapshot /path/to.snap
+</code></pre>
+<ul>
+  <li>Restoring the same snapshot several times gives several independent VMs. Each
+  writes to its own overlay; the captured disk is never changed.</li>
+  <li>A restore tracks dirty pages from the start, so the next <code>--diff</code>
+  holds only what the guest changed.</li>
+  <li>Restoring the tip of a diff chain maps the base and each diff directly. It does
+  not get slower as the chain grows.</li>
+  <li><code>--base</code> is for the checkpoint, resume, checkpoint loop: each result is
+  a standalone full snapshot, so old ones can be deleted.</li>
+  <li><code>vmm snapshot-verify PATH</code> checks a snapshot's header and checksums
+  without restoring it.</li>
+</ul>
+
+<h2 id="commands">Commands</h2>
+<p>Commands marked "API" talk to a running <code>vmm serve</code> through the
+global <code>--socket</code> flag (default <code>/run/vmm.sock</code>).</p>
+<div class="table-wrap"><table>
+  <tr><th>Command</th><th>What it does</th></tr>
+  <tr><td><code>run</code></td><td>Boot a VM in this process from a kernel and root disk.</td></tr>
+  <tr><td><code>serve</code></td><td>Start the socket server for one VM. Takes the jail and cgroup flags below.</td></tr>
+  <tr><td><code>create</code></td><td>API. Boot the VM inside <code>serve</code>.</td></tr>
+  <tr><td><code>exec CMD</code></td><td>API. Run a command through the guest agent. <code>--timeout MS</code>, default 5000.</td></tr>
+  <tr><td><code>attach-pty</code></td><td>API. Interactive terminal in the guest.</td></tr>
+  <tr><td><code>status</code></td><td>API. State, uptime, vCPUs, memory, devices.</td></tr>
+  <tr><td><code>pause</code>, <code>resume</code></td><td>API. Stop and restart the vCPUs.</td></tr>
+  <tr><td><code>suspend</code></td><td>API. Pause and release the guest's resident memory. <code>resume</code> brings it back.</td></tr>
+  <tr><td><code>snapshot</code></td><td>API. See above.</td></tr>
+  <tr><td><code>restore --snapshot PATH</code></td><td>Restore into a running <code>serve</code>, or in this process if none is listening.</td></tr>
+  <tr><td><code>balloon</code></td><td>API. Read or set the virtio-balloon target.</td></tr>
+  <tr><td><code>memory-hotplug</code></td><td>API. Read or set the virtio-mem size.</td></tr>
+  <tr><td><code>stop</code></td><td>API. Stop the VM.</td></tr>
+  <tr><td><code>pull IMAGE</code></td><td>Convert an OCI image to an ext4 disk.</td></tr>
+  <tr><td><code>kernel install</code></td><td>Install the pinned, checksum-verified guest kernel.</td></tr>
+  <tr><td><code>snapshot-verify PATH</code></td><td>Check a snapshot file offline.</td></tr>
+  <tr><td><code>gc DIR</code></td><td>Remove scratch files left by VMMs that are gone.</td></tr>
+</table></div>
+
+<h2 id="confinement">Confinement</h2>
+<p>Every VMM thread runs under a seccomp filter for its role: vCPU, block,
+vsock, userfaultfd, API and the rest each get their own list of allowed calls. <code>serve</code> can also jail itself:</p>
+<pre><code>sudo vmm serve --socket /srv/vm1/api.sock \
+  --jail /srv/vm1/root --uid 2001 --gid 2001 \
+  --pid-namespace --isolate-network \
+  --cgroup /sys/fs/cgroup/tarit/vm1 --cgroup-memory-max 1G --cgroup-cpu-max 1000m
+</code></pre>
+<p>The jail is a chroot with all capabilities dropped. With
+<code>--isolate-network</code> the VMM gets an empty network namespace and its TAP
+device is passed in as a file descriptor.</p>
+
+<h2 id="api">Socket API</h2>
+<p>Each request is a 4-byte big-endian length followed by a JSON body, at most
+16 MiB. One request, one response per connection, except <code>attach_pty</code>,
+which turns the connection into a stream. Only root or the server's own uid may
+connect.</p>
+<pre><code>{"op": "exec", "command": "uname -a", "timeout_ms": 5000}
+{"status": "exec", "exit_code": 0, "stdout": "Linux ...\n", "stderr": "", "duration_ms": 9}
+</code></pre>
+<p>Operations: <code>create</code>, <code>stop</code>, <code>pause</code>,
+<code>resume</code>, <code>suspend</code>, <code>snapshot</code>,
+<code>restore</code>, <code>exec</code>, <code>attach_pty</code>,
+<code>status</code>, <code>repair_guest_network</code>, balloon and memory hotplug.
+The types live in the <a href="https://github.com/instavm/tarit/tree/main/proto"><code>tarit-proto</code></a>
+crate, which does not depend on KVM, so another control plane can use them
+directly.</p>
+
+<h2 id="more">Reference</h2>
+<ul>
+  <li><a href="https://github.com/instavm/tarit/blob/main/vmm/docs/STANDALONE.md">vmm/docs/STANDALONE.md</a>: every flag of <code>run</code>, <code>serve</code> and <code>pull</code>.</li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/vmm/docs/BUILD-AND-API.md">vmm/docs/BUILD-AND-API.md</a>: build features, each socket request and response.</li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/vmm/docs/INTEGRATION.md">vmm/docs/INTEGRATION.md</a>: driving the VMM from your own orchestrator.</li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/vmm/docs/ssh-pty.md">vmm/docs/ssh-pty.md</a>: the PTY stream format.</li>
+</ul>
+
+<footer class="site">Tarit is an open source project by <a href="https://instavm.io">InstaVM</a>, licensed under AGPL-3.0-or-later. <a href="https://github.com/instavm/tarit">Source</a>.</footer>
+</div>
+</body>
+</html>
