@@ -58,6 +58,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ImageCommand,
     },
+    #[command(about = "Cordon, uncordon and drain fleet nodes (talks to the fleet database)")]
+    Node {
+        #[command(subcommand)]
+        command: NodeCommand,
+    },
     #[command(about = "Restore a VM from a snapshot")]
     Restore(RestoreArgs),
     #[command(about = "Run a command inside a VM")]
@@ -71,6 +76,68 @@ pub enum Command {
     Pty(PtyArgs),
     #[command(about = "Open the VM through the taritd SSH gateway")]
     Ssh(SshArgs),
+}
+
+/// Node maintenance for upgrades. These read and write the fleet database
+/// named by TARIT_DATABASE_URL directly, so they work while a node's taritd
+/// is stopped and need no API key.
+#[derive(Debug, Subcommand)]
+pub enum NodeCommand {
+    #[command(about = "List nodes with their scheduling state and VM counts")]
+    Ls(NodeDatabaseArgs),
+    #[command(about = "Stop placing new VMs on a node; its VMs keep running")]
+    Cordon(NodeCordonArgs),
+    #[command(about = "Allow new VMs on a node again")]
+    Uncordon(NodeTargetArgs),
+    #[command(
+        about = "Cordon a node and wait until it runs no VMs",
+        long_about = "Cordon a node, then wait until it has no creating, running, paused or \
+                      suspended VMs. It moves nothing: VMs end when their users delete them, \
+                      or hibernate them. Hibernated VMs stay owned by the node and are \
+                      counted separately. Exits non-zero if the timeout passes first."
+    )]
+    Drain(NodeDrainArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct NodeDatabaseArgs {
+    #[arg(
+        long,
+        env = "TARIT_DATABASE_URL",
+        hide_env_values = true,
+        value_name = "URL"
+    )]
+    database_url: String,
+}
+
+#[derive(Debug, Args)]
+pub struct NodeTargetArgs {
+    #[command(flatten)]
+    database: NodeDatabaseArgs,
+    /// The node's TARIT_HOST_ID.
+    #[arg(value_name = "HOST_ID")]
+    host_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct NodeCordonArgs {
+    #[command(flatten)]
+    target: NodeTargetArgs,
+    /// Why, shown by `taritd node ls`.
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct NodeDrainArgs {
+    #[command(flatten)]
+    cordon: NodeCordonArgs,
+    /// Give up after this many seconds; 0 waits forever.
+    #[arg(long, default_value_t = 0)]
+    timeout_secs: u64,
+    /// Seconds between checks.
+    #[arg(long, default_value_t = 5)]
+    poll_secs: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -244,10 +311,13 @@ pub async fn run_client(cli: Cli) -> Result<()> {
     if let Command::Image { command } = command {
         return image(command, json);
     }
+    if let Command::Node { command } = command {
+        return node(command, json).await;
+    }
 
     let client = ClientConfig::new(base_url, api_key, json)?;
     match command {
-        Command::Serve | Command::Ssh(_) | Command::Image { .. } => Ok(()),
+        Command::Serve | Command::Ssh(_) | Command::Image { .. } | Command::Node { .. } => Ok(()),
         Command::Health => health(&client).await,
         Command::Cluster => cluster(&client).await,
         Command::Metrics => metrics(&client).await,
@@ -436,6 +506,110 @@ async fn vm_create(client: &ClientConfig, args: VmCreateArgs) -> Result<()> {
         println!("{} {}", vm.id, vm.status.as_str());
     }
     Ok(())
+}
+
+async fn node(command: NodeCommand, json_output: bool) -> Result<()> {
+    let url = match &command {
+        NodeCommand::Ls(args) => &args.database_url,
+        NodeCommand::Cordon(args) => &args.target.database.database_url,
+        NodeCommand::Uncordon(args) => &args.database.database_url,
+        NodeCommand::Drain(args) => &args.cordon.target.database.database_url,
+    };
+    let fleet = tarit_fleet::PostgresFleet::connect(url)
+        .await
+        .context("connect to the fleet database")?;
+    let set = |host_id: &str, schedulable: bool, reason: Option<&str>| {
+        let fleet = &fleet;
+        let host_id = host_id.to_string();
+        let reason = reason.map(str::to_string);
+        async move {
+            fleet
+                .set_host_schedulable(&host_id, schedulable, reason.as_deref())
+                .await
+                .map_err(|error| match error {
+                    tarit_fleet::FleetError::NotFound => {
+                        anyhow::anyhow!("no registered node has host id {host_id}")
+                    }
+                    error => anyhow::anyhow!("update node {host_id}: {error}"),
+                })
+        }
+    };
+    match command {
+        NodeCommand::Ls(_) => {
+            let nodes = fleet.list_node_states().await.context("list nodes")?;
+            if json_output {
+                println!("{}", serde_json::to_string_pretty(&nodes)?);
+                return Ok(());
+            }
+            println!(
+                "{:<24} {:<6} {:<12} {:>6} {:>10}  REASON",
+                "HOST_ID", "LIVE", "SCHEDULING", "ACTIVE", "HIBERNATED"
+            );
+            for node in nodes {
+                println!(
+                    "{:<24} {:<6} {:<12} {:>6} {:>10}  {}",
+                    node.host_id,
+                    if node.live { "yes" } else { "no" },
+                    if node.schedulable {
+                        "enabled"
+                    } else {
+                        "cordoned"
+                    },
+                    node.active_vms,
+                    node.hibernated_vms,
+                    node.cordon_reason.unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        NodeCommand::Cordon(args) => {
+            set(&args.target.host_id, false, args.reason.as_deref()).await?;
+            println!(
+                "{} cordoned; nodes pick this up within one heartbeat (5 s)",
+                args.target.host_id
+            );
+            Ok(())
+        }
+        NodeCommand::Uncordon(args) => {
+            set(&args.host_id, true, None).await?;
+            println!("{} accepts new VMs again", args.host_id);
+            Ok(())
+        }
+        NodeCommand::Drain(args) => {
+            let host_id = args.cordon.target.host_id.clone();
+            set(&host_id, false, args.cordon.reason.as_deref()).await?;
+            let started = std::time::Instant::now();
+            let mut last = None;
+            loop {
+                let nodes = fleet.list_node_states().await.context("list nodes")?;
+                let node = nodes
+                    .iter()
+                    .find(|node| node.host_id == host_id)
+                    .with_context(|| format!("node {host_id} is no longer registered"))?;
+                if last != Some((node.active_vms, node.hibernated_vms)) {
+                    println!(
+                        "{host_id}: {} active, {} hibernated VMs ({}s)",
+                        node.active_vms,
+                        node.hibernated_vms,
+                        started.elapsed().as_secs()
+                    );
+                    last = Some((node.active_vms, node.hibernated_vms));
+                }
+                if node.active_vms == 0 {
+                    println!("{host_id} is drained");
+                    return Ok(());
+                }
+                if args.timeout_secs > 0 && started.elapsed().as_secs() >= args.timeout_secs {
+                    bail!(
+                        "{host_id} still has {} active VMs after {}s; it stays cordoned",
+                        node.active_vms,
+                        args.timeout_secs
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(args.poll_secs.max(1))).await;
+            }
+        }
+    }
 }
 
 fn image(command: ImageCommand, json_output: bool) -> Result<()> {
@@ -1062,6 +1236,56 @@ enum PtyServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_commands_parse_and_do_not_run_the_server() {
+        let cli = Cli::try_parse_from([
+            "taritd",
+            "node",
+            "drain",
+            "--database-url",
+            "postgres://fleet",
+            "--reason",
+            "upgrade",
+            "--timeout-secs",
+            "600",
+            "node-a",
+        ])
+        .unwrap();
+        assert!(!cli.runs_server());
+        match cli.command {
+            Some(Command::Node {
+                command: NodeCommand::Drain(args),
+            }) => {
+                assert_eq!(args.cordon.target.host_id, "node-a");
+                assert_eq!(args.cordon.reason.as_deref(), Some("upgrade"));
+                assert_eq!(args.timeout_secs, 600);
+                assert_eq!(args.poll_secs, 5);
+                assert_eq!(args.cordon.target.database.database_url, "postgres://fleet");
+            }
+            other => panic!("expected node drain, got {other:?}"),
+        }
+        for command in ["cordon", "uncordon"] {
+            let cli = Cli::try_parse_from([
+                "taritd",
+                "node",
+                command,
+                "--database-url",
+                "postgres://fleet",
+                "node-a",
+            ])
+            .unwrap();
+            assert!(matches!(cli.command, Some(Command::Node { .. })));
+        }
+        assert!(Cli::try_parse_from([
+            "taritd",
+            "node",
+            "cordon",
+            "--database-url",
+            "postgres://fleet"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn ssh_options_precede_the_destination_and_the_rest_is_the_command() {

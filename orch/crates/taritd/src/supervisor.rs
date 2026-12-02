@@ -3714,6 +3714,8 @@ pub struct VmmSupervisor {
     jails: Option<JailManager>,
     disk_pressure: Arc<DiskPressure>,
     shutting_down: AtomicBool,
+    /// Mirror of this node's fleet cordon, refreshed by the heartbeat.
+    cordoned: AtomicBool,
     admission: Arc<VmAdmissionGate>,
 }
 
@@ -3935,6 +3937,7 @@ impl VmmSupervisor {
             jails,
             disk_pressure,
             shutting_down: AtomicBool::new(false),
+            cordoned: AtomicBool::new(false),
             admission: Arc::new(VmAdmissionGate::default()),
         })
     }
@@ -4885,6 +4888,21 @@ impl VmmSupervisor {
 
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire) || self.admission.is_closed()
+    }
+
+    /// A cordoned node keeps serving its VMs but creates no new ones.
+    pub(crate) fn is_cordoned(&self) -> bool {
+        self.cordoned.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_cordoned(&self, cordoned: bool) {
+        if self.cordoned.swap(cordoned, Ordering::AcqRel) != cordoned {
+            if cordoned {
+                tracing::warn!("node cordoned: new VMs are placed on other nodes");
+            } else {
+                tracing::info!("node uncordoned: accepting new VMs");
+            }
+        }
     }
 
     pub fn begin_shutdown(&self) {
