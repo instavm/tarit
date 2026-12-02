@@ -92,11 +92,13 @@ async fn main() -> anyhow::Result<()> {
     if cli.runs_server() {
         init_tracing();
         raise_open_file_limit();
-        let preflight_taps = net::startup_preflight().context(
-            "contain pre-existing Tarit TAPs before configuration, database, image, or VM discovery",
-        )?;
+        // Refuse an invalid configuration before touching any TAP: a refused
+        // start leaves running guests exactly as a stopped taritd does, with
+        // their installed rules, instead of taking every TAP down.
         let config = Config::from_env().context("load config")?;
         let pty_limits = PtyConnectionLimits::from_env().context("load PTY connection limits")?;
+        let preflight_taps = net::startup_preflight()
+            .context("contain pre-existing Tarit TAPs before database, image, or VM discovery")?;
         run_server(config, preflight_taps, pty_limits).await
     } else {
         cli::run_client(cli).await

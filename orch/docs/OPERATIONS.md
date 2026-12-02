@@ -349,9 +349,11 @@ taritd sends a typed IPv4 repair request to the guest agent and verifies
 host-to-guest reachability. The agent applies and checks the configuration
 through the kernel, so minimal OCI images do not need `iproute2` for restore.
 
-Before loading configuration, opening a database, resolving images, or looking
-up VMs, `taritd` enumerates strict `insta<N>` names with structured `ip -j
-link` output. If any exist, it first issues a bounded, read-only conntrack query
+`taritd` first loads and validates its configuration; an invalid configuration
+stops it before it touches any TAP, so running guests keep the rules the
+previous taritd installed, as they do while taritd is stopped. Before opening a
+database, resolving images, or looking up VMs, it then enumerates strict
+`insta<N>` names with structured `ip -j link` output. If any exist, it first issues a bounded, read-only conntrack query
 in the host namespace. Missing conntrack or denied netlink access aborts startup
 without changing their networking. Once that dependency check succeeds it lowers
 the TAPs. Network-enabled provisioning also requires the same dependency check,
