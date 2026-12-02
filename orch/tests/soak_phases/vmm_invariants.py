@@ -172,15 +172,20 @@ def _runtime_fds(proc, row, devices, daemon, launcher):
     """Count inherited capabilities separately from descriptors created after exec."""
     jail = Path(row["runtime_jail_path"])
     assets = [jail / "assets" / name for name in ("rootfs", "kernel", "restore.ram", "restore.integrity")]
-    if row["runtime_overlay_path"]:
-        assets.append(Path(row["runtime_overlay_path"]))
+    runtime_overlay = Path(row["runtime_overlay_path"]) if row["runtime_overlay_path"] else None
+    if runtime_overlay is not None:
+        assets.append(runtime_overlay)
     asset_limits = {}
     for path in assets:
         if path.parent == jail / "assets" and path.is_file():
             meta = path.lstat()
             # blk_backend.rs:173-180 owns one base and one overlay. Lazy restore
-            # can also hold a clone of its source (uffd_restore.rs:898).
-            asset_limits[meta.st_dev, meta.st_ino] = (path.name, 2 if path.name == "restore.ram" else 1)
+            # can also hold a clone of its source (uffd_restore.rs:898). A
+            # scratch overlay the VMM created is also pinned by its ownership
+            # handle (gc.rs:43-51 OwnedScratchFile, kept in controller.rs
+            # VmTransientFiles::owned_overlays until stop), so it has two.
+            limit = 2 if path.name == "restore.ram" or path == runtime_overlay else 1
+            asset_limits[meta.st_dev, meta.st_ino] = (path.name, limit)
     # supervisor.rs:6319-6343 passes stdio, KVM, optional TAP, and one fd per
     # attached data volume (zero on the mixed OCI fixture). Do not allow an
     # arbitrary host regular file or block device as a potential volume.
