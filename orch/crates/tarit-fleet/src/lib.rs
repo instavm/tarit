@@ -550,6 +550,9 @@ impl PostgresFleet {
 
     /// Cordon (`schedulable = false`) or uncordon a registered node. A cordoned
     /// node keeps running and serving its VMs but receives no new placements.
+    /// Cordoning without a reason keeps the reason already recorded, so a
+    /// drain of a node cordoned for an upgrade still says why; uncordoning
+    /// clears it.
     pub async fn set_host_schedulable(
         &self,
         host_id: &str,
@@ -559,8 +562,10 @@ impl PostgresFleet {
         let client = self.pool.get().await?;
         let changed = client
             .execute(
-                "UPDATE fleet_hosts SET schedulable = $2, cordon_reason = $3 WHERE host_id = $1",
-                &[&host_id, &schedulable, &reason.filter(|_| !schedulable)],
+                "UPDATE fleet_hosts SET schedulable = $2, \
+                 cordon_reason = CASE WHEN $2 THEN NULL ELSE COALESCE($3, cordon_reason) END \
+                 WHERE host_id = $1",
+                &[&host_id, &schedulable, &reason],
             )
             .await?;
         if changed == 0 {
@@ -4651,10 +4656,24 @@ mod tests {
             assert_eq!(node.cordon_reason.as_deref(), Some("upgrade"));
             assert_eq!((node.active_vms, node.hibernated_vms), (1, 1));
 
+            // A drain cordons again without a reason; the recorded one stays.
+            fleet.set_host_schedulable(&host, false, None).await?;
+            let reason = |nodes: Vec<NodeState>| {
+                nodes
+                    .into_iter()
+                    .find(|node| node.host_id == host)
+                    .and_then(|node| node.cordon_reason)
+            };
+            assert_eq!(
+                reason(fleet.list_node_states().await?).as_deref(),
+                Some("upgrade")
+            );
+
             fleet
                 .set_host_schedulable(&host, true, Some("ignored"))
                 .await?;
             assert!(fleet.host_is_schedulable(&host).await?);
+            assert_eq!(reason(fleet.list_node_states().await?), None);
             assert!(!fleet.unschedulable_hosts().await?.contains(&host));
             Ok::<_, FleetError>(())
         }
