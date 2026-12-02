@@ -110,27 +110,43 @@ conversion, the orchestrator, egress policy, SSH, tenant API keys, usage and
 audit records.</p>
 
 <h3 id="numbers">Measured</h3>
-<p>KVM CI job on <code>main</code>, commit <a href="https://github.com/instavm/tarit/commit/18a8e9d">18a8e9d</a>,
-run <a href="https://github.com/instavm/tarit/actions/runs/46181132552">46181132552</a>.
-Azure Standard_D4ds_v6 (4 vCPUs, KVM nested in the Azure VM). Guest: 1 vCPU,
-256 MiB, Linux 6.12.96, command <code>true</code>. Release builds, 100 iterations
-each. "First command" means it has returned with exit code 0. The snapshot
-rows time memory and device state only; the benchmark does not capture disks.</p>
+<p>The benchmark steps of the KVM CI job, on two hosts:</p>
+<ul>
+  <li>Bare metal: AMD Ryzen 5 5600G (6 cores), NVMe disk, commit
+  <a href="https://github.com/instavm/tarit/commit/614a27b">614a27b</a>, run by hand.</li>
+  <li>Nested: the CI runner, an Azure Standard_D4ds_v6 VM (4 vCPUs) running KVM
+  inside it, commit <a href="https://github.com/instavm/tarit/commit/18a8e9d">18a8e9d</a>,
+  run <a href="https://github.com/instavm/tarit/actions/runs/46181132552">46181132552</a>.</li>
+</ul>
+<p>Guest: 1 vCPU, 256 MiB, Linux 6.12.96, command <code>true</code>. Release
+builds, 100 iterations each. "First command" means it has returned with exit
+code 0. The snapshot rows time memory and device state only; the benchmark does
+not capture disks.</p>
 <div class="table-wrap"><table>
-  <tr><th>Operation</th><th class="num">median</th><th class="num">p95</th><th class="num">p99</th></tr>
-  <tr><td>taritd: create from the warm pool, to first command</td><td class="num">16 ms</td><td class="num">33 ms</td><td class="num">44 ms</td></tr>
-  <tr><td>taritd: create with a cold boot, to first command</td><td class="num">116 ms</td><td class="num">121 ms</td><td class="num">129 ms</td></tr>
-  <tr><td>vmm: boot to first command</td><td class="num">101 ms</td><td class="num">108 ms</td><td class="num">111 ms</td></tr>
-  <tr><td>vmm: restore a snapshot to first command</td><td class="num">56 ms</td><td class="num">62 ms</td><td class="num">63 ms</td></tr>
-  <tr><td>vmm: diff snapshot, without disks</td><td class="num">3 ms</td><td class="num">6 ms</td><td class="num">6 ms</td></tr>
-  <tr><td>vmm: full snapshot, without disks</td><td class="num">147 ms</td><td class="num">150 ms</td><td class="num">150 ms</td></tr>
-  <tr><td>vmm: resume a suspended VM to first command</td><td class="num">75 ms</td><td class="num">85 ms</td><td class="num">87 ms</td></tr>
-  <tr><td>vmm: resident memory of the VMM with its guest</td><td class="num">48 MiB</td><td class="num">49 MiB</td><td class="num">49 MiB</td></tr>
+  <tr><th rowspan="2">Operation</th><th colspan="2">Bare metal</th><th colspan="2">Nested</th></tr>
+  <tr><th class="num">median</th><th class="num">p99</th><th class="num">median</th><th class="num">p99</th></tr>
+  <tr><td>taritd: create from the warm pool, to first command</td><td class="num">4 ms</td><td class="num">9 ms</td><td class="num">16 ms</td><td class="num">44 ms</td></tr>
+  <tr><td>taritd: create with a cold boot, to first command</td><td class="num">110 ms</td><td class="num">120 ms</td><td class="num">116 ms</td><td class="num">129 ms</td></tr>
+  <tr><td>vmm: boot to first command</td><td class="num">94 ms</td><td class="num">106 ms</td><td class="num">101 ms</td><td class="num">111 ms</td></tr>
+  <tr><td>vmm: restore a snapshot to first command</td><td class="num">16 ms</td><td class="num">28 ms</td><td class="num">56 ms</td><td class="num">63 ms</td></tr>
+  <tr><td>vmm: diff snapshot, without disks</td><td class="num">6 ms</td><td class="num">20 ms</td><td class="num">3 ms</td><td class="num">6 ms</td></tr>
+  <tr><td>vmm: full snapshot, without disks</td><td class="num">88 ms</td><td class="num">410 ms</td><td class="num">147 ms</td><td class="num">150 ms</td></tr>
+  <tr><td>vmm: resume a suspended VM to first command</td><td class="num">45 ms</td><td class="num">54 ms</td><td class="num">75 ms</td><td class="num">87 ms</td></tr>
+  <tr><td>vmm: resident memory of the VMM with its guest</td><td class="num">47 MiB</td><td class="num">48 MiB</td><td class="num">48 MiB</td><td class="num">49 MiB</td></tr>
 </table></div>
-<p>Raw output: <a href="bench/kvm-18a8e9d/vmm-perf-gates.txt">vmm</a>,
+<p>Snapshots are written to a file and synced before they return. On the
+bare-metal host the disk was 97% full, and the sync gave the snapshot rows
+their long tails. With the snapshot file on tmpfs instead, a full snapshot took
+26 ms at p99.</p>
+<p>Raw output and how each set was run:
+<a href="https://github.com/instavm/tarit/blob/main/site/bench/amd-614a27b/README.md">bare metal</a>
+(<a href="bench/amd-614a27b/vmm-perf-gates.txt">vmm</a>,
+<a href="bench/amd-614a27b/taritd-warm.json">taritd warm</a>,
+<a href="bench/amd-614a27b/taritd-cold.json">taritd cold</a>),
+<a href="https://github.com/instavm/tarit/blob/main/site/bench/kvm-18a8e9d/README.md">nested</a>
+(<a href="bench/kvm-18a8e9d/vmm-perf-gates.txt">vmm</a>,
 <a href="bench/kvm-18a8e9d/taritd-warm.json">taritd warm</a>,
-<a href="bench/kvm-18a8e9d/taritd-cold.json">taritd cold</a>,
-<a href="https://github.com/instavm/tarit/blob/main/site/bench/kvm-18a8e9d/README.md">how they were run</a>.
+<a href="bench/kvm-18a8e9d/taritd-cold.json">taritd cold</a>).
 Results depend on the host CPU, storage, guest image and commit.</p>
 
 <h2 id="firecracker">Why not Firecracker?</h2>

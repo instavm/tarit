@@ -92,6 +92,8 @@ th, td {
   border-bottom: 1px solid var(--rule);
 }
 th { font-weight: 600; }
+th[colspan] { text-align: right; }
+th[rowspan] { vertical-align: bottom; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 dl { margin: 0 0 1rem; }

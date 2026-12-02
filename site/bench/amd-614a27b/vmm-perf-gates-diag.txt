@@ -1,0 +1,31 @@
+== disk, repeat (TMPDIR unset -> /tmp on /dev/nvme0n1p5 ext4) ==
+2026-12-02T20:45:45Z
+== perf gates (host: bench-host, iterations: 100) ==
+  PASS  cold create -> first exec          median=    93 p95=    95 p99=    96 ms (p99 <= 700)
+  PASS  snapshot (full)                    median=    50 p95=    90 p99=   162 ms (p99 <= 350)
+  PASS  snapshot (diff)                    median=     4 p95=     7 p99=    17 ms (p99 <= 80)
+  PASS  restore -> first exec              median=    16 p95=    17 p99=    17 ms (p99 <= 700)
+  FAIL  suspend                            median=   139 p95=   209 p99=   414 ms (p99 <= 350)
+  PASS  resume -> first exec               median=    40 p95=    50 p99=    53 ms (p99 <= 250)
+  PASS  suspend -> resume -> first exec    median=   180 p95=   261 p99=   464 ms (p99 <= 600)
+  PASS  VMM RSS                            median= 48346 p95= 48780 p99= 48812 KB (p99 <= 131072)
+  lifecycle success rate: 100/100 (100.0%)
+  warm handout: not measured here (warm-pool assignment is an orchestrator operation, not a VMM API)
+perf: REGRESSION vs p99 ceilings
+
+== tmpfs (TMPDIR=/dev/shm/tarit-perf) ==
+2026-12-02T20:46:30Z
+== perf gates (host: bench-host, iterations: 100) ==
+  PASS  cold create -> first exec          median=    94 p95=    96 p99=   101 ms (p99 <= 700)
+  PASS  snapshot (full)                    median=    26 p95=    26 p99=    26 ms (p99 <= 350)
+  PASS  snapshot (diff)                    median=     2 p95=     2 p99=     2 ms (p99 <= 80)
+  PASS  restore -> first exec              median=    16 p95=    17 p99=    17 ms (p99 <= 700)
+  PASS  suspend                            median=   172 p95=   175 p99=   176 ms (p99 <= 350)
+  PASS  resume -> first exec               median=    13 p95=    15 p99=    15 ms (p99 <= 250)
+  PASS  suspend -> resume -> first exec    median=   184 p95=   185 p99=   186 ms (p99 <= 600)
+  PASS  VMM RSS                            median= 48512 p95= 48912 p99= 48952 KB (p99 <= 131072)
+  lifecycle success rate: 100/100 (100.0%)
+  warm handout: not measured here (warm-pool assignment is an orchestrator operation, not a VMM API)
+perf: all p99 gates within ceilings
+
+== diag done ==
