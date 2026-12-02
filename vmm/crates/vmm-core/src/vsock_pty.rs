@@ -91,9 +91,30 @@ fn spawn_copy_thread(
     writer: UnixStream,
     wake: Option<EventFd>,
 ) -> io::Result<JoinHandle<io::Result<u64>>> {
+    spawn_confined_copy_thread(name, reader, writer, wake, || {
+        vmm_jailer::seccomp::SeccompProfile::helper().install()
+    })
+}
+
+fn spawn_confined_copy_thread(
+    name: &str,
+    reader: UnixStream,
+    writer: UnixStream,
+    wake: Option<EventFd>,
+    confine: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> io::Result<JoinHandle<io::Result<u64>>> {
     std::thread::Builder::new()
         .name(name.into())
-        .spawn(move || copy_stream(reader, writer, wake))
+        .spawn(move || {
+            if let Err(e) = confine() {
+                // The sibling relay holds clones of both sockets. Shut them
+                // down so it and the client see EOF instead of blocking.
+                let _ = reader.shutdown(Shutdown::Both);
+                let _ = writer.shutdown(Shutdown::Both);
+                return Err(io::Error::other(format!("install PTY relay sandbox: {e}")));
+            }
+            copy_stream(reader, writer, wake)
+        })
 }
 
 fn join_copy_thread(handle: JoinHandle<io::Result<u64>>) -> io::Result<()> {
@@ -145,4 +166,47 @@ fn is_shutdown_error(kind: io::ErrorKind) -> bool {
             | io::ErrorKind::NotConnected
             | io::ErrorKind::UnexpectedEof
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn failed_relay_confinement_unblocks_sibling_and_client() {
+        let (mut client, host_stream) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (guest_peer, guest_stream) = UnixStream::pair().unwrap();
+        // Wired as in relay_bidirectional, but the host-to-guest relay cannot
+        // confine itself. Both peers stay open and idle.
+        let failed = spawn_confined_copy_thread(
+            "pty-test-fail",
+            host_stream.try_clone().unwrap(),
+            guest_stream.try_clone().unwrap(),
+            None,
+            || Err("denied".into()),
+        )
+        .unwrap();
+        let sibling =
+            spawn_confined_copy_thread("pty-test-ok", guest_stream, host_stream, None, || Ok(()))
+                .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send((join_copy_thread(failed), join_copy_thread(sibling)));
+        });
+        let (failed, sibling) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("PTY relays hung after a confinement failure");
+        assert!(failed
+            .unwrap_err()
+            .to_string()
+            .contains("install PTY relay sandbox"));
+        sibling.unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).unwrap(), 0, "client must see EOF");
+        drop(guest_peer);
+    }
 }

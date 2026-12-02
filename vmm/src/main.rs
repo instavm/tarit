@@ -845,6 +845,14 @@ fn run(
         let _ = (jail_dir, uid, gid);
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        install_seccomp_baseline()?;
+        vmm_jailer::seccomp::SeccompProfile::coordinator()
+            .install()
+            .map_err(anyhow::Error::msg)?;
+    }
+
     let volumes = build_volume_configs(rootfs.as_deref(), &volume, &overlay)?;
     if let Some(rfs) = &rootfs {
         log::info!("rootfs: {rfs} (attached as /dev/vda, read-write)");
@@ -1271,6 +1279,7 @@ fn restore(
             netns: String::new(),
             isolate_network: false,
         };
+        preopen_userfaultfd_device();
         vmm_jailer::jail(&cfg).map_err(|e| anyhow::anyhow!("jail: {e}"))?;
         log::info!("jailer confinement applied: chroot={chroot_dir} uid={uid} gid={gid}");
     }
@@ -1278,24 +1287,39 @@ fn restore(
     {
         let _ = (jail_dir, uid, gid);
     }
+    #[cfg(target_os = "linux")]
+    install_seccomp_baseline()?;
 
     log::info!("restore: snapshot={snapshot}");
-    let controller = vmm_core::VmmController::new();
-    controller
-        .restore_with_memory_target(
-            &snapshot,
-            None,
-            None,
-            None,
-            memory_policy.into(),
-            None,
-            target_memory_mib,
-        )
-        .map_err(|e| anyhow::anyhow!("restore: {e}"))?;
+    let controller = std::sync::Arc::new(vmm_core::VmmController::new());
+    // Start the signal waiter before any VM thread so every thread inherits
+    // the blocked mask, and SIGTERM/SIGINT still end a slow restore.
+    let shutdown = vmm_api::rpc::start_shutdown_waiter(controller.clone(), socket.to_string())?;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                vmm_jailer::seccomp::SeccompProfile::coordinator()
+                    .install()
+                    .map_err(anyhow::Error::msg)?;
+                controller
+                    .restore_with_memory_target(
+                        &snapshot,
+                        None,
+                        None,
+                        None,
+                        memory_policy.into(),
+                        None,
+                        target_memory_mib,
+                    )
+                    .map_err(|e| anyhow::anyhow!("restore: {e}"))
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("restore worker panicked"))?
+    })?;
     // Keep the restored VM alive and controllable: this process now serves
     // its API, exactly as `vmm serve` followed by a `restore` request would.
     println!("Restored VM from {snapshot}; serving its API on {socket}");
-    vmm_api::rpc::serve_with_controller(socket, controller)
+    vmm_api::rpc::serve_restored(socket, controller, shutdown)
         .map_err(|e| anyhow::anyhow!("api serve: {e}"))
 }
 
@@ -1387,6 +1411,7 @@ fn serve(socket: &str, jail: ServeJailOptions, cgroup: ServeCgroupArgs) -> Resul
                 }
             }
         }
+        preopen_userfaultfd_device();
         vmm_jailer::jail(&cfg).map_err(|e| anyhow::anyhow!("jail: {e}"))?;
         netns_entered = netns.is_some();
         log::info!("jailer confinement applied: chroot={chroot_dir} uid={uid} gid={gid}");
@@ -1397,10 +1422,8 @@ fn serve(socket: &str, jail: ServeJailOptions, cgroup: ServeCgroupArgs) -> Resul
             apply_serve_cgroup(cgroup_path, cgroup_limits.as_ref())?;
         }
     }
-    // If we entered a per-VM network namespace, egress enforcement is safe:
-    // programming the netfilter `output` hook then only affects this isolated
-    // netns, never the host. Signal the RPC egress handler to apply rules for
-    // real; without a netns it stays compile-only so it can't drop host egress.
+    // In a named netns an egress request expects enforcement. The RPC must
+    // report that taritd is required, instead of reporting compile-only success.
     #[cfg(target_os = "linux")]
     if netns_entered {
         std::env::set_var("VMM_EGRESS_ENFORCE", "1");
@@ -1421,9 +1444,30 @@ fn serve(socket: &str, jail: ServeJailOptions, cgroup: ServeCgroupArgs) -> Resul
             cgroup_limits,
         );
     }
+    #[cfg(target_os = "linux")]
+    install_seccomp_baseline()?;
 
     log::info!("serve: API on {socket}");
     vmm_api::rpc::serve(socket).map_err(|e| anyhow::anyhow!("api serve: {e}"))
+}
+
+/// Keep `/dev/userfaultfd` open for lazy restores. This must run before the
+/// jail so the node can remain private to the launcher.
+#[cfg(target_os = "linux")]
+fn preopen_userfaultfd_device() {
+    if let Err(error) = vmm_memory_backend::preopen_userfaultfd_device() {
+        log::warn!("pre-open /dev/userfaultfd: {error}; lazy restore requires an accessible node in the jail");
+    }
+}
+
+/// Confine every thread of a VMM before it owns a VM. No other thread exists
+/// yet, so each later thread inherits this baseline and stacks its role
+/// filter on top.
+#[cfg(target_os = "linux")]
+fn install_seccomp_baseline() -> Result<()> {
+    vmm_jailer::seccomp::SeccompProfile::vmm()
+        .install()
+        .map_err(|e| anyhow::anyhow!("seccomp baseline: {e}"))
 }
 
 fn resolve_jailed_seccomp(jail_dir: Option<&str>, compatibility_flag: bool) -> Result<bool> {

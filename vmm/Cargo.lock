@@ -916,6 +916,7 @@ dependencies = [
  "tarit-proto",
  "thiserror 1.0.69",
  "vmm-core",
+ "vmm-jailer",
  "vmm-net",
 ]
 
@@ -1035,6 +1036,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "vm-memory 0.18.0",
+ "vmm-jailer",
  "vmm-sys-util 0.12.1",
 ]
 

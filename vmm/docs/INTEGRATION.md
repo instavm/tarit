@@ -172,7 +172,7 @@ After this request, the connection becomes a PTY stream. No JSON `ApiResponse` i
 }
 ```
 
-Rules are `cidr:port/proto` or bare `cidr`. `allow_existing` defaults to `false`. Enforcement is intended for a per-VM network namespace started with `serve --netns`; without a netns, the VMM validates and reports rule counts without applying host-wide nftables changes.
+Rules are `cidr:port/proto` or bare `cidr`. `allow_existing` defaults to `false`. The VMM validates the rules and reports the rule count without applying nftables changes. It does not enforce them itself: under `serve --netns` the request returns an error, because the VMM's seccomp filters do not let it run `nft`. Apply egress policy through `taritd`, which enforces it on the host.
 
 ### `status`
 

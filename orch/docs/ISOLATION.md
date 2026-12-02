@@ -70,6 +70,29 @@ never a production recovery path. The privilege-dropped launcher remains in the
 host PID and network namespaces only to supervise the namespace child; it holds
 no Linux capabilities and does not process guest requests.
 
+## Tenant identity for a fronting service
+
+Assign each customer a distinct taritd tenant. A trusted backend can use one
+`service` key and name the authenticated customer's tenant in
+`X-Tarit-On-Behalf-Of` on each request. Taritd checks the asserted tenant's
+quota and ownership of VMs, snapshots, volumes and shares. The service role
+cannot bypass snapshot ownership, supply host paths on create, skip required
+image signatures or use admin routes. Admin tenants must be outside the
+service namespace. See [Service keys](CONFIGURATION.md#service-keys).
+
+Native shells bypass whatever authorization the platform applies in its own
+guest agent, so for service tenants `/v1/execute*`, PTY sessions, SSH key
+registration and the SSH gateway are refused unless
+`TARIT_SERVICE_SHELL_ACCESS=1`.
+
+A private share proxies to a guest that its customer controls as root. When
+the share's owner is in a service namespace or its VM was created through a
+service key, it therefore strips the caller's `Authorization` and `Cookie` by
+default, and
+`TARIT_SHARE_PRIVATE_FORWARD_HEADERS` restricts it to an exact allowlist of
+client headers. A platform relaying to its own agent through a share should
+build a fresh request carrying only the headers that agent needs.
+
 ## Verified (bare metal, c8i.metal-48xl)
 
 - VM A writes `/iso.txt`; `test -w /` → exit 0 (writable).

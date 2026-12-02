@@ -714,6 +714,19 @@ mod tests {
     }
 
     #[test]
+    fn token_for_the_longest_assertable_owner_fits_the_verifier_limit() {
+        let signer = ShareTokenSigner::new([7u8; 32], Duration::from_secs(300));
+        let share = ShareRecord {
+            owner_key: "s".repeat(crate::config::MAX_ASSERTED_TENANT_LEN),
+            token_version: u64::MAX,
+            ..test_private_share(0)
+        };
+        let token = signer.issue(&share, Timestamp::now()).unwrap();
+        assert!(token.len() <= super::MAX_SHARE_TOKEN_LEN, "{}", token.len());
+        assert!(signer.verify(&token, &share, Timestamp::now()).is_ok());
+    }
+
+    #[test]
     fn token_rejects_malformed_noncanonical_and_wrong_owner_input_without_panicking() {
         let signer = ShareTokenSigner::new([7u8; 32], Duration::from_secs(300));
         let share = test_private_share(4);
