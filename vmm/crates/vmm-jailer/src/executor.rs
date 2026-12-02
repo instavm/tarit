@@ -430,7 +430,7 @@ fn pivot_into_jail(dir: &str) -> Result<(), JailerError> {
     };
     let failure = |step| {
         JailerError::Namespace(format!(
-            "{step} jail {dir}: {}",
+            "{step} jail {dir}: {} (needs Linux 5.2 or newer with open_tree, move_mount and pivot_root permitted)",
             std::io::Error::last_os_error()
         ))
     };

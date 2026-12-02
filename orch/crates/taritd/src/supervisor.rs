@@ -197,6 +197,37 @@ fn inherit_vmm_fds(command: &mut Command, keep: Vec<libc::c_int>) {
     }
 }
 
+/// The pre-exec sweep needs `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11).
+/// Probe once in taritd so an older or filtered host gets this message rather
+/// than a bare errno from the child.
+#[cfg(target_os = "linux")]
+fn close_range_cloexec_supported() -> Result<(), OrchError> {
+    static PROBE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            // A range above every possible descriptor: checks the flag, changes nothing.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    u32::MAX,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().to_string())
+            }
+        })
+        .clone()
+        .map_err(|error| {
+            OrchError::Internal(format!(
+                "VMM launch requires close_range(CLOSE_RANGE_CLOEXEC), Linux 5.11 or newer, permitted by any syscall filter on taritd: {error}"
+            ))
+        })
+}
+
 /// Best-effort Stop before teardown kills the VMM. Bounded by
 /// `TEARDOWN_STOP_TIMEOUT` so a hung VMM (stopped, wedged) cannot hold a
 /// delete, an idle-warm reclaim or a shutdown sweep for the client's default
@@ -6145,6 +6176,12 @@ impl VmmSupervisor {
                 self.shutdown_error(),
             ));
         }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = close_range_cloexec_supported() {
+            drop(boot_gate);
+            drop(overlay_writer.take());
+            return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
+        }
         let program = match (&runtime.jail, &runtime.vmm_directory) {
             (Some(_), Some(directory)) => Ok(staged_vmm_program(directory)),
             (Some(_), None) => Err(std::io::Error::other("jailed VMM was not staged")),
@@ -10825,6 +10862,20 @@ mod tests {
             .unwrap();
         assert_eq!(status.code(), Some(7));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn close_range_probe_changes_no_descriptor() {
+        let file = File::open("/dev/null").unwrap();
+        let fd = file.as_raw_fd();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        // Hosts running these tests are 5.11+, as the descriptor sweep requires.
+        close_range_cloexec_supported().unwrap();
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
     }
 
     #[cfg(target_os = "linux")]
