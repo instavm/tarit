@@ -1085,14 +1085,36 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        for (shells_enabled, owner, accepted) in [
-            (false, "svc.alice", false),
-            (true, "svc.alice", true),
-            (false, "test-owner", true),
+        let alice_key_id = ApiKeyRegistry::from_plaintext_entries(vec![(
+            "alice-key".into(),
+            "svc.alice".into(),
+            ApiRole::User,
+            0,
+        )])
+        .unwrap()
+        .resolve("alice-key")
+        .unwrap()
+        .api_key_id;
+        let service_key_id = "service:abc/svc.alice";
+        // svc.bob acts only through the service key; svc.alice also has her
+        // own user key.
+        for (shells_enabled, owner, vm_key_id, accepted) in [
+            (false, "svc.bob", None, false),
+            (false, "svc.bob", Some("other-key-id"), false),
+            (true, "svc.bob", None, true),
+            (false, "test-owner", None, true),
+            (false, "test-owner", Some(service_key_id), false),
+            // A direct tenant's own VM stays reachable over SSH.
+            (false, "svc.alice", Some(alice_key_id.as_str()), true),
+            (false, "svc.alice", None, true),
+            // A VM a service request created for her does not.
+            (false, "svc.alice", Some(service_key_id), false),
+            (true, "svc.alice", Some(service_key_id), true),
         ] {
             let mut state = test_state();
             state.config.api_keys = ApiKeyRegistry::from_plaintext_entries(vec![
                 ("tenant-a-key".into(), "tenant-a".into(), ApiRole::User, 1),
+                ("alice-key".into(), "svc.alice".into(), ApiRole::User, 0),
                 ("service-key".into(), "svc".into(), ApiRole::Service, 0),
             ])
             .unwrap()
@@ -1114,6 +1136,15 @@ mod tests {
                 .unwrap();
             let vm_id = Uuid::new_v4();
             insert_vm_record(&state, vm_id, owner);
+            if let Some(vm_key_id) = vm_key_id {
+                state
+                    .vm_cache
+                    .write()
+                    .unwrap()
+                    .get_mut(&vm_id)
+                    .unwrap()
+                    .api_key_id = Some(vm_key_id.into());
+            }
             let mut handler = GatewayHandler::new(state, None);
 
             let auth = runtime
@@ -1123,7 +1154,7 @@ mod tests {
             assert_eq!(
                 matches!(auth, server::Auth::Accept),
                 accepted,
-                "{owner} enabled={shells_enabled}"
+                "{owner} {vm_key_id:?} enabled={shells_enabled}"
             );
             assert_eq!(handler.auth.is_some(), accepted);
         }

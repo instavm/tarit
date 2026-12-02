@@ -49,8 +49,10 @@ as the owner for VMs, snapshots, volumes, shares, execution results and keys.
 - Native exec, PTY and SSH key registration require
   `TARIT_SERVICE_SHELL_ACCESS=1` for service requests. The SSH listener
   applies this switch to every owner inside the service namespace, including
-  previously registered SSH keys. VMs attributed to a service key retain this
-  protection after key removal.
+  previously registered SSH keys, except that a tenant with its own `user` key
+  keeps SSH to VMs that no service request created (that key can already
+  exec on them). VMs attributed to a service key retain this protection after
+  key removal.
 - User keys may name tenants inside the namespace. Admin tenants must stay
   outside it. The bare namespace is reserved and service namespaces cannot nest.
 - Upgrade all fleet members before enabling service keys. Configure the

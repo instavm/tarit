@@ -506,7 +506,15 @@ impl ApiKeyRegistry {
         owner: &str,
         vm_key_id: Option<&str>,
     ) -> bool {
-        self.service_shell_access || !self.involves_service(owner, vm_key_id)
+        // A tenant with its own user key can already exec and open PTYs on
+        // every VM it owns, so its VMs stay reachable unless a service request
+        // created them.
+        self.service_shell_access
+            || !self.involves_service(owner, vm_key_id)
+            || (!vm_key_id.is_some_and(|id| id.starts_with("service:"))
+                && self.entries.iter().any(|entry| {
+                    entry.identity.role == ApiRole::User && entry.identity.tenant == owner
+                }))
     }
 
     /// Keep admin tenants and other services outside the delegation boundary.
@@ -2962,6 +2970,21 @@ mod tests {
 
         let revoked = ApiKeyRegistry::default();
         assert!(!revoked.native_shell_allowed_for_owner(&alice.tenant, Some(&alice.api_key_id)));
+
+        // A namespace tenant with its own user key keeps SSH to VMs that no
+        // service request created.
+        let direct = ApiKeyRegistry::from_plaintext_entries(
+            parse_api_keys_env("alice-key:svc.alice:user,service-key:svc:service").unwrap(),
+        )
+        .unwrap();
+        let alice_key_id = direct.resolve("alice-key").unwrap().api_key_id;
+        assert!(direct.native_shell_allowed_for_owner("svc.alice", Some(&alice_key_id)));
+        assert!(direct.native_shell_allowed_for_owner("svc.alice", None));
+        assert!(!direct.native_shell_allowed_for_owner("svc.alice", Some(&alice.api_key_id)));
+        assert!(!direct.native_shell_allowed_for_owner("svc.bob", Some(&alice_key_id)));
+        assert!(!direct.native_shell_allowed_for_owner("svc.bob", None));
+        // Shares still treat her as a service tenant.
+        assert!(direct.involves_service("svc.alice", Some(&alice_key_id)));
 
         let enabled = service_registry().with_service_shell_access(true);
         assert!(enabled.ensure_native_shell(&alice).is_ok());
