@@ -155,6 +155,30 @@ while IFS='|' read -r name kernel rootfs; do
       tail -80 "$log" >&2
       exit 1
     }
+    if [ "${TARIT_SOAK_TENANT_ISOLATION:-0}" = 1 ]; then
+      tenant_log="$LOG_DIR/${name}-round-${round}-tenants.log"
+      (
+        set -e
+        # A second gate owns its daemon, SQLite DB, socket tree and process group.
+        # Its local_block files also belong to this round.
+        tenant_images=$(mktemp -d "$SOCKET_ROOT/tarit-tenant-images.XXXXXX")
+        trap 'find "$tenant_images" -depth -delete' EXIT
+        secret=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+        export TARIT_SOAK_KEY_A="$secret-a" TARIT_SOAK_KEY_B="$secret-b"
+        export TARIT_SOAK_SERVICE_KEY="$secret-service" TARIT_SOAK_SERVICE_NAMESPACE=soak-svc
+        export TARIT_API_KEYS="$TARIT_SOAK_KEY_A:soak-a:user:2,$TARIT_SOAK_KEY_B:soak-b:user:2,$TARIT_SOAK_SERVICE_KEY:$TARIT_SOAK_SERVICE_NAMESPACE:service:2"
+        export TARIT_SERVICE_SHELL_ACCESS=1 TARIT_IMAGES_DIR="$tenant_images"
+        env TARITD_BIN="$TARITD" TARIT_VMM_BIN="$VMM" TARIT_KERNEL="$kernel" \
+          TARIT_ROOTFS="$rootfs" TARIT_TEST_SOCKET_ROOT="$SOCKET_ROOT" \
+          TARIT_LIFECYCLE_MAX_VMS=6 TARIT_LIFECYCLE_MAX_VCPUS=6 \
+          TARIT_LIFECYCLE_MAX_MEMORY_MIB=1536 TARIT_LIFECYCLE_SEEDS="$seed" \
+          TARIT_LIFECYCLE_STEPS="$STEPS" TARIT_LIFECYCLE_DRIVER_ARGS='' \
+          TARIT_LIFECYCLE_DRIVER="$ROOT/orch/tests/soak_phases/tenant_isolation.py" \
+          "$STATE_GATE"
+        test -z "$(find "$tenant_images" -type f -print -quit)"
+      ) >"$tenant_log" 2>&1
+      grep -Fx "TENANT_ISOLATION_PASS seed=$seed steps=$STEPS" "$tenant_log"
+    fi
     assert_no_test_runtime
     trim_storage
     current_free=$(available_bytes)
