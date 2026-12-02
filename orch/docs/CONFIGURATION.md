@@ -15,9 +15,9 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | `TARIT_API_KEY` | string | unset | Single public API key. When set, it adds tenant `default`, role `admin`, and unlimited VM quota (`max_vms = 0`). Empty values are rejected. |
 | `TARIT_API_KEYS` | comma-separated string | unset | Multi-key config. Format is `key:tenant:role[:max_vms]`. `role` is `admin`, `user` or `service` (see [Service keys](#service-keys)). Omitted or `0` `max_vms` means unlimited. Entries are added to any TOML keys. |
 | `TARIT_SERVICE_SHELL_ACCESS` | bool | `false` | Enable native exec, PTY, SSH key registration and SSH gateway access for service tenants. Defaults to off in every mode, including production. See [Service keys](#service-keys). |
-| `TARIT_LISTEN` | socket address | `0.0.0.0:8080` | HTTP bind address for public and internal routes. Invalid socket addresses are rejected. |
+| `TARIT_LISTEN` | socket address | `0.0.0.0:8080` | HTTP bind address for the public API. Peer routes (`/internal/v1/*`) are served only on `TARIT_PEER_LISTEN`. Invalid socket addresses are rejected. |
 | `TARIT_HOST_ID` | string | output of `hostname`, else `localhost` | Stable node identity used in local records and fleet ownership. |
-| `TARIT_RPC_ADDR` | string | `http://{listen.ip()}:{listen.port()}` | HTTP(S) origin advertised to peers. In cluster mode, set this to an address other nodes can reach; HTTPS is required unless insecure peer HTTP is explicitly enabled for development. |
+| `TARIT_RPC_ADDR` | string | `http://{listen.ip()}:{listen.port()}` | HTTP(S) origin advertised to peers. In cluster mode, set this to the address other nodes use to reach this node's `TARIT_PEER_LISTEN`; HTTPS is required unless insecure peer HTTP is explicitly enabled for development. |
 | `TARIT_VMM_BIN` | path | `vmm` (looked up on `PATH`) | Path to the rust-vmm based `vmm` binary. `~/` is expanded. |
 | `TARIT_KERNEL` | path | `/tmp/vmlinux.microvm` | Default guest kernel path used when a create request omits `kernel_path`. `make guest` writes the release kernel to `guest-assets/vmlinux`. `~/` is expanded. |
 | `TARIT_ROOTFS` | path | `/tmp/debian-rootfs.ext4` | Default rootfs path used when a create request omits `rootfs_path`. `~/` is expanded. |
@@ -69,7 +69,11 @@ namespace and must derive the tenant ID from its own authenticated customer.
 | --- | --- | --- | --- |
 | `TARIT_DATABASE_URL` | string | unset | PostgreSQL fleet registry URL. Empty string is treated as unset. Setting this enables distributed fleet behavior. `TARIT_PRODUCTION=1` requires `sslmode=require` unless every host is a Unix socket, because the default `sslmode=prefer` silently falls back to plaintext. |
 | `TARIT_PEER_SECRET` | string | random local-only value | Key for short-lived, source/target-bound peer request HMACs. It is never sent on the wire. Explicit values must be at least 32 characters and cannot be `dev-peer-secret`; cluster mode requires this variable. |
-| `TARIT_ALLOW_INSECURE_PEER_HTTP` | bool | `false` | Permit `http://` peer origins in cluster mode. Use only on an isolated development network; production mode forbids it. When set, `TARIT_PEER_LISTEN` and an IP-literal `TARIT_RPC_ADDR` must be loopback or private (RFC 1918 / IPv6 unique-local `fc00::/7`; wildcard binds are refused), and startup logs a loud `INSECURE` warning. |
+| `TARIT_PEER_LISTEN` | socket address | unset | Dedicated listener for peer routes (`/internal/v1/*`). Required in cluster mode. It serves mutual TLS when the three `TARIT_PEER_TLS_*` variables are set, and plain HTTP only with `TARIT_ALLOW_INSECURE_PEER_HTTP=1`. |
+| `TARIT_PEER_TLS_CERT` | path | unset | PEM certificate chain this node presents on the peer listener and as a client to other nodes. Its SAN must match the `TARIT_RPC_ADDR` host, and it needs both the `serverAuth` and `clientAuth` extended key usages. |
+| `TARIT_PEER_TLS_KEY` | path | unset | PEM private key for `TARIT_PEER_TLS_CERT`. Must be a regular file, not a symbolic link, with no group or other permissions. |
+| `TARIT_PEER_TLS_CLIENT_CA` | path | unset | PEM CA bundle trusted for peer certificates in both directions: client certificates on this node's listener, and server certificates of the nodes it calls. The three `TARIT_PEER_TLS_*` variables must be set together. Cluster mode requires them unless `TARIT_ALLOW_INSECURE_PEER_HTTP=1`; `TARIT_PRODUCTION=1` always requires them. |
+| `TARIT_ALLOW_INSECURE_PEER_HTTP` | bool | `false` | Permit `http://` peer origins and a plain HTTP peer listener in cluster mode, without mutual TLS. Use only on an isolated development network; production mode forbids it, and it cannot be combined with the `TARIT_PEER_TLS_*` variables. When set, `TARIT_PEER_LISTEN` and an IP-literal `TARIT_RPC_ADDR` must be loopback or private (RFC 1918 / IPv6 unique-local `fc00::/7`; wildcard binds are refused), and startup logs a loud `INSECURE` warning. |
 | `TARIT_PRODUCTION` | bool | `false` | Enforce the strict production configuration gates, including per-VM PID and network namespaces. This does not by itself satisfy every release gate in `PRODUCTION_READINESS.md`. |
 | `TARIT_IMAGE_REQUIRE_SIGNATURE` | bool | `false` | Require registered OCI images to have been verified with the currently configured cosign public key. `TARIT_PRODUCTION=1` requires this setting. Non-admin production creates must name a registered image and cannot fall back to the raw node default rootfs. |
 | `TARIT_IMAGE_COSIGN_KEY` | path | unset | Trusted cosign public key used at image admission. The key is hashed into the immutable image record; rotating the configured key fences images admitted by the old policy until they are explicitly readmitted or the old key is restored. |
@@ -366,8 +370,11 @@ export TARIT_PEER_SECRET='replace-with-a-long-random-peer-secret'
 export TARIT_DATABASE_URL='postgres://user:password@postgres.example:5432/taritd?sslmode=require'
 export TARIT_HOST_ID='node-a'
 export TARIT_LISTEN='0.0.0.0:8080'
-# HTTPS endpoint supplied by the private peer TLS proxy.
+export TARIT_PEER_LISTEN='10.0.1.10:8443'
 export TARIT_RPC_ADDR='https://node-a.peer.example.com:8443'
+export TARIT_PEER_TLS_CERT='/etc/taritd/peer/node-a.pem'
+export TARIT_PEER_TLS_KEY='/etc/taritd/peer/node-a.key'
+export TARIT_PEER_TLS_CLIENT_CA='/etc/taritd/peer/ca.pem'
 export TARIT_VMM_BIN='/opt/taritd/bin/vmm'
 export TARIT_KERNEL='/var/lib/taritd/vmlinux'
 export TARIT_ROOTFS='/var/lib/taritd/rootfs.ext4'
@@ -380,14 +387,22 @@ export TARIT_MAX_MEMORY_MIB='65536'
 # export TARIT_RDS_CA_FILE="$HOME/.taritd/rds-global-bundle.pem"
 ```
 
-Nodes B and C should use the same API key, peer secret, database URL, VMM binary, kernel, and rootfs, but distinct `TARIT_HOST_ID`, `TARIT_RPC_ADDR`, `TARIT_SOCKET_DIR`, `TARIT_DB`, and usually `TARIT_IMAGES_DIR`.
-The HTTPS proxy must deny every route except `/internal/v1/*`, support WebSocket
-upgrades, and preserve the method, path, query, body, and `X-Tarit-*` headers
-exactly; `taritd` performs the request-HMAC authentication. Its certificate SAN
-must match the `TARIT_RPC_ADDR` host and chain to the WebPKI roots used by the
-built-in Rustls clients. There is no custom peer-CA setting yet. For an isolated
-development cluster without a compatible TLS proxy, use a private `http://`
-origin and set `TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
+Nodes B and C should use the same API key, peer secret, database URL, peer CA
+bundle, VMM binary, kernel, and rootfs, but distinct `TARIT_HOST_ID`,
+`TARIT_PEER_LISTEN`, `TARIT_RPC_ADDR`, peer certificate and key, `TARIT_SOCKET_DIR`,
+`TARIT_DB`, and usually `TARIT_IMAGES_DIR`.
+
+`TARIT_PEER_LISTEN` serves only `/internal/v1/*`, and `TARIT_LISTEN` does not
+serve those routes. Each peer request carries a request HMAC keyed by
+`TARIT_PEER_SECRET` and must come over a TLS connection whose client certificate
+is the one the sending node registered: at startup each node records the SHA-256
+of its leaf certificate in the fleet registry. A new leaf certificate takes effect
+when the node restarts. To rotate the CA, put the old and new CA in every node's
+bundle, move each node to a certificate from the new CA, then remove the old CA.
+
+For an isolated development cluster, omit the `TARIT_PEER_TLS_*` variables, use
+private `http://` origins and a private `TARIT_PEER_LISTEN`, and set
+`TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
 
 ## Startup validation rules
 
@@ -401,6 +416,12 @@ origin and set `TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
 - Cluster peer origins must use HTTPS unless
   `TARIT_ALLOW_INSECURE_PEER_HTTP=1`; production mode always forbids insecure
   peer HTTP.
+- Cluster mode requires `TARIT_PEER_LISTEN`: `fleet mode requires a dedicated TARIT_PEER_LISTEN`.
+- The three `TARIT_PEER_TLS_*` variables must be set together, and only with
+  `TARIT_PEER_LISTEN`. Cluster mode requires them unless
+  `TARIT_ALLOW_INSECURE_PEER_HTTP=1`: `fleet peer RPC requires mutual TLS
+  certificate, key, and client CA configuration`. `TARIT_PRODUCTION=1` always
+  requires them, and insecure peer HTTP cannot be combined with them.
 - With `TARIT_ALLOW_INSECURE_PEER_HTTP=1`, `TARIT_PEER_LISTEN` and an
   IP-literal `TARIT_RPC_ADDR` must be loopback or private (IPv4 RFC 1918, IPv6
   `fc00::/7`); a public or wildcard (`0.0.0.0`, `::`) address is refused with

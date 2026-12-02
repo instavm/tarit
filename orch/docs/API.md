@@ -760,13 +760,15 @@ Status codes: `200`, `401`, `500`.
 
 ## Internal peer API
 
-Internal routes are currently mounted on the same HTTP listener. Each request
-uses a short-lived HMAC bound to method, path, body hash, nonce, source host, and
-target host; caller identity is signed separately and replay protected. The
-shared key is never transmitted, and the legacy `X-Peer-Secret` header is
-rejected. This is not a substitute for a separate internal listener with mTLS
-and host-session fencing; keep `/internal/v1/*` unreachable from public
-networks.
+Internal routes are served only on the dedicated peer listener,
+`TARIT_PEER_LISTEN`, never on `TARIT_LISTEN`. In cluster mode that listener
+requires mutual TLS unless `TARIT_ALLOW_INSECURE_PEER_HTTP=1` is set for
+development. Each request uses a short-lived HMAC bound to method, path, body
+hash, nonce, source host, and target host; caller identity is signed separately
+and replay protected. The shared key is never transmitted, and the legacy
+`X-Peer-Secret` header is rejected. The client certificate must match the leaf
+certificate the source node registered for its current boot session. Keep the
+peer listener unreachable from public networks.
 
 ### Internal endpoint table
 

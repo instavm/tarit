@@ -76,7 +76,7 @@ taritd metrics
 
 ## Quickstart: three-node cluster with shared PostgreSQL
 
-Create one PostgreSQL database reachable from all nodes. The schema is created automatically on startup. Every node must use the same `TARIT_DATABASE_URL`, same strong `TARIT_PEER_SECRET`, and distinct host identity, listen address, advertised RPC address, socket directory, and SQLite path.
+Create one PostgreSQL database reachable from all nodes. The schema is created automatically on startup. Every node must use the same `TARIT_DATABASE_URL`, same strong `TARIT_PEER_SECRET`, the same peer CA bundle, and distinct host identity, peer listener, advertised RPC address, peer certificate, socket directory, and SQLite path. Peer requests use a dedicated mutual-TLS listener; see [Configuration](docs/CONFIGURATION.md#cluster-and-durability).
 
 Node A:
 
@@ -86,31 +86,41 @@ export TARIT_PEER_SECRET='replace-with-a-long-random-peer-secret'
 export TARIT_DATABASE_URL='postgres://taritd:password@postgres.example:5432/taritd?sslmode=require'
 export TARIT_HOST_ID='node-a'
 export TARIT_LISTEN='0.0.0.0:8080'
-export TARIT_RPC_ADDR='http://10.0.1.10:8080'
+export TARIT_PEER_LISTEN='10.0.1.10:8443'
+export TARIT_RPC_ADDR='https://node-a.peer.example.com:8443'
+export TARIT_PEER_TLS_CERT='/etc/taritd/peer/node-a.pem'
+export TARIT_PEER_TLS_KEY='/etc/taritd/peer/node-a.key'
+export TARIT_PEER_TLS_CLIENT_CA='/etc/taritd/peer/ca.pem'
 export TARIT_SOCKET_DIR="$HOME/.taritd/node-a/sockets"
 export TARIT_DB="$HOME/.taritd/node-a/fleet.db"
 ./target/release/taritd
 ```
 
-Node B and C use the same API key, peer secret, database URL, kernel, rootfs, and VMM binary, but change:
+Node B and C use the same API key, peer secret, database URL, peer CA bundle, kernel, rootfs, and VMM binary, but change:
 
 ```sh
 # node-b
 export TARIT_HOST_ID='node-b'
 export TARIT_LISTEN='0.0.0.0:8080'
-export TARIT_RPC_ADDR='http://10.0.1.11:8080'
+export TARIT_PEER_LISTEN='10.0.1.11:8443'
+export TARIT_RPC_ADDR='https://node-b.peer.example.com:8443'
+export TARIT_PEER_TLS_CERT='/etc/taritd/peer/node-b.pem'
+export TARIT_PEER_TLS_KEY='/etc/taritd/peer/node-b.key'
 export TARIT_SOCKET_DIR="$HOME/.taritd/node-b/sockets"
 export TARIT_DB="$HOME/.taritd/node-b/fleet.db"
 
 # node-c
 export TARIT_HOST_ID='node-c'
 export TARIT_LISTEN='0.0.0.0:8080'
-export TARIT_RPC_ADDR='http://10.0.1.12:8080'
+export TARIT_PEER_LISTEN='10.0.1.12:8443'
+export TARIT_RPC_ADDR='https://node-c.peer.example.com:8443'
+export TARIT_PEER_TLS_CERT='/etc/taritd/peer/node-c.pem'
+export TARIT_PEER_TLS_KEY='/etc/taritd/peer/node-c.key'
 export TARIT_SOCKET_DIR="$HOME/.taritd/node-c/sockets"
 export TARIT_DB="$HOME/.taritd/node-c/fleet.db"
 ```
 
-Put a load balancer in front of `/health` on each node. Public API clients use `X-API-Key`; each key resolves to a tenant and role. Peer calls still use the shared `X-Peer-Secret`; keep them on a private network and add mTLS at the network or proxy layer when required.
+Put a load balancer in front of `/health` on each node. Public API clients use `X-API-Key`; each key resolves to a tenant and role. Peer calls go to `TARIT_PEER_LISTEN` over mutual TLS and carry a request HMAC keyed by `TARIT_PEER_SECRET`; the secret itself is never sent. Keep the peer listener on a private network.
 
 ## Placement and routing at a glance
 
@@ -263,10 +273,12 @@ The client subcommands share three global flags: `--base-url <URL>` (env `TARIT_
 | `TARIT_MAX_VMS` | No | vCPU ceiling, at least `32` | Max concurrent local VM slots, including warm pool reservations. |
 | `TARIT_MAX_VCPUS` | No | `64`, or physical cores times `TARIT_CPU_OVERCOMMIT` when warm pool is enabled | Advertised local vCPU ceiling. |
 | `TARIT_MAX_MEMORY_MIB` | No | `65536` | Advertised local memory ceiling in MiB. |
-| `TARIT_PEER_SECRET` | Cluster: yes | random local-only value | Shared secret for `X-Peer-Secret`. Explicit values must be at least 32 characters and cannot use the development default. |
+| `TARIT_PEER_SECRET` | Cluster: yes | random local-only value | Key for peer request HMACs; never sent on the wire. Explicit values must be at least 32 characters and cannot use the development default. |
 | `TARIT_DATABASE_URL` | No | unset | PostgreSQL fleet registry URL. Set to enable distributed cluster mode. |
 | `TARIT_RDS_CA_FILE` | No | unset | Extra CA bundle loaded for PostgreSQL TLS, used by RDS deployments. |
-| `TARIT_RPC_ADDR` | Cluster: yes | `http://<listen-ip>:<listen-port>` | Base URL advertised to peers in the fleet registry. Must be reachable by other nodes. |
+| `TARIT_RPC_ADDR` | Cluster: yes | `http://<listen-ip>:<listen-port>` | HTTPS origin advertised to peers in the fleet registry. Must reach this node's `TARIT_PEER_LISTEN`. |
+| `TARIT_PEER_LISTEN` | Cluster: yes | unset | Dedicated listener for peer routes (`/internal/v1/*`). |
+| `TARIT_PEER_TLS_CERT` / `TARIT_PEER_TLS_KEY` / `TARIT_PEER_TLS_CLIENT_CA` | Cluster: yes | unset | Mutual TLS on the peer listener: this node's certificate and key, and the CA bundle trusted for peers. Optional only with `TARIT_ALLOW_INSECURE_PEER_HTTP=1` on an isolated development network. |
 | `TARIT_ENABLE_NET` | No | `false` | Enable per-VM TAP, IPv4 `/30` addressing, nftables NAT, and fail-closed TAP ingress filtering. Requires `CAP_NET_ADMIN`. |
 | `TARIT_ROOTFS_READONLY` | No | `false` | Attach rootfs read-only and rewrite `root=/dev/vda rw` to `ro`. Use for shared immutable images. |
 | `TARIT_ADMISSION_TIMEOUT_MS` | No | `60000` | How long create waits and retries when the cluster is full before returning 429. |
