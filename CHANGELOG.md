@@ -41,8 +41,17 @@ versions may contain breaking changes.
   follows them as they change. `GET /v1/vms/{id}/egress-policy/resolved` shows
   what each entry currently opens. `TARIT_EGRESS_DNS_REFRESH_SECS` and
   `TARIT_EGRESS_DNS_HOLD_SECS` tune it.
+- The Python and TypeScript SDKs gain `Sandbox`, one object per VM: `run`,
+  `stream` and `spawn` for commands, `files`, `checkpoint` and `rollback`,
+  `fork_many`, hibernation, idle timeout and egress. It reads `TARIT_URL` and
+  `TARIT_API_KEY` when no address or key is passed. Python also has
+  `AsyncSandbox`.
 
 ### Changed
+
+- Python `TaritApiError` is a plain exception class instead of a frozen
+  dataclass, so it passes through `@contextmanager` blocks unchanged. Its
+  constructor, attributes and message are the same.
 
 - Live VM controls allow brief lock contention. The VM record remains readable
   during an exec, and live status now reports fresh VMM uptime and vCPU health
