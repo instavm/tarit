@@ -1290,9 +1290,11 @@ fn restore(
     #[cfg(target_os = "linux")]
     install_seccomp_baseline()?;
 
-    vmm_api::rpc::block_shutdown_signals()?;
     log::info!("restore: snapshot={snapshot}");
-    let controller = vmm_core::VmmController::new();
+    let controller = std::sync::Arc::new(vmm_core::VmmController::new());
+    // Start the signal waiter before any VM thread so every thread inherits
+    // the blocked mask, and SIGTERM/SIGINT still end a slow restore.
+    let shutdown = vmm_api::rpc::start_shutdown_waiter(controller.clone(), socket.to_string())?;
     std::thread::scope(|scope| {
         scope
             .spawn(|| -> Result<()> {
@@ -1317,7 +1319,7 @@ fn restore(
     // Keep the restored VM alive and controllable: this process now serves
     // its API, exactly as `vmm serve` followed by a `restore` request would.
     println!("Restored VM from {snapshot}; serving its API on {socket}");
-    vmm_api::rpc::serve_with_controller(socket, controller)
+    vmm_api::rpc::serve_restored(socket, controller, shutdown)
         .map_err(|e| anyhow::anyhow!("api serve: {e}"))
 }
 

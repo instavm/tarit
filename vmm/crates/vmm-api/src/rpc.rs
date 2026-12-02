@@ -12,6 +12,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use vmm_core::controller::VmmController;
 use vmm_jailer::seccomp::SeccompProfile;
@@ -425,15 +426,38 @@ pub fn serve(socket_path: &str) -> std::io::Result<()> {
 
 /// Run the API server with a pre-existing controller.
 pub fn serve_with_controller(socket_path: &str, controller: VmmController) -> std::io::Result<()> {
-    let controller = std::sync::Arc::new(controller);
+    serve_shared(socket_path, std::sync::Arc::new(controller), None)
+}
+
+/// Run the API server for a VM restored while `waiter` was already watching
+/// for shutdown signals.
+pub fn serve_restored(
+    socket_path: &str,
+    controller: std::sync::Arc<VmmController>,
+    waiter: ShutdownWaiter,
+) -> std::io::Result<()> {
+    serve_shared(socket_path, controller, Some(waiter))
+}
+
+fn serve_shared(
+    socket_path: &str,
+    controller: std::sync::Arc<VmmController>,
+    waiter: Option<ShutdownWaiter>,
+) -> std::io::Result<()> {
     remove_stale_socket(socket_path)?;
     ensure_socket_parent(socket_path)?;
+    if let Some(waiter) = &waiter {
+        // From here on a signal stops the VM and unlinks the socket.
+        waiter.serving.store(true, Ordering::Release);
+    }
     let listener = UnixListener::bind(socket_path)?;
     harden_socket_permissions(socket_path)?;
     // Handle SIGTERM/SIGINT: on shutdown, stop the VM cleanly (vCPU threads,
     // net loops, fds) and unlink the socket, so the orchestrator never leaves
     // an orphaned guest or a stale socket behind.
-    install_shutdown_handler(controller.clone(), socket_path.to_string())?;
+    if waiter.is_none() {
+        install_shutdown_handler(controller.clone(), socket_path.to_string())?;
+    }
     // Keep mutations ordered, with at most one complete frame waiting in memory.
     // Guest exec can block this worker for the full guest command timeout.
     let (control_tx, control_rx) = std::sync::mpsc::sync_channel(1);
@@ -742,7 +766,7 @@ fn peer_credentials(stream: &UnixStream) -> std::io::Result<libc::ucred> {
 
 /// Block shutdown signals before starting any VM threads. The signal waiter
 /// consumes them with sigwait, including during standalone restore.
-pub fn block_shutdown_signals() -> std::io::Result<()> {
+fn block_shutdown_signals() -> std::io::Result<()> {
     let set = shutdown_signal_set()?;
     // SAFETY: set is initialized and the previous mask is not needed.
     let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
@@ -752,9 +776,40 @@ pub fn block_shutdown_signals() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The shutdown signal waiter of a standalone restore, started before the
+/// restore so that SIGTERM/SIGINT still end the process while it runs.
+pub struct ShutdownWaiter {
+    serving: std::sync::Arc<AtomicBool>,
+}
+
+/// Block SIGTERM/SIGINT and start the waiter before a standalone restore
+/// spawns VM threads. Until [`serve_restored`] takes over, a signal exits the
+/// process at once with status 128 + signal, as the default action did: the
+/// restore cannot be interrupted and there is no socket to remove yet.
+pub fn start_shutdown_waiter(
+    controller: std::sync::Arc<VmmController>,
+    socket_path: String,
+) -> std::io::Result<ShutdownWaiter> {
+    let serving = std::sync::Arc::new(AtomicBool::new(false));
+    spawn_shutdown_waiter(controller, socket_path, serving.clone())?;
+    Ok(ShutdownWaiter { serving })
+}
+
 fn install_shutdown_handler(
     controller: std::sync::Arc<VmmController>,
     socket_path: String,
+) -> std::io::Result<()> {
+    spawn_shutdown_waiter(
+        controller,
+        socket_path,
+        std::sync::Arc::new(AtomicBool::new(true)),
+    )
+}
+
+fn spawn_shutdown_waiter(
+    controller: std::sync::Arc<VmmController>,
+    socket_path: String,
+    serving: std::sync::Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     block_shutdown_signals()?;
     let wait_set = shutdown_signal_set()?;
@@ -767,6 +822,10 @@ fn install_shutdown_handler(
             // is a valid out-pointer for the signal number returned by sigwait.
             let rc = unsafe { libc::sigwait(&wait_set, &mut sig) };
             if rc == 0 {
+                if !serving.load(Ordering::Acquire) {
+                    log::info!("received signal {sig} during restore; exiting");
+                    std::process::exit(128 + sig);
+                }
                 log::info!("received signal {sig}; shutting down VM cleanly");
             } else {
                 log::warn!("sigwait: {}", std::io::Error::from_raw_os_error(rc));
@@ -1092,6 +1151,53 @@ mod tests {
             "released snapshot survives VM stop"
         );
         std::fs::remove_file(path).expect("clean up released snapshot");
+    }
+
+    /// SIGTERM during a standalone restore ends the process promptly with
+    /// 128 + signal instead of waiting for the restore to finish.
+    #[test]
+    fn signal_during_restore_exits_promptly() {
+        use std::os::unix::process::CommandExt as _;
+        const CHILD: &str = "VMM_TEST_SIGNAL_DURING_RESTORE";
+        if std::env::var_os(CHILD).is_some() {
+            let _waiter = start_shutdown_waiter(
+                std::sync::Arc::new(VmmController::new()),
+                "unused-restore.sock".into(),
+            )
+            .unwrap();
+            // Stand in for a restore that does not finish.
+            std::thread::sleep(Duration::from_secs(120));
+            return;
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "rpc::tests::signal_during_restore_exits_promptly",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null());
+        // The test harness's own threads must not take the signal with its
+        // default action, so the child starts with it blocked, as the VMM's
+        // threads have it blocked once the waiter starts.
+        // SAFETY: the closure only calls async-signal-safe signal-mask functions.
+        unsafe { command.pre_exec(block_shutdown_signals) };
+        let mut child = command.spawn().unwrap();
+        // SAFETY: `child` is a live process spawned above.
+        assert_eq!(unsafe { libc::kill(child.id() as _, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("SIGTERM did not end the restore");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?}");
     }
 
     #[test]
