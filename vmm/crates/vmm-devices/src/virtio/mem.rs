@@ -1303,7 +1303,10 @@ mod tests {
         ) {
             Ok(lazy) => lazy,
             Err(UffdRestoreError::Userfaultfd(error))
-                if matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::ENOSYS)) =>
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EACCES | libc::EPERM | libc::ENOENT)
+                ) =>
             {
                 eprintln!("skipping: userfaultfd unavailable ({error})");
                 return;

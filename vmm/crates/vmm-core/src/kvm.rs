@@ -486,6 +486,9 @@ impl KvmVm {
         let handle = std::thread::Builder::new()
             .name("kvm-irqfd".into())
             .spawn(move || {
+                vmm_jailer::seccomp::SeccompProfile::irqfd()
+                    .install()
+                    .map_err(std::io::Error::other)?;
                 let irqfd = kvm_bindings::kvm_irqfd {
                     fd: evt.as_raw_fd() as u32,
                     resamplefd: resample.as_raw_fd() as u32,
@@ -652,6 +655,26 @@ impl KvmVm {
         i8042_irq: Option<&EventFd>,
         serial: &Serial,
     ) -> Result<()> {
+        let timed_out = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("vcpu 0".into())
+                .spawn_scoped(scope, || self.run_boot_vcpu(vcpu_fd, i8042_irq, serial))
+                .map_err(|e| VmmError::Kvm(format!("spawn boot vCPU: {e}")))?
+                .join()
+                .map_err(|_| VmmError::Kvm("boot vCPU panicked".into()))?
+        })?;
+        if timed_out {
+            self.dump_guest_memory_diagnostic();
+        }
+        Ok(())
+    }
+
+    fn run_boot_vcpu(
+        &self,
+        vcpu_fd: &mut VcpuFd,
+        i8042_irq: Option<&EventFd>,
+        serial: &Serial,
+    ) -> Result<bool> {
         use kvm_ioctls::VcpuExit;
         use std::time::{Duration, Instant};
         let start = Instant::now();
@@ -677,10 +700,7 @@ impl KvmVm {
         // watchdog drops out early via a shared atomic when the vCPU
         // returns (HLT, error, etc.).
         //
-        // IMPORTANT: sigaction + thread spawn must happen BEFORE the
-        // seccomp filter is installed — both `rt_sigaction` and `clone`
-        // are not in the vCPU allowlist (intentionally — the steady-state
-        // run loop never needs them).
+        // Spawn the watchdog before narrowing this thread to KVM_RUN.
         // SAFETY: sigaction is called with a valid signal number and a no-op
         // handler to interrupt KVM_RUN; errors are non-fatal and ignored here.
         unsafe {
@@ -694,45 +714,45 @@ impl KvmVm {
         let watchdog_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watchdog_done_thread = watchdog_done.clone();
         let timeout_secs = timeout.as_secs();
-        let watchdog = Some(std::thread::spawn(move || {
-            // SAFETY: getpid has no preconditions and cannot invalidate memory.
-            let pid = unsafe { libc::getpid() };
-            let total_ms = timeout_secs * 1000;
-            for ms in 0..total_ms {
-                if watchdog_done_thread.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                // Fire SIGALRM every 10ms to interrupt KVM_RUN when the
-                // guest HLTs (in-kernel IRQCHIP keeps HLT in-kernel, but
-                // on nested virt the SIGALRM provides a safety net).
-                if ms % 10 == 0 && ms > 0 {
-                    // SAFETY: tgkill targets the current process and vCPU TID
-                    // with SIGALRM; the watchdog intentionally ignores errors.
+        let watchdog = Some(
+            std::thread::Builder::new()
+                .name("vcpu-watchdog".into())
+                .spawn(move || {
+                    vmm_jailer::seccomp::SeccompProfile::watchdog().install_or_exit();
+                    // SAFETY: getpid has no preconditions and cannot invalidate memory.
+                    let pid = unsafe { libc::getpid() };
+                    let total_ms = timeout_secs * 1000;
+                    for ms in 0..total_ms {
+                        if watchdog_done_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        // Fire SIGALRM every 10ms to interrupt KVM_RUN when the
+                        // guest HLTs (in-kernel IRQCHIP keeps HLT in-kernel, but
+                        // on nested virt the SIGALRM provides a safety net).
+                        if ms % 10 == 0 && ms > 0 {
+                            // SAFETY: tgkill targets the current process and vCPU TID
+                            // with SIGALRM; the watchdog intentionally ignores errors.
+                            unsafe {
+                                libc::syscall(libc::SYS_tgkill, pid, my_tid, libc::SIGALRM);
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    if watchdog_done_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    // Final timeout — set done flag THEN fire SIGALRM so the
+                    // EINTR handler sees done=true and exits the run loop.
+                    watchdog_done_thread.store(true, std::sync::atomic::Ordering::Relaxed);
+                    // SAFETY: tgkill targets the current process and vCPU TID with
+                    // SIGALRM to force KVM_RUN to return on timeout.
                     unsafe {
                         libc::syscall(libc::SYS_tgkill, pid, my_tid, libc::SIGALRM);
                     }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            if watchdog_done_thread.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            // Final timeout — set done flag THEN fire SIGALRM so the
-            // EINTR handler sees done=true and exits the run loop.
-            watchdog_done_thread.store(true, std::sync::atomic::Ordering::Relaxed);
-            // SAFETY: tgkill targets the current process and vCPU TID with
-            // SIGALRM to force KVM_RUN to return on timeout.
-            unsafe {
-                libc::syscall(libc::SYS_tgkill, pid, my_tid, libc::SIGALRM);
-            }
-        }));
+                })
+                .map_err(|e| VmmError::Kvm(format!("spawn watchdog: {e}")))?,
+        );
 
-        // NOTE: seccomp is installed on the *dedicated* vCPU thread
-        // (vcpu_thread.rs), not here. `run_vcpu` runs on the caller's
-        // thread — the controller invokes it from boot_vm on the same
-        // thread that later does snapshot/restore/stop, and seccomp is
-        // sticky for the thread's lifetime, so installing here would
-        // poison snapshot's `openat` and similar syscalls.
         // RAII guard: setting `done = true` + joining the watchdog ensures
         // no stale tgkill can fire after `run_vcpu` returns.
         struct WatchdogGuard {
@@ -751,6 +771,9 @@ impl KvmVm {
             done: watchdog_done.clone(),
             handle: watchdog,
         };
+        vmm_jailer::seccomp::SeccompProfile::boot_vcpu()
+            .install()
+            .map_err(|e| VmmError::Kvm(format!("boot vCPU seccomp: {e}")))?;
         let cancel_timer = || {
             watchdog_done.store(true, std::sync::atomic::Ordering::Relaxed);
         };
@@ -772,7 +795,7 @@ impl KvmVm {
                     mmio_count.get()
                 );
                 cancel_timer();
-                return Ok(());
+                return Ok(false);
             }
             match vcpu_fd.run() {
                 Ok(exit) => {
@@ -835,12 +858,12 @@ impl KvmVm {
                             if crate::vcpu::is_i8042_reset(port, data) {
                                 log::info!("i8042 reset (port 0x64, 0xFE) — guest rebooting");
                                 cancel_timer();
-                                return Ok(());
+                                return Ok(false);
                             }
                             if crate::vcpu::is_acpi_s5_poweroff(port, data) {
                                 log::info!("ACPI S5 (sleep control 0x600) — guest powered off");
                                 cancel_timer();
-                                return Ok(());
+                                return Ok(false);
                             }
                         }
                         VcpuExit::IoIn(port, data) => {
@@ -867,7 +890,7 @@ impl KvmVm {
                             // Shutdown = triple fault (kernel panic + reboot).
                             log::info!("KVM_EXIT_SHUTDOWN — guest rebooted/reset");
                             cancel_timer();
-                            return Ok(());
+                            return Ok(false);
                         }
                         other => {
                             log::warn!("KVM_RUN exit {other:?} — stopping");
@@ -887,8 +910,7 @@ impl KvmVm {
                                 mmio_count.get()
                             );
                             cancel_timer();
-                            self.dump_guest_memory_diagnostic();
-                            return Ok(());
+                            return Ok(true);
                         }
                         continue;
                     }

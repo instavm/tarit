@@ -12,6 +12,7 @@ boot = ["vmm-core/boot"]
 [dependencies]
 tarit-proto = { path = "../../../proto" }
 vmm-core = { path = "../vmm-core" }
+vmm-jailer = { path = "../vmm-jailer" }
 vmm-net = { path = "../vmm-net" }
 thiserror.workspace = true
 log.workspace = true

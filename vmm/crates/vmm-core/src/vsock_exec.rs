@@ -345,6 +345,8 @@ impl VsockExecChannel {
         let handle = std::thread::Builder::new()
             .name("vsock-exec-accept".into())
             .spawn(move || {
+                // This thread reads the guest agent's handshake bytes.
+                vmm_jailer::seccomp::SeccompProfile::helper().install_or_exit();
                 while !stop_t.load(Ordering::Relaxed) {
                     let mut pfds = [
                         libc::pollfd {
