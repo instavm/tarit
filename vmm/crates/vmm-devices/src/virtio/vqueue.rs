@@ -265,6 +265,9 @@ pub struct VirtQueueProcessor {
     /// here is device state: snapshots carry only the two indices and a
     /// processor rebuilt from them walks the ring again.
     peeked: std::collections::VecDeque<PeekedChain>,
+    /// The avail index [`Self::peek_writable`] last read. Entries published
+    /// up to it were already looked at; only an index past it is new.
+    peek_read_avail: Option<u16>,
     /// Runs where the EVENT_IDX recheck reads the avail index again, so a
     /// test can publish exactly in the window a concurrent driver would.
     #[cfg(test)]
@@ -289,6 +292,7 @@ impl VirtQueueProcessor {
             last_used_idx,
             event_idx: false,
             peeked: Default::default(),
+            peek_read_avail: None,
             #[cfg(test)]
             on_recheck: None,
         }
@@ -301,6 +305,7 @@ impl VirtQueueProcessor {
             last_used_idx: state.last_used_idx,
             event_idx: false,
             peeked: Default::default(),
+            peek_read_avail: None,
             #[cfg(test)]
             on_recheck: None,
         }
@@ -325,6 +330,7 @@ impl VirtQueueProcessor {
             || c.ready != config.ready
         {
             self.peeked.clear();
+            self.peek_read_avail = None;
         }
         self.config = config;
     }
@@ -1097,6 +1103,7 @@ impl VirtQueueProcessor {
         let mut have: usize = self.peeked.iter().map(|chain| chain.capacity).sum();
         let avail_idx = checked_guest_addr(self.config.avail_ring_addr, 2, "avail idx address")
             .and_then(|addr| read_obj_mem::<u16>(mem, addr));
+        self.peek_read_avail = avail_idx;
         if let Some(avail_idx) = avail_idx {
             // A driver never has more than a ring's worth outstanding.
             while have < want
@@ -1173,6 +1180,11 @@ impl VirtQueueProcessor {
         mem: &GuestMemoryMmap,
         dirty: Option<&SoftwareDirtyBitmap>,
     ) -> bool {
+        // Nothing is written to a queue that is not usable (overlapping
+        // areas, rings outside RAM): peeking found nothing there either.
+        if !self.queue_is_usable(mem, "publish_used") {
+            return false;
+        }
         if let Some(addr) = self.used_idx_addr() {
             let _ = write_obj_mem(mem, dirty, self.last_used_idx, addr);
         }
@@ -1186,7 +1198,11 @@ impl VirtQueueProcessor {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         checked_guest_addr(self.config.avail_ring_addr, 2, "avail idx address")
             .and_then(|addr| read_obj_mem::<u16>(mem, addr))
-            .is_some_and(|idx| idx != seen)
+            // Look again only for entries published after the last peek read
+            // the index. Entries it already walked and could not use (a
+            // malformed chain, or a ring holding too little) are not news, and
+            // retrying them would spin until the driver publishes again.
+            .is_some_and(|idx| idx != seen && Some(idx) != self.peek_read_avail)
     }
 }
 
