@@ -49,6 +49,9 @@ versions may contain breaking changes.
 - `orch/tests/e2e_sandbox.sh` checks exec, files, checkpoints and rollback,
   forks, hibernation, the idle timeout and egress by host name on a KVM host,
   through the Python SDK. `orch/docs/SANDBOX.md` walks through the same API.
+- Error bodies can carry a machine-readable `code`. A `409` for a VM that stayed
+  busy with another operation now includes `"code": "busy"`; its `error` text is
+  unchanged. Retry after the current operation finishes. See [Busy VM](orch/docs/API.md#busy-vm).
 
 ### Changed
 

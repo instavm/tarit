@@ -938,6 +938,9 @@ components:
       properties:
         error:
           type: string
+        code:
+          type: string
+          description: Machine-readable reason, present only for documented cases. `busy` means another operation held the VM's operation gate past the short control wait; the VM is unchanged and the request can be retried after that operation finishes. Ignore unknown values.
 paths:
   /openapi.yaml:
     get:
@@ -1277,7 +1280,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: VM is stopped
+          description: VM is stopped. A VM busy with another operation returns code busy; retry after it finishes
         "503":
           description: Owning host is unhealthy, stale, or unavailable
   /v1/vms/{id}/balloon:
@@ -1305,7 +1308,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: VM is not running or paused
+          description: VM is not running or paused. A VM busy with another operation returns code busy; retry after it finishes
     put:
       operationId: setVmBalloon
       summary: Set virtio-balloon target
@@ -1339,7 +1342,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: VM is not running or paused
+          description: VM is not running or paused. A VM busy with another operation returns code busy; retry after it finishes
   /v1/vms/{id}/idle-policy:
     get:
       operationId: getVmIdlePolicy
@@ -2045,7 +2048,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: Invalid lifecycle transition
+          description: Invalid lifecycle transition. A VM busy with another operation returns code busy; retry after it finishes
         "429":
           description: The VM's storage was too busy to pause in time; the VM is unchanged. Retry after the Retry-After header
   /v1/vms/{id}/resume:
@@ -2074,7 +2077,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: Invalid lifecycle transition
+          description: Invalid lifecycle transition. A VM busy with another operation returns code busy; retry after it finishes
         "429":
           description: No placement capacity is available for hibernated activation
         "503":
@@ -2105,7 +2108,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: Invalid lifecycle transition
+          description: Invalid lifecycle transition. A VM busy with another operation returns code busy; retry after it finishes
         "429":
           description: The VM's storage was too busy to pause in time; the VM is unchanged. Retry after the Retry-After header
   /v1/vms/{id}/hibernate:
@@ -2134,7 +2137,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: VM is not running
+          description: VM is not running. A VM busy with another operation returns code busy; retry after it finishes
         "429":
           description: The VM's storage was too busy to pause in time; the VM is unchanged. Retry after the Retry-After header
         "503":
@@ -2197,7 +2200,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: VM lifecycle state does not support snapshots
+          description: VM lifecycle state does not support snapshots. A VM busy with another operation returns code busy; retry after it finishes
         "429":
           description: The VM's storage was too busy to pause in time; the VM is unchanged. Retry after the Retry-After header
   /v1/vms/{id}/snapshots:
@@ -2321,7 +2324,7 @@ paths:
         "400":
           description: "`count` is outside 1 to 16, or `id` was combined with `count` or `keep_snapshot`"
         "409":
-          description: Source is not running, the requested child id already exists, or a fork with `count` or `keep_snapshot` reached a node that does not run the source
+          description: Source is not running, the requested child id already exists, or a fork with `count` or `keep_snapshot` reached a node that does not run the source. A source busy with another operation, such as a concurrent fork or snapshot capture, returns code busy; retry after it finishes
         "429":
           description: Host capacity is unavailable, or the source VM's storage was too busy to pause in time. Retry after the Retry-After header
         "503":
@@ -2441,7 +2444,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: VM is not running, or stayed busy with another operation too long to finish within the API request deadline
+          description: VM is not running, or stayed busy with another operation too long to finish within the API request deadline (code busy)
   /v1/execute_async:
     post:
       operationId: executeAsync
@@ -2542,7 +2545,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: VM is stopped
+          description: VM is stopped. A VM busy with another operation returns code busy; retry after it finishes
   /v1/vms/{id}/egress-policy:
     get:
       operationId: getVmEgressPolicy
@@ -2616,7 +2619,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: Revision mismatch or invalid lifecycle state
+          description: Revision mismatch or invalid lifecycle state. A VM busy with another operation returns code busy; retry after it finishes
   /v1/vms/{id}/egress-policy/resolved:
     get:
       operationId: getVmResolvedEgressPolicy
