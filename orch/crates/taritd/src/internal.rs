@@ -135,7 +135,14 @@ struct InternalRestoreRequest {
 pub fn internal_router(state: AppState) -> Router {
     let traffic_limits = ApiTrafficLimits::new_peer(&state.config);
     let max_body_bytes = state.config.api_max_body_bytes;
-    Router::new()
+    let mut router = Router::new();
+    if state.config.require_post_fork_hook {
+        router = router.route(
+            crate::peer::RESTORE_REQUIRE_HOOK_PATH,
+            post(internal_restore),
+        );
+    }
+    router
         .route("/internal/v1/vms", post(internal_create))
         .route("/internal/v1/snapshots", get(internal_list_snapshots))
         .route(
@@ -1539,16 +1546,20 @@ mod tests {
     #[test]
     fn signed_restore_routes_validate_attribution_before_creating_a_vm() {
         use tower::ServiceExt;
-        let state = crate::api::tests::test_state();
+        let mut state = crate::api::tests::test_state();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
+            let strict_path = crate::peer::RESTORE_REQUIRE_HOOK_PATH;
+            let request = signed_router_request(&state, "POST", strict_path, "user", "{}".into(), "unused", false);
+            assert_eq!(internal_router(state.clone()).oneshot(request).await.unwrap().status(), StatusCode::NOT_FOUND);
+            state.config.require_post_fork_hook = true;
             let body = serde_json::json!({"owner_key":"other","volumes":[{"volume_id":Uuid::new_v4(),"mode":"read_write"}]}).to_string();
             let request = signed_router_request(&state, "POST", "/internal/v1/vms", "admin", body, "unused", false);
             assert_eq!(internal_router(state.clone()).oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN);
-            for path in ["/internal/v1/restore", "/internal/v1/restore-memory-target"] {
+            for path in ["/internal/v1/restore", "/internal/v1/restore-memory-target", strict_path] {
                 for (role, owner, key, expected) in [
                     ("admin", "foreign", "test-key-id", StatusCode::FORBIDDEN),
                     ("admin", "tenant-a", "foreign-key", StatusCode::FORBIDDEN),

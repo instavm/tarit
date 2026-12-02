@@ -59,6 +59,7 @@ pub type PeerWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const IDENTITY_SIGNATURE_VERSION: &str = "tarit-peer-identity-v1";
 // v2 binds the forwarded identity envelope into the request signature.
 const REQUEST_SIGNATURE_VERSION: &str = "tarit-peer-request-v2";
+pub(crate) const RESTORE_REQUIRE_HOOK_PATH: &str = "/internal/v1/restore-require-hook";
 const STREAMING_PAYLOAD: &str = "STREAMING-UNSIGNED-PAYLOAD";
 
 struct RequestSignature<'a> {
@@ -865,12 +866,15 @@ impl PeerClient {
         id: Uuid,
         identity: &ApiIdentity,
         target_memory_mib: Option<u64>,
+        require_hook: bool,
     ) -> Result<VmRecord, OrchError> {
         self.post_json(
             target,
             // Older peers may ignore an unknown optional JSON field. A new
             // endpoint makes an explicit growth request fail closed on them.
-            if target_memory_mib.is_some() {
+            if require_hook {
+                RESTORE_REQUIRE_HOOK_PATH
+            } else if target_memory_mib.is_some() {
                 "/internal/v1/restore-memory-target"
             } else {
                 "/internal/v1/restore"
