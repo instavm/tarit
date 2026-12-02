@@ -263,7 +263,7 @@ Placement and `/v1/cluster` consider a node up only if the row is healthy and le
 ## Security boundaries
 
 - Public API routes require `X-API-Key`.
-- Peer routes are served only on `TARIT_PEER_LISTEN` and require a request HMAC and, in cluster mode, a client certificate that matches the source node's registered one.
+- Peer routes are served only on `TARIT_PEER_LISTEN` and require a request HMAC. With peer TLS configured, which cluster mode requires unless `TARIT_ALLOW_INSECURE_PEER_HTTP=1`, they also require a client certificate that matches the source node's registered one.
 - Cluster mode refuses the built-in `dev-peer-secret`.
 - Peer URLs are not user supplied. They come from `fleet_hosts.rpc_addr`.
 - The peer HTTP client disables redirects to avoid redirect-based SSRF.

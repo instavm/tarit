@@ -214,7 +214,7 @@ The client subcommands share three global flags: `--base-url <URL>` (env `TARIT_
 
 ## Environment variable reference
 
-The [configuration reference](docs/CONFIGURATION.md) lists daemon variables,
+The [configuration reference](docs/CONFIGURATION.md) lists the daemon variables,
 defaults and validation rules, including capacity, networking, the VM jail and
 the dedicated fleet peer listener.
 
@@ -290,7 +290,7 @@ snapshot deleted. `GET /v1/warm-pool` lists learned classes with
 ## Image registry
 
 `taritd image build --oci <ref> --name <name>[:tag]` uses
-the VMM to pull the pinned image and inject the configured agent, runs `e2fsck -fy`, stores the
+the VMM to pull the pinned image and inject the guest agent (`TARIT_VMM_AGENT`, by default the one built or installed with `TARIT_VMM_BIN`), runs `e2fsck -fy`, stores the
 rootfs under `TARIT_IMAGES_DIR`, and registers it in the node-local SQLite DB.
 Create requests can use `--image <name>[:tag]` (or JSON `image`) instead of a raw
 `rootfs_path`; warm-pool classes can set `image = "name[:tag]"`.

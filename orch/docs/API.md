@@ -295,8 +295,9 @@ Status codes:
 ### `GET /v1/vms`
 
 Return an array of public [VM records](#vmrecord). Fleet mode reads
-PostgreSQL across nodes. Single-host mode reads the local cache. User keys
-see their tenant’s records, admin keys see all tenants, and both omit stopped VMs.
+PostgreSQL across nodes. Single-host mode reads the local cache. A user key
+sees its tenant’s records and a service key sees those of the tenant named in
+`X-Tarit-On-Behalf-Of`. Admin keys see all tenants. Stopped VMs are omitted.
 Physical host IDs and paths stay private.
 
 Status codes are `200`, `401` and `500`.

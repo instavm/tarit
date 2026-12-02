@@ -76,7 +76,7 @@ taritd image build --oci node:20-slim --name node20 --size 2048
 taritd image ls
 ```
 
-The build resolves the image digest, injects the configured guest agent into a
+The build resolves the image digest, injects the guest agent from `TARIT_VMM_AGENT` (default: the agent built or installed with `TARIT_VMM_BIN`) into a
 temporary ext4 filesystem and runs `e2fsck -fy`. It installs the file and registers `name:tag`, rootfs path,
 size, source ref, and creation time in `TARIT_DB`. Create VMs from a registered
 image:

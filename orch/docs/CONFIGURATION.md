@@ -19,6 +19,7 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | `TARIT_HOST_ID` | string | output of `hostname`, else `localhost` | Stable node identity used in local records and fleet ownership. |
 | `TARIT_RPC_ADDR` | string | `http://{listen.ip()}:{listen.port()}` | HTTP(S) origin advertised to peers. In cluster mode, set this to the address other nodes use to reach this node's `TARIT_PEER_LISTEN`; HTTPS is required unless insecure peer HTTP is explicitly enabled for development. |
 | `TARIT_VMM_BIN` | path | `vmm` (looked up on `PATH`) | Path to the rust-vmm based `vmm` binary. `~/` is expanded. |
+| `TARIT_VMM_AGENT` | path | first that exists: `guest/agent/vmm-agent` in the source tree of `TARIT_VMM_BIN`, `<prefix>/libexec/tarit/vmm-agent` next to it, `/usr/local/libexec/tarit/vmm-agent`, `/usr/libexec/tarit/vmm-agent` | Guest agent that `taritd image build` injects into new images. `~/` is expanded. |
 | `TARIT_KERNEL` | path | `/tmp/vmlinux.microvm` | Default guest kernel path used when a create request omits `kernel_path`. `make guest` writes the release kernel to `guest-assets/vmlinux`. `~/` is expanded. |
 | `TARIT_ROOTFS` | path | `/tmp/debian-rootfs.ext4` | Default rootfs path used when a create request omits `rootfs_path`. `~/` is expanded. |
 | `TARIT_ROOTFS_READONLY` | bool | `false` | Request read-only guest mount semantics (`ro` kernel cmdline). The host base is always immutable and every VM gets a private CoW overlay. |
@@ -103,6 +104,10 @@ Set `TARIT_SHARED_BLOCK_PROVIDER=nfs_v4_1_block` with
 | `TARIT_ADMISSION_TIMEOUT_MS` | u64 | `60000` | Time a create operation may wait for capacity before admission gives up. |
 | `TARIT_API_MAX_IN_FLIGHT` | positive usize | `1024` | Node-wide authenticated handler concurrency limit. |
 | `TARIT_API_REQUESTS_PER_SECOND` | positive u64 | `5000` | Request rate used by API admission budgets. |
+| `TARIT_API_MAX_BODY_BYTES` | positive usize | `1048576` | Largest accepted API request body, in bytes. |
+| `TARIT_MAX_ASYNC_EXECUTIONS` | positive integer | `128` | Unfinished asynchronous commands per API node. Also bounded by `TARIT_API_MAX_IN_FLIGHT`. Excess submissions return 429 with `Retry-After: 1`. |
+| `TARIT_MAX_ASYNC_EXECUTIONS_PER_TENANT` | positive integer | `32` | Unfinished asynchronous commands per tenant on one API node, capped at half the node budget (at least one). Applies to admin keys too. |
+| `TARIT_MAX_ASYNC_EXECUTIONS_PER_VM` | positive integer | `4` | Unfinished asynchronous commands per VM on one API node. |
 | `TARIT_API_REQUEST_TIMEOUT_MS` | positive u64 | `180000` | API handler deadline in milliseconds. |
 | `TARIT_METRICS_EXPOSE_TENANT_LABELS` | bool | `false` | Expose tenant and VM identity labels on the admin metrics endpoint. |
 | `TARIT_CPU_OVERCOMMIT` | f64 | `4.0` | CPU overcommit ratio for the warm pool and for the derived `TARIT_MAX_VCPUS` when it is unset. |

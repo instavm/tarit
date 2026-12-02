@@ -40,7 +40,7 @@ forwards operations for VMs owned by peers. Node liveness is a heartbeat row in
 | Cross-node snapshot then restore | Clients pass the returned `snapshot_id`; taritd routes ordinary restore to the holding node | e2e: `e2e_cluster.sh` (`restore from full snapshot`, `cross-node routing`) |
 | Startup reconciliation | On boot a node adopts verified live VMM children, reapplies local limits, and frees orphaned per-VM resources. Networkless VMs do not require TAP recovery. | c8i KVM e2e: taritd SIGKILL, restart, VM adoption, successful exec, graceful cleanup; unit recovery coverage |
 
-Result: `HA_FAILOVER_PASS` (5/5) and `e2e_cluster.sh` 7/7.
+Result: `HA_FAILOVER_PASS` (5/5) and `e2e_cluster.sh` 7/7, both recorded before fleet mode required `TARIT_PEER_LISTEN` (see [Running the suite](#running-the-suite)).
 
 ## 2. Database (PostgreSQL) failures (durability)
 
@@ -117,7 +117,7 @@ Result: `NET_SCALE_PASS`.
 | Scenario | Expected behavior | Validation |
 | --- | --- | --- |
 | Unauthenticated API call | `/v1/*` returns 401 without a valid `X-API-Key`; `/health` stays public | e2e: `e2e_cluster.sh` (`infra/auth`) |
-| Internal peer API exposed | `/internal/v1/*` is not served on the public listener and returns 401 on the peer listener without a valid request HMAC | e2e: `e2e_cluster.sh` (`peer security`) |
+| Internal peer API exposed | `/internal/v1/*` returns 404 on the public listener and is served only on the peer listener, which rejects requests without a valid request HMAC | unit: `server_routers_keep_control_peer_and_share_routes_separate` (`taritd/src/main.rs`) |
 | Multi-tenant isolation | Hashed multi-key auth; tenants see only their own VMs; per-tenant VM quotas enforced | e2e: `e2e_multitenant.sh` |
 | Admin-only endpoints | `/v1/cluster` and other admin routes require an admin identity | design + `e2e_multitenant.sh` |
 | SSH gateway auth | A session is admitted only if the presented public key is registered and maps to a VM the caller owns | e2e: `e2e_ssh_pty.sh` |
@@ -170,7 +170,12 @@ assertion below succeeds.
 ## Running the suite
 
 Cluster and durability tests require a configured fleet database and a release
-`taritd` build on the KVM host:
+`taritd` build on the KVM host.
+
+The fleet scripts (`e2e_cluster.sh`, `e2e_ha_failover.sh`, `e2e_pg_blip.sh`,
+`e2e_autoscale.sh`) predate the dedicated peer listener. They set
+`TARIT_DATABASE_URL` without `TARIT_PEER_LISTEN`, so taritd refuses to start
+until they are updated.
 
 ```sh
 # configure TARIT_DATABASE_URL and TARIT_PEER_SECRET through the deployment
