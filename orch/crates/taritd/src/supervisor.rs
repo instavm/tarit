@@ -1527,6 +1527,8 @@ fn ensure_private_jail_base(path: &Path) -> Result<(), OrchError> {
     let mut directory = File::open("/").map_err(|error| {
         OrchError::Internal(format!("open filesystem root for jail base: {error}"))
     })?;
+    let mut shown = PathBuf::from("/");
+    ensure_trusted_jail_ancestor(&directory, &shown)?;
     let components = path
         .components()
         .filter_map(|component| match component {
@@ -1579,6 +1581,10 @@ fn ensure_private_jail_base(path: &Path) -> Result<(), OrchError> {
         // SAFETY: fd is a unique successful openat result and ownership moves
         // into File immediately.
         directory = unsafe { File::from_raw_fd(fd) };
+        shown.push(component);
+        if shown != path {
+            ensure_trusted_jail_ancestor(&directory, &shown)?;
+        }
     }
 
     let metadata = directory.metadata().map_err(|error| {
@@ -1621,6 +1627,29 @@ fn ensure_exec_capable_jail_base(path: &Path) -> Result<(), OrchError> {
         return Err(OrchError::Internal(format!(
             "VM jail base {} is on a noexec mount; jailed VMMs execute a verified copy staged in their jail, so choose a base on a filesystem that permits execution",
             path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Every directory above the jail base must be owned by root or taritd's user
+/// and not writable by other users, so no other account can rename the path
+/// that taritd stages into. A sticky directory such as /tmp is accepted: other
+/// users cannot rename entries in it that they do not own.
+fn ensure_trusted_jail_ancestor(directory: &File, shown: &Path) -> Result<(), OrchError> {
+    let metadata = directory.metadata().map_err(|error| {
+        OrchError::Internal(format!(
+            "inspect VM jail base ancestor {}: {error}",
+            shown.display()
+        ))
+    })?;
+    let euid = unsafe { libc::geteuid() };
+    let owned = metadata.uid() == 0 || metadata.uid() == euid;
+    let others_can_rename = metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0;
+    if !owned || others_can_rename {
+        return Err(OrchError::Internal(format!(
+            "VM jail base ancestor {} must be owned by root or uid {euid} and not writable by other users",
+            shown.display()
         )));
     }
     Ok(())
@@ -11344,6 +11373,27 @@ mod tests {
             std::fs::symlink_metadata(&target).unwrap().mode() & 0o777,
             0o755
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn jail_base_requires_ancestors_other_users_cannot_rename() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/jail-base-ancestor-{}", Uuid::new_v4()));
+        let loose = root.join("loose");
+        let sticky = root.join("sticky");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::create_dir(&sticky).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let error = ensure_private_jail_base(&loose.join("jails")).unwrap_err();
+        assert!(
+            error.to_string().contains(&*loose.to_string_lossy()),
+            "{error}"
+        );
+        assert!(!loose.join("jails").exists());
+        ensure_private_jail_base(&sticky.join("jails")).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
