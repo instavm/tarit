@@ -232,6 +232,7 @@ any check fails.
 | `restart_keeps_vms` | each node in turn: SIGTERM with `TARIT_REAP_ON_SHUTDOWN=false`, then start again, optionally with `--upgrade-taritd` | VMMs survive the stop; every VM answers with its data afterwards |
 | `hibernate_failover` | hibernate a VM, SIGKILL its owner, wake it through another node, restart the old owner | the VM wakes elsewhere with its data; the old owner starts again; one VMM runs the VM |
 | `deleted_vm_stays_deleted` | as above, then delete the woken VM before the old owner restarts | the VM does not reappear; every node answers 404 |
+| `cordon_drain` | `taritd node cordon` one node, `node drain` it with a short timeout, then `node uncordon` it | a create sent to the cordoned node lands elsewhere; its VMs keep answering; drain exits non-zero while VMs remain; `node ls` shows it cordoned; after uncordon it takes creates again. Skipped when taritd has no `node` command |
 
 Build as a regular user, then run as root:
 

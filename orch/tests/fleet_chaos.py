@@ -53,6 +53,7 @@ IMAGE_NAME = "chaos-image"
 ALL_SCENARIOS = [
     "taritd_sigkill", "node_freeze", "pg_stop", "pg_blackhole", "leader_kill",
     "vmm_kill", "restart_keeps_vms", "hibernate_failover", "deleted_vm_stays_deleted",
+    "cordon_drain",
 ]
 
 
@@ -524,6 +525,47 @@ class Fleet:
         codes = {self.hosts[i]: self.req(i, "GET", f"/v1/vms/{vm}")[0] for i in self.live_nodes()}
         self.check(sc, "every node answers 404 for the deleted VM", all(c == 404 for c in codes.values()), codes)
         self.fault = None
+
+    def node_cli(self, *args, timeout=60):
+        return subprocess.run([self.binary[0], "node", *args, "--database-url", self.db],
+                              capture_output=True, text=True, timeout=timeout)
+
+    def sc_cordon_drain(self, sc):
+        if subprocess.run([self.binary[0], "node", "--help"], capture_output=True).returncode:
+            self.log(f"skip {sc}: this taritd has no 'node' command")
+            return
+        i, host = 0, self.hosts[0]
+        try:
+            r = self.node_cli("cordon", host, "--reason", "chaos")
+            self.check(sc, "cordon a node", r.returncode == 0, (r.stdout + r.stderr).strip()[-200:])
+            time.sleep(7)  # one heartbeat for the node to notice
+            vm = self.create_vm(i, marker=False, track=False)
+            owner = self.fleet_owner(vm) if vm else None
+            self.check(sc, "a create sent to the cordoned node lands on another node",
+                       vm is not None and owner not in (None, host), owner)
+            if vm:
+                self.req(i, "DELETE", f"/v1/vms/{vm}")
+            self.check(sc, "VMs on the cordoned node keep answering",
+                       all(self.marker_ok(i, v) for v, o in self.vms.items() if o == i))
+            r = self.node_cli("drain", host, "--timeout-secs", "6", "--poll-secs", "1")
+            self.check(sc, "drain times out while the node still runs VMs",
+                       r.returncode != 0 and "still has" in r.stderr, (r.stdout + r.stderr).strip()[-200:])
+            ls = subprocess.run([self.binary[0], "--json", "node", "ls", "--database-url", self.db],
+                                capture_output=True, text=True, timeout=60)
+            rows = {n["host_id"]: n for n in json.loads(ls.stdout or "[]")}
+            row = rows.get(host, {})
+            self.check(sc, "node ls shows the node cordoned, its reason after drain, and its VM count",
+                       row.get("schedulable") is False and row.get("cordon_reason") == "chaos"
+                       and row.get("active_vms", 0) >= 1, row)
+        finally:
+            r = self.node_cli("uncordon", host)
+        self.check(sc, "uncordon the node", r.returncode == 0, (r.stdout + r.stderr).strip()[-200:])
+        time.sleep(7)
+        vm = self.create_vm(i, marker=False, track=False)
+        owner = self.fleet_owner(vm) if vm else None
+        self.check(sc, "after uncordon a create on the node lands on it", owner == host, owner)
+        if vm:
+            self.req(i, "DELETE", f"/v1/vms/{vm}")
 
     # ------------------------------------------------------------ run
     def preflight(self):
