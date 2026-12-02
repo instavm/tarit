@@ -4869,6 +4869,8 @@ pub async fn status_local(
     };
     live_record()?;
     let runtime = state.supervisor.operation_gate(id)?;
+    // Confirm the record again now that the runtime is pinned, before asking it.
+    live_record()?;
     let mut status = read_live_status(state, id).await?;
     ensure_live_runtime(state, id, &runtime)?;
     if status.state == tarit_vmm_client::VmState::Stopped {
