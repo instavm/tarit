@@ -25,6 +25,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/tarit/taritd.env
+# The VM cgroup parent lives outside this unit and does not survive a reboot.
+# Keep this path equal to TARIT_VM_CGROUP_PARENT.
+ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/tarit
+ExecStartPre=/bin/sh -c 'echo "+cpu +memory +pids +io" > /sys/fs/cgroup/cgroup.subtree_control'
 ExecStart=/usr/local/bin/taritd serve
 KillMode=process
 KillSignal=SIGTERM
