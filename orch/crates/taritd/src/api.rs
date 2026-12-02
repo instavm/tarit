@@ -6758,8 +6758,14 @@ pub(crate) mod tests {
     #[test]
     fn service_key_is_refused_without_a_tenant_in_its_namespace() {
         let app = router(service_test_state());
+        let overlong = format!("svc.{}", "a".repeat(4096));
         test_runtime().block_on(async {
             for (key, tenants, expected) in [
+                (
+                    "service-key",
+                    &[overlong.as_str()][..],
+                    StatusCode::BAD_REQUEST,
+                ),
                 ("service-key", &[][..], StatusCode::FORBIDDEN),
                 ("service-key", &["svc"][..], StatusCode::FORBIDDEN),
                 ("service-key", &["tenant-a"][..], StatusCode::FORBIDDEN),

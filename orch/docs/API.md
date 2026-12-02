@@ -37,8 +37,9 @@ A service key must send `X-Tarit-On-Behalf-Of: <namespace>.<name>` on each
 authenticated request. The key's configured tenant supplies the namespace.
 Taritd checks the asserted tenant's ownership and VM quota. For a tenant
 without a direct key it uses the service key's quota. A missing or
-out-of-namespace assertion returns `403`. A repeated or malformed assertion
-returns `400`. Admin and user keys ignore this header.
+out-of-namespace assertion returns `403`. A repeated or malformed assertion,
+or one longer than 256 bytes, returns `400`. Admin and user keys ignore this
+header.
 
 Service requests to `/v1/execute`, `/v1/execute_async`, PTY routes and
 `POST /v1/ssh-keys` return `403` unless `TARIT_SERVICE_SHELL_ACCESS=1`.

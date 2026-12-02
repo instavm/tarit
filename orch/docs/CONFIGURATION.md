@@ -37,7 +37,8 @@ for example `X-Tarit-On-Behalf-Of: svc.acct-42`. Use the full tenant ID
 as the owner for VMs, snapshots, volumes, shares, execution results and keys.
 
 - A missing or out-of-namespace assertion returns `403`. A malformed or
-  repeated service assertion returns `400`. Direct keys ignore the assertion header.
+  repeated service assertion, or one longer than 256 bytes, returns `400`.
+  Direct keys ignore the assertion header.
 - The tenant's direct keys and service requests share VM counts and the same
   API rate and concurrency budget. Delegation uses the tightest `max_vms` of
   the tenant's user keys. For a tenant without a direct key, the service key's

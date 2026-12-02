@@ -323,6 +323,16 @@ impl FromStr for ApiRole {
 /// Request header with which a service key names the tenant it acts for.
 pub const ON_BEHALF_OF_HEADER: &str = "x-tarit-on-behalf-of";
 
+/// Longest tenant id, in bytes, a service key may assert. Configured tenants
+/// are operator-chosen, but an asserted one is client-chosen and ends up in
+/// bounded places: private-share tokens (claims JSON of at most 177 bytes plus
+/// the id, base64url, plus a 43-byte signature, within the 4,096-byte token
+/// limit: up to 2,862 bytes), and fleet PostgreSQL B-tree entries (at most
+/// 2,704 bytes each), such as `(api_key_id, created_at)` with an api_key_id of
+/// `service:<64 hex>/<tenant>` or `(owner_key, name)` with a 128-byte name:
+/// roughly 2,550 bytes. 256 stays an order of magnitude below all of them.
+pub const MAX_ASSERTED_TENANT_LEN: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiIdentity {
     pub tenant: String,
@@ -425,6 +435,7 @@ impl ApiKeyRegistry {
             }
             [value] => std::str::from_utf8(value)
                 .ok()
+                .filter(|tenant| tenant.len() <= MAX_ASSERTED_TENANT_LEN)
                 .filter(|tenant| validate_tenant_id(tenant).is_ok())
                 .ok_or_else(|| {
                     OrchError::BadRequest(format!("{ON_BEHALF_OF_HEADER} is not a valid tenant id"))
@@ -2857,6 +2868,39 @@ mod tests {
             registry.resolve_acting("missing", &[]),
             Err(OrchError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn asserted_tenant_ids_are_bounded_in_length() {
+        let registry = service_registry();
+        let tenant = |len: usize| format!("svc.{}", "a".repeat(len - "svc.".len()));
+        let longest = tenant(MAX_ASSERTED_TENANT_LEN);
+        let acting = registry
+            .resolve_acting("service-key", &[longest.as_bytes()])
+            .unwrap();
+        assert_eq!(acting.tenant, longest);
+        for too_long in [MAX_ASSERTED_TENANT_LEN + 1, 4096] {
+            assert!(matches!(
+                registry.resolve_acting("service-key", &[tenant(too_long).as_bytes()]),
+                Err(OrchError::BadRequest(_))
+            ));
+        }
+        // Configured tenants and direct keys are not affected by the bound.
+        let configured = format!("{}-user", "t".repeat(MAX_ASSERTED_TENANT_LEN));
+        let registry = ApiKeyRegistry::from_plaintext_entries(vec![(
+            "user-key".into(),
+            configured.clone(),
+            ApiRole::User,
+            0,
+        )])
+        .unwrap();
+        assert_eq!(
+            registry
+                .resolve_acting("user-key", &[longest.as_bytes()])
+                .unwrap()
+                .tenant,
+            configured
+        );
     }
 
     #[test]
