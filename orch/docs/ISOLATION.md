@@ -87,5 +87,7 @@ Customer snapshots, forks, branch restores and attached volumes require the
 same tenant on both sides, including for admin callers and forwarded requests.
 On restore, taritd waits for the VMM to acknowledge entropy reseeding, a fresh
 clone identity and the configured hook policy before exposing the runtime to
-exec, PTY, SSH or shares. A failed repair leaves a hibernated VM available for
-a later retry.
+exec, PTY, SSH or shares. A restored guest has no egress until then; a wake
+gets its saved allowlist back only after repair succeeds. A failed repair, or a
+failure to reinstall that allowlist, leaves a hibernated VM available for a
+later retry.

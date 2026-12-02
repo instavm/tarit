@@ -515,6 +515,53 @@ with sqlite3.connect(sys.argv[1]) as db:
 assert row and row[0] and row[1] == 3, row
 assert json.loads(row[2]) == ["1.1.1.1:443/tcp"] and row[3] == 1, row
 PY
+
+  echo "== a waking guest reaches nothing until its repair is acknowledged =="
+  # The hook runs inside repair, before the acknowledgement. It records
+  # whether the allowlisted destination was reachable and the guest address
+  # it had then. The address must match the one after wake, or the host's
+  # address guard, not the deferred allowlist, would explain the block.
+  REACH_FN='reach() {
+  if command -v busybox >/dev/null 2>&1; then busybox nc -w 3 1.1.1.1 443 </dev/null
+  elif command -v python3 >/dev/null 2>&1; then python3 -c "import socket; socket.create_connection((\"1.1.1.1\", 443), 3).close()"
+  else timeout 3 bash -c "exec 3<>/dev/tcp/1.1.1.1/443"; fi
+}
+guest_addr() {
+  { busybox ip -4 -o addr show 2>/dev/null || ip -4 -o addr show; } | awk '"'"'$2 != "lo" { print $4 }'"'"'
+}'
+  expect_exec "$PARENT_ID" "set -eu
+mkdir -p /usr/libexec/tarit /run/tarit
+rm -f /run/tarit/wake-egress /run/tarit/wake-addr /usr/libexec/tarit/post-fork-chained
+[ ! -e /usr/libexec/tarit/post-fork ] || mv /usr/libexec/tarit/post-fork /usr/libexec/tarit/post-fork-chained
+cat >/usr/libexec/tarit/post-fork <<'TARIT_WAKE_HOOK'
+#!/bin/sh
+set -u
+$REACH_FN
+guest_addr >/run/tarit/wake-addr 2>/dev/null || true
+if reach >/dev/null 2>&1; then echo reached; else echo blocked; fi >/run/tarit/wake-egress
+[ ! -x /usr/libexec/tarit/post-fork-chained ] || exec /usr/libexec/tarit/post-fork-chained
+TARIT_WAKE_HOOK
+chmod 0755 /usr/libexec/tarit/post-fork
+echo hook-installed" 'hook-installed'
+  api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$PARENT_ID/hibernate" | grep -q '"status":"hibernated"'
+  # This exec wakes the VM; it runs only after admission, so egress is back.
+  expect_exec "$PARENT_ID" "$REACH_FN
+reach >/dev/null 2>&1 && echo EGRESS_REACHED" 'EGRESS_REACHED'
+  WAKE_EGRESS=$(exec_request "$PARENT_ID" 'cat /run/tarit/wake-egress' | json_field stdout | tr -d '\r\n')
+  [ "$WAKE_EGRESS" = blocked ] || {
+    echo "FAIL: a waking guest reached its allowlisted destination before repair was acknowledged ($WAKE_EGRESS)" >&2
+    exit 1
+  }
+  WAKE_ADDR=$(exec_request "$PARENT_ID" 'cat /run/tarit/wake-addr' | json_field stdout | tr -d '\r\n')
+  NOW_ADDR=$(exec_request "$PARENT_ID" "$REACH_FN
+guest_addr" | json_field stdout | tr -d '\r\n')
+  [ -n "$WAKE_ADDR" ] && [ "$WAKE_ADDR" = "$NOW_ADDR" ] || {
+    echo "FAIL: guest address during repair ($WAKE_ADDR) differs from after wake ($NOW_ADDR); the egress check proved nothing" >&2
+    exit 1
+  }
+  expect_exec "$PARENT_ID" "set -eu
+if [ -e /usr/libexec/tarit/post-fork-chained ]; then mv /usr/libexec/tarit/post-fork-chained /usr/libexec/tarit/post-fork; else rm -f /usr/libexec/tarit/post-fork; fi
+echo hook-restored" 'hook-restored'
 fi
 echo "hibernate_http_resume_ms=$((RESUME_END-RESUME_START))"
 

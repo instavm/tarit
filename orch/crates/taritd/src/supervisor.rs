@@ -851,7 +851,8 @@ pub struct VmSpawnConfig {
     /// Mount the rootfs read-only (shared immutable base). Set from
     /// `Config::rootfs_read_only` so warm VMs and requests agree.
     pub read_only: bool,
-    /// Desired host-enforced egress policy, installed before guest startup.
+    /// Desired host-enforced egress policy, installed before a cold boot
+    /// starts and, for a restore, only after identity repair succeeds.
     pub egress_allowlist: Vec<String>,
     pub egress_allow_existing: bool,
     pub data_volumes: Vec<VmDataVolumeConfig>,
@@ -6460,12 +6461,9 @@ impl VmmSupervisor {
                         ));
                     }
                 };
-                match provisioner.provision_with_owner_and_policy(
-                    id,
-                    owner,
-                    &vm_config.egress_allowlist,
-                    vm_config.egress_allow_existing,
-                ) {
+                // The guest runs before its repair is acknowledged, so it
+                // starts with no egress, as a fork child does.
+                match provisioner.provision_with_owner_and_policy(id, owner, &[], false) {
                     Ok(allocation) => Some(allocation),
                     Err(error) => {
                         drop(seeding.take());
@@ -6565,12 +6563,30 @@ impl VmmSupervisor {
         // The restored snapshot stays in place while the VM runs (in the jail
         // when jailed), so the first checkpoint can use it as its base.
         vm.set_checkpoint_base(Some(restore_path.to_string()));
-        self.require_restored_guest_ready_and_network(BootedVm {
+        let booted = self.require_restored_guest_ready_and_network(BootedVm {
             id,
             vm,
             control: ticket.control,
             completion: ticket.completion,
-        })
+        })?;
+        // Repair is acknowledged and the guest network verified: only now
+        // may a wake regain its saved egress. A failure tears the restore
+        // down, leaving the VM to its caller's retry, like a failed repair.
+        if let (Some((allowlist, allow_existing)), Some(provisioner), Some(allocation)) = (
+            egress_after_repair(vm_config),
+            self.net.as_ref(),
+            booted.vm.net.as_ref(),
+        ) {
+            if let Err(error) = provisioner.apply_egress(allocation, allowlist, allow_existing) {
+                return Err(self.cleanup_boot_failure(
+                    booted.id,
+                    &booted.control,
+                    &booted.vm,
+                    error,
+                ));
+            }
+        }
+        Ok(booted)
     }
 
     pub(crate) fn restore_vm(
@@ -10435,6 +10451,16 @@ fn runtime_volume_configs(volumes: &[PreparedBlockAttachment]) -> Vec<VolumeConf
         .collect()
 }
 
+/// The saved egress a restore installs once repair is acknowledged, or `None`
+/// for the deny-all policy every restore starts in. Forks, snapshot and branch
+/// restores and warm clones carry no policy here, so they stay deny-all.
+fn egress_after_repair(vm_config: &VmSpawnConfig) -> Option<(&[String], bool)> {
+    (!vm_config.egress_allowlist.is_empty() || vm_config.egress_allow_existing).then_some((
+        vm_config.egress_allowlist.as_slice(),
+        vm_config.egress_allow_existing,
+    ))
+}
+
 fn net_config_for_allocation(allocation: &NetAlloc) -> NetConfig {
     NetConfig {
         tap: allocation.tap.clone(),
@@ -10819,6 +10845,33 @@ mod tests {
             egress_allow_existing: false,
             data_volumes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_waking_guest_gets_its_saved_egress_only_after_repair() {
+        let mut wake = spawn_config(false, None);
+        wake.egress_allowlist = vec!["1.1.1.1:443/tcp".into()];
+        assert_eq!(
+            egress_after_repair(&wake),
+            Some((wake.egress_allowlist.as_slice(), false))
+        );
+        let mut established_only = spawn_config(false, None);
+        established_only.egress_allow_existing = true;
+        assert_eq!(
+            egress_after_repair(&established_only),
+            Some((&[][..], true))
+        );
+        // Fork, snapshot and branch restores and warm clones carry no saved
+        // policy, so they keep the deny-all state they repair in.
+        assert_eq!(egress_after_repair(&spawn_config(false, None)), None);
+        let warm = WarmClass::learned(1, 256, None, 1, None);
+        assert_eq!(
+            egress_after_repair(&VmSpawnConfig::from_warm_class(
+                &test_supervisor().config,
+                &warm
+            )),
+            None
+        );
     }
 
     #[test]

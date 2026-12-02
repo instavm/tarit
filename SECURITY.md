@@ -81,9 +81,10 @@ including for admin operations. Cross-tenant warm clones come only from
 operator-built, secret-free goldens. For images that carry application identity,
 set `TARIT_REQUIRE_POST_FORK_HOOK=1` on every worker and install
 `/usr/libexec/tarit/post-fork` to refresh credentials before ingress. The
-VMM checks the acknowledgement against a fresh host-generated clone ID. Guest
-root controls the agent and hook, so an acknowledgement cannot attest to the
-contents of a customer image or authorize cross-tenant reuse.
+hook runs before the guest has any network egress, so it must not need the
+network. The VMM checks the acknowledgement against a fresh host-generated
+clone ID. Guest root controls the agent and hook, so an acknowledgement cannot
+attest to the contents of a customer image or authorize cross-tenant reuse.
 
 Reports about the guest-to-host boundary (seccomp or jailer escapes, egress
 bypass, virtio parsing bugs) and cross-tenant isolation failures in the control
