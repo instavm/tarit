@@ -1,3 +1,0 @@
-- [Files API] HEAD 82801c2 already includes the guest's atomic symlink-target replacement from c9781d6 — the guest stat handler follows live links and masks their type in the end-to-end check.
-- [Guest stat] Use lstat for the terminal entry — the API describes the link even when its target exists.
-- [Verification] Extended test_files failed at the live-link stat assertion against HEAD and passed with the fix in a temporary macOS file-session harness — Linux/KVM execution was unavailable.
