@@ -24,11 +24,17 @@ class ForkVmResponse:
         source_vm_id (UUID):
         vm (VmRecord): Tenant-safe VM record. Host identity, filesystem paths, VMM socket, process id, boot arguments,
             and ownership metadata are never exposed.
+        vms (list[VmRecord] | Unset): Every child this request created, `vm` included. Always present from this version
+            on; a server from before `count` existed omits it.
+        snapshot_id (UUID | Unset): The snapshot the children started from, when it still exists. Present when the
+            request set `keep_snapshot`, and when the snapshot could not be deleted afterwards.
         metrics (ForkMetrics | Unset):
     """
 
     source_vm_id: UUID
     vm: VmRecord
+    vms: list[VmRecord] | Unset = UNSET
+    snapshot_id: UUID | Unset = UNSET
     metrics: ForkMetrics | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -36,6 +42,17 @@ class ForkVmResponse:
         source_vm_id = str(self.source_vm_id)
 
         vm = self.vm.to_dict()
+
+        vms: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.vms, Unset):
+            vms = []
+            for vms_item_data in self.vms:
+                vms_item = vms_item_data.to_dict()
+                vms.append(vms_item)
+
+        snapshot_id: str | Unset = UNSET
+        if not isinstance(self.snapshot_id, Unset):
+            snapshot_id = str(self.snapshot_id)
 
         metrics: dict[str, Any] | Unset = UNSET
         if not isinstance(self.metrics, Unset):
@@ -49,6 +66,10 @@ class ForkVmResponse:
                 "vm": vm,
             }
         )
+        if vms is not UNSET:
+            field_dict["vms"] = vms
+        if snapshot_id is not UNSET:
+            field_dict["snapshot_id"] = snapshot_id
         if metrics is not UNSET:
             field_dict["metrics"] = metrics
 
@@ -64,6 +85,22 @@ class ForkVmResponse:
 
         vm = VmRecord.from_dict(d.pop("vm"))
 
+        _vms = d.pop("vms", UNSET)
+        vms: list[VmRecord] | Unset = UNSET
+        if _vms is not UNSET:
+            vms = []
+            for vms_item_data in _vms:
+                vms_item = VmRecord.from_dict(vms_item_data)
+
+                vms.append(vms_item)
+
+        _snapshot_id = d.pop("snapshot_id", UNSET)
+        snapshot_id: UUID | Unset
+        if isinstance(_snapshot_id, Unset):
+            snapshot_id = UNSET
+        else:
+            snapshot_id = UUID(_snapshot_id)
+
         _metrics = d.pop("metrics", UNSET)
         metrics: ForkMetrics | Unset
         if isinstance(_metrics, Unset):
@@ -74,6 +111,8 @@ class ForkVmResponse:
         fork_vm_response = cls(
             source_vm_id=source_vm_id,
             vm=vm,
+            vms=vms,
+            snapshot_id=snapshot_id,
             metrics=metrics,
         )
 

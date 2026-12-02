@@ -1079,6 +1079,37 @@ impl PtyConnectionLimits {
     }
 }
 
+/// Bounds on guest agent sessions: commands and file transfers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AgentLimits {
+    /// Commands and file transfers one VM serves at once.
+    pub(crate) sessions_per_vm: usize,
+    /// Largest file one upload may write.
+    pub(crate) file_max_bytes: u64,
+}
+
+impl Default for AgentLimits {
+    fn default() -> Self {
+        Self {
+            sessions_per_vm: 32,
+            file_max_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
+impl AgentLimits {
+    pub(crate) fn from_env() -> Result<Self> {
+        let defaults = Self::default();
+        Ok(Self {
+            sessions_per_vm: env_positive_usize(
+                "TARIT_AGENT_SESSIONS_PER_VM",
+                defaults.sessions_per_vm,
+            )?,
+            file_max_bytes: env_positive_u64("TARIT_FILE_MAX_BYTES", defaults.file_max_bytes)?,
+        })
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let listen = env::var("TARIT_LISTEN")

@@ -1,0 +1,269 @@
+# Sandboxes for agents
+
+A walk through the part of the API an agent harness uses: run commands, move
+files, checkpoint and roll back, fork a running VM, let idle VMs sleep, and
+limit what a VM can reach. Each step is shown with the Python SDK and with
+`curl`. [API.md](API.md) is the reference for every field and status code.
+
+## Before you start
+
+You need a node running as in [QUICKSTART.md](QUICKSTART.md), with a rootfs
+whose guest agent comes from the same build as the VMM. An older agent answers
+the exec and file endpoints with `422`.
+
+```sh
+export TARIT_URL=http://127.0.0.1:8080
+export TARIT_API_KEY=...            # the key taritd was started with
+```
+
+The Python SDK runs from the checkout:
+
+```sh
+uv run --project sdk/python python        # or: pip install ./sdk/python
+```
+
+```python
+from tarit_sdk.sandbox import Sandbox
+
+sbx = Sandbox.create(memory_mib=512)       # reads TARIT_URL and TARIT_API_KEY
+```
+
+The `curl` examples use:
+
+```sh
+api() { curl -sS -H "X-API-Key: $TARIT_API_KEY" -H 'Content-Type: application/json' "$@"; }
+VM=$(api -d '{"memory_mib":512}' "$TARIT_URL/v1/vms" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+```
+
+The TypeScript SDK has the same object with camelCase names; see
+[sdk/README.md](../../sdk/README.md).
+
+## Commands
+
+```python
+result = sbx.run("echo hello; echo oops >&2; exit 3")
+result.stdout, result.stderr, result.exit_code, result.ok     # 'hello\n', 'oops\n', 3, False
+
+sbx.run(["git", "clone", url, "/work/repo"], timeout=120, check=True)   # no shell; raises on failure
+sbx.run("pytest -q", cwd="/work/repo", env={"CI": "1"})
+sbx.run("python3 -", stdin="print(6 * 7)")
+```
+
+```sh
+api -d '{"command":"echo hello; exit 3"}' "$TARIT_URL/v1/vms/$VM/exec"
+api -d '{"argv":["ls","-l","/"],"cwd":"/","env":{"LC_ALL":"C"},"timeout_ms":5000}' "$TARIT_URL/v1/vms/$VM/exec"
+```
+
+A command that exits non-zero or times out is still a `200`; read `exit_code`
+and `timed_out`. Any number of commands run in one VM at once, up to
+`TARIT_AGENT_SESSIONS_PER_VM` (32).
+
+Output as it is produced:
+
+```python
+from tarit_sdk.sandbox import Exited, Stderr, Stdout
+
+for event in sbx.stream("pip install -r requirements.txt", timeout=600):
+    if isinstance(event, (Stdout, Stderr)):
+        print(event.data, end="")
+    elif isinstance(event, Exited):
+        print("exit", event.exit_code)
+```
+
+```sh
+api -N -H 'Accept: text/event-stream' -d '{"command":"for i in 1 2 3; do echo $i; sleep 1; done"}' \
+  "$TARIT_URL/v1/vms/$VM/exec"
+```
+
+Leaving the loop, or closing the connection, kills the command.
+
+A process that should outlive the request:
+
+```python
+pid = sbx.spawn("python3 -m http.server 8000", cwd="/work", log_path="/tmp/http.log")
+print(sbx.files.read_text("/tmp/http.log"))
+sbx.run(f"kill {pid}")
+```
+
+## Files
+
+```python
+sbx.files.write("/work/app.py", "print('hi')\n", parents=True, mode="0644")
+sbx.files.read_text("/work/app.py")
+sbx.files.upload("model.bin", "/work/model.bin")        # streamed from disk
+sbx.files.download("/work/out.tar", "out.tar")
+[(f.name, f.type, f.size) for f in sbx.files.list("/work")]
+sbx.files.stat("/work/app.py").mode
+sbx.files.mkdir("/work/a/b")
+sbx.files.move("/work/app.py", "/work/a/app.py")
+sbx.files.remove("/work/a", recursive=True)
+```
+
+```sh
+curl -sS -H "X-API-Key: $TARIT_API_KEY" -T ./app.py "$TARIT_URL/v1/vms/$VM/files?path=/work/app.py&parents=true"
+curl -sS -H "X-API-Key: $TARIT_API_KEY" "$TARIT_URL/v1/vms/$VM/files?path=/work/app.py"
+api "$TARIT_URL/v1/vms/$VM/files/list?path=/work"
+```
+
+Paths are absolute. Reads and writes are streamed, so size is bounded by
+`TARIT_FILE_MAX_BYTES` (512 MiB), not by memory. A write replaces the file
+atomically.
+
+## Checkpoints and rollback
+
+A checkpoint is a snapshot of memory, devices and disk. Checkpoints of a VM
+form a tree: each one records the checkpoint the VM descended from.
+
+```python
+sbx.run("pip install -q flask", timeout=300, check=True)
+clean = sbx.checkpoint("deps-installed")
+
+sbx.run("rm -rf /usr/lib/python3*")          # the agent breaks something
+sbx.rollback(clean)                          # same VM, same id, state as of the checkpoint
+sbx.run("python3 -c 'import flask'", check=True)
+
+attempt = sbx.checkpoint("attempt-2")        # its parent is "deps-installed"
+for cp in sbx.checkpoints():                 # newest first
+    print(cp.name, cp.id, cp.parent_id, "<- head" if cp.is_head else "")
+
+other = Sandbox.restore(clean)               # a second VM from the same checkpoint
+sbx.delete_checkpoint(attempt)               # checkpoints are kept until deleted
+```
+
+```sh
+SNAP=$(api -d '{"name":"deps-installed"}' "$TARIT_URL/v1/vms/$VM/snapshot" | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot_id"])')
+api "$TARIT_URL/v1/vms/$VM/snapshots"
+api -d "{\"snapshot_id\":\"$SNAP\"}" "$TARIT_URL/v1/vms/$VM/rollback"
+```
+
+Rollback restores processes as well as files: a server that was running at the
+checkpoint is running again afterwards, and commands started since are gone.
+A VM can be rolled back to its own checkpoints and to the ones it descends
+from. Rollback is refused for a VM with data volumes and on a fleet node.
+
+## Forks
+
+A fork is a copy of a running VM: same memory, same processes, same disk,
+separate from then on.
+
+```python
+sbx.run("cd /work/repo && make deps", timeout=600, check=True)
+
+children = sbx.fork_many(4, keep_checkpoint=True)     # one capture, four copies
+patches = ["a.diff", "b.diff", "c.diff", "d.diff"]
+for child, patch in zip(children, patches):
+    child.files.upload(patch, "/tmp/patch.diff")
+    child.spawn("cd /work/repo && git apply /tmp/patch.diff && make test", log_path="/tmp/test.log")
+
+base = sbx.head()                    # the capture, kept because of keep_checkpoint
+children[0].rollback(base)           # any child can go back to the fork point
+for child in children:
+    child.delete()
+```
+
+```sh
+api -d '{"count":4,"keep_snapshot":true}' "$TARIT_URL/v1/vms/$VM/fork"
+```
+
+`fork_many` creates all the children or none. Up to 16 per request. A child
+inherits the source's egress policy and idle timeout. A VM with data volumes
+cannot be forked.
+
+## Sleep when idle
+
+```python
+sbx = Sandbox.create(idle_timeout=300)     # hibernate after 5 minutes without use
+sbx.idle()                                 # IdleStatus(timeout=300, in_use=False, idle_for=12)
+sbx.set_idle_timeout(None)                 # never
+
+sbx.hibernate()                            # or do it now
+sbx.run("uptime")                          # any command or file call wakes it
+```
+
+```sh
+api -X PUT -d '{"idle_timeout_secs":300}' "$TARIT_URL/v1/vms/$VM/idle-policy"
+api -X POST "$TARIT_URL/v1/vms/$VM/hibernate"
+```
+
+A hibernated VM holds no memory or CPU on the host; its state is on disk. It
+wakes on the next command, file call, PTY, SSH session or share request, with
+its processes where they were. "Use" means one of those being open: a process
+working inside the guest with none of them open does not keep the VM awake. It
+is frozen with the VM and continues on wake.
+
+## Egress
+
+A networked VM (`TARIT_ENABLE_NET=1`) can reach nothing until it is given a
+policy. Entries are IPv4 addresses or CIDRs, or host names, with an optional
+port and protocol.
+
+```python
+sbx = Sandbox.create(egress=["pypi.org:443", "files.pythonhosted.org:443", "10.0.0.53:53/udp"])
+
+for rule in sbx.egress().rules:
+    print(rule.rule, rule.kind, rule.addresses, rule.error)
+
+sbx.set_egress(["api.github.com:443"])     # replace the policy
+sbx.set_egress([])                         # close it off
+```
+
+```sh
+api -X PATCH -d '{"allowlist":["pypi.org:443","10.0.0.53:53/udp"]}' "$TARIT_URL/v1/egress/vm/$VM"
+api "$TARIT_URL/v1/vms/$VM/egress-policy/resolved"
+```
+
+taritd resolves each host name, allows the public IPv4 addresses it gets, and
+resolves again every `TARIT_EGRESS_DNS_REFRESH_SECS` (30). What that means in
+practice:
+
+- The guest still needs a resolver it is allowed to reach
+  (`TARIT_GUEST_DNS`, plus an entry such as `10.0.0.53:53/udp`).
+- The rule is on addresses. Another site served from the same address is
+  reachable too.
+- A name whose addresses change between lookups can be refused for up to one
+  refresh interval. Addresses stay allowed for `TARIT_EGRESS_DNS_HOLD_SECS`
+  (3600) after they were last seen.
+- No wildcards, at most 16 names per policy, and a name never opens a private,
+  loopback or link-local address.
+- There is no per-connection log and no proxy.
+
+## Check a machine end to end
+
+`orch/tests/e2e_sandbox.sh` starts a throwaway taritd on a free port, with its
+own database and socket directory under `/tmp`, runs every step above against
+real guests, and removes what it made:
+
+```sh
+make build && sudo make guest         # build as your own user, never under sudo
+
+sudo TARIT_KERNEL=$PWD/guest-assets/vmlinux TARIT_ROOTFS=$PWD/guest-assets/rootfs.ext4 \
+  orch/tests/e2e_sandbox.sh
+
+# with networking and the egress stage (needs ip, nft and outbound access)
+sudo TARIT_TEST_ENABLE_NET=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sandbox.sh
+
+# some stages only, keeping the taritd log
+sudo TARIT_TEST_KEEP_DIR=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sandbox.sh --only checkpoints,fork
+```
+
+It prints one line per check and ends with `SANDBOX_E2E_PASS` or
+`SANDBOX_E2E_FAIL` and the failed checks. The stages are `exec`, `files`,
+`checkpoints`, `fork`, `hibernate`, `idle` and `egress`.
+
+To run the same checks against a node that is already up:
+
+```sh
+TARIT_URL=... TARIT_API_KEY=... uv run --project sdk/python python orch/tests/sandbox_e2e.py
+```
+
+## Limits
+
+- Exec, files, idle policy, the per-VM checkpoint list, rollback, multi-fork
+  and the resolved egress view are served by the node that runs the VM. Another
+  node answers `409` instead of forwarding.
+- The checkpoint tree is kept per node.
+- Rollback is single node only, and not for VMs with data volumes.
+- An idle timeout is not inherited by a fork made on another node, or by a VM
+  restored from a snapshot or branch.
+- A buffered `exec` cannot run longer than `TARIT_API_REQUEST_TIMEOUT_MS`
+  (180 s). Stream it or start it in the background.
