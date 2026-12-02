@@ -27,6 +27,15 @@ versions may contain breaking changes.
   `PUT /v1/vms/{id}/idle-policy`). It is hibernated once nothing has used it
   for that long and wakes on the next request. The fleet schema gains a
   nullable `fleet_hibernations.idle_timeout_secs` column, added on startup.
+- `POST /v1/vms/{id}/fork` takes `count` (up to 16) to start several children
+  from one capture of the source, all or nothing, and `keep_snapshot` to keep
+  that capture as a snapshot. The response gains `vms` and `snapshot_id`.
+- Snapshots form a tree: `POST /v1/vms/{id}/snapshot` takes a `name` and
+  returns `parent_snapshot_id`, `GET /v1/snapshots` reports both, and
+  `GET /v1/vms/{id}/snapshots` lists the snapshots a VM can be rolled back to.
+- `POST /v1/vms/{id}/rollback` returns a running VM to one of its snapshots in
+  place, keeping its id, egress policy, shares and idle timeout. Single node
+  only.
 
 ### Changed
 

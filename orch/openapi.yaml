@@ -325,6 +325,39 @@ components:
         vcpus:
           type: integer
           minimum: 1
+        parent_snapshot_id:
+          type: string
+          format: uuid
+          description: The snapshot the source VM descended from when this one was taken (the one it was last restored from, rolled back to, or snapshotted at). When that snapshot has been deleted this is its nearest surviving ancestor. Absent for the first snapshot of a VM that was not restored from one.
+        name:
+          type: string
+          description: The label given when the snapshot was taken.
+    VmSnapshots:
+      type: object
+      additionalProperties: false
+      required: [vm_id, snapshots]
+      properties:
+        vm_id:
+          type: string
+          format: uuid
+        head_snapshot_id:
+          type: string
+          format: uuid
+          description: The snapshot the VM currently descends from. The next snapshot of the VM gets this one as its parent.
+        snapshots:
+          type: array
+          description: Every snapshot the VM can be rolled back to, newest first.
+          items:
+            $ref: "#/components/schemas/Snapshot"
+    RollbackRequest:
+      type: object
+      additionalProperties: false
+      required: [snapshot_id]
+      properties:
+        snapshot_id:
+          type: string
+          format: uuid
+          description: One of the snapshots listed by `GET /v1/vms/{id}/snapshots`.
     CreateVolumeRequest:
       type: object
       additionalProperties: false
@@ -382,7 +415,15 @@ components:
         id:
           type: string
           format: uuid
-          description: Optional child VM id; generated when omitted. Ids of deleted VMs stay reserved for TARIT_STOPPED_VM_RETENTION_HOURS (24 by default).
+          description: Optional child VM id; generated when omitted. Ids of deleted VMs stay reserved for TARIT_STOPPED_VM_RETENTION_HOURS (24 by default). Names the child of a single fork, so it cannot be combined with `count` or `keep_snapshot`.
+        count:
+          type: integer
+          minimum: 1
+          maximum: 16
+          description: How many children to create; one when omitted. They all start from one capture of the source, so they are identical at the moment they start.
+        keep_snapshot:
+          type: boolean
+          description: Off when omitted. Keep the capture the children start from as a snapshot of the source. It is returned as `snapshot_id`, becomes the head of the source and of every child, and can be restored or rolled back to later.
     ForkExecutionPath:
       type: string
       enum: [local, cross_node]
@@ -449,11 +490,22 @@ components:
           type: string
           format: uuid
         vm:
-          $ref: "#/components/schemas/VmRecord"
+          allOf:
+            - $ref: "#/components/schemas/VmRecord"
+          description: The child, or the first of several.
+        vms:
+          type: array
+          description: Every child this request created, `vm` included. Always present from this version on; a server from before `count` existed omits it.
+          items:
+            $ref: "#/components/schemas/VmRecord"
+        snapshot_id:
+          type: string
+          format: uuid
+          description: The snapshot the children started from, when it still exists. Present when the request set `keep_snapshot`, and when the snapshot could not be deleted afterwards.
         metrics:
           allOf:
             - $ref: "#/components/schemas/ForkMetrics"
-          description: Present when this request executed the fork. An idempotent replay returns the original child without fabricating new timings.
+          description: Phase timings of a single fork that this request executed. Absent for an idempotent replay and for a fork made with `count` or `keep_snapshot`.
     ExecuteRequest:
       type: object
       required: [vm_id, command]
@@ -738,7 +790,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -2037,7 +2089,10 @@ paths:
     post:
       operationId: snapshotVm
       summary: Snapshot a VM
-      description: User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper are captured at one atomic boundary. The response is an opaque handle; paths and physical host identity remain private.
+      description: |
+        User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper are captured at one atomic boundary. The response is an opaque handle; paths and physical host identity remain private.
+
+        Snapshots form a tree. A new snapshot's parent is the snapshot its VM descended from (the one it was last restored from, rolled back to, or snapshotted at), and the new snapshot becomes the VM's head. `GET /v1/vms/{id}/snapshots` lists the part of the tree a VM can be rolled back to.
       parameters:
         - name: id
           in: path
@@ -2056,6 +2111,11 @@ paths:
                   type: boolean
                   default: false
                   description: Accepted for compatibility. Every snapshot is standalone; capture pauses the guest only for pages changed since the snapshot it was restored from or last wrote, whenever the VMM can use that snapshot as a base.
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+                  description: A label for the snapshot, shown wherever it is listed. Names need not be unique. No control characters.
       responses:
         "200":
           description: Opaque snapshot handle
@@ -2068,6 +2128,14 @@ paths:
                   snapshot_id:
                     type: string
                     format: uuid
+                  parent_snapshot_id:
+                    type: string
+                    format: uuid
+                    description: The snapshot the VM descended from when this one was taken. Absent for the first snapshot of a VM that was not restored from one.
+                  name:
+                    type: string
+        "400":
+          description: "`name` is empty, longer than 64 bytes, or contains control characters"
         "401":
           description: Missing or invalid API key
         "403":
@@ -2078,11 +2146,92 @@ paths:
           description: VM lifecycle state does not support snapshots
         "429":
           description: The VM's storage was too busy to pause in time; the VM is unchanged. Retry after the Retry-After header
+  /v1/vms/{id}/snapshots:
+    get:
+      operationId: listVmSnapshots
+      summary: List the snapshots a VM can be rolled back to
+      description: |
+        Every snapshot taken of this VM, plus the chain of snapshots it descends from: the snapshot it
+        was restored or forked from, and that snapshot's ancestors. Newest first. Each entry names its
+        parent, so the result is the VM's part of the tenant's snapshot tree.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The VM's snapshots and its head
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmSnapshots"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (these requests are not forwarded between nodes)
+  /v1/vms/{id}/rollback:
+    post:
+      operationId: rollbackVm
+      summary: Return a running VM to one of its snapshots, in place
+      description: |
+        Replaces the VM's memory and disk with those of the snapshot. The VM keeps its id, egress
+        policy, shares, SSH access and idle timeout. Everything the VM did since the snapshot is
+        discarded; take a snapshot first to be able to come back. Commands, file transfers and
+        terminal sessions in progress end.
+
+        The snapshot must be one of those listed by `GET /v1/vms/{id}/snapshots`. It is not consumed:
+        a VM can be rolled back to the same snapshot any number of times. The snapshot becomes the
+        VM's head, so the next snapshot of the VM branches from it.
+
+        The VM is stopped and then started from the snapshot. If the start fails, the VM is left
+        hibernated on the snapshot and starts from it on its next use.
+
+        Not available for a VM with data volumes attached, or on a node that is part of a fleet.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RollbackRequest"
+      responses:
+        "200":
+          description: The VM, running from the snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmRecord"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found, or the snapshot is not one this VM can be rolled back to
+        "409":
+          description: The VM is not running, has data volumes attached, or runs on another node
+        "422":
+          description: Malformed request, or the node is part of a fleet
   /v1/vms/{id}/fork:
     post:
       operationId: forkVm
       summary: Atomically fork a running sandbox
-      description: Takes a bounded live snapshot of the running source, including RAM, device state, and its private disk upper at one fork point, then restores an isolated child with lazy UFFD memory and a new writable disk overlay. In fleet mode, a request received by a healthy non-owner node securely snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the configured replica policy, and starts the child on that receiving node. Placement identifiers and host paths are never caller-controlled or returned. The source and child must belong to the authenticated tenant.
+      description: |
+        Takes a bounded live snapshot of the running source, including RAM, device state, and its private disk upper at one fork point, then restores an isolated child with lazy UFFD memory and a new writable disk overlay. In fleet mode, a request received by a healthy non-owner node securely snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the configured replica policy, and starts the child on that receiving node. Placement identifiers and host paths are never caller-controlled or returned. The source and child must belong to the authenticated tenant.
+
+        With `count`, one capture of the source starts that many children at once, on the node that runs the source. Either all of them are returned running or none is left behind. Each child inherits the source's egress policy and idle timeout. The capture is deleted once the children run unless `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not forwarded between nodes.
       parameters:
         - name: id
           in: path
@@ -2115,8 +2264,10 @@ paths:
           description: Source VM belongs to a different tenant or tenant quota is reached
         "404":
           description: Source VM not found
+        "400":
+          description: "`count` is outside 1 to 16, or `id` was combined with `count` or `keep_snapshot`"
         "409":
-          description: Source is not running or the requested child id already exists
+          description: Source is not running, the requested child id already exists, or a fork with `count` or `keep_snapshot` reached a node that does not run the source
         "429":
           description: Host capacity is unavailable, or the source VM's storage was too busy to pause in time. Retry after the Retry-After header
         "503":

@@ -599,8 +599,64 @@ export interface paths {
         /**
          * Snapshot a VM
          * @description User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper are captured at one atomic boundary. The response is an opaque handle; paths and physical host identity remain private.
+         *
+         *     Snapshots form a tree. A new snapshot's parent is the snapshot its VM descended from (the one it was last restored from, rolled back to, or snapshotted at), and the new snapshot becomes the VM's head. `GET /v1/vms/{id}/snapshots` lists the part of the tree a VM can be rolled back to.
          */
         post: operations["snapshotVm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the snapshots a VM can be rolled back to
+         * @description Every snapshot taken of this VM, plus the chain of snapshots it descends from: the snapshot it
+         *     was restored or forked from, and that snapshot's ancestors. Newest first. Each entry names its
+         *     parent, so the result is the VM's part of the tenant's snapshot tree.
+         */
+        get: operations["listVmSnapshots"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Return a running VM to one of its snapshots, in place
+         * @description Replaces the VM's memory and disk with those of the snapshot. The VM keeps its id, egress
+         *     policy, shares, SSH access and idle timeout. Everything the VM did since the snapshot is
+         *     discarded; take a snapshot first to be able to come back. Commands, file transfers and
+         *     terminal sessions in progress end.
+         *
+         *     The snapshot must be one of those listed by `GET /v1/vms/{id}/snapshots`. It is not consumed:
+         *     a VM can be rolled back to the same snapshot any number of times. The snapshot becomes the
+         *     VM's head, so the next snapshot of the VM branches from it.
+         *
+         *     The VM is stopped and then started from the snapshot. If the start fails, the VM is left
+         *     hibernated on the snapshot and starts from it on its next use.
+         *
+         *     Not available for a VM with data volumes attached, or on a node that is part of a fleet.
+         */
+        post: operations["rollbackVm"];
         delete?: never;
         options?: never;
         head?: never;
@@ -619,6 +675,8 @@ export interface paths {
         /**
          * Atomically fork a running sandbox
          * @description Takes a bounded live snapshot of the running source, including RAM, device state, and its private disk upper at one fork point, then restores an isolated child with lazy UFFD memory and a new writable disk overlay. In fleet mode, a request received by a healthy non-owner node securely snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the configured replica policy, and starts the child on that receiving node. Placement identifiers and host paths are never caller-controlled or returned. The source and child must belong to the authenticated tenant.
+         *
+         *     With `count`, one capture of the source starts that many children at once, on the node that runs the source. Either all of them are returned running or none is left behind. Each child inherits the source's egress policy and idle timeout. The capture is deleted once the children run unless `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not forwarded between nodes.
          */
         post: operations["forkVm"];
         delete?: never;
@@ -1254,6 +1312,31 @@ export interface components {
             /** Format: uint64 */
             memory_mib?: number;
             vcpus?: number;
+            /**
+             * Format: uuid
+             * @description The snapshot the source VM descended from when this one was taken (the one it was last restored from, rolled back to, or snapshotted at). When that snapshot has been deleted this is its nearest surviving ancestor. Absent for the first snapshot of a VM that was not restored from one.
+             */
+            parent_snapshot_id?: string;
+            /** @description The label given when the snapshot was taken. */
+            name?: string;
+        };
+        VmSnapshots: {
+            /** Format: uuid */
+            vm_id: string;
+            /**
+             * Format: uuid
+             * @description The snapshot the VM currently descends from. The next snapshot of the VM gets this one as its parent.
+             */
+            head_snapshot_id?: string;
+            /** @description Every snapshot the VM can be rolled back to, newest first. */
+            snapshots: components["schemas"]["Snapshot"][];
+        };
+        RollbackRequest: {
+            /**
+             * Format: uuid
+             * @description One of the snapshots listed by `GET /v1/vms/{id}/snapshots`.
+             */
+            snapshot_id: string;
         };
         CreateVolumeRequest: {
             /**
@@ -1294,9 +1377,13 @@ export interface components {
         ForkVmRequest: {
             /**
              * Format: uuid
-             * @description Optional child VM id; generated when omitted. Ids of deleted VMs stay reserved for TARIT_STOPPED_VM_RETENTION_HOURS (24 by default).
+             * @description Optional child VM id; generated when omitted. Ids of deleted VMs stay reserved for TARIT_STOPPED_VM_RETENTION_HOURS (24 by default). Names the child of a single fork, so it cannot be combined with `count` or `keep_snapshot`.
              */
             id?: string;
+            /** @description How many children to create; one when omitted. They all start from one capture of the source, so they are identical at the moment they start. */
+            count?: number;
+            /** @description Off when omitted. Keep the capture the children start from as a snapshot of the source. It is returned as `snapshot_id`, becomes the head of the source and of every child, and can be restored or rolled back to later. */
+            keep_snapshot?: boolean;
         };
         /** @enum {string} */
         ForkExecutionPath: "local" | "cross_node";
@@ -1343,8 +1430,16 @@ export interface components {
         ForkVmResponse: {
             /** Format: uuid */
             source_vm_id: string;
+            /** @description The child, or the first of several. */
             vm: components["schemas"]["VmRecord"];
-            /** @description Present when this request executed the fork. An idempotent replay returns the original child without fabricating new timings. */
+            /** @description Every child this request created, `vm` included. Always present from this version on; a server from before `count` existed omits it. */
+            vms?: components["schemas"]["VmRecord"][];
+            /**
+             * Format: uuid
+             * @description The snapshot the children started from, when it still exists. Present when the request set `keep_snapshot`, and when the snapshot could not be deleted afterwards.
+             */
+            snapshot_id?: string;
+            /** @description Phase timings of a single fork that this request executed. Absent for an idempotent replay and for a fork made with `count` or `keep_snapshot`. */
             metrics?: components["schemas"]["ForkMetrics"];
         };
         ExecuteRequest: {
@@ -1523,7 +1618,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -3624,6 +3719,8 @@ export interface operations {
                      * @default false
                      */
                     diff?: boolean;
+                    /** @description A label for the snapshot, shown wherever it is listed. Names need not be unique. No control characters. */
+                    name?: string;
                 };
             };
         };
@@ -3637,8 +3734,21 @@ export interface operations {
                     "application/json": {
                         /** Format: uuid */
                         snapshot_id: string;
+                        /**
+                         * Format: uuid
+                         * @description The snapshot the VM descended from when this one was taken. Absent for the first snapshot of a VM that was not restored from one.
+                         */
+                        parent_snapshot_id?: string;
+                        name?: string;
                     };
                 };
+            };
+            /** @description `name` is empty, longer than 64 bytes, or contains control characters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Missing or invalid API key */
             401: {
@@ -3670,6 +3780,117 @@ export interface operations {
             };
             /** @description The VM's storage was too busy to pause in time; the VM is unchanged. Retry after the Retry-After header */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listVmSnapshots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's snapshots and its head */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmSnapshots"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    rollbackVm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description The VM, running from the snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmRecord"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found, or the snapshot is not one this VM can be rolled back to */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM is not running, has data volumes attached, or runs on another node */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Malformed request, or the node is part of a fleet */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3710,6 +3931,13 @@ export interface operations {
                     "application/json": components["schemas"]["ForkVmResponse"];
                 };
             };
+            /** @description `count` is outside 1 to 16, or `id` was combined with `count` or `keep_snapshot` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Missing or invalid API key */
             401: {
                 headers: {
@@ -3731,7 +3959,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Source is not running or the requested child id already exists */
+            /** @description Source is not running, the requested child id already exists, or a fork with `count` or `keep_snapshot` reached a node that does not run the source */
             409: {
                 headers: {
                     [name: string]: unknown;

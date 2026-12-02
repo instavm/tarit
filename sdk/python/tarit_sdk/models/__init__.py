@@ -56,6 +56,7 @@ from .resize_pty_session_body import ResizePtySessionBody
 from .resize_pty_session_response_200 import ResizePtySessionResponse200
 from .restore_branch_request import RestoreBranchRequest
 from .restore_request import RestoreRequest
+from .rollback_request import RollbackRequest
 from .set_vm_egress_policy_body import SetVmEgressPolicyBody
 from .share_record import ShareRecord
 from .share_token_response import ShareTokenResponse
@@ -70,6 +71,7 @@ from .usage_summary import UsageSummary
 from .vm_record import VmRecord
 from .vm_record_startup_path import VmRecordStartupPath
 from .vm_record_status import VmRecordStatus
+from .vm_snapshots import VmSnapshots
 from .vm_volume_attachment_request import VmVolumeAttachmentRequest
 from .vm_volume_attachment_request_mode import VmVolumeAttachmentRequestMode
 from .volume import Volume
@@ -139,6 +141,7 @@ __all__ = (
     "ResizePtySessionResponse200",
     "RestoreBranchRequest",
     "RestoreRequest",
+    "RollbackRequest",
     "SetVmEgressPolicyBody",
     "ShareRecord",
     "ShareTokenResponse",
@@ -153,6 +156,7 @@ __all__ = (
     "VmRecord",
     "VmRecordStartupPath",
     "VmRecordStatus",
+    "VmSnapshots",
     "VmVolumeAttachmentRequest",
     "VmVolumeAttachmentRequestMode",
     "Volume",

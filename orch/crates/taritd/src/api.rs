@@ -780,6 +780,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/vms/{id}/hibernate", post(hibernate_vm))
         .route("/v1/vms/{id}/resume", post(resume_vm))
         .route("/v1/vms/{id}/snapshot", post(snapshot_vm))
+        .route(
+            "/v1/vms/{id}/snapshots",
+            get(crate::checkpoints::list_vm_snapshots),
+        )
+        .route(
+            "/v1/vms/{id}/rollback",
+            post(crate::checkpoints::rollback_vm),
+        )
         .route("/v1/snapshots", get(list_snapshots))
         .route("/v1/snapshots/{id}", delete(delete_snapshot))
         .route("/v1/vms/{id}/fork", post(fork_vm))
@@ -2015,7 +2023,7 @@ async fn apply_create_egress(
     Ok(())
 }
 
-async fn inherit_source_egress(
+pub(crate) async fn inherit_source_egress(
     state: &AppState,
     identity: &ApiIdentity,
     source_id: Uuid,
@@ -2037,7 +2045,7 @@ async fn inherit_source_egress(
     .await
 }
 
-async fn delete_owned_vm(
+pub(crate) async fn delete_owned_vm(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -2480,7 +2488,7 @@ async fn enforce_vm_quota(state: &AppState, identity: &ApiIdentity) -> Result<()
 /// Reserve quota before placement, rather than merely counting active rows.
 /// The reservation id is the VM id carried through local and peer placement, so
 /// exactly one slot is consumed for the whole admission loop.
-async fn reserve_vm_quota(
+pub(crate) async fn reserve_vm_quota(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -2532,7 +2540,7 @@ async fn reserve_vm_quota(
     }
 }
 
-async fn release_vm_quota(
+pub(crate) async fn release_vm_quota(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -2909,29 +2917,27 @@ async fn snapshot_vm(
     Path(id): Path<Uuid>,
     Json(body): Json<SnapshotRequest>,
 ) -> Result<Json<SnapshotResponse>, ApiError> {
+    let name = ops::validate_snapshot_name(body.name.clone())?;
     let out = match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
             let vm = ops::get_local(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
-            let path = ops::snapshot_local(&state, id, body.diff).await?;
-            let snapshot = state
-                .store
-                .lock()
-                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-                .get_snapshot(&path)
-                .map_err(store_err)?
-                .ok_or_else(|| OrchError::Internal("snapshot publication missing".into()))?;
+            let node = ops::snapshot_local_named(&state, id, name).await?;
             SnapshotResponse {
-                snapshot_id: snapshot.snapshot_id,
+                snapshot_id: node.snapshot.snapshot_id,
+                parent_snapshot_id: node.parent_snapshot_id,
+                name: node.name,
             }
         }
         Owner::Remote(rpc) => {
             let diff = body.diff;
             let peer = Arc::clone(&state.peer);
             let identity = identity.clone();
-            tokio::task::spawn_blocking(move || peer.snapshot_remote(&rpc, id, diff, &identity))
-                .await
-                .map_err(|e| OrchError::Internal(format!("join: {e}")))??
+            tokio::task::spawn_blocking(move || {
+                peer.snapshot_remote(&rpc, id, diff, name, &identity)
+            })
+            .await
+            .map_err(|e| OrchError::Internal(format!("join: {e}")))??
         }
     };
     audit::record(
@@ -3154,6 +3160,32 @@ async fn fork_vm(
     Path(source_id): Path<Uuid>,
     Json(body): Json<ForkVmRequest>,
 ) -> Result<(StatusCode, Json<ForkVmResponse>), ApiError> {
+    let count = body.count.unwrap_or(1);
+    if count == 0 || count > tarit_types::MAX_FORK_COUNT {
+        return Err(OrchError::BadRequest(format!(
+            "count must be between 1 and {}",
+            tarit_types::MAX_FORK_COUNT
+        ))
+        .into());
+    }
+    if count > 1 || body.keep_snapshot {
+        if body.id.is_some() {
+            return Err(OrchError::BadRequest(
+                "id names the child of a single fork; it cannot be combined with count or \
+                 keep_snapshot"
+                    .into(),
+            )
+            .into());
+        }
+        return crate::checkpoints::fork_many(
+            &state,
+            &identity,
+            source_id,
+            count,
+            body.keep_snapshot,
+        )
+        .await;
+    }
     let fork_started = Instant::now();
     let child_id = body.id.unwrap_or_else(Uuid::new_v4);
     let existing_operation = if body.id.is_some() {
@@ -3214,11 +3246,14 @@ async fn fork_vm(
                     ))
                     .into());
                 }
+                let child = PublicVmRecord::from(child);
                 return Ok((
                     StatusCode::OK,
                     Json(ForkVmResponse {
                         source_vm_id: source_id,
-                        vm: PublicVmRecord::from(child),
+                        vm: child.clone(),
+                        vms: vec![child],
+                        snapshot_id: None,
                         metrics: None,
                     }),
                 ));
@@ -3481,6 +3516,12 @@ async fn fork_vm(
                     "fork child did not inherit its source's idle timeout");
             }
         }
+        // The child descends from whatever snapshot its source did.
+        if source_host.is_none() {
+            if let Some(head) = ops::snapshot_head_local(&state, &source)? {
+                ops::set_snapshot_head_local(&state, child_id, &identity.tenant, Some(head));
+            }
+        }
         audit::record(
             &state,
             &identity,
@@ -3495,11 +3536,14 @@ async fn fork_vm(
                 None => format!("child_vm_id={child_id}"),
             }),
         );
+        let child = PublicVmRecord::from(child);
         Ok::<_, OrchError>((
             StatusCode::CREATED,
             Json(ForkVmResponse {
                 source_vm_id: source_id,
-                vm: PublicVmRecord::from(child),
+                vm: child.clone(),
+                vms: vec![child],
+                snapshot_id: None,
                 metrics: Some(metrics),
             }),
         ))
@@ -4219,6 +4263,27 @@ pub(crate) struct PublicSnapshot {
     memory_mib: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vcpus: Option<u8>,
+    /// The snapshot its VM descended from when this one was taken, if that
+    /// snapshot (or an ancestor of it) still exists on the same node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_snapshot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl From<ops::SnapshotNode> for PublicSnapshot {
+    fn from(node: ops::SnapshotNode) -> Self {
+        Self {
+            snapshot_id: node.snapshot.snapshot_id,
+            source_vm_id: node.snapshot.vm_id,
+            created_at: node.snapshot.created_at,
+            size_bytes: node.snapshot.size_bytes,
+            memory_mib: node.snapshot.memory_mib,
+            vcpus: node.snapshot.vcpus,
+            parent_snapshot_id: node.parent_snapshot_id,
+            name: node.name,
+        }
+    }
 }
 
 /// The caller tenant's snapshots on this node. Snapshot listing is scoped to
@@ -4229,16 +4294,9 @@ pub(crate) fn public_snapshots_local(
     identity: &ApiIdentity,
 ) -> Result<Vec<PublicSnapshot>, OrchError> {
     Ok(
-        ops::list_snapshots_local(state, Some(identity.tenant.as_str()))?
+        ops::snapshot_tree_local(state, Some(identity.tenant.as_str()))?
             .into_iter()
-            .map(|snapshot| PublicSnapshot {
-                snapshot_id: snapshot.snapshot_id,
-                source_vm_id: snapshot.vm_id,
-                created_at: snapshot.created_at,
-                size_bytes: snapshot.size_bytes,
-                memory_mib: snapshot.memory_mib,
-                vcpus: snapshot.vcpus,
-            })
+            .map(PublicSnapshot::from)
             .collect(),
     )
 }

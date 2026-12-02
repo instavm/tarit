@@ -450,15 +450,28 @@ pub struct RestoreBranchRequest {
     pub id: Option<Uuid>,
 }
 
-/// Request to fork a running VM into a new isolated child. The child id may be
-/// supplied for idempotent orchestration; host paths and placement are never
-/// caller-controlled.
+/// Request to fork a running VM into new isolated children. The child id may
+/// be supplied for idempotent orchestration of a single fork; host paths and
+/// placement are never caller-controlled.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForkVmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
+    /// How many children to create from one capture of the source. Absent
+    /// means one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    /// Keep the capture the children start from as a snapshot of the source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_snapshot: bool,
 }
+
+/// Most children one fork request can create.
+pub const MAX_FORK_COUNT: u32 = 16;
+
+/// Longest name a snapshot can be given.
+pub const MAX_SNAPSHOT_NAME_BYTES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -506,7 +519,17 @@ pub struct ForkMetrics {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForkVmResponse {
     pub source_vm_id: Uuid,
+    /// The child, or the first of several.
     pub vm: PublicVmRecord,
+    /// Every child of this request, `vm` included.
+    #[serde(default)]
+    pub vms: Vec<PublicVmRecord>,
+    /// The snapshot the children started from, when it still exists: the
+    /// request asked to keep it, or it could not be deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<Uuid>,
+    /// Phase timings of a single fork. Absent for a replay and for a fork of
+    /// several children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<ForkMetrics>,
 }
@@ -1048,6 +1071,7 @@ pub mod audit_action {
     pub const UPDATE_BRANCH: &str = "update_branch";
     pub const DELETE_BRANCH: &str = "delete_branch";
     pub const RESTORE: &str = "restore";
+    pub const ROLLBACK: &str = "rollback";
     pub const EXEC: &str = "exec";
     pub const READ_FILE: &str = "read_file";
     pub const WRITE_FILE: &str = "write_file";
@@ -1074,10 +1098,20 @@ pub mod audit_outcome {
 }
 
 /// Snapshot request body.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SnapshotRequest {
     #[serde(default)]
     pub diff: bool,
+    /// A label for the snapshot. Names need not be unique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Request to return a running VM to one of its earlier snapshots, in place.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackRequest {
+    pub snapshot_id: Uuid,
 }
 
 /// Public restore request. The opaque snapshot handle resolves to a private
@@ -1096,6 +1130,11 @@ pub struct RestoreRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotResponse {
     pub snapshot_id: Uuid,
+    /// The snapshot the VM descended from when this one was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Peer-only snapshot result. Public snapshot routes expose only the opaque
@@ -1107,6 +1146,11 @@ pub struct PeerSnapshotResponse {
     pub snapshot_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_snapshot: Option<ForkSnapshotMetrics>,
+    /// Tree position of a user snapshot. Never set for a fork's capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// OpenSSH SHA256 fingerprint for an RFC4253 public-key blob.
@@ -1420,7 +1464,12 @@ mod tests {
     #[test]
     fn snapshot_contract_uses_only_opaque_handles() {
         let snapshot_id = Uuid::new_v4();
-        let response = serde_json::to_value(SnapshotResponse { snapshot_id }).unwrap();
+        let response = serde_json::to_value(SnapshotResponse {
+            snapshot_id,
+            parent_snapshot_id: None,
+            name: None,
+        })
+        .unwrap();
         assert_eq!(response, serde_json::json!({ "snapshot_id": snapshot_id }));
         assert!(response.get("path").is_none());
         assert!(response.get("host_id").is_none());

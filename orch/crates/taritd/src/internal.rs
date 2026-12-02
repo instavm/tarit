@@ -118,6 +118,8 @@ pub struct InternalSnapshotBody {
     pub diff: bool,
     #[serde(default)]
     pub fork_child_id: Option<Uuid>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1110,33 +1112,36 @@ async fn internal_snapshot(
     Json(body): Json<InternalSnapshotBody>,
 ) -> Result<Json<PeerSnapshotResponse>, ApiError> {
     enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
-    let (path, live_snapshot) = if let Some(child_id) = body.fork_child_id {
-        if body.diff {
-            return Err(tarit_types::OrchError::Unprocessable(
-                "fork snapshots must be full snapshots".into(),
-            )
-            .into());
-        }
-        let snapshot = ops::snapshot_local_for_fork(&state, id, child_id).await?;
-        (
-            snapshot.path,
-            snapshot
-                .live_stats
-                .map(crate::api::public_fork_snapshot_metrics),
-        )
-    } else {
-        (ops::snapshot_local(&state, id, body.diff).await?, None)
+    let Some(child_id) = body.fork_child_id else {
+        let node = ops::snapshot_local_named(&state, id, body.name).await?;
+        return Ok(Json(PeerSnapshotResponse {
+            snapshot_id: node.snapshot.snapshot_id,
+            live_snapshot: None,
+            parent_snapshot_id: node.parent_snapshot_id,
+            name: node.name,
+        }));
     };
+    if body.diff {
+        return Err(tarit_types::OrchError::Unprocessable(
+            "fork snapshots must be full snapshots".into(),
+        )
+        .into());
+    }
+    let fork = ops::snapshot_local_for_fork(&state, id, child_id).await?;
     let snapshot = state
         .store
         .lock()
         .map_err(|_| tarit_types::OrchError::Internal("store lock poisoned".into()))?
-        .get_snapshot(&path)
+        .get_snapshot(&fork.path)
         .map_err(crate::api::store_err)?
         .ok_or_else(|| tarit_types::OrchError::Internal("snapshot publication missing".into()))?;
     Ok(Json(PeerSnapshotResponse {
         snapshot_id: snapshot.snapshot_id,
-        live_snapshot,
+        live_snapshot: fork
+            .live_stats
+            .map(crate::api::public_fork_snapshot_metrics),
+        parent_snapshot_id: None,
+        name: None,
     }))
 }
 

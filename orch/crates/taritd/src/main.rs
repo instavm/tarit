@@ -3,6 +3,7 @@ mod agent_session;
 mod api;
 mod audit;
 mod autoscale;
+mod checkpoints;
 mod cli;
 mod cluster;
 mod config;

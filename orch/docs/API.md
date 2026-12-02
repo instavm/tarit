@@ -535,21 +535,190 @@ resumes. `diff: true` is accepted and behaves the same way.
 Request:
 
 ```json
-{ "diff": false }
+{ "name": "deps-installed" }
 ```
 
-`diff` defaults to `false`.
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | none | A label, 1 to 64 bytes, no control characters. Names need not be unique. |
+| `diff` | boolean | `false` | Accepted for compatibility; changes nothing. |
 
 Response `200`:
 
 ```json
 {
+  "snapshot_id": "uuid",
+  "parent_snapshot_id": "uuid",
+  "name": "deps-installed"
+}
+```
+
+`parent_snapshot_id` and `name` are omitted when there is none.
+
+Status codes: `200`, `400` (bad `name`), `401`, `403`, `404`, `409` (the
+lifecycle state does not support snapshots, or the VM has data volumes
+attached), `500`.
+
+#### Snapshots as checkpoints
+
+Snapshots form a tree. Each VM has a head: the snapshot it currently descends
+from. A new snapshot's parent is the VM's head, and the new snapshot becomes
+the head. The head also moves when the VM is rolled back, and a VM restored or
+forked from a snapshot starts with that snapshot as its head. So a task that
+snapshots, tries something, rolls back and tries something else leaves a tree
+with one branch per attempt:
+
+```
+clean ── deps-installed ─┬─ attempt-1
+                         └─ attempt-2      <- head after the second attempt
+```
+
+Deleting a snapshot removes it from the tree: its children, and any VM whose
+head it was, move up to its parent. The tree is kept on the node that stores
+the snapshots. In a fleet, a parent on another node is not reported.
+
+### `GET /v1/vms/{id}/snapshots`
+
+List the snapshots a VM can be rolled back to, newest first: every snapshot
+taken of this VM, plus the chain it descends from (the snapshot it was restored
+or forked from, and that snapshot's ancestors). Snapshots a parent VM took
+after the fork are not included.
+
+Response `200`:
+
+```json
+{
+  "vm_id": "uuid",
+  "head_snapshot_id": "uuid",
+  "snapshots": [
+    {
+      "snapshot_id": "uuid",
+      "source_vm_id": "uuid",
+      "created_at": "2026-12-02T10:15:00Z",
+      "size_bytes": 268435456,
+      "memory_mib": 256,
+      "vcpus": 1,
+      "parent_snapshot_id": "uuid",
+      "name": "attempt-2"
+    }
+  ]
+}
+```
+
+`head_snapshot_id` is omitted for a VM that has no snapshot and was not
+restored from one.
+
+Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
+this request is not forwarded between nodes).
+
+### `POST /v1/vms/{id}/rollback`
+
+Return a running VM to one of its snapshots, in place. The VM's memory and
+disk become those of the snapshot. It keeps its id, egress policy, shares and
+idle timeout, so everything that addresses the VM keeps working.
+
+Request:
+
+```json
+{ "snapshot_id": "uuid" }
+```
+
+`snapshot_id` must be one of the snapshots listed by
+`GET /v1/vms/{id}/snapshots`. Response `200` is the `VmRecord`, running.
+
+What to expect:
+
+- Everything the VM did since the snapshot is discarded. Take a snapshot first
+  to be able to return to the present state.
+- Commands, file transfers, PTY and SSH sessions in progress end. Requests
+  that arrive during the rollback wait and are then served by the rolled-back
+  VM.
+- The snapshot is not consumed. A VM can be rolled back to it any number of
+  times, and it can still be restored into new VMs.
+- The snapshot becomes the VM's head, so the next snapshot branches from it.
+- A rollback stops the VM and starts it from the snapshot. If the start fails
+  the request fails, and the VM is left hibernated on the snapshot: it starts
+  from it on its next use. The pre-rollback state is gone either way once the
+  VM has been stopped.
+
+Not available for a VM with data volumes attached (`409`), or on a node that
+is part of a fleet (`422`); there, restore the snapshot into a new VM with
+`POST /v1/restore`.
+
+Status codes: `200`, `401`, `403`, `404` (unknown VM, or the snapshot is not
+one this VM can be rolled back to), `409` (not running, data volumes attached,
+or the VM runs on another node), `422`.
+
+### `POST /v1/vms/{id}/fork`
+
+Copy a running VM into new, isolated VMs that continue from the same instant:
+same memory, same processes, same disk contents. The source keeps running.
+
+Request (every field optional):
+
+```json
+{ "count": 4, "keep_snapshot": false }
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `id` | UUID | generated | Id for the child of a single fork. Repeating the request with the same `id` returns the same child (`200`). Not allowed with `count` or `keep_snapshot`. |
+| `count` | integer | `1` | 1 to 16 children from one capture of the source. |
+| `keep_snapshot` | boolean | `false` | Keep the capture as a snapshot of the source, returned as `snapshot_id`. |
+
+Response `201`:
+
+```json
+{
+  "source_vm_id": "uuid",
+  "vm": { "id": "uuid", "status": "running" },
+  "vms": [
+    { "id": "uuid", "status": "running" }
+  ],
   "snapshot_id": "uuid"
 }
 ```
 
-Status codes: `200`, `401`, `403`, `404`, `409` (the lifecycle state does not
-support snapshots), `500`.
+`vms` holds every child as a `VmRecord`; `vm` is the first. `snapshot_id` is
+present only when the snapshot the children started from still exists. A
+single fork that this request executed also returns `metrics`: `path` (`local`
+or `cross_node`) and the phase timings `source_resolution_us`,
+`operation_claim_us`, `snapshot_artifact_us`, `child_ready_us`,
+`operation_commit_us` and `total_us`, plus `live_snapshot` with the pre-copy
+rounds, pages copied and guest downtime.
+
+A child has its own id, network address and writable disk; nothing it does
+reaches the source or its siblings. It inherits the source's egress policy
+and, when forked on the node that runs the source, its idle timeout. Shares
+belong to one VM and are not inherited. Each child counts against the tenant's
+VM quota.
+
+A single fork (no `count`, no `keep_snapshot`) uses a private capture that is
+deleted with the child. In a fleet it can be sent to any node: a node that does
+not run the source snapshots it over the peer channel and starts the child
+locally.
+
+A fork with `count` or `keep_snapshot` takes one snapshot of the source and
+restores every child from it:
+
+- All children are identical when they start.
+- All or nothing: if any child cannot be started, the ones that were are
+  deleted and the request fails.
+- The snapshot is deleted once the children run. With `keep_snapshot` it stays,
+  is listed, and becomes the head of the source and of every child, so any of
+  them can later be rolled back to the fork point. If the snapshot could not be
+  deleted, `snapshot_id` is returned so the caller can delete it.
+- The request must reach the node that runs the source (`409` otherwise) and
+  is not idempotent.
+
+A VM with data volumes attached cannot be forked.
+
+Status codes: `200` (replay of a single fork), `201`, `400` (`count` out of
+range, or `id` combined with `count` or `keep_snapshot`), `401`, `403`
+(another tenant's VM, or the VM quota is reached), `404`, `409` (source not
+running, child id taken, data volumes attached, or wrong node for `count`),
+`429` (no host capacity, or the source's storage was too busy to pause in
+time; retry after `Retry-After`), `503`.
 
 ### `GET /v1/snapshots`
 
@@ -571,10 +740,15 @@ Response `200`:
     "created_at": "2026-11-06T07:52:00Z",
     "size_bytes": 41943040,
     "memory_mib": 256,
-    "vcpus": 1
+    "vcpus": 1,
+    "parent_snapshot_id": "uuid",
+    "name": "deps-installed"
   }
 ]
 ```
+
+`parent_snapshot_id` and `name` are omitted when there is none; see
+[Snapshots as checkpoints](#snapshots-as-checkpoints).
 
 In cluster mode the list covers every node that holds one of the caller's
 snapshots. A node that cannot answer (down, unhealthy, stale, deregistered,

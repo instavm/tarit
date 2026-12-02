@@ -6,6 +6,7 @@
 //! logic (DRY). Placement/routing decisions live in `cluster`; the public
 //! handlers combine the two.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -806,6 +807,9 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                     store
                         .set_idle_timeout(owner_key, id, None, Timestamp::now())
                         .map_err(crate::api::store_err)?;
+                    store
+                        .set_snapshot_head(owner_key, id, None, Timestamp::now())
+                        .map_err(crate::api::store_err)?;
                     // A scale-to-zero VM has no supervisor runtime to clean,
                     // but its durable hibernation relation still owns the
                     // snapshot binding. Remove it as part of the retryable
@@ -1017,9 +1021,165 @@ pub async fn delete_snapshot_local(
             }
             Err(error) => return Err(crate::api::store_err(error)),
         }
+        // The snapshot is gone; close the tree over it. Left behind, the node
+        // is skipped by every reader, so a failure here costs nothing durable.
+        if let Err(error) = store.delete_snapshot_lineage(snapshot_id) {
+            tracing::warn!(%snapshot_id, %error, "deleted snapshot kept its lineage node");
+        }
     }
     crate::disk::delete_owned_snapshot_components(&state.config.socket_dir, &snapshot)?;
     Ok(())
+}
+
+/// A user snapshot with its place in the tenant's snapshot tree.
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotNode {
+    pub(crate) snapshot: tarit_store::SnapshotRecord,
+    /// Nearest ancestor that still exists.
+    pub(crate) parent_snapshot_id: Option<Uuid>,
+    pub(crate) name: Option<String>,
+}
+
+/// A snapshot name as stored: non-empty, bounded, and printable.
+pub(crate) fn validate_snapshot_name(name: Option<String>) -> Result<Option<String>, OrchError> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    if name.is_empty() || name.len() > tarit_types::MAX_SNAPSHOT_NAME_BYTES {
+        return Err(OrchError::BadRequest(format!(
+            "snapshot name must be 1 to {} bytes",
+            tarit_types::MAX_SNAPSHOT_NAME_BYTES
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(OrchError::BadRequest(
+            "snapshot name must not contain control characters".into(),
+        ));
+    }
+    Ok(Some(name))
+}
+
+/// User snapshots on this node visible to `tenant`, each with its parent.
+/// A parent that has since been deleted, or lives on another node, is
+/// replaced by the nearest ancestor that is listed.
+pub(crate) fn snapshot_tree_local(
+    state: &AppState,
+    tenant: Option<&str>,
+) -> Result<Vec<SnapshotNode>, OrchError> {
+    let snapshots = list_snapshots_local(state, tenant)?;
+    let lineage = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .list_snapshot_lineage(tenant)
+        .map_err(crate::api::store_err)?
+        .into_iter()
+        .map(|node| (node.snapshot_id, node))
+        .collect::<HashMap<_, _>>();
+    let listed = snapshots
+        .iter()
+        .map(|snapshot| snapshot.snapshot_id)
+        .collect::<HashSet<_>>();
+    Ok(snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let node = lineage.get(&snapshot.snapshot_id);
+            let mut parent = node.and_then(|node| node.parent_snapshot_id);
+            // Bounded by the tree's size, so a corrupt cycle cannot spin.
+            for _ in 0..lineage.len() {
+                match parent {
+                    Some(id) if !listed.contains(&id) => {
+                        parent = lineage.get(&id).and_then(|node| node.parent_snapshot_id);
+                    }
+                    _ => break,
+                }
+            }
+            SnapshotNode {
+                parent_snapshot_id: parent.filter(|id| listed.contains(id)),
+                name: node.and_then(|node| node.name.clone()),
+                snapshot,
+            }
+        })
+        .collect())
+}
+
+/// The snapshot a VM currently descends from, if it still exists here.
+pub(crate) fn snapshot_head_local(
+    state: &AppState,
+    vm: &VmRecord,
+) -> Result<Option<Uuid>, OrchError> {
+    let Some(owner_key) = vm.owner_key.as_deref() else {
+        return Ok(None);
+    };
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_snapshot_head(owner_key, vm.id)
+        .map_err(crate::api::store_err)
+}
+
+/// Record which snapshot a VM now descends from. The tree is bookkeeping
+/// beside the VM, so failing to write it never fails the operation that
+/// produced the VM.
+pub(crate) fn set_snapshot_head_local(
+    state: &AppState,
+    vm_id: Uuid,
+    owner_key: &str,
+    snapshot_id: Option<Uuid>,
+) {
+    let result = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))
+        .and_then(|store| {
+            store
+                .set_snapshot_head(owner_key, vm_id, snapshot_id, Timestamp::now())
+                .map_err(crate::api::store_err)
+        });
+    if let Err(error) = result {
+        tracing::warn!(vm = %vm_id, %error, "snapshot head was not recorded");
+    }
+}
+
+/// The snapshots a VM can be rolled back to, newest first, and its head:
+/// every snapshot taken of this VM, plus the chain of snapshots it descends
+/// from (the one it was restored or forked from, and that one's ancestors).
+pub(crate) fn vm_snapshots_local(
+    state: &AppState,
+    vm: &VmRecord,
+) -> Result<(Option<Uuid>, Vec<SnapshotNode>), OrchError> {
+    let Some(owner_key) = vm.owner_key.as_deref() else {
+        return Ok((None, Vec::new()));
+    };
+    let tree = snapshot_tree_local(state, Some(owner_key))?;
+    let head = snapshot_head_local(state, vm)?
+        .filter(|head| tree.iter().any(|node| node.snapshot.snapshot_id == *head));
+    let parents = tree
+        .iter()
+        .map(|node| (node.snapshot.snapshot_id, node.parent_snapshot_id))
+        .collect::<HashMap<_, _>>();
+    let mut ancestors = HashSet::new();
+    let mut cursor = head;
+    while let Some(id) = cursor {
+        if !ancestors.insert(id) {
+            break;
+        }
+        cursor = parents.get(&id).copied().flatten();
+    }
+    let mut snapshots = tree
+        .into_iter()
+        .filter(|node| {
+            node.snapshot.vm_id == vm.id || ancestors.contains(&node.snapshot.snapshot_id)
+        })
+        .collect::<Vec<_>>();
+    snapshots.sort_by(|a, b| {
+        b.snapshot
+            .created_at
+            .cmp(&a.snapshot.created_at)
+            .then_with(|| b.snapshot.snapshot_id.cmp(&a.snapshot.snapshot_id))
+    });
+    Ok((head, snapshots))
 }
 
 async fn cleanup_ephemeral_snapshots(
@@ -2091,10 +2251,30 @@ async fn restore_local_with_policy(
         allow_degraded_fleet,
         target_memory_mib,
     };
-    run_supervised_lifecycle(&state, id, move |task| async move {
+    let head_path = snapshot_path.clone();
+    let record = run_supervised_lifecycle(&state, id, move |task| async move {
         restore_local_owned(&worker_state, &snapshot_path, id, access, &task).await
     })
-    .await
+    .await?;
+    adopt_restored_snapshot_head(&state, &record, &head_path);
+    Ok(record)
+}
+
+/// A VM restored from a user snapshot descends from it. A fork's private
+/// capture is not part of the tree; the fork handler gives the child its
+/// source's head instead.
+fn adopt_restored_snapshot_head(state: &AppState, record: &VmRecord, snapshot_path: &str) {
+    let Some(owner_key) = record.owner_key.as_deref() else {
+        return;
+    };
+    let snapshot = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.get_snapshot(snapshot_path).ok().flatten());
+    if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.ephemeral_owner_vm_id.is_none()) {
+        set_snapshot_head_local(state, record.id, owner_key, Some(snapshot.snapshot_id));
+    }
 }
 
 struct RestoreAccess {
@@ -2463,6 +2643,9 @@ pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
                 .map_err(crate::api::store_err)?;
             store
                 .set_idle_timeout(owner, id, None, Timestamp::now())
+                .map_err(crate::api::store_err)?;
+            store
+                .set_snapshot_head(owner, id, None, Timestamp::now())
                 .map_err(crate::api::store_err)?;
         }
         return Ok(());
@@ -3509,11 +3692,25 @@ fn release_failed_activation_reservation(
     }
 }
 
+/// Path of a new unnamed user snapshot.
+#[cfg(test)]
+async fn snapshot_local(state: &AppState, id: Uuid, _diff: bool) -> Result<String, OrchError> {
+    Ok(snapshot_local_named(state, id, None).await?.snapshot.path)
+}
+
+/// Take a user snapshot and add it to the snapshot tree under the snapshot
+/// the VM currently descends from. The new snapshot becomes the VM's head.
+///
 /// Every orchestrator snapshot is a standalone full snapshot, so it can be
 /// restored, moved or deleted on its own. Capture is incremental whenever the
-/// VMM can use the runtime's last checkpoint as its base, whether or not the
-/// caller asked for `diff`, which is accepted for compatibility.
-pub async fn snapshot_local(state: &AppState, id: Uuid, _diff: bool) -> Result<String, OrchError> {
+/// VMM can use the runtime's last checkpoint as its base; the API's `diff`
+/// flag is accepted for compatibility and changes nothing.
+pub(crate) async fn snapshot_local_named(
+    state: &AppState,
+    id: Uuid,
+    name: Option<String>,
+) -> Result<SnapshotNode, OrchError> {
+    let name = validate_snapshot_name(name)?;
     // Scale-to-zero removes the supervisor gate, but not the VM. Check the
     // durable status before looking up a live-runtime gate so callers receive
     // a lifecycle conflict for hibernated VMs rather than a false 404.
@@ -3525,11 +3722,189 @@ pub async fn snapshot_local(state: &AppState, id: Uuid, _diff: bool) -> Result<S
     )?;
     ensure_no_data_volumes(state, &vm, "snapshot").await?;
     let _operation = lock_live_operation_gate(state, id).await?;
-    Ok(
-        snapshot_local_locked(state, id, None, None, SnapshotMode::ResumeRunning)
-            .await?
-            .path,
-    )
+    let path = snapshot_local_locked(state, id, None, None, SnapshotMode::ResumeRunning)
+        .await?
+        .path;
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+    let snapshot = store
+        .get_snapshot(&path)
+        .map_err(crate::api::store_err)?
+        .ok_or_else(|| OrchError::Internal("snapshot publication missing".into()))?;
+    // Recorded under the operation gate, so two snapshots of one VM chain in
+    // the order they were taken. The snapshot itself is already published;
+    // a failure here only leaves it without a parent or a name.
+    let recorded = match snapshot.owner_key.as_deref() {
+        Some(owner_key) => store
+            .record_snapshot_lineage(
+                owner_key,
+                id,
+                snapshot.snapshot_id,
+                name.as_deref(),
+                Timestamp::now(),
+            )
+            .map(|parent| (parent, name)),
+        None => Ok((None, None)),
+    };
+    let (parent_snapshot_id, name) = recorded.unwrap_or_else(|error| {
+        tracing::warn!(vm = %id, snapshot_id = %snapshot.snapshot_id, %error,
+            "snapshot was published without its lineage");
+        (None, None)
+    });
+    Ok(SnapshotNode {
+        snapshot,
+        parent_snapshot_id,
+        name,
+    })
+}
+
+/// Return a running VM to one of its snapshots, in place: same id, network
+/// policy, shares and idle timeout, with memory and disk as they were when
+/// the snapshot was taken. Everything since is discarded, and commands and
+/// terminal sessions in progress end.
+///
+/// This is a hibernation onto an image that already exists followed by a
+/// wake. Binding the snapshot as the VM's wake image before the runtime is
+/// stopped makes the whole operation resumable: after a crash or a failed
+/// start the VM is hibernated on the snapshot and starts from it on its next
+/// use.
+pub(crate) async fn rollback_local(
+    state: &AppState,
+    id: Uuid,
+    snapshot_id: Uuid,
+) -> Result<VmRecord, OrchError> {
+    let vm = ensure_vm_status(state, id, "roll back", &[VmStatus::Running])?;
+    if state.fleet.is_some() {
+        // A fleet wake image must be an artifact captured from this VM and
+        // published with it; rollback targets are not.
+        return Err(OrchError::Unprocessable(
+            "rollback is not available on a fleet node; restore the snapshot into a new VM".into(),
+        ));
+    }
+    ensure_no_data_volumes(state, &vm, "roll back").await?;
+    let worker_state = state.clone();
+    run_supervised_lifecycle(state, id, move |task| async move {
+        rollback_local_owned(&worker_state, id, snapshot_id, &task).await
+    })
+    .await
+}
+
+async fn rollback_local_owned(
+    state: &AppState,
+    id: Uuid,
+    snapshot_id: Uuid,
+    task: &OwnedTaskControl,
+) -> Result<VmRecord, OrchError> {
+    // Held across the stop and the start, so every request for the VM waits
+    // and then finds it running from the snapshot.
+    let activation = activation_gate(state, id)?;
+    let _activation = activation.lock().await;
+    hibernate_onto_snapshot(state, id, snapshot_id, task).await?;
+    resume_hibernated_local_locked(state, id, false)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(vm = %id, %snapshot_id, %error,
+                "rolled-back VM did not start; it is hibernated on the snapshot");
+        })
+}
+
+/// The first half of a rollback: stop the running VM and leave it hibernated
+/// with one of its snapshots as the wake image. Caller holds the activation
+/// gate.
+async fn hibernate_onto_snapshot(
+    state: &AppState,
+    id: Uuid,
+    snapshot_id: Uuid,
+    task: &OwnedTaskControl,
+) -> Result<(), OrchError> {
+    let owner_key = {
+        let _operation = lock_live_operation_gate(state, id).await?;
+        let current = ensure_vm_status(state, id, "roll back", &[VmStatus::Running])?;
+        let owner_key = current.owner_key.clone().ok_or_else(|| {
+            OrchError::Internal(format!("vm {id} has no tenant owner for rollback"))
+        })?;
+        let (_, candidates) = vm_snapshots_local(state, &current)?;
+        let target = candidates
+            .into_iter()
+            .find(|node| node.snapshot.snapshot_id == snapshot_id)
+            .ok_or_else(|| {
+                OrchError::NotFound(format!(
+                    "snapshot {snapshot_id} is not a snapshot of VM {id} or of a VM it descends from"
+                ))
+            })?
+            .snapshot;
+        // Everything the wake will check, checked while the VM still runs.
+        let snapshot = verify_snapshot_access(state, &target.path, Some(&owner_key), false)?;
+        verify_snapshot_artifact_ready(
+            state,
+            &snapshot,
+            state.config.image_admission_policy.require_signature,
+            false,
+        )
+        .await?;
+        crate::supervisor::verify_snapshot_integrity(&snapshot)?;
+        if snapshot.memory_mib.is_none()
+            || snapshot.vcpus.is_none()
+            || snapshot.kernel_path.is_none()
+            || snapshot.cmdline.is_none()
+            || snapshot.rootfs_path.is_some() != snapshot.overlay_path.is_some()
+        {
+            return Err(OrchError::BadRequest(
+                "snapshot predates restore metadata; create a new snapshot".into(),
+            ));
+        }
+        // Check revision exhaustion before anything is bound or stopped.
+        let record = terminal_record(state, id, VmStatus::Hibernated)?;
+        if task.is_cancelled() {
+            let _terminal_gate = state.terminal_transition_gate.lock().await;
+            return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error()).await;
+        }
+        let now = Timestamp::now();
+        {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+            // Deleting a snapshot re-checks wake bindings under this lock, so
+            // either the delete already won and the snapshot is gone here, or
+            // this binding wins and the delete is refused.
+            if store
+                .get_snapshot_by_id(snapshot_id)
+                .map_err(crate::api::store_err)?
+                .is_none()
+            {
+                return Err(OrchError::NotFound(format!(
+                    "snapshot {snapshot_id} not found"
+                )));
+            }
+            store
+                .upsert_hibernation(&tarit_store::HibernationRecord {
+                    vm_id: id,
+                    owner_key: owner_key.clone(),
+                    snapshot_path: snapshot.path.clone(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .map_err(crate::api::store_err)?;
+        }
+        // From here the snapshot is the VM's durable wake image. Stopping the
+        // runtime and publishing the hibernated record are retried as a unit.
+        let _terminal_gate = state.terminal_transition_gate.lock().await;
+        set_lifecycle_state(
+            state,
+            id,
+            LifecycleState::Hibernating {
+                record,
+                stopped_at: None,
+            },
+        )?;
+        finish_hibernation(state, id).await?;
+        owner_key
+    };
+    set_snapshot_head_local(state, id, &owner_key, Some(snapshot_id));
+    Ok(())
 }
 
 pub(crate) struct ForkSnapshotOutcome {
@@ -6813,6 +7188,8 @@ mod tests {
         IdleTimeout,
         /// A conditional hibernation whose condition fails under the gates.
         ConditionFails,
+        /// `POST /v1/vms/{id}/rollback` to a snapshot taken just before.
+        Rollback,
     }
 
     fn check_hibernation_capture(
@@ -6944,6 +7321,7 @@ mod tests {
             api_key_id: "test".into(),
         };
         let runtime = test_runtime();
+        let mut rollback_target = None;
         let result = runtime.block_on(async {
             if delete_during_capture {
                 let request_state = state.clone();
@@ -6980,9 +7358,120 @@ mod tests {
                     HibernateTrigger::ConditionFails => {
                         hibernate_local_if(&state, id, &identity, Some(Arc::new(|| false))).await
                     }
+                    HibernateTrigger::Rollback => {
+                        // A user snapshot of the VM, captured the way this
+                        // fake VMM supports and entered into the tree as
+                        // `snapshot_local_named` does.
+                        let path = {
+                            let _operation = lock_live_operation_gate(&state, id).await.unwrap();
+                            snapshot_local_locked(&state, id, None, None, SnapshotMode::LeavePaused)
+                                .await
+                                .unwrap()
+                                .path
+                        };
+                        let snapshot =
+                            verify_snapshot_access(&state, &path, Some("test"), false).unwrap();
+                        assert_eq!(snapshot.ephemeral_owner_vm_id, None);
+                        state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .record_snapshot_lineage(
+                                "test",
+                                id,
+                                snapshot.snapshot_id,
+                                Some("before"),
+                                Timestamp::now(),
+                            )
+                            .unwrap();
+                        let (head, listed) = vm_snapshots_local(&state, &initial).unwrap();
+                        assert_eq!(head, Some(snapshot.snapshot_id));
+                        assert_eq!(listed.len(), 1);
+                        assert_eq!(listed[0].name.as_deref(), Some("before"));
+                        let node = listed.into_iter().next().unwrap();
+                        // A snapshot that is not one of this VM's is refused
+                        // while the VM is still untouched.
+                        let unknown = rollback_local(&state, id, Uuid::new_v4()).await;
+                        assert!(
+                            matches!(unknown, Err(OrchError::NotFound(_))),
+                            "{unknown:?}"
+                        );
+                        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+                        assert!(state.supervisor.is_running(id));
+                        let snapshot_id = node.snapshot.snapshot_id;
+                        rollback_target = Some(node.snapshot);
+                        // The stop half, exactly as `rollback_local` runs it.
+                        // The start half is the ordinary wake of a hibernated
+                        // VM, which needs a real VMM.
+                        let worker_state = state.clone();
+                        run_supervised_lifecycle(&state, id, move |task| async move {
+                            let activation = activation_gate(&worker_state, id)?;
+                            let _activation = activation.lock().await;
+                            hibernate_onto_snapshot(&worker_state, id, snapshot_id, &task).await
+                        })
+                        .await
+                        .and_then(|()| get_local(&state, id))
+                    }
                 }
             }
         });
+        if trigger == HibernateTrigger::Rollback {
+            // Between the two halves, and after a start that fails, nothing
+            // is lost: the VM is hibernated on the chosen snapshot and starts
+            // from it on its next use.
+            let snapshot = rollback_target.unwrap();
+            assert_eq!(result.unwrap().status, VmStatus::Hibernated);
+            assert_eq!(
+                state.store.lock().unwrap().get_vm(id).unwrap().status,
+                VmStatus::Hibernated
+            );
+            assert!(!state.supervisor.is_running(id));
+            assert!(!state.scheduler.is_reserved(id));
+            let wake_image = state
+                .store
+                .lock()
+                .unwrap()
+                .get_hibernation("test", id)
+                .unwrap()
+                .snapshot_path;
+            assert_eq!(wake_image, snapshot.path);
+            assert_eq!(std::fs::read(&wake_image).unwrap(), snapshot_bytes);
+            let vm = get_local(&state, id).unwrap();
+            assert_eq!(
+                snapshot_head_local(&state, &vm).unwrap(),
+                Some(snapshot.snapshot_id)
+            );
+            // The wake image cannot be deleted from under the VM.
+            let deleted = runtime.block_on(delete_snapshot_local(
+                &state,
+                Some("test"),
+                snapshot.snapshot_id,
+            ));
+            assert!(
+                matches!(deleted, Err(OrchError::Conflict(_))),
+                "{deleted:?}"
+            );
+            server.join().unwrap();
+            let requests = requests_rx.into_iter().collect::<Vec<_>>();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| matches!(
+                        request,
+                        tarit_vmm_client::ApiRequest::Snapshot { .. }
+                    ))
+                    .count(),
+                1,
+                "{requests:?}"
+            );
+            assert!(
+                matches!(requests.last(), Some(tarit_vmm_client::ApiRequest::Stop)),
+                "{requests:?}"
+            );
+            std::fs::remove_file(&wake_image).unwrap();
+            std::fs::remove_file(format!("{wake_image}.integrity")).unwrap();
+            return;
+        }
         if trigger == HibernateTrigger::ConditionFails {
             // Refused before the guest was touched: still running, never
             // paused, and nothing captured.
@@ -7144,6 +7633,11 @@ mod tests {
     #[test]
     fn an_idle_vm_past_its_timeout_is_hibernated_by_the_reaper() {
         check_hibernation_capture(None, false, false, HibernateTrigger::IdleTimeout);
+    }
+
+    #[test]
+    fn a_rollback_binds_the_snapshot_as_the_wake_image_before_stopping_the_vm() {
+        check_hibernation_capture(None, false, false, HibernateTrigger::Rollback);
     }
 
     #[test]
