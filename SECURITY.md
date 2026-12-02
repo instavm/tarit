@@ -37,10 +37,9 @@ shared guest memory. KVM provides the CPU and memory boundary. On top of that th
 host applies defense in depth, in two tiers:
 
 - Enforced on the standard orchestrated path: restrictive Unix-socket
-  permissions with `SO_PEERCRED` checks, fail-closed seccomp on vCPU and selected
-  I/O worker threads, an nftables egress allowlist for VMs that set an egress
-  policy, and per-VM cgroup v2 limits when a parent cgroup is configured. The
-  coordinator thread is not seccomp-confined.
+  permissions with `SO_PEERCRED` checks, fail-closed seccomp on every VMM
+  thread, an nftables egress allowlist for VMs that set an egress policy, and
+  per-VM cgroup v2 limits when a parent cgroup is configured.
 
   On the same path `taritd` applies a network boundary to every networked VM,
   independent of the VM's egress policy: each TAP drops traffic to IPv4
@@ -54,9 +53,8 @@ host applies defense in depth, in two tiers:
 - Available as an opt-in hardened mode (`vmm serve --jail`): chroot, privilege
   drop to an unprivileged uid/gid, mount namespaces, optional entry into an
   explicit network namespace, and cgroup placement. Without `--netns`, the VMM
-  remains in the caller's network namespace. Jail mode automatically enables
-  the mandatory built-in seccomp profile; the legacy `--seccomp` flag remains
-  accepted, but the profile cannot be disabled. This mode fails closed if a
+  remains in the caller's network namespace. The legacy `--seccomp` flag is
+  accepted in jail mode. The built-in filters apply in both modes. This mode fails closed if a
   required confinement step cannot be applied.
 
 The standard `taritd` launch path does not yet stage and start every VMM through
@@ -68,6 +66,26 @@ a compromised guest cannot affect the host.
 
 The evidence and remaining release blockers are tracked in
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
+
+On Linux, standalone boot, restore and the API server install a process-wide
+seccomp baseline before starting VM threads. It permits pthread creation and
+limits new sockets to Unix streams and IPv4 datagrams used for TAP queries.
+It denies process creation, exec, mount, namespace changes and the
+`userfaultfd(2)` syscall. On spawning threads, `clone3` returns `ENOSYS` so
+libc uses `clone`, whose flags the filter can inspect.
+
+Each thread then adds a filter for its role. The lifecycle coordinator can
+open disks and snapshots and configure KVM. The RPC listener, PTY sessions
+and relays, signal waiter, vsock helpers, device workers, IRQ registration,
+boot watchdog and page-fault handler have narrower permissions. A vCPU can
+issue only the KVM requests used by its run loop and snapshot state capture.
+Outside the coordinator and initial setup, path opens (`open`, `openat`,
+`openat2`) return `EACCES`. A forbidden syscall terminates the entire VMM.
+
+Lazy restore creates its userfaultfd through `/dev/userfaultfd` on Linux 6.1
+or newer. Keep `vm.unprivileged_userfaultfd=0` and restrict device access
+to the launcher or VMM service account. A jailed VMM opens the device before
+dropping privileges. Authenticated restore fails if the device is unavailable.
 
 Snapshot and migration streams are treated as untrusted input when they can
 originate off-node. Raw snapshot restore validates the current CRC-based format,
@@ -84,6 +102,18 @@ is insufficient.
 API and drives one VMM per microVM over a Unix-domain socket. It is responsible
 for tenant isolation, API-key authentication, per-tenant network and egress
 policy, and resource accounting across a fleet.
+
+API keys have three roles. `admin` keys are fully trusted and bypass tenant
+ownership on some routes. `user` keys act as their own tenant. `service` keys
+let a fronting platform act for one tenant per request, named in
+`X-Tarit-On-Behalf-Of`. Such a request gets that tenant's ownership checks and
+quota. Taritd refuses a service request that omits the header or needs admin privileges.
+Native exec, PTY and SSH are refused for service tenants unless the operator
+enables them, and private shares of service tenants strip the caller's
+`Authorization` and `Cookie` unless an operator allowlist names them (see
+`orch/docs/CONFIGURATION.md`). A service key can still act for every tenant in
+its namespace, so keep it, like admin keys, on a private, authenticated path to
+the API listener.
 
 Reports about the guest-to-host boundary (seccomp or jailer escapes, egress
 bypass, virtio parsing bugs) and cross-tenant isolation failures in the control

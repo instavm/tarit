@@ -637,8 +637,13 @@ impl VirtioBlkMmio {
     /// Process the virtqueue when the guest kicks. Production KVM guests route
     /// QUEUE_NOTIFY to the block I/O worker; direct MMIO callers retain this
     /// entry point as a portable fallback.
+    ///
+    /// Runs passes until none reports work left (see
+    /// `VirtioNetMmio::process_tx_queue`): with EVENT_IDX the driver does not
+    /// kick for chains it published while a pass was finishing.
     pub fn process_queue(&self, _queue_idx: u32) -> MmioWriteResult {
-        self.process_queue_inner(None).map(|_| ())
+        while self.process_queue_inner(None)? {}
+        Ok(())
     }
 
     /// Cooperatively yield to worker pause/stop between bounded passes. True
@@ -2157,6 +2162,49 @@ mod tests {
             u64::from(BLK_FEATURES_LOW | VIRTIO_BLK_F_RO)
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// With EVENT_IDX a driver does not kick for requests it publishes while
+    /// the device finishes a pass. When that happens after a full ring's
+    /// worth, the direct (QUEUE_NOTIFY) path must still serve them in the
+    /// same call.
+    #[test]
+    fn direct_path_serves_requests_published_after_a_full_ring() {
+        let (backend, path) = new_test_backend("blk-direct-late-refill");
+        let mem = new_test_mem();
+        let dev = VirtioBlkMmio::new(5, backend);
+        configure_test_blk_queue(&dev, mem.clone());
+        dev.mmio_write(reg::GUEST_FEATURES, u64::from(VIRTIO_RING_F_EVENT_IDX), 4)
+            .unwrap();
+        setup_blk_out_requests(&mem, 5);
+        let config =
+            VirtioBlkMmio::queue_config_from_state(&dev.lock_state(&dev.queues, "queues")[0]);
+        let mut processor = VirtQueueProcessor::new(config);
+        // At each of the first three rechecks the driver reuses the five
+        // completed requests' descriptors for five more: 20 in all, more
+        // than the 16-entry ring's worth one call handles.
+        let guest = mem.clone();
+        let mut refills = 0u16;
+        processor.on_recheck = Some(Box::new(move || {
+            if refills < 3 {
+                refills += 1;
+                let from = 5 * refills;
+                for k in from..from + 5 {
+                    let head = (k % 5) * 3;
+                    let slot = u64::from(k % TEST_QUEUE_SIZE);
+                    guest
+                        .write_obj(head, GuestAddress(TEST_AVAIL + 4 + slot * 2))
+                        .unwrap();
+                }
+                guest
+                    .write_obj(from + 5, GuestAddress(TEST_AVAIL + 2))
+                    .unwrap();
+            }
+        }));
+        *dev.lock_state(&dev.processor, "processor") = Some(processor);
+        dev.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+        assert_eq!(used_idx(&mem), 20);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

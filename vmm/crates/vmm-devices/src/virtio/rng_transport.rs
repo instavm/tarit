@@ -324,9 +324,25 @@ impl VirtioRngMmio {
         self.activated.store(state.activated, Ordering::Relaxed);
         self.interrupt_status
             .store(state.interrupt_status, Ordering::SeqCst);
+        // Keep the cursor even for a queue the driver had stopped: if it
+        // re-enables the same ring, the device continues where it was. The
+        // live config replaces this one before every pass; only a device
+        // reset starts again from zero.
+        let config = self
+            .queues
+            .lock()
+            .unwrap()
+            .get(QUEUE_RNG)
+            .map(|q| QueueConfig {
+                size: q.size,
+                desc_table_addr: q.desc_table_addr,
+                avail_ring_addr: q.avail_ring_addr,
+                used_ring_addr: q.used_ring_addr,
+                ready: q.ready,
+            });
         let processor = state
             .processor
-            .zip(self.queue_config(QUEUE_RNG))
+            .zip(config)
             .map(|(cursor, config)| VirtQueueProcessor::from_state(config, cursor));
         *self.processor.lock().unwrap() = processor;
     }
@@ -772,6 +788,64 @@ mod tests {
         assert_eq!(mem.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 2);
         let used: UsedElem = mem.read_obj(GuestAddress(USED + 4 + 8)).unwrap();
         assert_eq!(used.id, 1);
+    }
+
+    /// A snapshot taken while the driver had stopped the queue (QueueReady
+    /// 0) keeps the cursor: when the driver re-enables the same ring, the
+    /// next request is served. With a one-entry ring, a device that started
+    /// again from zero would see the avail index 3 ahead and ignore the
+    /// ring on every kick. A device reset still starts from zero.
+    #[test]
+    fn restore_of_a_stopped_queue_continues_when_it_is_re_enabled() {
+        const DESC: u64 = 0x10_0000;
+        const AVAIL: u64 = 0x10_1000;
+        const USED: u64 = 0x10_2000;
+        const BUF: u64 = 0x10_3000;
+        let mem = new_mem();
+        mem.write_obj(
+            Descriptor {
+                addr: BUF,
+                len: 32,
+                flags: desc_flags::WRITE,
+                next: 0,
+            },
+            GuestAddress(DESC),
+        )
+        .unwrap();
+        mem.write_obj(0u16, GuestAddress(AVAIL + 4)).unwrap();
+        let publish = |idx: u16| {
+            mem.write_obj(AvailRing { flags: 0, idx }, GuestAddress(AVAIL))
+                .unwrap()
+        };
+        let used_idx = || mem.read_obj::<u16>(GuestAddress(USED + 2)).unwrap();
+        let dev = new_dev();
+        dev.set_guest_memory(mem.clone());
+        configure_queue(&dev, DESC, AVAIL, USED, 1);
+        for request in 1..=2 {
+            publish(request);
+            dev.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+            assert_eq!(used_idx(), request);
+        }
+        dev.mmio_write(reg::QUEUE_READY, 0, 4).unwrap();
+        assert_eq!(dev.mmio_read(reg::QUEUE_READY, 4).unwrap(), 0);
+        let state = dev.save();
+
+        let mut restored = new_dev();
+        restored.set_guest_memory(mem.clone());
+        restored.restore(state);
+        restored.mmio_write(reg::QUEUE_SEL, 0, 4).unwrap();
+        restored.mmio_write(reg::QUEUE_READY, 1, 4).unwrap();
+        publish(3);
+        restored.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+        assert_eq!(used_idx(), 3, "request 3 is served after re-enabling");
+
+        // A reset forgets the cursor; the driver's fresh ring starts at 0.
+        restored.mmio_write(reg::STATUS, 0, 4).unwrap();
+        mem.write_obj(0u16, GuestAddress(USED + 2)).unwrap();
+        configure_queue(&restored, DESC, AVAIL, USED, 1);
+        publish(1);
+        restored.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+        assert_eq!(used_idx(), 1, "after a reset the ring starts from zero");
     }
 
     #[cfg(target_os = "linux")]

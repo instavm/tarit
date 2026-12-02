@@ -8113,6 +8113,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 1_000,
             share_idle_timeout_secs: 1,
+            share_private_forward_headers: None,
         };
         let (store_tx, store_rx) = tokio::sync::mpsc::channel(128);
         let scheduler = Arc::new(Scheduler::new(config.clone()));

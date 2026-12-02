@@ -5,6 +5,10 @@ This guide covers building, running, clustering, load balancing, deployment help
 ## Requirements
 
 - Linux host with KVM for actually running microVMs.
+- Linux 6.1 or newer with `/dev/userfaultfd` accessible to the VMM for lazy
+  restore. On older kernels authenticated snapshots (every snapshot restore
+  through the API) and explicit lazy restores fail; other restores use the
+  mapped or eager path.
 - Rust stable toolchain.
 - The rust-vmm based `vmm` binary from the sibling VMM repository.
 - The release ELF `vmlinux` and optional rootfs image readable by `taritd`.
