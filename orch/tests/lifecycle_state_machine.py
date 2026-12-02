@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import random
@@ -357,6 +358,22 @@ class Gate:
             database.row_factory = sqlite3.Row
             return [dict(row) for row in database.execute(query, parameters)]
 
+    def is_vmm_exe(self, exe: str) -> bool:
+        """The configured VMM, or the private copy taritd stages into each jail
+        (``<jail>/vmm``, byte-identical to the configured binary)."""
+        if exe == self.vmm:
+            return True
+        if os.path.basename(exe) != "vmm" or "/tarit-" not in exe:
+            return False
+        if not hasattr(self, "_vmm_digest"):
+            with open(self.vmm, "rb") as f:
+                self._vmm_digest = hashlib.sha256(f.read()).digest()
+        try:
+            with open(exe, "rb") as f:
+                return hashlib.sha256(f.read()).digest() == self._vmm_digest
+        except OSError:
+            return False
+
     @staticmethod
     def process_exists(pid: int) -> bool:
         try:
@@ -394,7 +411,7 @@ class Gate:
             pid = int(row["pid"])
             assert pid not in resident_pids and self.process_exists(pid), (label, row)
             resident_pids.add(pid)
-            assert os.path.realpath(f"/proc/{pid}/exe") == self.vmm, (label, pid)
+            assert self.is_vmm_exe(os.path.realpath(f"/proc/{pid}/exe")), (label, pid)
             euid = os.stat(f"/proc/{pid}").st_uid
             assert self.jail_uid_base <= euid < self.jail_uid_base + self.jail_uid_count, (
                 label, pid, euid
@@ -433,7 +450,7 @@ class Gate:
             if not entry.isdigit():
                 continue
             try:
-                if os.path.realpath(f"/proc/{entry}/exe") == self.vmm:
+                if self.is_vmm_exe(os.path.realpath(f"/proc/{entry}/exe")):
                     pid = int(entry)
                     with open(f"/proc/{entry}/status", encoding="utf-8") as status_file:
                         status_fields = dict(

@@ -336,7 +336,7 @@ enum Cmd {
         #[arg(long)]
         full_boot: bool,
 
-        /// Enable jailer confinement (chroot + namespaces + privilege drop).
+        /// Enable jailer confinement (pivot_root + namespaces + privilege drop).
         #[arg(long, value_name = "CHROOT_DIR")]
         jail: Option<String>,
 
@@ -409,7 +409,7 @@ enum Cmd {
         #[arg(long, default_value = "auto", value_enum)]
         memory_policy: RestoreMemoryPolicyArg,
 
-        /// Enable jailer confinement (chroot + namespaces + privilege drop).
+        /// Enable jailer confinement (pivot_root + namespaces + privilege drop).
         #[arg(long, value_name = "CHROOT_DIR")]
         jail: Option<String>,
 
@@ -443,7 +443,7 @@ enum Cmd {
     /// Start the API server on a Unix socket.
     #[command(alias = "server")]
     Serve {
-        /// Enable jailer confinement (chroot + namespaces + privilege drop).
+        /// Enable jailer confinement (pivot_root + namespaces + privilege drop).
         #[arg(long, value_name = "CHROOT_DIR")]
         jail: Option<String>,
 
@@ -832,7 +832,7 @@ fn run(
                 pids_max: Some(64),
                 ..Default::default()
             }),
-            rlimit_nofile: 4096,
+            rlimit_nofile: VMM_NOFILE,
             rlimit_as,
             netns: String::new(),
             isolate_network: false,
@@ -1274,7 +1274,7 @@ fn restore(
             gid,
             cgroup: String::new(),
             cgroup_limits: None,
-            rlimit_nofile: 4096,
+            rlimit_nofile: VMM_NOFILE,
             rlimit_as: 0,
             netns: String::new(),
             isolate_network: false,
@@ -1360,6 +1360,11 @@ struct ServeJailOptions {
     seccomp: bool,
 }
 
+/// Open-file ceiling for the VMM. Each PTY session holds about seven
+/// descriptors, so this leaves room for several hundred sessions per VM.
+#[cfg(target_os = "linux")]
+const VMM_NOFILE: u64 = 4096;
+
 fn serve(socket: &str, jail: ServeJailOptions, cgroup: ServeCgroupArgs) -> Result<()> {
     let ServeJailOptions {
         jail_dir,
@@ -1370,11 +1375,10 @@ fn serve(socket: &str, jail: ServeJailOptions, cgroup: ServeCgroupArgs) -> Resul
         pid_namespace,
         seccomp,
     } = jail;
-    // Apply jailer confinement before serving, if requested. The RPC server
-    // binds the Unix socket after chroot, so `socket` is interpreted inside the
-    // jail; the orchestrator must make <chroot>/<socket> reachable externally.
-    // It must also provide /dev/kvm inside the jail and choose a uid/gid with
-    // KVM access (for example via the kvm group) before launching this process.
+    // Apply before the PID namespace fork so the waiting launcher shares the ceiling.
+    #[cfg(target_os = "linux")]
+    vmm_jailer::executor::set_nofile(VMM_NOFILE)?;
+    // The RPC server binds the socket inside the jail after the root switch.
     let cgroup_limits = cgroup.limits();
     let jailed_seccomp = resolve_jailed_seccomp(jail_dir.as_deref(), seccomp)?;
     if jailed_seccomp {
@@ -1390,7 +1394,7 @@ fn serve(socket: &str, jail: ServeJailOptions, cgroup: ServeCgroupArgs) -> Resul
             gid,
             cgroup: cgroup.cgroup.clone().unwrap_or_default(),
             cgroup_limits: cgroup_limits.clone(),
-            rlimit_nofile: 4096,
+            rlimit_nofile: VMM_NOFILE,
             rlimit_as: 0,
             netns: netns.clone().unwrap_or_default(),
             isolate_network,
