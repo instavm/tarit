@@ -151,6 +151,18 @@ class Gate:
         return status, payload, retries
 
     @staticmethod
+    def check_snapshot_response(row: dict) -> None:
+        """An unnamed snapshot answers its opaque id and, once the VM already
+        descends from a snapshot, that parent's id (orch/docs/API.md). Nothing
+        else: no name was sent, and no path or host detail may appear."""
+        assert isinstance(row, dict), row
+        assert set(row) in ({"snapshot_id"}, {"snapshot_id", "parent_snapshot_id"}), row
+        uuid.UUID(row["snapshot_id"])
+        if "parent_snapshot_id" in row:
+            parent = str(uuid.UUID(row["parent_snapshot_id"]))
+            assert parent != str(uuid.UUID(row["snapshot_id"])), row
+
+    @staticmethod
     def check_public_vm(row: dict, expected_status: str | None = None) -> None:
         assert isinstance(row, dict), row
         assert not (set(row) & PRIVATE_VM_FIELDS), row
@@ -229,7 +241,7 @@ class Gate:
         )
         if expected != 200:
             return None
-        assert set(row) == {"snapshot_id"}, row
+        self.check_snapshot_response(row)
         snapshot_id = str(uuid.UUID(row["snapshot_id"]))
         self.snapshots[snapshot_id] = self.vms[vm_id].proof
         self.snapshot_balloon_targets[snapshot_id] = self.vms[vm_id].balloon_target_mib
@@ -421,7 +433,7 @@ class Gate:
         self.repeat_delete(vm_id)
         if snapshot_status != 200:
             return None
-        assert set(snapshot_row) == {"snapshot_id"}, snapshot_row
+        self.check_snapshot_response(snapshot_row)
         snapshot_id = str(uuid.UUID(snapshot_row["snapshot_id"]))
         self.snapshots[snapshot_id] = proof
         self.snapshot_balloon_targets[snapshot_id] = balloon_target
