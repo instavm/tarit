@@ -12271,6 +12271,11 @@ mod tests {
             loop {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // macOS hands out accepted sockets in the listener's
+                        // nonblocking mode; the request may not be there yet.
+                        stream
+                            .set_nonblocking(false)
+                            .expect("make accepted test VMM stream blocking");
                         let mut length = [0; 4];
                         stream.read_exact(&mut length).expect("read request length");
                         let mut body = vec![0; u32::from_be_bytes(length) as usize];
