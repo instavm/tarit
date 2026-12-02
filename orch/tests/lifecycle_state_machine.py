@@ -29,6 +29,24 @@ PRIVATE_VM_FIELDS = {
 }
 SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 RESIDENT = {"running", "paused", "suspended"}
+# Live VM controls wait at most 100 ms for the VM's operation gate and answer
+# 409 with this reason when another operation still holds it; the caller is
+# expected to retry once that operation finishes (orch/README.md, operation
+# gate). A fork or snapshot holds the gate for its whole capture, which takes
+# hundreds of milliseconds, so a concurrent control on the same VM gets it.
+BUSY_CONFLICT = "is busy with another operation"
+# Bound for retrying that answer: far longer than any one capture holds the
+# gate, short enough that a gate that is never released still fails the gate.
+BUSY_RETRY_SECONDS = 30.0
+BUSY_RETRY_PAUSE_SECONDS = 0.05
+
+
+def is_busy_conflict(status: int, payload: object) -> bool:
+    return (
+        status == 409
+        and isinstance(payload, dict)
+        and BUSY_CONFLICT in str(payload.get("error", ""))
+    )
 
 
 @dataclass
@@ -87,6 +105,42 @@ class Gate:
             return status, json.loads(payload)
         except json.JSONDecodeError as error:
             raise AssertionError(f"{method} {path}: non-JSON response: {payload!r}") from error
+
+    def request_through_busy(self, method: str, path: str, body: object | None = None,
+                             expected: int | set[int] = 200, timeout: int = 180):
+        """Send a request that races another operation on the same VM.
+
+        Retry only the documented busy-gate 409, and only for
+        BUSY_RETRY_SECONDS; any other 409 still fails. Returns
+        (status, payload, busy_retries).
+        """
+        allowed = {expected} if isinstance(expected, int) else set(expected)
+        assert 409 not in allowed, "a caller that accepts 409 must not retry it"
+        started = time.monotonic()
+        retries = 0
+        while True:
+            status, payload = self.request(method, path, body, allowed | {409}, timeout)
+            if status != 409:
+                break
+            waited = time.monotonic() - started
+            if not is_busy_conflict(status, payload):
+                raise AssertionError(
+                    f"{method} {path}: expected HTTP {sorted(allowed)}, got 409: {payload}"
+                )
+            if waited >= BUSY_RETRY_SECONDS:
+                raise AssertionError(
+                    f"{method} {path}: VM stayed busy for {waited:.1f}s "
+                    f"after {retries} retries: {payload}"
+                )
+            retries += 1
+            time.sleep(BUSY_RETRY_PAUSE_SECONDS)
+        if retries:
+            print(
+                f"busy-retry: {method} {path} -> {status} after {retries} busy "
+                f"retries in {time.monotonic() - started:.3f}s",
+                flush=True,
+            )
+        return status, payload, retries
 
     @staticmethod
     def check_public_vm(row: dict, expected_status: str | None = None) -> None:
@@ -279,18 +333,26 @@ class Gate:
         self.assert_proof(vm_id, self.vms[vm_id].proof)
 
     def concurrent_fork_fanout(self, source_id: str) -> list[str]:
-        """Two live forks must have isolated children and preserve the source."""
+        """Two live forks must have isolated children and preserve the source.
+
+        Each fork holds the source's operation gate while it captures, so the
+        later caller may be told the source is busy and retry. One caller must
+        win on its first attempt: otherwise something else held the gate.
+        """
         assert self.vms[source_id].status == "running"
         source_proof = self.vms[source_id].proof
         balloon_target = self.vms[source_id].balloon_target_mib
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             futures = [
                 pool.submit(
-                    self.request, "POST", f"/v1/vms/{source_id}/fork", {}, 201, 300
+                    self.request_through_busy, "POST", f"/v1/vms/{source_id}/fork",
+                    {}, 201, 300,
                 )
                 for _ in range(2)
             ]
-            results = [future.result(timeout=360) for future in futures]
+            outcomes = [future.result(timeout=360) for future in futures]
+        assert min(retries for _, _, retries in outcomes) == 0, outcomes
+        results = [(status, row) for status, row, _ in outcomes]
         child_ids: list[str] = []
         for status, row in results:
             assert status == 201 and row["source_vm_id"] == source_id, row
@@ -328,7 +390,11 @@ class Gate:
         return vm_id
 
     def concurrent_snapshot_delete(self, vm_id: str) -> str | None:
-        """Delete must be terminal even when a snapshot races it."""
+        """Delete must be terminal even when a snapshot races it.
+
+        A snapshot that wins the VM's operation gate makes the racing DELETE
+        busy until the capture finishes; the DELETE retries and then wins.
+        """
         proof = self.vms[vm_id].proof
         balloon_target = self.vms[vm_id].balloon_target_mib
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -337,10 +403,10 @@ class Gate:
                 {"diff": False}, {200, 404, 409}, 240,
             )
             delete_future = pool.submit(
-                self.request, "DELETE", f"/v1/vms/{vm_id}", None, 204, 240,
+                self.request_through_busy, "DELETE", f"/v1/vms/{vm_id}", None, 204, 240,
             )
             snapshot_status, snapshot_row = snapshot_future.result(timeout=300)
-            delete_status, _ = delete_future.result(timeout=300)
+            delete_status, _, _ = delete_future.result(timeout=300)
         assert delete_status == 204
         del self.vms[vm_id]
         self.deleted.add(vm_id)
