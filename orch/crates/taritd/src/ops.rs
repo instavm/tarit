@@ -2948,9 +2948,8 @@ pub(crate) async fn hibernate_local_if(
     identity: &crate::config::ApiIdentity,
     condition: Option<HibernateCondition>,
 ) -> Result<VmRecord, OrchError> {
-    // Owner first, so another tenant never learns the VM's lifecycle state.
-    crate::api::ensure_vm_ancestry_owner(&identity.tenant, &get_local(state, id)?)?;
     let current = ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
+    crate::api::ensure_vm_ancestry_owner(&identity.tenant, &current)?;
     ensure_hook_for_wake(state, &identity.tenant, &current).await?;
     let worker_state = state.clone();
     let identity = identity.clone();
@@ -3795,8 +3794,6 @@ pub(crate) async fn snapshot_local_named(
     name: Option<String>,
 ) -> Result<SnapshotNode, OrchError> {
     let name = validate_snapshot_name(name)?;
-    // Owner first, so another tenant never learns the VM's lifecycle state.
-    crate::api::ensure_vm_ancestry_owner(tenant, &get_local(state, id)?)?;
     // Scale-to-zero removes the supervisor gate, but not the VM. Check the
     // durable status before looking up a live-runtime gate so callers receive
     // a lifecycle conflict for hibernated VMs rather than a false 404.

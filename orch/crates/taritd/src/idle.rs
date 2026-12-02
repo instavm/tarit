@@ -148,8 +148,11 @@ pub(crate) async fn put_idle_policy(
     }
     let owner = local_owner(&state, id, &identity).await?;
     // The reaper hibernates as the owner, and hibernation is owner-bound for
-    // every role, so only the owner may arm it.
-    crate::api::ensure_vm_ancestry_owner(&identity.tenant, &ops::get_local(&state, id)?)?;
+    // every role, so only the owner may arm it. Checked on the same record
+    // the owner was read from.
+    if owner != identity.tenant {
+        return Err(OrchError::Forbidden("VM belongs to another tenant".into()).into());
+    }
     ops::set_idle_timeout_local(&state, id, &owner, request.idle_timeout_secs)?;
     audit::record(
         &state,
