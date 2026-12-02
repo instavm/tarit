@@ -434,6 +434,10 @@ class Choice(unittest.TestCase):
             })
             self.assertEqual(phase.Fixtures.from_env().available(),
                              {"ssh", "share", "net", "required_hook"})
+            # Shares are proxied over the guest network: no net, no share.
+            del os.environ["TARIT_SOAK_NET"]
+            self.assertEqual(phase.Fixtures.from_env().available(),
+                             {"ssh", "required_hook"})
         finally:
             os.environ.clear()
             os.environ.update(saved)
