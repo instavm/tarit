@@ -20,7 +20,7 @@ types.
 ## What it does
 
 - **Isolation.** Each sandbox is a KVM guest with its own kernel. The VMM
-  applies seccomp filters to vCPUs and selected I/O workers. With taritd's VM jail
+  runs each thread under its own seccomp profile. With taritd's VM jail
   configured, each VMM also gets its own uid, PID namespace, network
   namespace and cgroup. [Security model](SECURITY.md)
 - **Fast creates.** taritd keeps warm pools of VMs restored from a golden
