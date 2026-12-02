@@ -50,8 +50,11 @@ it opened for that VM. Unjailed development VMs use the configured host
   `close_range(CLOSE_RANGE_CLOEXEC)`, then clears that flag for the exact KVM,
   TAP and volume fds. A kernel that cannot apply the sweep fails the launch.
 - taritd copies the configured VMM into the root-owned jail, verifies the copy
-  against the source SHA-256, and grants execute permission. The source must
-  be a regular executable and the jail filesystem must permit execution. The
+  against the source SHA-256 through an open descriptor, and grants execute
+  permission. The launch executes that copy through the verified jail
+  directory descriptor. The source must be a regular executable, or a link
+  owned by root to one that only root can write. taritd refuses to start when
+  the jail base is on a `noexec` mount. The
   copy has its own inode and stays in place until teardown. Recovery checks that inode,
   including after a host binary upgrade. Older jails without a staged binary
   retain the configured-executable recovery check. Relaunch those VMs to

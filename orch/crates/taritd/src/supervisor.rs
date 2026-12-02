@@ -1223,6 +1223,8 @@ struct JailManager {
 impl JailManager {
     fn new(config: crate::config::VmJailConfig) -> Result<Self, OrchError> {
         ensure_private_jail_base(&config.base_dir)?;
+        #[cfg(target_os = "linux")]
+        ensure_exec_capable_jail_base(&config.base_dir)?;
         let mut state = JailLeaseState::default();
         for entry in std::fs::read_dir(&config.base_dir).map_err(|error| {
             OrchError::Internal(format!(
@@ -1565,6 +1567,32 @@ fn ensure_private_jail_base(path: &Path) -> Result<(), OrchError> {
         )));
     }
     claim_or_validate_jail_base(path, expected_uid)
+}
+
+/// Each jailed VMM runs a private copy staged in its jail, so the jail base
+/// must not be on a `noexec` mount. Refuse at startup instead of failing
+/// every create and wake.
+#[cfg(target_os = "linux")]
+fn ensure_exec_capable_jail_base(path: &Path) -> Result<(), OrchError> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        OrchError::Internal(format!("VM jail base contains NUL: {}", path.display()))
+    })?;
+    // SAFETY: statvfs writes only into the zeroed struct passed to it.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(OrchError::Internal(format!(
+            "inspect VM jail base filesystem {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    if stat.f_flag & libc::ST_NOEXEC != 0 {
+        return Err(OrchError::Internal(format!(
+            "VM jail base {} is on a noexec mount; jailed VMMs execute a verified copy staged in their jail, so choose a base on a filesystem that permits execution",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn validate_jail_base_path(path: &Path) -> Result<(), OrchError> {
@@ -9283,6 +9311,31 @@ fn stage_jail_vmm(configured: &Path, root: &Path) -> Result<File, OrchError> {
             OrchError::Internal(format!("hash VMM executable {}: {e}", path.display()))
         })
     };
+    let stat = |path: &Path| {
+        std::fs::symlink_metadata(path).map_err(|e| {
+            OrchError::Internal(format!("stat VMM executable {}: {e}", path.display()))
+        })
+    };
+    // A link such as /usr/local/bin/vmm -> a versioned release is staged from
+    // its target when root (or taritd's user) owns the link and the target and
+    // no one else can write the target.
+    let link = stat(&source)?;
+    let source = if link.file_type().is_symlink() {
+        let trusted = |uid: u32| uid == 0 || uid == unsafe { libc::geteuid() };
+        let target = std::fs::canonicalize(&source).map_err(|e| {
+            OrchError::Internal(format!("resolve VMM link {}: {e}", source.display()))
+        })?;
+        let meta = stat(&target)?;
+        if !trusted(link.uid()) || !trusted(meta.uid()) || meta.mode() & 0o022 != 0 {
+            return Err(OrchError::Internal(format!(
+                "configured VMM link {} and its target must be owned by root and not writable by others",
+                source.display()
+            )));
+        }
+        target
+    } else {
+        source
+    };
     if std::fs::symlink_metadata(&source)
         .map_err(|e| OrchError::Internal(format!("stat VMM executable {}: {e}", source.display())))?
         .mode()
@@ -10732,8 +10785,19 @@ mod tests {
             );
             assert!(stage_jail_vmm(&source, jail).is_err());
         }
+        // An installed link to a release is staged from its target.
         let link = root.join("symlink");
         std::os::unix::fs::symlink(&source, &link).unwrap();
+        let c = root.join("c");
+        std::fs::create_dir(&c).unwrap();
+        std::fs::set_permissions(&c, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stage_jail_vmm(&link, &c).unwrap();
+        assert_eq!(
+            std::fs::read(c.join(JAIL_VMM_BINARY)).unwrap(),
+            b"configured VMM"
+        );
+        // A link whose target others can write is refused.
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o775)).unwrap();
         assert!(stage_jail_vmm(&link, &root).is_err());
         assert!(!root.join(JAIL_VMM_BINARY).exists());
         std::fs::remove_dir_all(root).unwrap();
