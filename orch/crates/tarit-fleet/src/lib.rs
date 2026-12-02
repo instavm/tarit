@@ -212,13 +212,23 @@ impl PostgresFleet {
     }
 
     pub async fn upsert_host(&self, host: &HostRecord) -> Result<(), FleetError> {
+        self.upsert_host_with_repair_policy(host, false).await
+    }
+
+    pub async fn upsert_host_with_repair_policy(
+        &self,
+        host: &HostRecord,
+        require_post_fork_hook: bool,
+    ) -> Result<(), FleetError> {
+        let hook_session = host.boot_session_id.filter(|_| require_post_fork_hook);
         let client = self.pool.get().await?;
         client
             .execute(
-                "INSERT INTO fleet_hosts (host_id, boot_session_id, peer_certificate_sha256, rpc_addr, sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,statement_timestamp())
+                "INSERT INTO fleet_hosts (host_id, boot_session_id, peer_certificate_sha256, rpc_addr, sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat, required_hook_session)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),$9)
                  ON CONFLICT (host_id) DO UPDATE SET
                    boot_session_id = EXCLUDED.boot_session_id,
+                   required_hook_session = EXCLUDED.required_hook_session,
                    peer_certificate_sha256 = EXCLUDED.peer_certificate_sha256,
                    rpc_addr = EXCLUDED.rpc_addr,
                    sandbox_count = EXCLUDED.sandbox_count,
@@ -235,10 +245,29 @@ impl PostgresFleet {
                     &(host.free_vcpus as i64),
                     &(host.free_memory_mib as i64),
                     &host.healthy,
+                    &hook_session,
                 ],
             )
             .await?;
         Ok(())
+    }
+
+    /// An older writer can replace boot_session_id without clearing new columns.
+    /// Only accept an advertisement made by the exact process the RPC is signed for.
+    pub async fn peer_requires_post_fork_hook(
+        &self,
+        host_id: &str,
+        session: Uuid,
+    ) -> Result<bool, FleetError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM fleet_hosts WHERE host_id = $1
+                AND boot_session_id = $2 AND required_hook_session = $2)",
+                &[&host_id, &session],
+            )
+            .await?;
+        Ok(row.get(0))
     }
 
     pub async fn list_hosts(&self) -> Result<Vec<HostRecord>, FleetError> {
@@ -3106,6 +3135,7 @@ CREATE TABLE IF NOT EXISTS fleet_hosts (
   last_heartbeat TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS boot_session_id UUID;
+ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS required_hook_session UUID;
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS peer_certificate_sha256 TEXT;
 CREATE TABLE IF NOT EXISTS fleet_snapshots (
   snapshot_id UUID PRIMARY KEY,
@@ -3979,6 +4009,37 @@ mod tests {
         let bound: Timestamp = row.get(1);
         assert_eq!(older.to_rfc3339(), "1970-01-01T00:00:00.123400+00:00");
         assert_eq!(bound.to_rfc3339(), "2025-12-31T19:30:00.123456+00:00");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn old_heartbeat_cannot_inherit_a_previous_sessions_required_hook(
+    ) -> Result<(), FleetError> {
+        let Some(url) = postgres_test_database_url() else {
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect_with_replication_policy(&url, 1, 1).await?;
+        let session = Uuid::new_v4();
+        let id = format!("hook-test-{session}");
+        let host = host_record_from_capacity(&id, session, None, None, 0, 0, 0);
+        fleet.upsert_host_with_repair_policy(&host, true).await?;
+        assert!(fleet.peer_requires_post_fork_hook(&id, session).await?);
+
+        // A downgraded writer only updates the columns it knows about.
+        let old_session = Uuid::new_v4();
+        let client = fleet.pool.get().await?;
+        client
+            .execute(
+                "UPDATE fleet_hosts SET boot_session_id = $2 WHERE host_id = $1",
+                &[&id, &old_session],
+            )
+            .await?;
+        assert!(!fleet.peer_requires_post_fork_hook(&id, old_session).await?);
+        assert!(!fleet.peer_requires_post_fork_hook(&id, session).await?);
+        client
+            .execute("DELETE FROM fleet_hosts WHERE host_id = $1", &[&id])
+            .await?;
         Ok(())
     }
 

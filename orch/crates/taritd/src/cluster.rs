@@ -65,6 +65,30 @@ pub(crate) fn set_test_authoritative_owner(
         );
 }
 
+pub(crate) const HOOK_PEER_UNAVAILABLE: &str =
+    "peer has not advertised enforcement of the required post-fork hook; retry after the peer upgrade";
+
+pub(crate) async fn ensure_peer_repair_policy(
+    state: &AppState,
+    target: &PeerTarget,
+) -> Result<(), OrchError> {
+    if !state.config.require_post_fork_hook {
+        return Ok(());
+    }
+    if let Some(fleet) = &state.fleet {
+        if fleet
+            .peer_requires_post_fork_hook(&target.host_id, target.boot_session_id)
+            .await
+            .map_err(|error| {
+                OrchError::Unavailable(format!("peer repair policy lookup: {error}"))
+            })?
+        {
+            return Ok(());
+        }
+    }
+    Err(OrchError::Unavailable(HOOK_PEER_UNAVAILABLE.into()))
+}
+
 pub(crate) fn vm_not_found(state: &AppState, id: Uuid) -> OrchError {
     let registry = if state.fleet.is_some() {
         "fleet"

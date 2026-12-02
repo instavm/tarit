@@ -551,7 +551,7 @@ async fn run_server(
         // request. A previous process with the same host_id is fenced as soon
         // as this transaction commits.
         fleet
-            .upsert_host(&initial_host)
+            .upsert_host_with_repair_policy(&initial_host, config.require_post_fork_hook)
             .await
             .context("publish initial host boot session")?;
         // SQLite and the local read cache already contain the restart-fenced
@@ -1791,7 +1791,11 @@ fn spawn_fleet_sync(
                 cap.free_vcpus,
                 cap.free_memory_mib,
             );
-            if fleet.upsert_host(&host).await.is_err() {
+            if fleet
+                .upsert_host_with_repair_policy(&host, config.require_post_fork_hook)
+                .await
+                .is_err()
+            {
                 tracing::warn!("fleet heartbeat failed");
                 continue;
             }
