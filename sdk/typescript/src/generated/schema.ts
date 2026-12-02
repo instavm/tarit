@@ -279,6 +279,8 @@ export interface paths {
          *     process inside the guest with none of those open does not keep the VM awake; it is frozen with
          *     the VM and continues on wake. Setting the policy counts as use.
          *
+         *     Only the VM's own tenant can set it, admin keys included, as for hibernation.
+         *
          *     The timeout survives hibernation and is inherited by forks of the VM made on the same node.
          */
         put: operations["setVmIdlePolicy"];

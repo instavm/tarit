@@ -92,6 +92,8 @@ def sync_detailed(
     process inside the guest with none of those open does not keep the VM awake; it is frozen with
     the VM and continues on wake. Setting the policy counts as use.
 
+    Only the VM's own tenant can set it, admin keys included, as for hibernation.
+
     The timeout survives hibernation and is inherited by forks of the VM made on the same node.
 
     Args:
@@ -135,6 +137,8 @@ def sync(
     process inside the guest with none of those open does not keep the VM awake; it is frozen with
     the VM and continues on wake. Setting the policy counts as use.
 
+    Only the VM's own tenant can set it, admin keys included, as for hibernation.
+
     The timeout survives hibernation and is inherited by forks of the VM made on the same node.
 
     Args:
@@ -172,6 +176,8 @@ async def asyncio_detailed(
     connection, a share request or tunnel being proxied, and any request that reaches the VM. A
     process inside the guest with none of those open does not keep the VM awake; it is frozen with
     the VM and continues on wake. Setting the policy counts as use.
+
+    Only the VM's own tenant can set it, admin keys included, as for hibernation.
 
     The timeout survives hibernation and is inherited by forks of the VM made on the same node.
 
@@ -213,6 +219,8 @@ async def asyncio(
     connection, a share request or tunnel being proxied, and any request that reaches the VM. A
     process inside the guest with none of those open does not keep the VM awake; it is frozen with
     the VM and continues on wake. Setting the policy counts as use.
+
+    Only the VM's own tenant can set it, admin keys included, as for hibernation.
 
     The timeout survives hibernation and is inherited by forks of the VM made on the same node.
 
