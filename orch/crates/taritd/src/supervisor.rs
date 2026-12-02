@@ -3202,6 +3202,8 @@ pub(crate) struct OwnedTaskControl {
     terminal_converged: AtomicBool,
     cancellation: (Mutex<bool>, Condvar),
     completion: (Mutex<Option<Result<(), String>>>, Condvar),
+    // Keep queued wakes behind this worker until its registry entry is removed.
+    activation: std::sync::OnceLock<crate::ops::OwnedActivationGuard>,
     /// The boot this worker registered, so a worker failure cleans up exactly
     /// that boot and never whatever later holds the same VM id.
     boot: Mutex<Option<BootIdentity>>,
@@ -3214,8 +3216,15 @@ impl OwnedTaskControl {
             terminal_converged: AtomicBool::new(false),
             cancellation: (Mutex::new(false), Condvar::new()),
             completion: (Mutex::new(None), Condvar::new()),
+            activation: Default::default(),
             boot: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn hold_activation(&self, guard: crate::ops::OwnedActivationGuard) {
+        self.activation
+            .set(guard)
+            .expect("one activation guard per lifecycle");
     }
 
     pub(crate) fn attach_boot(&self, boot: BootIdentity) {
@@ -5362,14 +5371,18 @@ impl VmmSupervisor {
         Ok(control.terminal_converged())
     }
 
-    fn signal_owned_tasks(&self) -> Result<Vec<(Uuid, Arc<OwnedTaskControl>)>, OrchError> {
-        let tasks = self
+    fn registered_owned_tasks(&self) -> Result<Vec<(Uuid, Arc<OwnedTaskControl>)>, OrchError> {
+        Ok(self
             .owned_tasks
             .lock()
             .map_err(|_| OrchError::Internal("owned task lock poisoned".into()))?
             .iter()
             .map(|(id, control)| (*id, Arc::clone(control)))
-            .collect::<Vec<_>>();
+            .collect())
+    }
+
+    fn signal_owned_tasks(&self) -> Result<Vec<(Uuid, Arc<OwnedTaskControl>)>, OrchError> {
+        let tasks = self.registered_owned_tasks()?;
         for (id, control) in &tasks {
             control.request_cancellation();
             self.request_boot_cancellation(*id);
@@ -5378,7 +5391,6 @@ impl VmmSupervisor {
     }
 
     fn wait_for_owned_tasks(
-        &self,
         tasks: Vec<(Uuid, Arc<OwnedTaskControl>)>,
     ) -> Vec<Result<(), OrchError>> {
         tasks
@@ -5387,8 +5399,19 @@ impl VmmSupervisor {
             .collect()
     }
 
+    /// Admission is closed. Let workers finish their publication or rollback
+    /// before the daemon runtime exits, including when VM reaping is disabled.
+    pub(crate) async fn wait_all_owned_tasks(&self) -> Result<(), OrchError> {
+        let tasks = self.registered_owned_tasks()?;
+        tokio::task::spawn_blocking(move || Self::wait_for_owned_tasks(tasks))
+            .await
+            .map_err(|error| OrchError::Internal(format!("owned task wait join: {error}")))?
+            .into_iter()
+            .collect()
+    }
+
     pub(crate) fn cancel_and_wait_all_owned_tasks(&self) -> Result<(), OrchError> {
-        let outcomes = self.wait_for_owned_tasks(self.signal_owned_tasks()?);
+        let outcomes = Self::wait_for_owned_tasks(self.signal_owned_tasks()?);
         let failures = outcomes
             .into_iter()
             .filter_map(Result::err)
@@ -9205,7 +9228,7 @@ impl VmmSupervisor {
         // A caller may have been dropped, but its worker remains in
         // `owned_tasks`. Wait until it has finished publication or compensation
         // before draining `running`/`booting` below.
-        let owned_outcomes = self.wait_for_owned_tasks(owned_tasks);
+        let owned_outcomes = Self::wait_for_owned_tasks(owned_tasks);
         let booting = self.complete_cancelled_booting_tasks(booting);
         let (running, warm, golden_artifacts) = {
             let mut running = self.running.lock().map_err(|_| {
