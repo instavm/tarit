@@ -34,8 +34,7 @@ pub enum VcpuCommand {
 /// A handle to a running vCPU thread.
 /// Sets the paused+exited flags when the vCPU thread's scope ends — including on
 /// a panic unwind — so the controller never spins in pause() waiting on a thread
-/// that is gone. (A seccomp SIGSYS bypasses Drop; pause() has a separate
-/// liveness probe for that.)
+/// that is gone.
 struct VcpuExitGuard {
     paused: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -142,11 +141,7 @@ impl VcpuThread {
             // seccomp profiles answer path opens with EACCES rather than
             // SIGSYS, so no allocator warm-up is needed here.
 
-            // Install the seccomp filter for this dedicated vCPU
-            // thread. The filter is per-thread; the controller's thread is
-            // unaffected so it can still call open/snapshot/etc. The
-            // sigaction above and the TID publish above must run BEFORE
-            // this point — rt_sigaction is not in the vCPU allowlist.
+            // Narrow the inherited filter before entering KVM_RUN.
             #[cfg(target_os = "linux")]
             {
                 let profile = vmm_jailer::seccomp::SeccompProfile::vcpu();
@@ -158,11 +153,6 @@ impl VcpuThread {
                 }
             }
 
-            // A drop guard sets `paused`+`exited` when this scope ends — even on
-            // a panic unwind — so the controller never spins in pause() on a
-            // thread that has gone away. (A seccomp SIGSYS terminates the thread
-            // without unwinding, bypassing Drop; pause() has a separate liveness
-            // probe to cover that case.)
             let _exit_guard = VcpuExitGuard {
                 paused: paus.clone(),
                 exited: exited_for_thread.clone(),
@@ -380,12 +370,8 @@ impl VcpuThread {
         while !self.paused.load(Ordering::Relaxed) && !self.exited.load(Ordering::Relaxed) {
             let elapsed = start.elapsed();
             if elapsed >= next_kick {
-                // If the vCPU thread died abruptly (a seccomp SIGSYS terminates
-                // it without running the exit guard), it can never set
-                // paused/exited. A zero-signal liveness probe lets pause() —
-                // and therefore snapshot()/stop() — abort instead of spinning
-                // forever. The kick is re-sent because KVM may re-enter the
-                // guest before we observe `paused`.
+                // Recheck liveness before re-sending the kick. KVM may
+                // re-enter the guest before the thread observes the pause.
                 if !self.vcpu_alive() {
                     log::warn!("vCPU thread is gone; aborting pause (guest already dead)");
                     self.exited.store(true, Ordering::Relaxed);
@@ -486,9 +472,6 @@ impl VcpuThread {
         while self.paused.load(Ordering::Relaxed) && !self.exited.load(Ordering::Relaxed) {
             let elapsed = start.elapsed();
             if elapsed >= next_probe {
-                // Same failure mode as pause(): a signal-terminated vCPU
-                // thread never clears `paused` (VcpuExitGuard doesn't run on
-                // SIGSYS), so probe liveness instead of spinning forever.
                 if !self.vcpu_alive() {
                     log::warn!("vCPU thread is gone; aborting wait_resumed");
                     self.exited.store(true, Ordering::Relaxed);
@@ -567,10 +550,7 @@ impl VcpuThread {
         self.signal_vcpu();
         if let Some(handle) = self.handle.take() {
             self.wait_for_exit_or_terminate(&handle);
-            // A thread terminated by a signal (e.g. a seccomp SIGSYS) cannot be
-            // joined cleanly — the std thread lifecycle panics on join. Isolate
-            // the join with catch_unwind and treat an unwinding join as an
-            // abnormal (signal) exit rather than letting it poison callers.
+            // Isolate an abnormal join from the controller.
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.join())) {
                 Ok(Ok(inner)) => inner?,
                 Ok(Err(_)) => return Err(VmmError::Kvm("vCPU thread panicked".into())),
@@ -1252,6 +1232,33 @@ mod tests {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+
+    /// The vCPU seccomp profile matches ioctl requests by number, so its list
+    /// must hold exactly the requests this build's KVM bindings issue for
+    /// KVM_RUN, the pause notification and the pause-time state capture.
+    #[test]
+    fn vcpu_seccomp_ioctls_match_the_kvm_abi() {
+        use std::mem::size_of;
+        const NONE: u64 = 0;
+        const WRITE: u64 = 1;
+        const READ: u64 = 2;
+        // _IOC(dir, KVMIO, nr, size)
+        let request =
+            |dir: u64, nr: u64, size: usize| (dir << 30) | ((size as u64) << 16) | (0xae << 8) | nr;
+        let expected = [
+            request(NONE, 0x80, 0), // KVM_RUN
+            request(NONE, 0xad, 0), // KVM_KVMCLOCK_CTRL
+            request(READ, 0x81, size_of::<kvm_bindings::kvm_regs>()),
+            request(READ, 0x83, size_of::<kvm_bindings::kvm_sregs>()),
+            request(READ | WRITE, 0x88, size_of::<kvm_bindings::kvm_msrs>()),
+            request(READ, 0x8e, size_of::<kvm_bindings::kvm_lapic_state>()),
+            request(READ, 0x98, size_of::<kvm_bindings::kvm_mp_state>()),
+            request(READ, 0x9f, size_of::<kvm_bindings::kvm_vcpu_events>()),
+            request(READ, 0xa4, size_of::<kvm_bindings::kvm_xsave>()),
+            request(READ, 0xa6, size_of::<kvm_bindings::kvm_xcrs>()),
+        ];
+        assert_eq!(vmm_jailer::seccomp::VCPU_KVM_IOCTLS, expected);
+    }
 
     /// Exercise actual KVM_RUN and the production stop/Drop paths. Keep the
     /// overall test bounded even if a regression leaves a worker blocked.

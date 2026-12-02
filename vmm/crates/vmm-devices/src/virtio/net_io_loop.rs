@@ -633,8 +633,28 @@ fn drain_kick(tx_kick_fd: RawFd, device: &Arc<VirtioNetMmio>) -> bool {
             log::warn!("net_io_loop: tx_kick read: {err}");
         }
     }
-    match device.process_tx_queue() {
-        Ok(_) => true,
+    match device.process_tx_pass() {
+        Ok(more) => {
+            if more {
+                // The pass stopped at its one-ring bound with chains still
+                // published, which the guest will not kick for under
+                // EVENT_IDX. Re-arm our own kick so TX runs again after
+                // the loop has looked at pause, stop and RX.
+                let one = 1u64.to_ne_bytes();
+                // SAFETY: writes 8 bytes from a valid buffer to an eventfd;
+                // failure is reported by the return value.
+                let rc = unsafe {
+                    libc::write(tx_kick_fd, one.as_ptr() as *const libc::c_void, one.len())
+                };
+                if rc < 0 {
+                    log::warn!(
+                        "net_io_loop: re-arming TX kick: {}",
+                        io::Error::last_os_error()
+                    );
+                }
+            }
+            true
+        }
         Err(error) => {
             log::error!("net_io_loop: device failed during TX: {error}");
             false

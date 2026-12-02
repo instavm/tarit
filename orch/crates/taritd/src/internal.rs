@@ -917,6 +917,11 @@ async fn internal_create(
         }
     } else {
         enforce_create_path_policy(identity, &req)?;
+        crate::api::enforce_image_admission_policy(
+            identity,
+            &req,
+            &state.config.image_admission_policy,
+        )?;
         if let Some(owner) = req.owner_key.as_deref() {
             if owner != identity.tenant {
                 return Err(tarit_types::OrchError::Forbidden(
@@ -1006,6 +1011,7 @@ async fn internal_exec(
     Json(body): Json<InternalExecBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
+    state.config.api_keys.ensure_native_shell(identity)?;
     let vm = enforce_peer_vm_access(&state, id, Some(identity))?;
     // The peer waits on this request, so it is bound by the same deadline.
     let gate_deadline = ops::exec_gate_deadline(&state.config, body.timeout_ms);
@@ -1235,6 +1241,69 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn signed_service_requests_enforce_ownership_shell_and_image_policy_on_the_peer() {
+        use tower::ServiceExt;
+        let mut state = crate::api::tests::test_state();
+        state.config.image_admission_policy.require_signature = true;
+        let own = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, own, "tenant-a", VmStatus::Running);
+        crate::api::tests::insert_vm(&state, foreign, "tenant-b", VmStatus::Hibernated);
+        let app = internal_router(state.clone());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for (method, path, body, expected) in [
+                    ("GET", format!("/internal/v1/vms/{own}"), "", StatusCode::OK),
+                    (
+                        "GET",
+                        format!("/internal/v1/vms/{foreign}"),
+                        "",
+                        StatusCode::FORBIDDEN,
+                    ),
+                    (
+                        "POST",
+                        format!("/internal/v1/vms/{foreign}/resume"),
+                        "",
+                        StatusCode::FORBIDDEN,
+                    ),
+                    (
+                        "POST",
+                        format!("/internal/v1/vms/{own}/exec"),
+                        r#"{"command":"id","timeout_ms":1000}"#,
+                        StatusCode::FORBIDDEN,
+                    ),
+                    (
+                        "POST",
+                        "/internal/v1/vms".into(),
+                        r#"{"rootfs_path":"/tmp/host-file"}"#,
+                        StatusCode::FORBIDDEN,
+                    ),
+                    (
+                        "POST",
+                        "/internal/v1/vms".into(),
+                        "{}",
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    ),
+                ] {
+                    let request = signed_router_request(
+                        &state,
+                        method,
+                        &path,
+                        "service",
+                        body.into(),
+                        "unused",
+                        false,
+                    );
+                    let response = app.clone().oneshot(request).await.unwrap();
+                    assert_eq!(response.status(), expected, "{method} {path}");
+                }
+            });
     }
 
     fn signed_test_request(
@@ -1482,6 +1551,8 @@ mod tests {
                     ("admin", "tenant-a", "foreign-key", StatusCode::FORBIDDEN),
                     ("user", "foreign", "test-key-id", StatusCode::FORBIDDEN),
                     ("user", "tenant-a", "foreign-key", StatusCode::FORBIDDEN),
+                    ("service", "foreign", "test-key-id", StatusCode::FORBIDDEN),
+                    ("service", "tenant-a", "foreign-key", StatusCode::FORBIDDEN),
                 ] {
                     let id = Uuid::new_v4();
                     let body = serde_json::json!({"id":id,"snapshot_path":"missing","owner_key":owner,"api_key_id":key}).to_string();

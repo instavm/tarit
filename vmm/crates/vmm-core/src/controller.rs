@@ -9048,6 +9048,7 @@ impl LevelIrqResample {
         let handle = std::thread::Builder::new()
             .name("virtio-level-irq-resample".into())
             .spawn(move || {
+                vmm_jailer::seccomp::SeccompProfile::helper().install_or_exit();
                 while !stop_thread.load(Ordering::Acquire) {
                     let mut pollfds = [
                         libc::pollfd {

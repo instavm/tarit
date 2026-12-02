@@ -14,7 +14,7 @@ components:
       type: apiKey
       in: header
       name: X-API-Key
-      description: API key mapped by taritd to a tenant and role (admin or user).
+      description: API key mapped by taritd to a tenant and role (admin, user or service). A service key must also send `X-Tarit-On-Behalf-Of` naming a tenant inside its namespace and then acts as that tenant without admin rights.
   schemas:
     HealthStatus:
       type: object

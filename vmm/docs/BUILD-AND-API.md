@@ -491,9 +491,11 @@ Linux network API. Restore does not require `iproute2` in the guest image.
 ```
 Rules are `cidr:port/proto`, `cidr:port`, or bare `cidr`. The default protocol
 for `cidr:port` is `tcp`. Bare `cidr` allows any protocol and port.
-`allow_existing` defaults to `false`. When `vmm serve` entered a network
-namespace with `--netns`, the handler applies the rules. Otherwise it validates
-and reports the rule count without applying host-wide rules.
+`allow_existing` defaults to `false`. The handler validates the rules and
+reports the rule count without applying them. When `vmm serve` entered a
+network namespace with `--netns`, it returns an error instead, because the
+VMM's seccomp filters do not let it run `nft`. Apply egress policy through
+`taritd`, which enforces it on the host.
 
 #### `status`: Return VM health and configuration
 ```json
