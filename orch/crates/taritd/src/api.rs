@@ -2944,8 +2944,7 @@ async fn snapshot_vm(
     let name = ops::validate_snapshot_name(body.name.clone())?;
     let out = match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(&state, id)?;
-            ensure_vm_access(&identity, &vm)?;
+            // Ownership is checked inside, by VM ancestry, for admins too.
             let node = ops::snapshot_local_named(&state, id, &identity.tenant, name).await?;
             SnapshotResponse {
                 snapshot_id: node.snapshot.snapshot_id,

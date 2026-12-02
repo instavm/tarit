@@ -1124,7 +1124,6 @@ async fn internal_snapshot(
     Json(body): Json<InternalSnapshotBody>,
 ) -> Result<Json<PeerSnapshotResponse>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
-    enforce_peer_vm_access(&state, id, Some(identity))?;
     let Some(child_id) = body.fork_child_id else {
         let node = ops::snapshot_local_named(&state, id, &identity.tenant, body.name).await?;
         return Ok(Json(PeerSnapshotResponse {
