@@ -1,3 +1,0 @@
-- [Peer routing] Bind required-hook enforcement to the target boot session in the fleet heartbeat — an older process can overwrite the same host row on rollback.
-- [Strict restore] Use a signed policy-specific restore route on the snapshot owner and return HTTP 503 when the owner lacks the advertisement — the snapshot belongs to that host.
-- [Verification] Rust formatting and diff checks passed, as did eight SQLite checks of the heartbeat SQL — Cargo could not write the mandated shared target, and local PostgreSQL initialization was denied shared memory.
