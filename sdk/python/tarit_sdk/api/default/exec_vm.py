@@ -36,6 +36,9 @@ def _get_kwargs(
 
 def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Response) -> Any | ExecResult | None:
     if response.status_code == 200:
+        # A streamed command answers with server-sent events, not JSON.
+        if response.headers.get("content-type", "").startswith("text/event-stream"):
+            return response.text
         response_200 = ExecResult.from_dict(response.json())
 
         return response_200

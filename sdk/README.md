@@ -150,6 +150,10 @@ with TaritClient("https://tarit.example", "tenant-api-key") as tarit:
 Generated models and operation modules remain available under `tarit_sdk.models`
 and `tarit_sdk.api`.
 
+The generated `exec_vm` call waits for the whole response. With `stream=True` it
+returns the server-sent events as one string once the command has ended; use
+`Sandbox.stream` to read events as they arrive.
+
 Execution deadlines stop waiting without cancelling the guest command. Python
 `TaritDeadlineExceeded.execution_id` contains the server-returned UUID once
 submission is decoded, or the ID passed to `wait_execution`. The error message
