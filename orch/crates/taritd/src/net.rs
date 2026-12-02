@@ -2046,9 +2046,8 @@ fn tap_provision_argv(
             "comment".into(),
             ingress_comment.clone(),
         ],
-        // Checked here, before prerouting reassembles fragments, so a guest
-        // cannot feed fragments under another guest's address into the
-        // host's shared IPv4 reassembly.
+        // Checked at the TAP, before prerouting reassembles IPv4 fragments,
+        // so only the guest's own address enters reassembly and routing.
         vec![
             "nft".into(),
             "add".into(),
