@@ -63,6 +63,7 @@ it opened for that VM. Unjailed development VMs use the configured host
   private, pivots into the jail and detaches the old root. Its separate PID
   and network namespaces and unique UID/GID are required in production.
   The child and waiting launcher have a soft and hard NOFILE ceiling of 2048.
+  A lower inherited soft limit is kept, not raised.
 - The jail contains staged boot assets and VM-owned runtime and scratch
   directories. taritd pre-opens `/dev/kvm` outside the jail and rewrites the
   control socket, disk, and snapshot paths for the new root. VM processes

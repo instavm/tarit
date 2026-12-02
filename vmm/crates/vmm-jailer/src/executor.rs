@@ -256,6 +256,15 @@ fn arm_launcher_parent_death_signal() -> Result<(), JailerError> {
     Ok(())
 }
 
+/// Cap both NOFILE limits at `limit`. Never raises the inherited soft limit.
+fn clamp_nofile(rlim: libc::rlimit, limit: u64) -> libc::rlimit {
+    let rlim_max = rlim.rlim_max.min(limit);
+    libc::rlimit {
+        rlim_cur: rlim.rlim_cur.min(rlim_max),
+        rlim_max,
+    }
+}
+
 pub fn set_nofile(limit: u64) -> Result<(), JailerError> {
     let mut rlim = libc::rlimit {
         rlim_cur: 0,
@@ -264,8 +273,7 @@ pub fn set_nofile(limit: u64) -> Result<(), JailerError> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } < 0 {
         return Err(JailerError::Io(std::io::Error::last_os_error()));
     }
-    rlim.rlim_max = rlim.rlim_max.min(limit);
-    rlim.rlim_cur = rlim.rlim_max;
+    let rlim = clamp_nofile(rlim, limit);
     // SAFETY: `rlim` points to a valid `libc::rlimit` that lives for the
     // duration of the syscall.
     let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) };
@@ -856,6 +864,23 @@ mod tests {
         };
         let result = jail(&cfg);
         assert!(result.is_err(), "jail() with gid=0 must return an error");
+    }
+
+    #[test]
+    fn nofile_cap_only_tightens() {
+        let limits = |cur, max| libc::rlimit {
+            rlim_cur: cur,
+            rlim_max: max,
+        };
+        for (inherited, expected) in [
+            ((256, 524_288), (256, 2048)),
+            ((1024, 1024), (1024, 1024)),
+            ((524_288, 524_288), (2048, 2048)),
+            ((4096, libc::RLIM_INFINITY), (2048, 2048)),
+        ] {
+            let got = clamp_nofile(limits(inherited.0, inherited.1), 2048);
+            assert_eq!((got.rlim_cur, got.rlim_max), expected, "{inherited:?}");
+        }
     }
 
     #[test]
