@@ -149,6 +149,81 @@ fn persist_startup_vm_observation(
         .with_context(|| format!("{context}: {}", vm.id))
 }
 
+/// Why a VM this node recorded as Hibernated is no longer its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StaleHibernation {
+    /// Another node woke the VM while this one was down.
+    Moved { host_id: String },
+    /// The VM was deleted while this node was down.
+    Deleted,
+}
+
+/// Compare a local Hibernated record with the fleet's. In cluster mode the
+/// fleet row is authoritative: a hibernated VM may be claimed by a survivor
+/// when its owner is stale, and may then be deleted, so a node coming back
+/// must not publish its old copy again. Only Hibernated records can move;
+/// a live record that conflicts still fails startup, because its VMM is
+/// running here and must not be silently duplicated.
+fn stale_hibernation(
+    host_id: &str,
+    local: &tarit_types::VmRecord,
+    fleet: Option<&tarit_types::VmRecord>,
+) -> Option<StaleHibernation> {
+    if local.status != VmStatus::Hibernated {
+        return None;
+    }
+    match fleet {
+        None => Some(StaleHibernation::Deleted),
+        Some(fleet) if fleet.host_id != host_id => Some(StaleHibernation::Moved {
+            host_id: fleet.host_id.clone(),
+        }),
+        Some(_) => None,
+    }
+}
+
+/// Retire a Hibernated record that moved or was deleted while this node was
+/// down. Only local state changes: the record becomes Stopped and the local
+/// wake binding is removed, so this node neither routes nor wakes the VM.
+/// The snapshot bytes stay; while the fleet still names the artifact they are
+/// a replica the new owner may rely on, and the physical replica GC removes
+/// them once the fleet drops it.
+fn retire_stale_hibernation(
+    store: &Store,
+    vm: &mut tarit_types::VmRecord,
+    stale: &StaleHibernation,
+) -> anyhow::Result<()> {
+    vm.status = VmStatus::Stopped;
+    vm.revision = vm
+        .revision
+        .checked_add(1)
+        .with_context(|| format!("retire stale hibernated VM {}: revision exhausted", vm.id))?;
+    vm.updated_at = tarit_types::Timestamp::now();
+    vm.runtime_layout = None;
+    vm.socket_path = None;
+    vm.pid = None;
+    persist_startup_vm_observation(store, vm, "retire stale hibernated VM")?;
+    if let Some(owner_key) = vm.owner_key.as_deref() {
+        match store.delete_hibernation(owner_key, vm.id) {
+            Ok(_) | Err(tarit_store::StoreError::NotFound) => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("remove wake binding of stale hibernated VM {}", vm.id)
+                })
+            }
+        }
+        store
+            .delete_egress_policy(owner_key, vm.id)
+            .with_context(|| format!("remove egress policy of stale hibernated VM {}", vm.id))?;
+    }
+    match stale {
+        StaleHibernation::Moved { host_id } => tracing::warn!(vm = %vm.id, owner = %host_id,
+            "hibernated VM was woken on another node while this one was down; local copy retired"),
+        StaleHibernation::Deleted => tracing::warn!(vm = %vm.id,
+            "hibernated VM was deleted while this node was down; local copy retired"),
+    }
+    Ok(())
+}
+
 fn is_identityless_legacy_creating(config: &Config, record: &tarit_types::VmRecord) -> bool {
     record.host_id == config.host_id
         && record.status == VmStatus::Creating
@@ -559,14 +634,74 @@ async fn run_server(
         // SQLite and the local read cache already contain the restart-fenced
         // VMM observation. Publish that same record to the fleet before any
         // listener can serve or route traffic.
+        // A Hibernated record may be stale: survivors can wake a hibernated VM
+        // while its owner is down, and the VM can be deleted after that.
+        // Publishing the old copy would fail startup with an ownership conflict
+        // (leaving every VM re-adopted above unreachable) or bring a deleted VM
+        // back, so retire such records locally instead.
+        let mut stale_hibernations = Vec::new();
+        for vm in persisted_vms
+            .iter()
+            .filter(|vm| owned_vm_ids.contains(&vm.id) && vm.status == VmStatus::Hibernated)
+        {
+            let current = match fleet.get_vm(vm.id).await {
+                Ok(current) => Some(current),
+                Err(tarit_fleet::FleetError::NotFound) => None,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("read fleet owner of hibernated VM {}", vm.id))
+                }
+            };
+            if let Some(stale) = stale_hibernation(&config.host_id, vm, current.as_ref()) {
+                stale_hibernations.push((vm.id, stale));
+            }
+        }
+        let retired = stale_hibernations
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<HashSet<_>>();
         for vm in persisted_vms
             .iter()
             .filter(|vm| owned_vm_ids.contains(&vm.id))
+            .filter(|vm| !retired.contains(&vm.id))
         {
-            fleet
-                .upsert_vm(vm)
-                .await
-                .with_context(|| format!("publish restart-reconciled VM {} to fleet", vm.id))?;
+            match fleet.upsert_vm(vm).await {
+                Ok(_) => {}
+                // Claimed by a survivor between the read above and this write.
+                Err(tarit_fleet::FleetError::Conflict(message))
+                    if vm.status == VmStatus::Hibernated =>
+                {
+                    match fleet.get_vm_host(vm.id).await {
+                        Ok(Some(host_id)) if host_id != config.host_id => {
+                            stale_hibernations.push((vm.id, StaleHibernation::Moved { host_id }));
+                        }
+                        _ => anyhow::bail!(
+                            "publish restart-reconciled VM {} to fleet: conflict: {message}",
+                            vm.id
+                        ),
+                    }
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("publish restart-reconciled VM {} to fleet", vm.id)
+                    })
+                }
+            }
+        }
+        if !stale_hibernations.is_empty() {
+            let store = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store lock poisoned during startup"))?;
+            let mut cache = vm_cache
+                .write()
+                .map_err(|_| anyhow::anyhow!("VM cache lock poisoned during startup"))?;
+            for (id, stale) in &stale_hibernations {
+                let Some(vm) = persisted_vms.iter_mut().find(|vm| vm.id == *id) else {
+                    continue;
+                };
+                retire_stale_hibernation(&store, vm, stale)?;
+                cache.insert(vm.id, vm.clone());
+            }
         }
         // A successfully re-adopted VMM is authoritative over an interrupted
         // hibernation prepared by the previous process. SQLite was cleared
@@ -1978,6 +2113,106 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    fn hibernated_record(config: &Config) -> tarit_types::VmRecord {
+        let mut record = legacy_active_record(
+            config,
+            Uuid::new_v4(),
+            config.socket_dir.join("unused.sock"),
+            None,
+        );
+        record.status = VmStatus::Hibernated;
+        record.socket_path = None;
+        record
+    }
+
+    #[test]
+    fn stale_hibernation_follows_the_fleet_owner() {
+        let config = test_config();
+        let local = hibernated_record(&config);
+        let mut fleet = local.clone();
+        assert_eq!(
+            stale_hibernation(&config.host_id, &local, Some(&fleet)),
+            None
+        );
+
+        fleet.host_id = "survivor".into();
+        assert_eq!(
+            stale_hibernation(&config.host_id, &local, Some(&fleet)),
+            Some(StaleHibernation::Moved {
+                host_id: "survivor".into()
+            })
+        );
+        assert_eq!(
+            stale_hibernation(&config.host_id, &local, None),
+            Some(StaleHibernation::Deleted)
+        );
+
+        // A live record is never retired here: its VMM runs on this node.
+        let mut running = local.clone();
+        running.status = VmStatus::Running;
+        assert_eq!(
+            stale_hibernation(&config.host_id, &running, Some(&fleet)),
+            None
+        );
+        assert_eq!(stale_hibernation(&config.host_id, &running, None), None);
+    }
+
+    #[test]
+    fn retiring_a_stale_hibernation_stops_the_record_and_removes_its_wake_binding() {
+        let config = test_config();
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = hibernated_record(&config);
+        store.insert_vm(&vm).unwrap();
+        let now = tarit_types::Timestamp::now();
+        store
+            .insert_snapshot(&tarit_store::SnapshotRecord {
+                snapshot_id: Uuid::new_v4(),
+                path: "/snapshots/unused".into(),
+                overlay_path: None,
+                host_id: config.host_id.clone(),
+                owner_key: Some("tenant-a".into()),
+                api_key_id: None,
+                vm_id: vm.id,
+                ephemeral_owner_vm_id: Some(vm.id),
+                memory_mib: None,
+                vcpus: None,
+                kernel_path: None,
+                rootfs_path: None,
+                rootfs_read_only: None,
+                cmdline: None,
+                content_digest: None,
+                size_bytes: None,
+                created_at: now,
+            })
+            .unwrap();
+        store
+            .upsert_hibernation(&tarit_store::HibernationRecord {
+                vm_id: vm.id,
+                owner_key: "tenant-a".into(),
+                snapshot_path: "/snapshots/unused".into(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let revision = vm.revision;
+
+        retire_stale_hibernation(&store, &mut vm, &StaleHibernation::Deleted).unwrap();
+
+        let stored = store.get_vm(vm.id).unwrap();
+        assert_eq!(stored.status, VmStatus::Stopped);
+        assert_eq!(stored.revision, revision + 1);
+        assert!(matches!(
+            store.get_hibernation("tenant-a", vm.id),
+            Err(tarit_store::StoreError::NotFound)
+        ));
+        // The snapshot row stays for the physical replica GC.
+        assert_eq!(store.list_snapshots().unwrap().len(), 1);
+        // Retrying after a crash between the two writes converges.
+        vm.status = VmStatus::Hibernated;
+        retire_stale_hibernation(&store, &mut vm, &StaleHibernation::Deleted).unwrap();
+        assert_eq!(store.get_vm(vm.id).unwrap().status, VmStatus::Stopped);
     }
 
     #[test]
