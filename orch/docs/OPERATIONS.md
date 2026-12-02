@@ -289,9 +289,8 @@ When enabled, `taritd`:
    metadata), Azure WireServer `168.63.129.16` or a range in
    `TARIT_DENY_EGRESS_CIDRS`, whatever the allowlist; the forward chain drops
    the same ranges again on the destination after any DNAT. The forward
-   guards let guest traffic leave only through the detected uplink and drop every new
-   connection routed toward the tap; established and related return traffic
-   remains allowed. See [ISOLATION.md](ISOLATION.md#network-boundary).
+   guards let guest traffic leave only through the detected uplink and forward
+   toward the tap only replies in connections the guest opened. See [ISOLATION.md](ISOLATION.md#network-boundary).
 10. Appends a Linux `ip=` kernel command-line fragment so the guest configures `eth0`.
 
 Network slot reuse requires `conntrack` from conntrack-tools (1.4.6 or later), with kernel ctnetlink and conntrack-zone support and

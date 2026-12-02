@@ -45,8 +45,9 @@ host applies defense in depth, in two tiers:
   independent of the VM's egress policy: each TAP drops traffic to IPv4
   link-local, Azure WireServer, the guest pool and the operator's
   infrastructure ranges (`TARIT_DENY_EGRESS_CIDRS`, mandatory in production
-  mode) before routing or destination NAT and again after it, and new
-  connections routed toward a guest are dropped. Egress policy is IPv4 CIDR only; `taritd` has no domain,
+  mode) before routing or destination NAT and again after it, and forwarded
+  traffic toward a guest is dropped unless it answers the guest's own
+  connection. Egress policy is IPv4 CIDR only; `taritd` has no domain,
   DNS or TLS policy, so a control plane in front of it must reject such
   policies instead of approximating them. Details are in
   [orch/docs/ISOLATION.md](orch/docs/ISOLATION.md#network-boundary).

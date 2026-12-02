@@ -49,6 +49,15 @@ const AZURE_WIRESERVER_CIDR: &str = "168.63.129.16/32";
 /// Every guest and every TAP's host address. A guest reaches only its own TAP's
 /// host address, and that only to answer connections the host opened.
 const GUEST_POOL_CIDR: &str = "172.16.0.0/16";
+/// Forward-chain matches, each dropped toward a TAP: anything that is not a
+/// reply in a connection the guest opened. A ct expression does not match a
+/// packet without a conntrack entry, so invalid and untracked need their own.
+const FORWARD_INBOUND_MATCHES: [&str; 4] = [
+    "ct state new",
+    "ct state invalid",
+    "ct state untracked",
+    "ct direction original",
+];
 const TAP_PREFIX: &str = "insta";
 const NET_POOL_SLOTS: u32 = 1 << 14;
 const NET_STATE_VERSION: u32 = 3;
@@ -1100,7 +1109,9 @@ impl NetProvisioner {
                 alloc.tap
             )));
         }
-        let forward_guards = 5 + forward_denied_guard_cidrs(&self.denied_destinations).count();
+        let forward_guards = 4
+            + FORWARD_INBOUND_MATCHES.len()
+            + forward_denied_guard_cidrs(&self.denied_destinations).count();
         for (chain, kind, minimum_rules) in [
             (NFT_CHAIN, TaritdNftRuleKind::Nat, 1),
             (NFT_FWD_CHAIN, TaritdNftRuleKind::Guard, forward_guards),
@@ -2189,46 +2200,47 @@ fn tap_provision_argv(
             guard_comment.clone(),
         ]
     }));
+    argv.extend([vec![
+        "nft".into(),
+        "add".into(),
+        "rule".into(),
+        "ip".into(),
+        NFT_TABLE.into(),
+        NFT_FWD_CHAIN.into(),
+        "iifname".into(),
+        interface.clone(),
+        "ip".into(),
+        "saddr".into(),
+        alloc.guest_ip.clone(),
+        "oifname".into(),
+        "!=".into(),
+        uplink,
+        "drop".into(),
+        "comment".into(),
+        guard_comment.clone(),
+    ]]);
+    // Nothing reaches a guest through forwarding unless it is a reply in a
+    // connection the guest opened: new, invalid and untracked packets are
+    // dropped, and so is the original direction of any connection someone
+    // else opened. taritd's ingress (shares, PTY, exec) comes from host-local
+    // sockets and never crosses this chain. Drops, not an accept, so no rule
+    // for this TAP can skip another TAP's guards.
+    argv.extend(FORWARD_INBOUND_MATCHES.iter().map(|matcher| {
+        let mut rule = vec![
+            "nft".into(),
+            "add".into(),
+            "rule".into(),
+            "ip".into(),
+            NFT_TABLE.into(),
+            NFT_FWD_CHAIN.into(),
+            "oifname".into(),
+            interface.clone(),
+        ];
+        rule.extend(matcher.split_whitespace().map(String::from));
+        rule.extend(["drop".into(), "comment".into(), guard_comment.clone()]);
+        rule
+    }));
     argv.extend([
-        vec![
-            "nft".into(),
-            "add".into(),
-            "rule".into(),
-            "ip".into(),
-            NFT_TABLE.into(),
-            NFT_FWD_CHAIN.into(),
-            "iifname".into(),
-            interface.clone(),
-            "ip".into(),
-            "saddr".into(),
-            alloc.guest_ip.clone(),
-            "oifname".into(),
-            "!=".into(),
-            uplink,
-            "drop".into(),
-            "comment".into(),
-            guard_comment.clone(),
-        ],
-        // Nothing reaches a guest through forwarding unless it answers the
-        // guest's own connection. taritd's ingress (shares, PTY, exec) comes
-        // from host-local sockets and never crosses this chain. A drop, not an
-        // accept, so no rule for this TAP can skip another TAP's guards.
-        vec![
-            "nft".into(),
-            "add".into(),
-            "rule".into(),
-            "ip".into(),
-            NFT_TABLE.into(),
-            NFT_FWD_CHAIN.into(),
-            "oifname".into(),
-            interface.clone(),
-            "ct".into(),
-            "state".into(),
-            "new".into(),
-            "drop".into(),
-            "comment".into(),
-            guard_comment,
-        ],
         vec![
             "nft".into(),
             "add".into(),
@@ -4149,11 +4161,15 @@ fn validate_complete_forward_policy(
             SecurityRuleRole::ForwardUplinkGuard,
             format!("iifname {tap} ip saddr {} oifname != ", alloc.guest_ip),
         ),
+    ]
+    .into_iter()
+    .chain(FORWARD_INBOUND_MATCHES.iter().map(|matcher| {
         (
             SecurityRuleRole::ForwardInboundGuard,
-            format!("oifname {tap} ct state new drop"),
-        ),
-    ];
+            format!("oifname {tap} {matcher} drop"),
+        )
+    }))
+    .collect::<Vec<_>>();
     let mut guard_positions = Vec::with_capacity(guards.len());
     for (role, expected) in guards {
         let position = match role {
@@ -4434,7 +4450,9 @@ fn valid_taritd_security_rule(
             Some(SecurityRuleRole::ForwardUplinkGuard)
         }
         (NFT_FWD_CHAIN, TaritdNftRuleKind::Guard)
-            if rule == format!("oifname {tap} ct state new drop") =>
+            if FORWARD_INBOUND_MATCHES
+                .iter()
+                .any(|matcher| rule == format!("oifname {tap} {matcher} drop")) =>
         {
             Some(SecurityRuleRole::ForwardInboundGuard)
         }
@@ -4766,18 +4784,26 @@ mod tests {
                 alloc.guest_ip,
                 nft_quote(&guard_comment(alloc))
             ),
-            format!(
-                "oifname {tap} ct state new drop comment {} # handle 5",
-                nft_quote(&guard_comment(alloc))
-            ),
         ]
         .into_iter()
+        .chain(
+            FORWARD_INBOUND_MATCHES
+                .iter()
+                .enumerate()
+                .map(|(index, matcher)| {
+                    format!(
+                        "oifname {tap} {matcher} drop comment {} # handle {}",
+                        nft_quote(&guard_comment(alloc)),
+                        index + 5
+                    )
+                }),
+        )
         .chain(
             egress_policy_argv(alloc, &policy.allowlist, policy.allow_existing)
                 .unwrap()
                 .into_iter()
                 .enumerate()
-                .map(|(index, rule)| format!("{} # handle {}", rule[6..].join(" "), index + 6)),
+                .map(|(index, rule)| format!("{} # handle {}", rule[6..].join(" "), index + 9)),
         )
         .collect::<Vec<_>>()
         .join("\n");
@@ -5264,6 +5290,54 @@ esac
                     "rule",
                     "ip",
                     "taritd_nat",
+                    "vm_egress",
+                    "oifname",
+                    "\"insta0\"",
+                    "ct",
+                    "state",
+                    "invalid",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
+                    "oifname",
+                    "\"insta0\"",
+                    "ct",
+                    "state",
+                    "untracked",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
+                    "oifname",
+                    "\"insta0\"",
+                    "ct",
+                    "direction",
+                    "original",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
                     "vm_input",
                     "iifname",
                     "\"insta0\"",
@@ -5531,6 +5605,54 @@ esac
                     "ct",
                     "state",
                     "new",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
+                    "oifname",
+                    "\"insta0\"",
+                    "ct",
+                    "state",
+                    "invalid",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
+                    "oifname",
+                    "\"insta0\"",
+                    "ct",
+                    "state",
+                    "untracked",
+                    "drop",
+                    "comment",
+                    "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_egress",
+                    "oifname",
+                    "\"insta0\"",
+                    "ct",
+                    "direction",
+                    "original",
                     "drop",
                     "comment",
                     "\"taritd-guard slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
@@ -6424,6 +6546,9 @@ case "${0##*/}:$*" in
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 26"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 14"
       echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 19"
+      echo "oifname \"insta7\" ct state invalid drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 27"
+      echo "oifname \"insta7\" ct state untracked drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 28"
+      echo "oifname \"insta7\" ct direction original drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 29"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 15"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 198.51.100.10 tcp dport 443 accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 16"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 17"
@@ -6571,6 +6696,11 @@ esac
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop",
             "nft add rule ip taritd_nat vm_egress oifname \"insta7\" ct state new drop",
+            "nft add rule ip taritd_nat vm_egress oifname \"insta7\" ct state invalid drop",
+            "nft add rule ip taritd_nat vm_egress oifname \"insta7\" ct state untracked drop",
+            "nft add rule ip taritd_nat vm_egress oifname \"insta7\" ct direction original drop",
+            "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop",
+            "nft add rule netdev taritd_ingress_7 ingress ip saddr != 172.16.0.30 counter drop",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 198.51.100.10 tcp dport 443 accept",
             "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 drop",
@@ -6990,6 +7120,9 @@ case "${0##*/}:$*" in
       echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 26"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 16"
       echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 25"
+      echo "oifname \"insta7\" ct state invalid drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 27"
+      echo "oifname \"insta7\" ct state untracked drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 28"
+      echo "oifname \"insta7\" ct direction original drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 29"
       echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 19"
     }
     [ ! -e "$TARIT_TEST_FAKE_STATE.partial8" ] || echo "iifname \"insta8\" ip saddr != 172.16.0.34 counter drop comment \"taritd-guard slot=8 vm=$TARIT_TEST_VM_8 tap=insta8\" # handle 13"
@@ -7924,6 +8057,9 @@ forward_rules() {
   echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 16"
   echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 13"
   echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 15"
+  echo "oifname \"insta7\" ct state invalid drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 17"
+  echo "oifname \"insta7\" ct state untracked drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 18"
+  echo "oifname \"insta7\" ct direction original drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 19"
   if [ -e "$TARIT_TEST_STATE.replaced" ]; then
     echo "iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 21"
     echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 198.51.100.10 tcp dport 443 accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 22"
@@ -8314,6 +8450,9 @@ esac
             ("forward", "ip daddr 169.254.0.0/16 drop"),
             ("forward", "oifname != \"eth0\" drop"),
             ("forward", "oifname \"insta7\" ct state new drop"),
+            ("forward", "oifname \"insta7\" ct state invalid drop"),
+            ("forward", "oifname \"insta7\" ct state untracked drop"),
+            ("forward", "oifname \"insta7\" ct direction original drop"),
             ("forward", "ct state established,related accept"),
             ("forward", "ip daddr 198.51.100.10 tcp dport 443 accept"),
             ("forward", "ip daddr 203.0.113.20 udp dport 53 accept"),
@@ -8360,6 +8499,9 @@ esac
             ("forward", "ip daddr 169.254.0.0/16 drop"),
             ("forward", "oifname != \"eth0\" drop"),
             ("forward", "oifname \"insta7\" ct state new drop"),
+            ("forward", "oifname \"insta7\" ct state invalid drop"),
+            ("forward", "oifname \"insta7\" ct state untracked drop"),
+            ("forward", "oifname \"insta7\" ct direction original drop"),
             ("forward", "ct state established,related accept"),
             ("forward", "ip daddr 198.51.100.10 tcp dport 443 accept"),
             ("forward", "ip daddr 203.0.113.20 udp dport 53 accept"),
@@ -8402,6 +8544,17 @@ esac
             ("forward", "ip daddr 169.254.0.0/16 drop", true),
             ("forward", "oifname != \"eth0\" drop", true),
             ("forward", "oifname \"insta7\" ct state new drop", true),
+            ("forward", "oifname \"insta7\" ct state invalid drop", true),
+            (
+                "forward",
+                "oifname \"insta7\" ct state untracked drop",
+                true,
+            ),
+            (
+                "forward",
+                "oifname \"insta7\" ct direction original drop",
+                true,
+            ),
             ("forward", "ct state established,related accept", false),
             (
                 "forward",

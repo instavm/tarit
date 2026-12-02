@@ -765,6 +765,9 @@ recognized_managed_cleanup_rule() {
         any_denied_guard_rule "$rule" "$tap" "$guest" "$tag" ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest oifname != \"$uplink\" drop comment \"taritd-guard $tag\"" ]] ||
         [[ "$rule" == "oifname \"$tap\" ct state new drop comment \"taritd-guard $tag\"" ]] ||
+        [[ "$rule" == "oifname \"$tap\" ct state invalid drop comment \"taritd-guard $tag\"" ]] ||
+        [[ "$rule" == "oifname \"$tap\" ct state untracked drop comment \"taritd-guard $tag\"" ]] ||
+        [[ "$rule" == "oifname \"$tap\" ct direction original drop comment \"taritd-guard $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest ct state established,related accept comment \"taritd-egress $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest ip daddr $EGRESS_TEST_IP tcp dport $EGRESS_TEST_PORT accept comment \"taritd-egress $tag\"" ]] ||
         [[ "$rule" == "iifname \"$tap\" ip saddr $guest drop comment \"taritd-egress $tag\"" ]] ||
@@ -1270,6 +1273,9 @@ assert_closed_tarit_chain_for_tap() {
       "vm_egress:iifname \"$tap\" ip saddr $guest ip daddr 169.254.0.0/16 drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest oifname != \"$uplink\" drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:oifname \"$tap\" ct state new drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
+      "vm_egress:oifname \"$tap\" ct state invalid drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
+      "vm_egress:oifname \"$tap\" ct state untracked drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
+      "vm_egress:oifname \"$tap\" ct direction original drop:taritd-guard slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest ct state established,related accept:taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest ip daddr $EGRESS_TEST_IP tcp dport $EGRESS_TEST_PORT accept:taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest drop:taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap"|\
@@ -1366,6 +1372,9 @@ assert_recovered_policy() {
   done < <(forward_denied_guard_daddrs)
   require_rule "$forward" "iifname \"$tap\" ip saddr $guest oifname != \"$uplink\" drop"
   require_rule "$forward" "oifname \"$tap\" ct state new drop"
+  require_rule "$forward" "oifname \"$tap\" ct state invalid drop"
+  require_rule "$forward" "oifname \"$tap\" ct state untracked drop"
+  require_rule "$forward" "oifname \"$tap\" ct direction original drop"
   assert_egress_rule_order "$forward" "$tap" "$guest" "$vm_id"
   input=$(nft -a list chain ip taritd_nat vm_input)
   assert_closed_tarit_chain_for_tap "$input" vm_input "$tap" "$vm_id" "$guest" "$uplink"
@@ -1582,6 +1591,23 @@ sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for _ in range(3):
     sender.sendto(b"unsolicited\n", (sys.argv[1], int(sys.argv[2])))
 ' "$GUEST_B" 31338 || fail "could not send the unsolicited datagram toward $GUEST_B"
+sleep 2
+wait_for_guest_listener "$VM_B" udp 31338 /run/tarit-udp.pid
+expect_guest_success "$VM_B" '[ ! -s /run/tarit-udp ]'
+# Nor may a datagram that conntrack never sees: exempt the neighbour's traffic
+# from connection tracking and send again.
+nft add table ip "$BOUNDARY_NAT_TABLE"
+nft add chain ip "$BOUNDARY_NAT_TABLE" raw \
+  '{ type filter hook prerouting priority -300 ; policy accept ; }'
+nft add rule ip "$BOUNDARY_NAT_TABLE" raw iifname "$BOUNDARY_VETH" notrack
+ip netns exec "$BOUNDARY_NS" python3 -c '
+import socket
+import sys
+
+sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(3):
+    sender.sendto(b"untracked\n", (sys.argv[1], int(sys.argv[2])))
+' "$GUEST_B" 31338 || fail "could not send the untracked datagram toward $GUEST_B"
 sleep 2
 wait_for_guest_listener "$VM_B" udp 31338 /run/tarit-udp.pid
 expect_guest_success "$VM_B" '[ ! -s /run/tarit-udp ]'

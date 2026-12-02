@@ -101,15 +101,16 @@ takes effect for running VMs at the next taritd restart, when recovery rebuilds
 each TAP's ingress chain and refuses to release a TAP whose chain does not
 carry exactly the configured list.
 
-**Traffic toward a guest.** The forward chain drops every new connection
-routed to a TAP, whatever its source; only replies to connections the guest
-opened are forwarded to it. Intended ingress does not use forwarding: the share
-gateway connects to the guest from taritd's own sockets on the host, and exec,
-PTY and the SSH gateway go through the VMM over vsock. taritd creates no port
-forwards, and DNAT or routed
-ingress to a guest installed by anything else is unsupported and dropped by
-this rule. The match is on connection state `new`; packets conntrack classifies
-as `invalid` are not part of any connection and are not covered by it.
+**Traffic toward a guest.** The forward chain forwards to a TAP only replies
+in connections the guest opened, whatever the source. It drops packets that
+open a connection, packets conntrack classifies as invalid, packets exempted
+from connection tracking, and the original direction of any connection someone
+else opened, including one established before taritd installed these rules.
+Intended ingress does not use forwarding: the share gateway and the restore
+connectivity check reach the guest from the host's own sockets, which the
+forward chain never sees, and readiness, exec, PTY and the SSH gateway go
+through the VMM over vsock. taritd creates no port forwards, and DNAT or routed ingress to a guest
+installed by anything else is unsupported and dropped by these rules.
 
 **Egress policy is IPv4 CIDR only.** An allowlist entry is
 `CIDR[:port[/tcp|udp]]`, enforced per TAP and guest source address with a final
