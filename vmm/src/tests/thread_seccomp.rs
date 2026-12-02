@@ -311,6 +311,7 @@ fn served_vmm_confines_every_thread() {
         std::fs::rename(snapshot_overlay, overlay("restore.cow")).unwrap();
     }
     let restored = call(&ApiRequest::Restore {
+        repair: None,
         target_memory_mib: None,
         snapshot_path: path,
         memory_integrity: Some(vmm_api::types::MemoryIntegrity {

@@ -279,6 +279,8 @@ export interface paths {
          *     process inside the guest with none of those open does not keep the VM awake; it is frozen with
          *     the VM and continues on wake. Setting the policy counts as use.
          *
+         *     Only the VM's own tenant can set it, admin keys included, as for hibernation.
+         *
          *     The timeout survives hibernation and is inherited by forks of the VM made on the same node.
          */
         put: operations["setVmIdlePolicy"];
@@ -598,7 +600,7 @@ export interface paths {
         put?: never;
         /**
          * Snapshot a VM
-         * @description User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper are captured at one atomic boundary. The response is an opaque handle; paths and physical host identity remain private.
+         * @description All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper are captured at one atomic boundary. The response is an opaque handle; paths and physical host identity remain private.
          *
          *     Snapshots form a tree. A new snapshot's parent is the snapshot its VM descended from (the one it was last restored from, rolled back to, or snapshotted at), and the new snapshot becomes the VM's head. `GET /v1/vms/{id}/snapshots` lists the part of the tree a VM can be rolled back to.
          */
@@ -620,7 +622,8 @@ export interface paths {
          * List the snapshots a VM can be rolled back to
          * @description Every snapshot taken of this VM, plus the chain of snapshots it descends from: the snapshot it
          *     was restored or forked from, and that snapshot's ancestors. Newest first. Each entry names its
-         *     parent, so the result is the VM's part of the tenant's snapshot tree.
+         *     parent, so the result is the VM's part of the tenant's snapshot tree. All keys can list only
+         *     their own tenant's VMs, admin keys included.
          */
         get: operations["listVmSnapshots"];
         put?: never;
@@ -655,6 +658,8 @@ export interface paths {
          *     hibernated on the snapshot and starts from it on its next use.
          *
          *     Not available for a VM with data volumes attached, or on a node that is part of a fleet.
+         *     All keys can roll back only their own tenant's VMs, admin keys included. The VM starts from
+         *     the snapshot through the same identity repair as every restore before it serves anything.
          */
         post: operations["rollbackVm"];
         delete?: never;
@@ -674,7 +679,7 @@ export interface paths {
         put?: never;
         /**
          * Atomically fork a running sandbox
-         * @description Takes a bounded live snapshot of the running source, including RAM, device state, and its private disk upper at one fork point, then restores an isolated child with lazy UFFD memory and a new writable disk overlay. In fleet mode, a request received by a healthy non-owner node securely snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the configured replica policy, and starts the child on that receiving node. Placement identifiers and host paths are never caller-controlled or returned. The source and child must belong to the authenticated tenant.
+         * @description Takes a bounded live snapshot of the running source, including RAM, device state, and its private disk upper at one fork point, then restores an isolated child with lazy UFFD memory and a new writable disk overlay. In fleet mode, a request received by a healthy non-owner node securely snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the configured replica policy, and starts the child on that receiving node. Placement identifiers and host paths are never caller-controlled or returned. The source and child must belong to the authenticated tenant, admin keys included.
          *
          *     With `count`, one capture of the source starts that many children at once, on the node that runs the source. Either all of them are returned running or none is left behind. Each child inherits the source's egress policy and idle timeout. The capture is deleted once the children run unless `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not forwarded between nodes.
          */

@@ -1255,6 +1255,7 @@ fn restore(
         return api_request(
             socket,
             &vmm_api::types::ApiRequest::Restore {
+                repair: None,
                 target_memory_mib,
                 snapshot_path: snapshot,
                 memory_integrity: None,

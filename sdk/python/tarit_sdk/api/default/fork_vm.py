@@ -104,7 +104,7 @@ def sync_detailed(
     snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the
     configured replica policy, and starts the child on that receiving node. Placement identifiers and
     host paths are never caller-controlled or returned. The source and child must belong to the
-    authenticated tenant.
+    authenticated tenant, admin keys included.
 
     With `count`, one capture of the source starts that many children at once, on the node that runs the
     source. Either all of them are returned running or none is left behind. Each child inherits the
@@ -150,7 +150,7 @@ def sync(
     snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the
     configured replica policy, and starts the child on that receiving node. Placement identifiers and
     host paths are never caller-controlled or returned. The source and child must belong to the
-    authenticated tenant.
+    authenticated tenant, admin keys included.
 
     With `count`, one capture of the source starts that many children at once, on the node that runs the
     source. Either all of them are returned running or none is left behind. Each child inherits the
@@ -191,7 +191,7 @@ async def asyncio_detailed(
     snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the
     configured replica policy, and starts the child on that receiving node. Placement identifiers and
     host paths are never caller-controlled or returned. The source and child must belong to the
-    authenticated tenant.
+    authenticated tenant, admin keys included.
 
     With `count`, one capture of the source starts that many children at once, on the node that runs the
     source. Either all of them are returned running or none is left behind. Each child inherits the
@@ -235,7 +235,7 @@ async def asyncio(
     snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the
     configured replica policy, and starts the child on that receiving node. Placement identifiers and
     host paths are never caller-controlled or returned. The source and child must belong to the
-    authenticated tenant.
+    authenticated tenant, admin keys included.
 
     With `count`, one capture of the source starts that many children at once, on the node that runs the
     source. Either all of them are returned running or none is left behind. Each child inherits the

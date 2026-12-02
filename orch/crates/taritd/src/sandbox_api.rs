@@ -231,11 +231,10 @@ pub(crate) async fn running_local_vm(
         Owner::Local => {
             let vm = ops::get_local(state, vm_id)?;
             ensure_vm_access(identity, &vm)?;
-            let vm = match vm.owner_key.as_deref() {
-                Some(owner) => ops::ensure_active_local_for_owner(state, vm_id, owner).await?,
-                // Only admins can reach an unowned legacy VM.
-                None => ops::ensure_active_local(state, vm_id).await?,
-            };
+            // A wake restores the VM's hibernation snapshot, so it runs as the
+            // caller and only the VM's own tenant may wake it, admins
+            // included. A running VM is used as it is.
+            let vm = ops::ensure_active_local_as(state, &vm, &identity.tenant).await?;
             if vm.status != VmStatus::Running {
                 return Err(OrchError::Conflict(format!(
                     "VM {vm_id} is {}; resume it first",
@@ -306,9 +305,9 @@ pub(crate) async fn exec_vm(
         ))
         .into());
     }
-    running_local_vm(&state, vm_id, &identity).await?;
+    let vm = running_local_vm(&state, vm_id, &identity).await?;
 
-    let session = match AgentSession::open(&state, vm_id, spec.to_open()).await {
+    let session = match AgentSession::open(&state, &vm, spec.to_open()).await {
         Ok(session) => session,
         Err(error) => {
             audit_exec(&state, &identity, vm_id, Err(&error));
@@ -640,7 +639,7 @@ pub(crate) async fn read_file(
     Query(query): Query<ReadQuery>,
 ) -> Result<Response, ApiError> {
     validate_guest_path(&query.path, "path")?;
-    running_local_vm(&state, vm_id, &identity).await?;
+    let vm = running_local_vm(&state, vm_id, &identity).await?;
     let mut open = SessionOpen::new(SessionOp::ReadFile).text(FIELD_PATH, &query.path);
     if let Some(offset) = query.offset {
         open = open.u64(FIELD_OFFSET, offset);
@@ -651,7 +650,7 @@ pub(crate) async fn read_file(
         }
         open = open.u64(FIELD_LENGTH, length);
     }
-    let mut session = AgentSession::open(&state, vm_id, open).await?;
+    let mut session = AgentSession::open(&state, &vm, open).await?;
     // The first frame decides the status: nothing has been sent yet, so a
     // missing file is still a 404 and not a truncated 200.
     let first = match session.reader.recv_within(SESSION_IDLE_TIMEOUT).await {
@@ -716,8 +715,8 @@ pub(crate) async fn write_file(
 ) -> Result<Json<WriteResponse>, ApiError> {
     validate_guest_path(&query.path, "path")?;
     let mode = query.mode.as_deref().map(parse_mode).transpose()?;
-    running_local_vm(&state, vm_id, &identity).await?;
-    let result = write_file_body(&state, vm_id, &query, mode, body).await;
+    let vm = running_local_vm(&state, vm_id, &identity).await?;
+    let result = write_file_body(&state, &vm, &query, mode, body).await;
     audit_file(
         &state,
         &identity,
@@ -734,7 +733,7 @@ pub(crate) async fn write_file(
 
 async fn write_file_body(
     state: &AppState,
-    vm_id: Uuid,
+    vm: &VmRecord,
     query: &WriteQuery,
     mode: Option<u32>,
     body: Body,
@@ -753,7 +752,7 @@ async fn write_file_body(
         open = open.u32(FIELD_GID, gid);
     }
     let limit = state.agent_limits.file_max_bytes;
-    let mut session = AgentSession::open(state, vm_id, open).await?;
+    let mut session = AgentSession::open(state, vm, open).await?;
     let mut chunks = body.into_data_stream();
     let mut sent = 0u64;
     // If the agent refuses the file it answers and stops reading; the answer
@@ -805,12 +804,12 @@ pub(crate) async fn remove_file(
     Query(query): Query<RemoveQuery>,
 ) -> Result<StatusCode, ApiError> {
     validate_guest_path(&query.path, "path")?;
-    running_local_vm(&state, vm_id, &identity).await?;
+    let vm = running_local_vm(&state, vm_id, &identity).await?;
     let mut open = SessionOpen::new(SessionOp::Remove).text(FIELD_PATH, &query.path);
     if query.recursive {
         open = open.u32(FIELD_FLAGS, FLAG_RECURSIVE);
     }
-    let result = simple_op(&state, vm_id, open).await;
+    let result = simple_op(&state, &vm, open).await;
     audit_file(
         &state,
         &identity,
@@ -823,8 +822,8 @@ pub(crate) async fn remove_file(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn simple_op(state: &AppState, vm_id: Uuid, open: SessionOpen) -> Result<(), OrchError> {
-    let mut session = AgentSession::open(state, vm_id, open).await?;
+async fn simple_op(state: &AppState, vm: &VmRecord, open: SessionOpen) -> Result<(), OrchError> {
+    let mut session = AgentSession::open(state, vm, open).await?;
     session.finish(0).await.map(|_| ())
 }
 
@@ -847,9 +846,9 @@ pub(crate) async fn list_files(
     Query(query): Query<PathQuery>,
 ) -> Result<Json<ListResponse>, ApiError> {
     validate_guest_path(&query.path, "path")?;
-    running_local_vm(&state, vm_id, &identity).await?;
+    let vm = running_local_vm(&state, vm_id, &identity).await?;
     let open = SessionOpen::new(SessionOp::ListDir).text(FIELD_PATH, &query.path);
-    let mut session = AgentSession::open(&state, vm_id, open).await?;
+    let mut session = AgentSession::open(&state, &vm, open).await?;
     let (_, bytes) = session.finish(LISTING_LIMIT).await?;
     let mut entries = decode_entries(&bytes)?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -867,9 +866,9 @@ pub(crate) async fn stat_file(
     Query(query): Query<PathQuery>,
 ) -> Result<Json<FileEntry>, ApiError> {
     validate_guest_path(&query.path, "path")?;
-    running_local_vm(&state, vm_id, &identity).await?;
+    let vm = running_local_vm(&state, vm_id, &identity).await?;
     let open = SessionOpen::new(SessionOp::Stat).text(FIELD_PATH, &query.path);
-    let mut session = AgentSession::open(&state, vm_id, open).await?;
+    let mut session = AgentSession::open(&state, &vm, open).await?;
     let (_, bytes) = session.finish(4096).await?;
     let entry = decode_entries(&bytes)?
         .into_iter()
@@ -887,7 +886,7 @@ pub(crate) async fn make_dir(
 ) -> Result<StatusCode, ApiError> {
     validate_guest_path(&request.path, "path")?;
     let mode = request.mode.as_deref().map(parse_mode).transpose()?;
-    running_local_vm(&state, vm_id, &identity).await?;
+    let vm = running_local_vm(&state, vm_id, &identity).await?;
     let mut open = SessionOpen::new(SessionOp::MakeDir).text(FIELD_PATH, &request.path);
     if request.parents {
         open = open.u32(FIELD_FLAGS, FLAG_PARENTS);
@@ -895,7 +894,7 @@ pub(crate) async fn make_dir(
     if let Some(mode) = mode {
         open = open.u32(FIELD_MODE, mode);
     }
-    let result = simple_op(&state, vm_id, open).await;
+    let result = simple_op(&state, &vm, open).await;
     audit_file(
         &state,
         &identity,
@@ -917,11 +916,11 @@ pub(crate) async fn move_file(
 ) -> Result<StatusCode, ApiError> {
     validate_guest_path(&request.from, "from")?;
     validate_guest_path(&request.to, "to")?;
-    running_local_vm(&state, vm_id, &identity).await?;
+    let vm = running_local_vm(&state, vm_id, &identity).await?;
     let open = SessionOpen::new(SessionOp::Rename)
         .text(FIELD_PATH, &request.from)
         .text(FIELD_PATH2, &request.to);
-    let result = simple_op(&state, vm_id, open).await;
+    let result = simple_op(&state, &vm, open).await;
     audit_file(
         &state,
         &identity,
@@ -1248,6 +1247,44 @@ mod tests {
             assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
             assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 3);
         });
+    }
+
+    /// A hibernated VM wakes from its hibernation snapshot, so an exec or file
+    /// request wakes it only for its own tenant. An admin of another tenant is
+    /// refused and the VM is left hibernated.
+    #[test]
+    fn exec_and_files_wake_a_hibernated_vm_only_for_its_own_tenant() {
+        let (state, _writes) = test_state_with_audit();
+        let id = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", VmStatus::Hibernated);
+        let app = crate::api::router(state.clone());
+        test_runtime().block_on(async {
+            for key in ["tenant-b-key", "admin-key"] {
+                let exec = request_json(
+                    app.clone(),
+                    "POST",
+                    &format!("/v1/vms/{id}/exec"),
+                    key,
+                    serde_json::json!({ "command": "id", "timeout_ms": 2000 }),
+                )
+                .await;
+                assert_eq!(exec.status(), StatusCode::FORBIDDEN, "{key}");
+                let stat = request_json(
+                    app.clone(),
+                    "GET",
+                    &format!("/v1/vms/{id}/files/stat?path=/etc"),
+                    key,
+                    serde_json::json!({}),
+                )
+                .await;
+                assert_eq!(stat.status(), StatusCode::FORBIDDEN, "{key}");
+            }
+        });
+        assert_eq!(
+            ops::get_local(&state, id).unwrap().status,
+            VmStatus::Hibernated
+        );
+        assert!(!state.supervisor.is_running(id));
     }
 
     #[test]

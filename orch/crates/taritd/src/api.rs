@@ -2330,7 +2330,8 @@ async fn restore_vm_after_quota(
     id: Uuid,
     target_memory_mib: Option<u64>,
 ) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
-    let (host_id, snapshot_path) = resolve_snapshot_locator(state, identity, snapshot_id).await?;
+    let (host_id, snapshot_path) =
+        resolve_snapshot_locator_for(state, &identity.tenant, snapshot_id).await?;
     let on_peer = if host_id != state.config.host_id {
         cluster::peer_rpc(state, &host_id).await?
     } else {
@@ -2353,7 +2354,6 @@ async fn restore_vm_after_quota(
                 Some(id),
                 Some(identity.tenant.clone()),
                 Some(identity.api_key_id.clone()),
-                identity.is_admin(),
                 target_memory_mib,
             )
             .await?
@@ -2370,24 +2370,11 @@ async fn restore_vm_after_quota(
     Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))))
 }
 
-async fn resolve_snapshot_locator(
-    state: &AppState,
-    identity: &ApiIdentity,
-    snapshot_id: Uuid,
-) -> Result<(String, String), ApiError> {
-    resolve_snapshot_locator_for(
-        state,
-        (!identity.is_admin()).then_some(identity.tenant.as_str()),
-        snapshot_id,
-    )
-    .await
-}
-
-/// Resolve a snapshot handle to its private locator. With `Some(tenant)`, a
+/// Resolve a snapshot handle to its private locator. A
 /// snapshot of any other tenant answers exactly like one that does not exist.
 async fn resolve_snapshot_locator_for(
     state: &AppState,
-    tenant: Option<&str>,
+    tenant: &str,
     snapshot_id: Uuid,
 ) -> Result<(String, String), ApiError> {
     let local = state
@@ -2397,7 +2384,7 @@ async fn resolve_snapshot_locator_for(
         .get_snapshot_by_id(snapshot_id)
         .map_err(store_err)?;
     if let Some(snapshot) = local {
-        if tenant.is_some_and(|tenant| snapshot.owner_key.as_deref() != Some(tenant)) {
+        if snapshot.owner_key.as_deref() != Some(tenant) {
             return Err(OrchError::NotFound("snapshot not found".into()).into());
         }
         return Ok((snapshot.host_id, snapshot.path));
@@ -2408,7 +2395,7 @@ async fn resolve_snapshot_locator_for(
             .await
             .map_err(|error| OrchError::Internal(format!("fleet snapshot lookup: {error}")))?
         {
-            if tenant.is_some_and(|tenant| snapshot.owner_key != tenant) {
+            if snapshot.owner_key != tenant {
                 return Err(OrchError::NotFound("snapshot not found".into()).into());
             }
             return Ok((snapshot.host_id, snapshot.snapshot_path));
@@ -2466,6 +2453,17 @@ pub(crate) fn ensure_vm_access(identity: &ApiIdentity, vm: &VmRecord) -> Result<
 
 pub(crate) fn identity_can_access_vm(identity: &ApiIdentity, vm: &VmRecord) -> bool {
     identity.is_admin() || vm.owner_key.as_deref() == Some(identity.tenant.as_str())
+}
+
+/// Capturing customer state is restricted to its tenant, including for admins.
+pub(crate) fn ensure_vm_ancestry_owner(tenant: &str, vm: &VmRecord) -> Result<(), OrchError> {
+    if vm.owner_key.as_deref() == Some(tenant) {
+        Ok(())
+    } else {
+        Err(OrchError::Forbidden(
+            "VM ancestry belongs to another tenant".into(),
+        ))
+    }
 }
 
 fn require_admin(identity: &ApiIdentity) -> Result<(), OrchError> {
@@ -2891,7 +2889,7 @@ async fn resume_vm(
         Ok(Owner::Local) => match ops::get_local(&state, id) {
             Ok(vm) => {
                 ensure_vm_access(&identity, &vm)?;
-                ops::resume_local(&state, id).await?
+                ops::resume_local(&state, id, &identity.tenant).await?
             }
             Err(OrchError::NotFound(_)) => {
                 ops::recover_hibernated_on_stale_owner(&state, id, &identity).await?
@@ -2926,9 +2924,10 @@ async fn snapshot_vm(
     let name = ops::validate_snapshot_name(body.name.clone())?;
     let out = match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(&state, id)?;
-            ensure_vm_access(&identity, &vm)?;
-            let node = ops::snapshot_local_named(&state, id, name).await?;
+            // The caller's own tenant only, admins included; checked before
+            // the lifecycle state so another tenant never learns it.
+            ensure_vm_ancestry_owner(&identity.tenant, &ops::get_local(&state, id)?)?;
+            let node = ops::snapshot_local_named(&state, id, &identity.tenant, name).await?;
             SnapshotResponse {
                 snapshot_id: node.snapshot.snapshot_id,
                 parent_snapshot_id: node.parent_snapshot_id,
@@ -3212,6 +3211,7 @@ async fn fork_vm(
         }
         match get_vm_for_fork_replay(&state, &identity, child_id).await {
             Ok(child) => {
+                ensure_vm_ancestry_owner(&identity.tenant, &child)?;
                 if child.host_id != operation.target_host_id {
                     return Err(OrchError::Conflict(format!(
                         "fork child {child_id} is owned by unexpected host {}",
@@ -3285,7 +3285,7 @@ async fn fork_vm(
     let (source, remote_source) = match &owner {
         Owner::Local => {
             let source = ops::get_local(&state, source_id)?;
-            ensure_vm_access(&identity, &source)?;
+            ensure_vm_ancestry_owner(&identity.tenant, &source)?;
             (source, None)
         }
         Owner::Remote(rpc) => {
@@ -3305,6 +3305,7 @@ async fn fork_vm(
             .map_err(|error| {
                 OrchError::Internal(format!("cross-node fork lookup join: {error}"))
             })??;
+            ensure_vm_ancestry_owner(&identity.tenant, &source)?;
             (source, Some(rpc.clone()))
         }
     };
@@ -3403,7 +3404,6 @@ async fn fork_vm(
                 Some(child_id),
                 Some(identity.tenant.clone()),
                 Some(identity.api_key_id.clone()),
-                identity.is_admin(),
             )
             .await
             {
@@ -3429,7 +3429,7 @@ async fn fork_vm(
             )
         } else {
             let snapshot_started = Instant::now();
-            let snapshot = ops::snapshot_local_for_fork(&state, source_id, child_id).await?;
+            let snapshot = ops::snapshot_local_for_fork(&state, source_id, &identity.tenant, child_id).await?;
             let snapshot_artifact_us = elapsed_micros(snapshot_started);
             fork_phase_failpoint(child_id, "after_snapshot").await;
             let child_started = Instant::now();
@@ -3439,7 +3439,6 @@ async fn fork_vm(
                 Some(child_id),
                 Some(identity.tenant.clone()),
                 Some(identity.api_key_id.clone()),
-                identity.is_admin(),
             )
             .await
             {
@@ -3683,6 +3682,7 @@ async fn execute_async_impl(
             Owner::Local => {
                 ops::exec_local(
                     &state2,
+                    &identity.tenant,
                     &vm,
                     command.clone(),
                     timeout_ms,
@@ -3804,7 +3804,15 @@ async fn execute_impl(
 
     let result = match owner {
         Owner::Local => {
-            ops::exec_local(state, &vm, command.clone(), timeout_ms, Some(gate_deadline)).await
+            ops::exec_local(
+                state,
+                &identity.tenant,
+                &vm,
+                command.clone(),
+                timeout_ms,
+                Some(gate_deadline),
+            )
+            .await
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
@@ -4400,7 +4408,7 @@ async fn delete_snapshot(
 ) -> Result<StatusCode, ApiError> {
     // Scoped to the caller's own tenant for every role, admin included
     // (owner decision, 2026-11-13).
-    let (host_id, _) = resolve_snapshot_locator_for(&state, Some(&identity.tenant), id).await?;
+    let (host_id, _) = resolve_snapshot_locator_for(&state, &identity.tenant, id).await?;
     if host_id == state.config.host_id {
         ops::delete_snapshot_local(&state, Some(identity.tenant.as_str()), id).await?;
     } else {
@@ -4501,7 +4509,6 @@ async fn restore_branch(
             Some(child_id),
             Some(identity.tenant.clone()),
             Some(identity.api_key_id.clone()),
-            identity.is_admin(),
         )
         .await?;
         audit::record(
@@ -4908,22 +4915,13 @@ pub(crate) mod tests {
     pub(crate) static API_POSTGRES_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn admin_fork_reads_source_tenant_egress_without_granting_cross_tenant_access() {
+    fn admin_can_read_egress_policy_across_tenants() {
         let state = test_state();
         let source = Uuid::new_v4();
         insert_vm(&state, source, "tenant-b", VmStatus::Running);
         let admin = state.config.api_keys.resolve("admin-key").unwrap();
         let other = state.config.api_keys.resolve("tenant-a-key").unwrap();
         test_runtime().block_on(async {
-            // The empty default policy requires no child update. This exact
-            // inheritance path used to fail after creating an admin's child.
-            inherit_source_egress(&state, &admin, source, Uuid::new_v4())
-                .await
-                .unwrap();
-            assert!(matches!(
-                inherit_source_egress(&state, &other, source, Uuid::new_v4()).await,
-                Err(OrchError::Forbidden(_))
-            ));
             let expected = state
                 .store
                 .lock()
@@ -5534,7 +5532,14 @@ pub(crate) mod tests {
                 .install_test_control_runtime(id, PathBuf::from("must-not-receive-exec.sock"));
             let gate = state.supervisor.operation_gate(id).unwrap();
             let held = gate.lock_owned().await;
-            let queued = ops::exec_local(&state, &expected, "private command".into(), 1000, None);
+            let queued = ops::exec_local(
+                &state,
+                "tenant-a",
+                &expected,
+                "private command".into(),
+                1000,
+                None,
+            );
             tokio::pin!(queued);
             assert!(futures_util::poll!(&mut queued).is_pending());
             {
@@ -5547,7 +5552,15 @@ pub(crate) mod tests {
             assert!(matches!(queued.await, Err(OrchError::Conflict(_))));
             state.vm_cache.write().unwrap().get_mut(&id).unwrap().status = VmStatus::Hibernated;
             assert!(matches!(
-                ops::exec_local(&state, &expected, "private command".into(), 1000, None).await,
+                ops::exec_local(
+                    &state,
+                    "tenant-a",
+                    &expected,
+                    "private command".into(),
+                    1000,
+                    None
+                )
+                .await,
                 Err(OrchError::Conflict(_))
             ));
             assert!(state.lifecycle.lock().unwrap().is_empty());
@@ -6086,6 +6099,18 @@ pub(crate) mod tests {
             1
         );
 
+        for key in ["tenant-b-key", "admin-key"] {
+            for action in ["restore", "fork"] {
+                let response = runtime.block_on(request_json(
+                    app.clone(),
+                    "POST",
+                    &format!("/v1/branches/{branch_id}/{action}"),
+                    key,
+                    serde_json::json!({}),
+                ));
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
         let foreign_get = runtime.block_on(request_json(
             app.clone(),
             "GET",
@@ -6233,6 +6258,18 @@ pub(crate) mod tests {
             serde_json::json!({}),
         ));
         assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        for key in ["tenant-b-key", "admin-key"] {
+            for mode in ["read_only", "read_write"] {
+                let attach = runtime.block_on(request_json(
+                    app.clone(),
+                    "POST",
+                    "/v1/vms",
+                    key,
+                    serde_json::json!({"volumes":[{"volume_id":id,"mode":mode}]}),
+                ));
+                assert_eq!(attach.status(), StatusCode::NOT_FOUND, "{mode}");
+            }
+        }
         let foreign_delete = runtime.block_on(request_json(
             app.clone(),
             "DELETE",
@@ -6306,6 +6343,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn restore_and_wake_require_the_source_tenant_for_every_role() {
+        let state = test_state();
+        let snapshot = snapshot_fixture(&state, "tenant-b", false);
+        let id = Uuid::new_v4();
+        insert_vm(&state, id, "tenant-b", VmStatus::Hibernated);
+        let app = router(state);
+        let rt = test_runtime();
+        for key in ["tenant-a-key", "admin-key"] {
+            let response = rt.block_on(request_json(
+                app.clone(),
+                "POST",
+                "/v1/restore",
+                key,
+                serde_json::json!({"snapshot_id":snapshot.snapshot_id}),
+            ));
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let wake = rt.block_on(request_json(
+                app.clone(),
+                "POST",
+                &format!("/v1/vms/{id}/resume"),
+                key,
+                serde_json::json!({}),
+            ));
+            assert_eq!(wake.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[test]
     fn live_fork_rejects_foreign_and_nonrunning_sources_before_vmm_access() {
         let state = test_state();
         let foreign = Uuid::new_v4();
@@ -6315,14 +6380,18 @@ pub(crate) mod tests {
         let app = router(state);
         let rt = test_runtime();
 
-        let foreign_response = rt.block_on(request_json(
-            app.clone(),
-            "POST",
-            &format!("/v1/vms/{foreign}/fork"),
-            "tenant-a-key",
-            serde_json::json!({}),
-        ));
-        assert_eq!(foreign_response.status(), StatusCode::FORBIDDEN);
+        for key in ["tenant-a-key", "admin-key"] {
+            for action in ["fork", "snapshot", "hibernate"] {
+                let response = rt.block_on(request_json(
+                    app.clone(),
+                    "POST",
+                    &format!("/v1/vms/{foreign}/{action}"),
+                    key,
+                    serde_json::json!({}),
+                ));
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
+            }
+        }
 
         let paused_response = rt.block_on(request_json(
             app,
@@ -7035,14 +7104,15 @@ pub(crate) mod tests {
                 assert_eq!(foreign, missing);
             }
         });
+        // Customer snapshots restore only into their own tenant, admin included.
         let admin = state.config.api_keys.resolve("admin-key").unwrap();
         assert!(test_runtime()
-            .block_on(resolve_snapshot_locator(
+            .block_on(resolve_snapshot_locator_for(
                 &state,
-                &admin,
+                &admin.tenant,
                 bob_snapshot.snapshot_id
             ))
-            .is_ok());
+            .is_err());
     }
 
     #[test]
@@ -8690,6 +8760,7 @@ pub(crate) mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,

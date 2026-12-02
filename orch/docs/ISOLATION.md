@@ -193,3 +193,20 @@ With `restore = true`, the warm-pool replenisher builds one golden snapshot for 
 class, then restores each warm clone with `overlay_path_for(<clone-id>)`. The
 golden snapshot and shared read-only base remain cached; per-clone overlays are
 removed when those VMs are stopped or deleted.
+
+Only the private golden builder may produce a shared snapshot. It starts a fresh
+VM from the operator's configured base or an explicitly operator-built image,
+before tenant access. Demand can teach the pool a resource shape. A customer
+snapshot, attached data volume or peer-localized boot image cannot seed a class.
+On upgrade, images already registered by the operator image builder keep
+working as bases; images localized from a peer stay unmarked. Configure only
+secret-free base disks and prewarm commands.
+
+Customer snapshots, forks, branch restores and attached volumes require the
+same tenant on both sides, including for admin callers and forwarded requests.
+On restore, taritd waits for the VMM to acknowledge entropy reseeding, a fresh
+clone identity and the configured hook policy before exposing the runtime to
+exec, PTY, SSH or shares. A restored guest has no egress until then; a wake
+gets its saved allowlist back only after repair succeeds. A failed repair, or a
+failure to reinstall that allowlist, leaves a hibernated VM available for a
+later retry.

@@ -15,11 +15,10 @@ use tarit_proto::agent::{
     FRAME_DATA, FRAME_END, FRAME_ERR, FRAME_ERROR, FRAME_EXIT, FRAME_OK, FRAME_OPEN, FRAME_OUT,
     FRAME_STARTED, MAX_SESSION_FRAME_LEN, SESSION_CHUNK_LEN,
 };
-use tarit_types::OrchError;
+use tarit_types::{OrchError, VmRecord};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
 use crate::activity::ActivityGuard;
 use crate::api::AppState;
@@ -196,19 +195,28 @@ impl AgentSession {
     }
 
     /// Open a session on a running, locally owned VM and send its request.
+    /// The session attaches only to the runtime of the VM record that was
+    /// authorised, never to whatever VM holds its id by then.
     pub(crate) async fn open(
         state: &AppState,
-        vm_id: Uuid,
+        authorised: &VmRecord,
         request: SessionOpen,
     ) -> Result<Self, OrchError> {
+        let vm_id = authorised.id;
         let payload = request
             .finish()
             .map_err(|error| OrchError::BadRequest(error.to_string()))?;
         let guard = state.activity.begin_session(vm_id)?;
         let supervisor = Arc::clone(&state.supervisor);
-        let stream = tokio::task::spawn_blocking(move || supervisor.attach_agent(vm_id))
-            .await
-            .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
+        let check_state = state.clone();
+        let authorised = authorised.clone();
+        let stream = tokio::task::spawn_blocking(move || {
+            supervisor.attach_agent(vm_id, || {
+                crate::ops::ensure_authorised_incarnation(&check_state, &authorised)
+            })
+        })
+        .await
+        .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
         stream.set_nonblocking(true).map_err(stream_error)?;
         let stream = tokio::net::UnixStream::from_std(stream).map_err(stream_error)?;
         let mut session = Self::from_stream(stream, Some(guard));
@@ -671,5 +679,65 @@ mod tests {
         let mut out = chunks.push(&[b'a', 0xff, b'b', 0xe4]);
         out.push_str(&chunks.finish());
         assert_eq!(out, "a\u{fffd}b\u{fffd}");
+    }
+    /// Like a terminal or SSH attach, a session opens the runtime of the VM
+    /// record that was authorised and never one that has since taken its id
+    /// under another owner or incarnation.
+    #[test]
+    fn a_session_attaches_only_to_the_authorised_vm_record() {
+        use std::os::unix::net::UnixListener;
+        use tarit_types::{Timestamp, VmStatus};
+
+        let (state, _writes) = crate::api::tests::test_state_with_audit();
+        let id = uuid::Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", VmStatus::Running);
+        let authorised = state.vm_cache.read().unwrap().get(&id).unwrap().clone();
+        let socket = std::path::PathBuf::from(format!("/tmp/tarit-agent-bind-{id}.sock"));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        state
+            .supervisor
+            .install_test_control_runtime(id, socket.clone());
+        let set_record = |owner_key: Option<String>, created_at: Timestamp| {
+            let mut cache = state.vm_cache.write().unwrap();
+            let vm = cache.get_mut(&id).unwrap();
+            vm.owner_key = owner_key;
+            vm.created_at = created_at;
+        };
+        let runtime = crate::api::tests::test_runtime();
+        let open = || {
+            runtime.block_on(AgentSession::open(
+                &state,
+                &authorised,
+                SessionOpen::new(SessionOp::Stat).text(FIELD_PATH, "/"),
+            ))
+        };
+        for (owner_key, created_at) in [
+            (Some("tenant-b".to_string()), authorised.created_at),
+            (
+                authorised.owner_key.clone(),
+                authorised.created_at + time::SignedDuration::seconds(1),
+            ),
+        ] {
+            set_record(owner_key, created_at);
+            assert!(
+                matches!(open(), Err(OrchError::NotFound(_))),
+                "a reassigned id answers like a VM the caller does not own"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "the reassigned VM's runtime must never be opened"
+            );
+        }
+        // Control: with the authorised record back the same open reaches the
+        // runtime, so the refusals above came from the binding.
+        set_record(authorised.owner_key.clone(), authorised.created_at);
+        listener.set_nonblocking(false).unwrap();
+        let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        let _ = open();
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&socket);
     }
 }

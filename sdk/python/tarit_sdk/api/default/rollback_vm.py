@@ -96,6 +96,8 @@ def sync_detailed(
     hibernated on the snapshot and starts from it on its next use.
 
     Not available for a VM with data volumes attached, or on a node that is part of a fleet.
+    All keys can roll back only their own tenant's VMs, admin keys included. The VM starts from
+    the snapshot through the same identity repair as every restore before it serves anything.
 
     Args:
         id (UUID):
@@ -142,6 +144,8 @@ def sync(
     hibernated on the snapshot and starts from it on its next use.
 
     Not available for a VM with data volumes attached, or on a node that is part of a fleet.
+    All keys can roll back only their own tenant's VMs, admin keys included. The VM starts from
+    the snapshot through the same identity repair as every restore before it serves anything.
 
     Args:
         id (UUID):
@@ -183,6 +187,8 @@ async def asyncio_detailed(
     hibernated on the snapshot and starts from it on its next use.
 
     Not available for a VM with data volumes attached, or on a node that is part of a fleet.
+    All keys can roll back only their own tenant's VMs, admin keys included. The VM starts from
+    the snapshot through the same identity repair as every restore before it serves anything.
 
     Args:
         id (UUID):
@@ -227,6 +233,8 @@ async def asyncio(
     hibernated on the snapshot and starts from it on its next use.
 
     Not available for a VM with data volumes attached, or on a node that is part of a fleet.
+    All keys can roll back only their own tenant's VMs, admin keys included. The VM starts from
+    the snapshot through the same identity repair as every restore before it serves anything.
 
     Args:
         id (UUID):

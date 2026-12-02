@@ -125,6 +125,8 @@
 #define CLONE_REPAIR_NONCE_BYTES (CLONE_REPAIR_SEED_BYTES + CLONE_REPAIR_ID_BYTES)
 #define CLONE_REPAIR_OK_V2 "TARIT_CLONE_REPAIR_V2_OK"
 #define CLONE_REPAIR_OK_V3 "TARIT_CLONE_REPAIR_V3_OK"
+#define CLONE_REPAIR_HOOK_SUFFIX ":hook"
+#define CLONE_REPAIR_OK_HOOK "TARIT_CLONE_REPAIR_V3_HOOK_OK"
 #define POST_FORK_HOOK_PATH "/usr/libexec/tarit/post-fork"
 #define CLONE_REPAIR_STAGE_PATH "/run/tarit/clone-repair-stage"
 
@@ -183,7 +185,7 @@ static int decode_hex_bytes(const char *encoded, unsigned char *output, size_t o
 
 static int decode_clone_repair_request(const char *command,
                                        unsigned char nonce[CLONE_REPAIR_NONCE_BYTES],
-                                       struct timespec *host_realtime, int *protocol_version) {
+                                       struct timespec *host_realtime, int *protocol_version, bool *require_hook) {
     size_t prefix_len;
     size_t timestamp_bytes;
     if (strncmp(command, CLONE_REPAIR_PREFIX_V3, CLONE_REPAIR_PREFIX_V3_LEN) == 0) {
@@ -199,7 +201,10 @@ static int decode_clone_repair_request(const char *command,
         return -1;
     }
     size_t expected_len = prefix_len + (CLONE_REPAIR_NONCE_BYTES + timestamp_bytes) * 2U;
-    if (strlen(command) != expected_len ||
+    size_t len = strlen(command);
+    *require_hook = *protocol_version == 3 && len == expected_len + sizeof(CLONE_REPAIR_HOOK_SUFFIX) - 1 &&
+                    strcmp(command + expected_len, CLONE_REPAIR_HOOK_SUFFIX) == 0;
+    if ((len != expected_len && !*require_hook) ||
         decode_hex_bytes(command + prefix_len, nonce, CLONE_REPAIR_NONCE_BYTES) < 0) {
         errno = EINVAL;
         return -1;
@@ -251,11 +256,11 @@ static void set_clone_repair_stage(const struct repair_progress *progress, const
     (void)close(fd);
 }
 
-static int run_post_fork_hook(const char *clone_id) {
+static int run_post_fork_hook(const char *clone_id, bool required) {
     struct stat st;
     int hook_fd = open(POST_FORK_HOOK_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (hook_fd < 0) {
-        return errno == ENOENT ? 0 : -1;
+        return errno == ENOENT && !required ? 0 : -1;
     }
     if (fstat(hook_fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
         (st.st_mode & 0022) != 0 || (st.st_mode & 0111) == 0) {
@@ -319,7 +324,7 @@ static int run_post_fork_hook(const char *clone_id) {
     return 0;
 }
 
-static int repair_clone_entropy(const char *command, char clone_id[33], int *protocol_version,
+static int repair_clone_entropy(const char *command, char clone_id[33], const char **response,
                                 const struct repair_progress *progress) {
     unsigned char nonce[CLONE_REPAIR_NONCE_BYTES];
     struct {
@@ -332,15 +337,17 @@ static int repair_clone_entropy(const char *command, char clone_id[33], int *pro
     int boot_id_file = -1;
     int rc = -1;
     struct timespec host_realtime = {0};
+    int protocol_version;
+    bool require_hook;
 
     if (mkdir("/run/tarit", 0700) < 0 && errno != EEXIST) {
         goto out;
     }
     set_clone_repair_stage(progress, "decode");
-    if (decode_clone_repair_request(command, nonce, &host_realtime, protocol_version) < 0) {
+    if (decode_clone_repair_request(command, nonce, &host_realtime, &protocol_version, &require_hook) < 0) {
         goto out;
     }
-    if (*protocol_version == 3) {
+    if (protocol_version == 3) {
         set_clone_repair_stage(progress, "clock");
         if (clock_settime(CLOCK_REALTIME, &host_realtime) < 0) goto out;
     }
@@ -408,9 +415,11 @@ static int repair_clone_entropy(const char *command, char clone_id[33], int *pro
         }
     }
     set_clone_repair_stage(progress, "userspace");
-    if (run_post_fork_hook(clone_id) < 0) {
+    if (run_post_fork_hook(clone_id, require_hook) < 0) {
         goto out;
     }
+    *response = require_hook ? CLONE_REPAIR_OK_HOOK :
+                protocol_version == 3 ? CLONE_REPAIR_OK_V3 : CLONE_REPAIR_OK_V2;
     set_clone_repair_stage(progress, "complete");
     rc = 0;
 
@@ -913,10 +922,9 @@ static void run_command(int serial_fd, const char *command) {
     if (strncmp(command, CLONE_REPAIR_PREFIX_V2, CLONE_REPAIR_PREFIX_V2_LEN) == 0 ||
         strncmp(command, CLONE_REPAIR_PREFIX_V3, CLONE_REPAIR_PREFIX_V3_LEN) == 0) {
         char clone_id[33];
-        int protocol_version = 0;
-        if (repair_clone_entropy(command, clone_id, &protocol_version, NULL) == 0) {
-            const char *response = protocol_version == 3 ? CLONE_REPAIR_OK_V3 : CLONE_REPAIR_OK_V2;
-            serial_printf(serial_fd, "%s %s\n", response, clone_id);
+        const char *marker;
+        if (repair_clone_entropy(command, clone_id, &marker, NULL) == 0) {
+            serial_printf(serial_fd, "%s %s\n", marker, clone_id);
             serial_printf(serial_fd, "VMM_EXEC_EXIT=%d\n", 0);
         } else {
             serial_printf(serial_fd, "vmm-agent: clone repair failed: %s\n", strerror(errno));
@@ -1130,11 +1138,10 @@ static void run_command_chunked(int fd, uint64_t request_id, const char *command
     if (strncmp(command, CLONE_REPAIR_PREFIX_V2, CLONE_REPAIR_PREFIX_V2_LEN) == 0 ||
         strncmp(command, CLONE_REPAIR_PREFIX_V3, CLONE_REPAIR_PREFIX_V3_LEN) == 0) {
         char clone_id[33];
-        int protocol_version = 0;
+        const char *marker;
         const struct repair_progress progress = { .fd = fd, .request_id = request_id };
-        if (repair_clone_entropy(command, clone_id, &protocol_version, &progress) == 0) {
+        if (repair_clone_entropy(command, clone_id, &marker, &progress) == 0) {
             char response[96];
-            const char *marker = protocol_version == 3 ? CLONE_REPAIR_OK_V3 : CLONE_REPAIR_OK_V2;
             int len = snprintf(response, sizeof(response), "%s %s\n", marker, clone_id);
             if (len > 0 && (size_t)len < sizeof(response)) {
                 (void)send_exec_chunk(fd, EXEC_FRAME_STDOUT, request_id, response, (uint32_t)len);

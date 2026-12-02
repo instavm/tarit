@@ -147,6 +147,12 @@ pub(crate) async fn put_idle_policy(
         validate_idle_timeout(secs)?;
     }
     let owner = local_owner(&state, id, &identity).await?;
+    // The reaper hibernates as the owner, and hibernation is owner-bound for
+    // every role, so only the owner may arm it. Checked on the same record
+    // the owner was read from.
+    if owner != identity.tenant {
+        return Err(OrchError::Forbidden("VM belongs to another tenant".into()).into());
+    }
     ops::set_idle_timeout_local(&state, id, &owner, request.idle_timeout_secs)?;
     audit::record(
         &state,
@@ -400,13 +406,13 @@ mod tests {
                 let response = call("PUT", "tenant-a-key", bad).await;
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             }
-            let foreign = call(
-                "PUT",
-                "tenant-b-key",
-                serde_json::json!({ "idle_timeout_secs": 60 }),
-            )
-            .await;
-            assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+            // The reaper hibernates as the owner, so only the owner may arm
+            // it; an admin key of another tenant is refused like hibernate.
+            for key in ["tenant-b-key", "admin-key"] {
+                let foreign =
+                    call("PUT", key, serde_json::json!({ "idle_timeout_secs": 60 })).await;
+                assert_eq!(foreign.status(), StatusCode::FORBIDDEN, "{key}");
+            }
             assert_eq!(
                 ops::idle_timeout_local(&state, vm, "tenant-a").unwrap(),
                 Some(300)

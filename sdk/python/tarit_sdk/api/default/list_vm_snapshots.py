@@ -71,7 +71,8 @@ def sync_detailed(
 
      Every snapshot taken of this VM, plus the chain of snapshots it descends from: the snapshot it
     was restored or forked from, and that snapshot's ancestors. Newest first. Each entry names its
-    parent, so the result is the VM's part of the tenant's snapshot tree.
+    parent, so the result is the VM's part of the tenant's snapshot tree. All keys can list only
+    their own tenant's VMs, admin keys included.
 
     Args:
         id (UUID):
@@ -104,7 +105,8 @@ def sync(
 
      Every snapshot taken of this VM, plus the chain of snapshots it descends from: the snapshot it
     was restored or forked from, and that snapshot's ancestors. Newest first. Each entry names its
-    parent, so the result is the VM's part of the tenant's snapshot tree.
+    parent, so the result is the VM's part of the tenant's snapshot tree. All keys can list only
+    their own tenant's VMs, admin keys included.
 
     Args:
         id (UUID):
@@ -132,7 +134,8 @@ async def asyncio_detailed(
 
      Every snapshot taken of this VM, plus the chain of snapshots it descends from: the snapshot it
     was restored or forked from, and that snapshot's ancestors. Newest first. Each entry names its
-    parent, so the result is the VM's part of the tenant's snapshot tree.
+    parent, so the result is the VM's part of the tenant's snapshot tree. All keys can list only
+    their own tenant's VMs, admin keys included.
 
     Args:
         id (UUID):
@@ -163,7 +166,8 @@ async def asyncio(
 
      Every snapshot taken of this VM, plus the chain of snapshots it descends from: the snapshot it
     was restored or forked from, and that snapshot's ancestors. Newest first. Each entry names its
-    parent, so the result is the VM's part of the tenant's snapshot tree.
+    parent, so the result is the VM's part of the tenant's snapshot tree. All keys can list only
+    their own tenant's VMs, admin keys included.
 
     Args:
         id (UUID):

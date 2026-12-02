@@ -17,8 +17,8 @@ use tarit_types::{
 use uuid::Uuid;
 
 use crate::api::{
-    delete_owned_vm, ensure_vm_access, inherit_source_egress, release_vm_quota, reserve_vm_quota,
-    ApiError, AppState, PublicSnapshot,
+    delete_owned_vm, ensure_vm_access, ensure_vm_ancestry_owner, inherit_source_egress,
+    release_vm_quota, reserve_vm_quota, ApiError, AppState, PublicSnapshot,
 };
 use crate::audit;
 use crate::cluster::{self, Owner};
@@ -37,7 +37,9 @@ pub(crate) struct VmSnapshots {
     snapshots: Vec<PublicSnapshot>,
 }
 
-/// Authorize the caller for a VM this node runs.
+/// Authorize the caller for a VM this node runs. Its snapshots carry the
+/// VM's memory and disk, so only the VM's own tenant passes, admins included,
+/// as for snapshot, fork and restore.
 async fn local_vm(
     state: &AppState,
     id: Uuid,
@@ -48,6 +50,7 @@ async fn local_vm(
         Owner::Local => {
             let vm = ops::get_local(state, id)?;
             ensure_vm_access(identity, &vm)?;
+            ensure_vm_ancestry_owner(&identity.tenant, &vm)?;
             Ok(vm)
         }
         Owner::Remote(_) => Err(OrchError::Conflict(format!(
@@ -81,7 +84,7 @@ pub(crate) async fn rollback_vm(
 ) -> Result<Json<PublicVmRecord>, ApiError> {
     local_vm(&state, id, &identity, "rollback").await?;
     let detail = Some(format!("snapshot_id={}", request.snapshot_id));
-    match ops::rollback_local(&state, id, request.snapshot_id).await {
+    match ops::rollback_local(&state, id, &identity.tenant, request.snapshot_id).await {
         Ok(vm) => {
             audit::record(
                 &state,
@@ -195,7 +198,7 @@ async fn fork_many_reserved(
     // A user snapshot rather than a fork's private capture: it can back any
     // number of restores, each of which copies the disk and maps the memory
     // image privately.
-    let snapshot = ops::snapshot_local_named(state, source.id, None)
+    let snapshot = ops::snapshot_local_named(state, source.id, &identity.tenant, None)
         .await?
         .snapshot;
     let restored = futures_util::future::join_all(children.iter().map(|&child| {
@@ -205,7 +208,6 @@ async fn fork_many_reserved(
             Some(child),
             Some(identity.tenant.clone()),
             Some(identity.api_key_id.clone()),
-            identity.is_admin(),
         )
     }))
     .await;
@@ -394,13 +396,17 @@ mod tests {
             assert_eq!(parent_of(second), clean.to_string());
             assert_eq!(parent_of(forked), clean.to_string());
 
-            // Another tenant sees neither the VM's list nor the tree.
-            assert_eq!(get(&app, "/v1/snapshots", "tenant-b-key").await, json!([]));
+            // Another tenant sees neither the VM's list nor the tree, and
+            // an admin key of another tenant is no exception.
             let uri = format!("/v1/vms/{vm}/snapshots");
-            assert_eq!(
-                status(&app, "GET", &uri, "tenant-b-key", json!({})).await,
-                StatusCode::FORBIDDEN
-            );
+            for key in ["tenant-b-key", "admin-key"] {
+                assert_eq!(get(&app, "/v1/snapshots", key).await, json!([]));
+                assert_eq!(
+                    status(&app, "GET", &uri, key, json!({})).await,
+                    StatusCode::FORBIDDEN,
+                    "{key}"
+                );
+            }
             let uri = format!("/v1/vms/{}/snapshots", Uuid::new_v4());
             assert_eq!(
                 status(&app, "GET", &uri, "tenant-a-key", json!({})).await,
@@ -422,6 +428,9 @@ mod tests {
             let body = json!({ "snapshot_id": snapshot });
             for (vm, key, body, expected) in [
                 (running, "tenant-b-key", body.clone(), StatusCode::FORBIDDEN),
+                // Rollback restores customer state: owner-bound for admins too.
+                (running, "admin-key", body.clone(), StatusCode::FORBIDDEN),
+                (hibernated, "admin-key", body.clone(), StatusCode::FORBIDDEN),
                 // Only a running VM is rolled back; a hibernated one is not
                 // woken just to be stopped again.
                 (
@@ -479,6 +488,20 @@ mod tests {
                     json!({ "count": 2 }),
                     StatusCode::FORBIDDEN,
                 ),
+                // One capture shared by several children is a snapshot of the
+                // source: owner-bound for admins too, before anything runs.
+                (
+                    running,
+                    "admin-key",
+                    json!({ "count": 2 }),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    running,
+                    "admin-key",
+                    json!({ "keep_snapshot": true }),
+                    StatusCode::FORBIDDEN,
+                ),
                 (
                     hibernated,
                     "tenant-a-key",
@@ -496,6 +519,22 @@ mod tests {
                     status(&app, "POST", &fork(vm), key, body.clone()).await,
                     expected,
                     "fork of {vm} with {body}"
+                );
+            }
+
+            // A named snapshot is a snapshot: owner-bound for every role.
+            for key in ["tenant-b-key", "admin-key"] {
+                assert_eq!(
+                    status(
+                        &app,
+                        "POST",
+                        &format!("/v1/vms/{running}/snapshot"),
+                        key,
+                        json!({ "name": "before" }),
+                    )
+                    .await,
+                    StatusCode::FORBIDDEN,
+                    "{key}"
                 );
             }
         });

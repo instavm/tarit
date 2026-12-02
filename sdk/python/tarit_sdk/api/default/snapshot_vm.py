@@ -91,10 +91,10 @@ def sync_detailed(
 ) -> Response[Any | SnapshotVmResponse200]:
     """Snapshot a VM
 
-     User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses
-    the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device
-    state, and the private disk upper are captured at one atomic boundary. The response is an opaque
-    handle; paths and physical host identity remain private.
+     All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path;
+    a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper
+    are captured at one atomic boundary. The response is an opaque handle; paths and physical host
+    identity remain private.
 
     Snapshots form a tree. A new snapshot's parent is the snapshot its VM descended from (the one it was
     last restored from, rolled back to, or snapshotted at), and the new snapshot becomes the VM's head.
@@ -132,10 +132,10 @@ def sync(
 ) -> Any | SnapshotVmResponse200 | None:
     """Snapshot a VM
 
-     User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses
-    the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device
-    state, and the private disk upper are captured at one atomic boundary. The response is an opaque
-    handle; paths and physical host identity remain private.
+     All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path;
+    a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper
+    are captured at one atomic boundary. The response is an opaque handle; paths and physical host
+    identity remain private.
 
     Snapshots form a tree. A new snapshot's parent is the snapshot its VM descended from (the one it was
     last restored from, rolled back to, or snapshotted at), and the new snapshot becomes the VM's head.
@@ -168,10 +168,10 @@ async def asyncio_detailed(
 ) -> Response[Any | SnapshotVmResponse200]:
     """Snapshot a VM
 
-     User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses
-    the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device
-    state, and the private disk upper are captured at one atomic boundary. The response is an opaque
-    handle; paths and physical host identity remain private.
+     All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path;
+    a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper
+    are captured at one atomic boundary. The response is an opaque handle; paths and physical host
+    identity remain private.
 
     Snapshots form a tree. A new snapshot's parent is the snapshot its VM descended from (the one it was
     last restored from, rolled back to, or snapshotted at), and the new snapshot becomes the VM's head.
@@ -207,10 +207,10 @@ async def asyncio(
 ) -> Any | SnapshotVmResponse200 | None:
     """Snapshot a VM
 
-     User keys can snapshot only their tenant's VMs; admin keys can snapshot any VM. A running VM uses
-    the bounded live pre-copy path; a paused VM captures from its existing stop boundary. RAM, device
-    state, and the private disk upper are captured at one atomic boundary. The response is an opaque
-    handle; paths and physical host identity remain private.
+     All keys can snapshot only their own tenant's VMs. A running VM uses the bounded live pre-copy path;
+    a paused VM captures from its existing stop boundary. RAM, device state, and the private disk upper
+    are captured at one atomic boundary. The response is an opaque handle; paths and physical host
+    identity remain private.
 
     Snapshots form a tree. A new snapshot's parent is the snapshot its VM descended from (the one it was
     last restored from, rolled back to, or snapshotted at), and the new snapshot becomes the VM's head.
