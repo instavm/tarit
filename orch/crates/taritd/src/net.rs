@@ -564,9 +564,12 @@ impl NetProvisioner {
         policy: &EgressPolicy,
         owner: Option<(u32, u32)>,
     ) -> Result<(), OrchError> {
-        for argv in tap_provision_argv(alloc, &self.uplink, owner, &self.denied_destinations) {
-            run_argv(&argv)?;
-        }
+        run_tap_plan(&tap_provision_argv(
+            alloc,
+            &self.uplink,
+            owner,
+            &self.denied_destinations,
+        ))?;
         self.add_nft_rule(alloc)?;
         self.install_egress_policy(alloc, policy)?;
         self.validate_complete_effective_policies(None)?;
@@ -1037,9 +1040,11 @@ impl NetProvisioner {
         if let Some(owner) = self.recovered_tap_owners.get(&alloc.vm_id).copied() {
             self.verify_recovered_tap_owner(alloc, owner)?;
         }
-        for argv in recovered_tap_reconcile_argv(alloc, &self.uplink, &self.denied_destinations) {
-            run_argv(&argv)?;
-        }
+        run_tap_plan(&recovered_tap_reconcile_argv(
+            alloc,
+            &self.uplink,
+            &self.denied_destinations,
+        ))?;
         self.add_nft_rule(alloc)?;
         self.install_egress_policy(alloc, &self.egress_policy_for(alloc)?)?;
         self.reconcile_traffic_control(alloc)?;
@@ -2343,6 +2348,48 @@ fn tbf_burst_bytes(rate_bps: u64) -> u64 {
     (rate_bps / 100).max(16 * 1024)
 }
 
+/// Split a TAP plan into the steps that run it. The commands that build the
+/// slot's netdev ingress table become one `nft -f` transaction, so a taritd
+/// that stops part way leaves that table complete or absent. A partial table
+/// is not the managed policy, and recovery refuses to delete or adopt it.
+fn tap_plan_steps(plan: &[Vec<String>]) -> Vec<TapPlanStep> {
+    let mut steps = Vec::new();
+    let mut ingress = String::new();
+    for argv in plan {
+        if argv.get(..1) == Some(&["nft".to_string()][..])
+            && argv.get(3).is_some_and(|family| family == "netdev")
+        {
+            ingress.push_str(&argv[1..].join(" "));
+            ingress.push('\n');
+            continue;
+        }
+        if !ingress.is_empty() {
+            steps.push(TapPlanStep::NftTransaction(std::mem::take(&mut ingress)));
+        }
+        steps.push(TapPlanStep::Command(argv.clone()));
+    }
+    if !ingress.is_empty() {
+        steps.push(TapPlanStep::NftTransaction(ingress));
+    }
+    steps
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TapPlanStep {
+    Command(Vec<String>),
+    NftTransaction(String),
+}
+
+fn run_tap_plan(plan: &[Vec<String>]) -> Result<(), OrchError> {
+    for step in tap_plan_steps(plan) {
+        match step {
+            TapPlanStep::Command(argv) => run_argv(&argv)?,
+            TapPlanStep::NftTransaction(script) => run_nft_script(&script)?,
+        }
+    }
+    Ok(())
+}
+
 fn recovered_tap_reconcile_argv(
     alloc: &NetAlloc,
     uplink: &str,
@@ -2621,7 +2668,7 @@ fn run_nft_script(script: &str) -> Result<(), OrchError> {
         .as_mut()
         .ok_or_else(|| OrchError::Internal("nft -f - stdin unavailable".into()))?
         .write_all(script.as_bytes())
-        .map_err(|e| OrchError::Internal(format!("write nft recovery quarantine: {e}")))?;
+        .map_err(|e| OrchError::Internal(format!("write nft transaction: {e}")))?;
     let output = child
         .wait_with_output()
         .map_err(|e| OrchError::Internal(format!("nft -f -: {e}")))?;
@@ -4822,6 +4869,50 @@ esac
     }
 
     #[test]
+    fn ingress_table_is_built_in_one_nft_transaction() {
+        let alloc = NetAlloc::for_idx(0);
+        let denied = denied_egress_destinations(&["10.1.0.0/16".parse().unwrap()]);
+        for plan in [
+            tap_provision_argv(&alloc, "eth0", None, &denied),
+            recovered_tap_reconcile_argv(&alloc, "eth0", &denied),
+        ] {
+            let netdev = plan
+                .iter()
+                .filter(|argv| argv.get(3).is_some_and(|family| family == "netdev"))
+                .map(|argv| argv[1..].join(" ") + "\n")
+                .collect::<String>();
+            let steps = tap_plan_steps(&plan);
+            let transactions = steps
+                .iter()
+                .filter_map(|step| match step {
+                    TapPlanStep::NftTransaction(script) => Some(script.clone()),
+                    TapPlanStep::Command(_) => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(transactions, vec![netdev]);
+            assert!(transactions[0].starts_with("add table netdev taritd_ingress_0\n"));
+            assert!(steps.iter().all(|step| match step {
+                TapPlanStep::Command(argv) => argv.get(3).is_none_or(|family| family != "netdev"),
+                TapPlanStep::NftTransaction(_) => true,
+            }));
+            // Every other command keeps its place: the TAP and its sysctls
+            // before the table, the address and IP rules after it.
+            let position = steps
+                .iter()
+                .position(|step| matches!(step, TapPlanStep::NftTransaction(_)))
+                .unwrap();
+            assert!(steps[..position].iter().all(|step| matches!(
+                step,
+                TapPlanStep::Command(argv) if argv[0] != "nft"
+            )));
+            assert!(matches!(
+                &steps[position + 1],
+                TapPlanStep::Command(argv) if argv[..3] == ["ip", "addr", "add"] || argv[..3] == ["ip", "addr", "replace"]
+            ));
+        }
+    }
+
+    #[test]
     fn tap_provision_plan_hardens_before_link_is_up() {
         let alloc = NetAlloc::for_idx(0);
         let denied = denied_egress_destinations(&["10.1.0.0/16".parse().unwrap()]);
@@ -6115,6 +6206,10 @@ case "${0##*/}:$*" in
           exit 1
         rm -f "$TARIT_TEST_FAKE_STATE.quarantine"
         ;;
+      "add table netdev taritd_ingress_7"*)
+        printf '%s\n' "$script" | sed 's/^/nft /' >> "$TARIT_TEST_COMMAND_LOG"
+        touch "$TARIT_TEST_FAKE_STATE.policy"
+        ;;
       *) echo "unexpected nft recovery transaction: $script" >&2; exit 1 ;;
     esac
     ;;
@@ -6132,7 +6227,6 @@ case "${0##*/}:$*" in
       echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; } }"
     fi
     ;;
-  "nft:add table netdev taritd_ingress_7") touch "$TARIT_TEST_FAKE_STATE.policy" ;;
   "nft:-a list chain ip taritd_nat post")
     if [ ! -e "$TARIT_TEST_FAKE_STATE.initial-post-removed" ]; then
       echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname \"eth0\" masquerade comment \"taritd slot=7 vm=$TARIT_TEST_OLD_VM_ID tap=insta7\" # handle 1"
@@ -6683,13 +6777,20 @@ case "${0##*/}:$*" in
   "sysctl:-qn net.ipv6.conf.insta7.forwarding"|"sysctl:-qn net.ipv6.conf.insta7.accept_ra"|"sysctl:-qn net.ipv6.conf.insta7.autoconf"|"sysctl:-qn net.ipv6.conf.insta7.accept_redirects") echo 0 ;;
   "sysctl:-qn net.ipv6.conf.insta7.disable_ipv6"|"sysctl:-qn net.ipv4.conf.insta7.rp_filter") echo 1 ;;
   "tc:qdisc show dev insta7"|"tc:qdisc show dev insta8") echo "qdisc noqueue 0: root refcnt 2" ;;
-  "nft:-f -") cat > "$TARIT_TEST_QUARANTINE" ;;
+  "nft:-f -")
+    script=$(cat)
+    case "$script" in
+      "add table netdev taritd_ingress_"[78]*)
+        printf '%s\n' "$script" | sed 's/^/nft /' >> "$TARIT_TEST_COMMAND_LOG"
+        touch "$TARIT_TEST_FAKE_STATE.policy$(printf '%s\n' "$script" | sed -n '1s/^add table netdev taritd_ingress_//p')"
+        ;;
+      *) printf '%s\n' "$script" > "$TARIT_TEST_QUARANTINE" ;;
+    esac
+    ;;
   "nft:list tables netdev")
     [ ! -e "$TARIT_TEST_FAKE_STATE.policy7" ] || echo "table netdev taritd_ingress_7"
     [ ! -e "$TARIT_TEST_FAKE_STATE.policy8" ] || echo "table netdev taritd_ingress_8"
     ;;
-  "nft:add table netdev taritd_ingress_7") touch "$TARIT_TEST_FAKE_STATE.policy7" ;;
-  "nft:add table netdev taritd_ingress_8") touch "$TARIT_TEST_FAKE_STATE.policy8" ;;
   "nft:add rule ip taritd_nat vm_egress iifname \"insta8\" ip saddr !="*) touch "$TARIT_TEST_FAKE_STATE.partial8"; exit 1 ;;
   "nft:-a list table netdev taritd_ingress_7") [ ! -e "$TARIT_TEST_FAKE_STATE.policy7" ] || {
     echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 172.16.0.29 accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 168.63.129.16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 169.254.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 172.16.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; } }"
@@ -6861,8 +6962,15 @@ case "${0##*/}:$*" in
   "nft:-j list chain ip taritd_nat post") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"post","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}]}' ;;
   "nft:-j list chain ip taritd_nat vm_egress") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_egress","type":"filter","hook":"forward","prio":0,"policy":"accept"}}]}' ;;
   "nft:-j list chain ip taritd_nat vm_input") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_input","type":"filter","hook":"input","prio":0,"policy":"accept"}}]}' ;;
-  "nft:-f -") cat >/dev/null ;;
-  "nft:add table netdev taritd_ingress_7") touch "$TARIT_TEST_FAKE_STATE.ingress" ;;
+  "nft:-f -")
+    script=$(cat)
+    case "$script" in
+      "add table netdev taritd_ingress_7"*)
+        printf '%s\n' "$script" | sed 's/^/nft /' >> "$TARIT_TEST_COMMAND_LOG"
+        touch "$TARIT_TEST_FAKE_STATE.ingress"
+        ;;
+    esac
+    ;;
   "nft:add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"") touch "$TARIT_TEST_FAKE_STATE.partial"; exit 1 ;;
   "nft:-a list chain ip taritd_nat vm_egress") [ ! -e "$TARIT_TEST_FAKE_STATE.partial" ] || echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 10" ;;
   "nft:list tables netdev") [ ! -e "$TARIT_TEST_FAKE_STATE.ingress" ] || echo "table netdev taritd_ingress_7" ;;
@@ -7337,9 +7445,7 @@ esac
         };
         // The namespace has only loopback, which stands in for the uplink.
         ensure_host_networking().unwrap();
-        for argv in tap_provision_argv(&alloc, "lo", None, &denied) {
-            run_argv(&argv).unwrap();
-        }
+        run_tap_plan(&tap_provision_argv(&alloc, "lo", None, &denied)).unwrap();
         run_argv(&masquerade_nft_argv(&alloc, "lo")).unwrap();
         for argv in egress_policy_argv(&alloc, &policy.allowlist, policy.allow_existing).unwrap() {
             run_argv(&argv).unwrap();
