@@ -115,6 +115,13 @@ Set these once per node. The production setup in
 - Keep `TARIT_SOCKET_DIR`, `TARIT_DB`, `TARIT_NET_STATE` and
   `TARIT_VM_JAIL_BASE` on persistent storage at the same paths. Re-adoption
   reads them.
+- Without the VM jail, replace the VMM binary at the same path by rename
+  (`make install` does), and do not point `TARIT_VMM_BIN` at a new path or
+  flip a symlink to a new version while VMs run. Re-adoption checks that an
+  unjailed VMM runs the configured file, or a deleted file at the same path;
+  a VMM running a different file is not re-adopted and its VM is marked
+  failed. Jailed VMMs (required by `TARIT_PRODUCTION=1`) run a private copy
+  in their jail and are not affected.
 
 With reaping off, taritd starts each VMM in its own process group, so a signal
 to taritd's group does not reach VMs. On start it re-adopts each VMM it finds, after checking the
