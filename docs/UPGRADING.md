@@ -59,6 +59,10 @@ To check real files, run the **new** binary's verifier on each full snapshot:
 It checks the header, checksums and compatibility as a restore would, prints
 one JSON line, and exits non-zero for a snapshot the new binary would refuse.
 It does not check the guest agent in RAM; compare `agent_transport` for that.
+A version 1 file written before snapshots carried a compatibility manifest
+prints `"compatible":false` and `"legacy_without_manifest":true` and exits
+zero: a restore accepts it, but nothing shows its state matches the new VMM.
+Treat such snapshots as incompatible, or restore one on a test node first.
 
 ## Part 1: the VMM under your own orchestrator
 

@@ -1605,8 +1605,19 @@ fn snapshot_verify(path: &std::path::Path, record: bool) -> Result<()> {
         let started = std::time::Instant::now();
         let verified = vmm_core::controller::verify_full_snapshot(path, record)
             .map_err(|e| anyhow::anyhow!("snapshot-verify: {e}"))?;
+        // A version 1 file without a compatibility manifest restores, but
+        // nothing in it shows that its state matches this VMM, so it is not
+        // reported as compatible.
+        if verified.legacy_without_manifest {
+            eprintln!(
+                "snapshot-verify: {} has no compatibility manifest; a restore accepts it, \
+                 but its compatibility with this VMM is unknown",
+                path.display()
+            );
+        }
         println!(
-            r#"{{"verified":true,"compatible":true,"legacy_without_manifest":{},"mem_len":{},"data_bytes":{},"recorded":{},"elapsed_ms":{}}}"#,
+            r#"{{"verified":true,"compatible":{},"legacy_without_manifest":{},"mem_len":{},"data_bytes":{},"recorded":{},"elapsed_ms":{}}}"#,
+            !verified.legacy_without_manifest,
             verified.legacy_without_manifest,
             verified.mem_len,
             verified.data_bytes,
