@@ -1209,10 +1209,19 @@ impl Default for HealthResponse {
     }
 }
 
+/// `ErrorBody::code` of a 409 for a VM whose operation gate another operation
+/// still holds. The caller may retry once that operation finishes.
+pub const ERROR_CODE_BUSY: &str = "busy";
+const VM_BUSY_SUFFIX: &str = " is busy with another operation";
+
 /// JSON error envelope returned by the HTTP API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub error: String,
+    /// Machine-readable reason, present only for the documented cases
+    /// (currently [`ERROR_CODE_BUSY`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// Orchestrator-level errors (HTTP mapping in taritd).
@@ -1275,11 +1284,49 @@ impl OrchError {
             _ => None,
         }
     }
+
+    /// The 409 for a VM whose operation gate another operation still holds.
+    /// Build it only here so [`OrchError::code`] recognises it.
+    pub fn vm_busy(vm_id: impl std::fmt::Display) -> Self {
+        Self::Conflict(format!("VM {vm_id}{VM_BUSY_SUFFIX}"))
+    }
+
+    /// Machine-readable code for the public error body, if this error has one.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Conflict(message) if message.ends_with(VM_BUSY_SUFFIX) => Some(ERROR_CODE_BUSY),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_vm_error_keeps_its_text_and_carries_the_busy_code() {
+        let id = Uuid::nil();
+        let busy = OrchError::vm_busy(id);
+        assert_eq!(busy.http_status(), 409);
+        assert_eq!(
+            busy.to_string(),
+            format!("conflict: VM {id} is busy with another operation")
+        );
+        assert_eq!(busy.code(), Some(ERROR_CODE_BUSY));
+        assert_eq!(OrchError::Conflict("VM already exists".into()).code(), None);
+        assert_eq!(OrchError::NotFound(format!("VM {id}")).code(), None);
+
+        let plain = serde_json::to_value(ErrorBody {
+            error: "x".into(),
+            code: None,
+        })
+        .unwrap();
+        assert_eq!(plain, serde_json::json!({ "error": "x" }));
+        let parsed: ErrorBody =
+            serde_json::from_value(serde_json::json!({ "error": "x" })).unwrap();
+        assert_eq!(parsed.code, None);
+    }
 
     #[test]
     fn openssh_sha256_fingerprint_matches_known_key_blob() {

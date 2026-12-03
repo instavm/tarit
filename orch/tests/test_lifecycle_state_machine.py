@@ -17,7 +17,10 @@ MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
-BUSY = {"error": "conflict: VM 00000000-0000-0000-0000-000000000001 is busy with another operation"}
+BUSY_TEXT = "conflict: VM 00000000-0000-0000-0000-000000000001 is busy with another operation"
+BUSY = {"error": BUSY_TEXT, "code": "busy"}
+# What servers older than the error `code` field return.
+LEGACY_BUSY = {"error": BUSY_TEXT}
 
 
 class ScriptedGate(MODULE.Gate):
@@ -46,6 +49,17 @@ class BusyRetryTests(unittest.TestCase):
         self.assertEqual((status, payload, retries), (201, {"vm": {}}, 2))
         self.assertEqual(len(gate.sent), 3)
         self.assertTrue(all(409 in expected for _, _, expected in gate.sent))
+
+    def test_busy_text_without_a_code_is_retried(self) -> None:
+        gate = ScriptedGate([(409, LEGACY_BUSY), (204, None)])
+        self.assertEqual(gate.request_through_busy("DELETE", "/v1/vms/x", None, 204),
+                         (204, None, 1))
+
+    def test_the_code_wins_over_the_text(self) -> None:
+        self.assertTrue(MODULE.is_busy_conflict(409, {"error": "conflict", "code": "busy"}))
+        self.assertFalse(MODULE.is_busy_conflict(409, {"error": BUSY_TEXT, "code": "other"}))
+        self.assertFalse(MODULE.is_busy_conflict(429, BUSY))
+        self.assertFalse(MODULE.is_busy_conflict(409, None))
 
     def test_first_attempt_success_reports_no_retries(self) -> None:
         gate = ScriptedGate([(204, None)])

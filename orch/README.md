@@ -177,8 +177,8 @@ operation gate and confirms the shutdown on the same runtime before recording it
 Balloon, snapshot/fork, pause/suspend/resume, hibernate and
 egress-policy updates wait briefly for the local VM's operation gate (up to
 100 ms or a quarter of the API request timeout, whichever is shorter). If
-the gate stays busy they return 409. Retry after the current operation
-finishes. DELETE requests cancellation of an active local exec and waits
+the gate stays busy they return 409 with `"code": "busy"` in the error body.
+Retry after the current operation finishes. DELETE requests cancellation of an active local exec and waits
 for its worker before teardown. Other operations holding the gate can cause
 DELETE to return 409. Operations already performing lifecycle
 publication or rollback continue after an HTTP timeout; only admission to a

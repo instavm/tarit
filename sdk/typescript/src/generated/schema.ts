@@ -1747,6 +1747,8 @@ export interface components {
         };
         ErrorBody: {
             error: string;
+            /** @description Machine-readable reason, present only for documented cases. `busy` means another operation held the VM's operation gate past the short control wait; the VM is unchanged and the request can be retried after that operation finishes. Ignore unknown values. */
+            code?: string;
         };
     };
     responses: never;
@@ -2348,7 +2350,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is stopped */
+            /** @description VM is stopped. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2405,7 +2407,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running or paused */
+            /** @description VM is not running or paused. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2466,7 +2468,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running or paused */
+            /** @description VM is not running or paused. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3573,7 +3575,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Invalid lifecycle transition */
+            /** @description Invalid lifecycle transition. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3630,7 +3632,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Invalid lifecycle transition */
+            /** @description Invalid lifecycle transition. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3694,7 +3696,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Invalid lifecycle transition */
+            /** @description Invalid lifecycle transition. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3751,7 +3753,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running */
+            /** @description VM is not running. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3843,7 +3845,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM lifecycle state does not support snapshots */
+            /** @description VM lifecycle state does not support snapshots. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4031,7 +4033,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Source is not running, the requested child id already exists, or a fork with `count` or `keep_snapshot` reached a node that does not run the source */
+            /** @description Source is not running, the requested child id already exists, or a fork with `count` or `keep_snapshot` reached a node that does not run the source. A source busy with another operation, such as a concurrent fork or snapshot capture, returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4263,7 +4265,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running, or stayed busy with another operation too long to finish within the API request deadline */
+            /** @description VM is not running, or stayed busy with another operation too long to finish within the API request deadline (code busy) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4423,7 +4425,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is stopped */
+            /** @description VM is stopped. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4533,7 +4535,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Revision mismatch or invalid lifecycle state */
+            /** @description Revision mismatch or invalid lifecycle state. A VM busy with another operation returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;

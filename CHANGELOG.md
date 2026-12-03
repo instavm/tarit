@@ -12,6 +12,9 @@ versions may contain breaking changes.
 
 ### Added
 
+- Error bodies can carry a machine-readable `code`. A `409` for a VM that stayed
+  busy with another operation now includes `"code": "busy"`; its `error` text is
+  unchanged. Retry after the current operation finishes. See [Busy VM](orch/docs/API.md#busy-vm).
 - `POST /v1/vms/{id}/exec` runs a command with an argument vector or shell
   line, environment, working directory, user and standard input. It returns
   standard output and error separately, or streams them as server-sent events,

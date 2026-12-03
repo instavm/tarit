@@ -34,6 +34,8 @@ RESIDENT = {"running", "paused", "suspended"}
 # expected to retry once that operation finishes (orch/README.md, operation
 # gate). A fork or snapshot holds the gate for its whole capture, which takes
 # hundreds of milliseconds, so a concurrent control on the same VM gets it.
+BUSY_CODE = "busy"
+# Servers older than the error `code` field only carry this text.
 BUSY_CONFLICT = "is busy with another operation"
 # Bound for retrying that answer: far longer than any one capture holds the
 # gate, short enough that a gate that is never released still fails the gate.
@@ -42,11 +44,11 @@ BUSY_RETRY_PAUSE_SECONDS = 0.05
 
 
 def is_busy_conflict(status: int, payload: object) -> bool:
-    return (
-        status == 409
-        and isinstance(payload, dict)
-        and BUSY_CONFLICT in str(payload.get("error", ""))
-    )
+    if status != 409 or not isinstance(payload, dict):
+        return False
+    if "code" in payload:
+        return payload["code"] == BUSY_CODE
+    return BUSY_CONFLICT in str(payload.get("error", ""))
 
 
 @dataclass

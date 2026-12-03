@@ -2721,7 +2721,7 @@ async fn lock_operation_gate(
     };
     tokio::time::timeout_at(deadline, gate.lock_owned())
         .await
-        .map_err(|_| OrchError::Conflict(format!("VM {vm_id} is busy with another operation")))
+        .map_err(|_| OrchError::vm_busy(vm_id))
 }
 
 pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
@@ -2774,11 +2774,7 @@ pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
                 )
                 .await?
             }
-            Err(_) => {
-                return Err(OrchError::Conflict(format!(
-                    "VM {id} is busy with another operation"
-                )))
-            }
+            Err(_) => return Err(OrchError::vm_busy(id)),
         }),
         None => None,
     };
@@ -6488,6 +6484,7 @@ mod tests {
                 .expect_err("a busy gate must not be awaited past the deadline");
             assert!(matches!(error, OrchError::Conflict(_)));
             assert!(error.to_string().contains("busy"));
+            assert_eq!(error.code(), Some(tarit_types::ERROR_CODE_BUSY));
             drop(held);
             // A free gate is still taken once its deadline has passed.
             let expired = tokio::time::Instant::now();
