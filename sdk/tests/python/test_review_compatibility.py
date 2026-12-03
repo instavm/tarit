@@ -37,7 +37,7 @@ class CompatibilityTests(unittest.TestCase):
             "storage_class": "block",
             "status": "available",
             "capabilities": {
-                "read_only_many": False,
+                "read_only_many": True,
                 "read_write_once": True,
                 "read_write_many": False,
                 "snapshots": False,
