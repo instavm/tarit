@@ -1362,8 +1362,9 @@ mod tests {
         runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            // One unauthenticated slot: a refused login must give it back at once.
-            let admission = SshAdmission::new(8, 1, 1, std::time::Duration::from_secs(10));
+            // Two node slots and one unauthenticated slot: a refused login must
+            // give both back at once.
+            let admission = SshAdmission::new(2, 1, 1, std::time::Duration::from_secs(10));
             let server = tokio::spawn(async move {
                 serve_ssh(
                     test_host_config(),
@@ -1382,22 +1383,24 @@ mod tests {
             )
             .await
             .unwrap();
-            let outcome = refused
-                .authenticate_publickey(
-                    vm_a.to_string(),
-                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_a.clone()), None),
-                )
-                .await;
-            assert!(!outcome.is_ok_and(|auth| auth.success()));
+            // The refusal must close the connection well before the 10 s
+            // authentication deadline would.
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let outcome = refused
+                    .authenticate_publickey(
+                        vm_a.to_string(),
+                        russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_a.clone()), None),
+                    )
+                    .await;
+                assert!(!outcome.is_ok_and(|auth| auth.success()));
                 while !refused.is_closed() {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
             .await
             .expect("refused login was left open");
-            // The refused client's handle is still alive, yet the only
-            // unauthenticated slot is free for another tenant.
+            // The refused client's handle is still alive, yet its node and
+            // unauthenticated slots are free for another tenant.
             let other_logged_in = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while try_login(address, vm_b, &key_b).await.is_none() {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;

@@ -139,6 +139,12 @@ versions may contain breaking changes.
   of these limits are closed at once; for the tenant limit, when the login's key
   is accepted.
 
+- `tarit_proto::ApiResponse::Err` gains an optional `code` field
+  (`reflink_required` for now; unknown codes decode as `Unknown`). The JSON on
+  the VMM control socket is unchanged for older peers, which ignore the field,
+  but Rust code that builds or matches `Err { msg }` needs `code: None` or `..`.
+  See [failure classifications](docs/typed-failure-compatibility.md).
+
 - The share gateway limits concurrent share requests per node: 256 in total,
   32 per tenant and 8 per share. Requests over a limit get `429 Too Many
   Requests` instead of queueing. See
