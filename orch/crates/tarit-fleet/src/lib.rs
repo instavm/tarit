@@ -74,6 +74,9 @@ pub struct FleetHibernationRecord {
     pub owner_key: String,
     pub artifact_id: Uuid,
     pub egress_policy: EgressPolicyRecord,
+    /// The VM's idle timeout, so the node that wakes it keeps hibernating it
+    /// when idle. Absent on rows written before idle timeouts existed.
+    pub idle_timeout_secs: Option<u64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -473,7 +476,7 @@ impl PostgresFleet {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| FleetError::Conflict("VM revision overflow".into()))?;
-            vm.updated_at = Timestamp::now();
+            vm.updated_at = Timestamp::now().to_microsecond_precision();
             let changed = tx
                 .execute(
                     "UPDATE fleet_vms
@@ -701,6 +704,7 @@ impl PostgresFleet {
         }
         let allowlist_json = serde_json::to_string(&record.egress_policy.allowlist)
             .map_err(|error| FleetError::Config(format!("encode hibernation egress: {error}")))?;
+        let idle_timeout_secs = record.idle_timeout_secs.map(u64_to_sql_i64).transpose()?;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         let existing = tx
@@ -735,10 +739,12 @@ impl PostgresFleet {
             .execute(
                 "INSERT INTO fleet_hibernations (
                    vm_id, owner_key, artifact_id, policy_revision, allowlist_json,
-                   allow_existing, policy_created_at, policy_updated_at, created_at, updated_at
-                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                   allow_existing, policy_created_at, policy_updated_at, created_at, updated_at,
+                   idle_timeout_secs
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
                  ON CONFLICT (vm_id) DO UPDATE SET
                    artifact_id = EXCLUDED.artifact_id,
+                   idle_timeout_secs = EXCLUDED.idle_timeout_secs,
                    policy_revision = EXCLUDED.policy_revision,
                    allowlist_json = EXCLUDED.allowlist_json,
                    allow_existing = EXCLUDED.allow_existing,
@@ -757,6 +763,7 @@ impl PostgresFleet {
                     &record.egress_policy.updated_at,
                     &record.created_at,
                     &record.updated_at,
+                    &idle_timeout_secs,
                 ],
             )
             .await
@@ -794,7 +801,8 @@ impl PostgresFleet {
         let row = client
             .query_opt(
                 "SELECT vm_id, owner_key, artifact_id, policy_revision, allowlist_json,
-                        allow_existing, policy_created_at, policy_updated_at, created_at, updated_at
+                        allow_existing, policy_created_at, policy_updated_at, created_at, updated_at,
+                        idle_timeout_secs
                    FROM fleet_hibernations WHERE vm_id = $1 AND owner_key = $2",
                 &[&vm_id, &owner_key],
             )
@@ -3245,6 +3253,7 @@ CREATE TABLE IF NOT EXISTS fleet_hibernations (
   created_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL
 );
+ALTER TABLE fleet_hibernations ADD COLUMN IF NOT EXISTS idle_timeout_secs BIGINT;
 CREATE INDEX IF NOT EXISTS fleet_hibernations_owner
   ON fleet_hibernations(owner_key, updated_at DESC);
 CREATE INDEX IF NOT EXISTS fleet_hibernations_artifact
@@ -3544,6 +3553,11 @@ fn row_to_hibernation(row: &tokio_postgres::Row) -> Result<FleetHibernationRecor
             created_at: row.get(6),
             updated_at: row.get(7),
         },
+        idle_timeout_secs: row
+            .get::<_, Option<i64>>(10)
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| FleetError::Config("negative hibernation idle timeout".into()))?,
         created_at: row.get(8),
         updated_at: row.get(9),
     })
@@ -3922,6 +3936,8 @@ pub fn host_record_from_capacity(
 
 #[cfg(test)]
 mod tests {
+    mod hibernation_handoff;
+
     use super::*;
     use std::time::Duration;
     use tarit_types::ShareRecord;
@@ -4795,10 +4811,15 @@ mod tests {
                 owner_key: owner.clone(),
                 artifact_id: first.artifact_id,
                 egress_policy: policy.clone(),
+                idle_timeout_secs: Some(300),
                 created_at: Timestamp::now(),
                 updated_at: Timestamp::now(),
             };
             fleet.upsert_hibernation(&durable_hibernation).await?;
+            assert_eq!(
+                fleet.get_hibernation(&owner, vm_id).await?.idle_timeout_secs,
+                Some(300)
+            );
             if fleet
                 .get_artifact(&owner, first.artifact_id)
                 .await?

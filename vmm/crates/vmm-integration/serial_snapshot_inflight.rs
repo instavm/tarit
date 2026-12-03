@@ -83,3 +83,40 @@ fn serial_inflight_snapshot_restore() {
     source.stop().expect("stop source guest");
     std::fs::remove_file(snapshot).expect("remove retained serial snapshot");
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+#[ignore = "needs Linux+KVM + VMM_TEST_KERNEL/VMM_TEST_ROOTFS"]
+fn serial_irq_registration_failure_refuses_boot_and_restore() {
+    use vmm_core::kvm::test_fail_next_serial_irqfd;
+
+    let source = VmmController::new();
+    test_fail_next_serial_irqfd();
+    let error = source.create_live(agent_vm_config(256)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("register_irqfd(4): injected failure"),
+        "{error}"
+    );
+    assert!(source.status().is_err(), "failed boot admitted a VM");
+
+    source.create_live(agent_vm_config(256)).unwrap();
+    assert_guest_exec(&source, "printf ready", "ready");
+    let snapshot = source.snapshot(false).unwrap();
+
+    let restored = VmmController::new();
+    test_fail_next_serial_irqfd();
+    let overlay = private_overlay_path("serial-irq-failure");
+    let error = restored
+        .restore(&snapshot, Some(overlay.to_str().unwrap().into()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("register_irqfd(4): injected failure"),
+        "{error}"
+    );
+    assert!(restored.status().is_err(), "failed restore admitted a VM");
+    source.stop().unwrap();
+}

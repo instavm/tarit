@@ -10,7 +10,7 @@ mod auth {
     use tarit_types::ErrorBody;
 
     use super::AppState;
-    use crate::config::{ApiIdentity, Config};
+    use crate::config::{ApiIdentity, Config, ON_BEHALF_OF_HEADER};
 
     pub async fn require_api_key(
         State(state): State<AppState>,
@@ -22,7 +22,8 @@ mod auth {
                 request.extensions_mut().insert(identity);
                 next.run(request).await
             }
-            Err(_) => unauthorized_response(),
+            Err(tarit_types::OrchError::Unauthorized) => unauthorized_response(),
+            Err(error) => super::ApiError::from(error).into_response(),
         }
     }
 
@@ -30,12 +31,17 @@ mod auth {
         config: &Config,
         headers: &HeaderMap,
     ) -> Result<ApiIdentity, tarit_types::OrchError> {
-        headers
+        let key = headers
             .get("X-API-Key")
             .and_then(|v| v.to_str().ok())
             .filter(|v| !v.is_empty())
-            .and_then(|key| config.api_keys.resolve(key))
-            .ok_or(tarit_types::OrchError::Unauthorized)
+            .ok_or(tarit_types::OrchError::Unauthorized)?;
+        let on_behalf_of: Vec<&[u8]> = headers
+            .get_all(ON_BEHALF_OF_HEADER)
+            .iter()
+            .map(|value| value.as_bytes())
+            .collect();
+        config.api_keys.resolve_acting(key, &on_behalf_of)
     }
 
     pub(crate) fn unauthorized_response() -> Response {
@@ -43,6 +49,7 @@ mod auth {
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
                 error: "unauthorized".into(),
+                code: None,
             }),
         )
             .into_response()
@@ -251,6 +258,11 @@ pub struct AppState {
     /// the best-effort background writer.
     pub(crate) audit_outbox: Arc<dyn audit::DurableAuditOutbox>,
     pub(crate) pty_registry: Arc<crate::pty::PtyRegistry>,
+    /// Use of each VM: bounds its guest agent sessions and dates its last use.
+    pub(crate) activity: Arc<crate::activity::VmActivity>,
+    pub(crate) agent_limits: crate::config::AgentLimits,
+    /// Resolves the host names in egress policies; see `crate::egress_names`.
+    pub(crate) egress_names: Arc<crate::egress_names::EgressNames>,
     pub supervisor: Arc<VmmSupervisor>,
     pub scheduler: Arc<Scheduler>,
     pub peer: Arc<PeerClient>,
@@ -267,9 +279,16 @@ pub(crate) struct ApiTrafficLimits {
     concurrency: Arc<tokio::sync::Semaphore>,
     unauthenticated: TrafficBudget,
     tenants: Arc<HashMap<String, TrafficBudget>>,
+    service_tenants: Arc<Mutex<ServiceTrafficBudgets>>,
     config: Arc<Config>,
     tenant_isolation: bool,
     timeout: Duration,
+}
+
+// Only authenticated service tenants need dynamically allocated buckets.
+struct ServiceTrafficBudgets {
+    entries: HashMap<String, (Instant, TrafficBudget)>,
+    last_sweep: Instant,
 }
 
 #[derive(Clone)]
@@ -333,8 +352,8 @@ impl ApiTrafficLimits {
         } else {
             shared_cap
         };
-        // Only configured tenants allocate state. Multiple keys for one tenant
-        // share a budget; arbitrary invalid credentials share one fixed budget.
+        // Preallocate budgets for configured tenants. Multiple keys for one
+        // tenant share its budget. Invalid credentials share a fixed budget.
         let tenants = names
             .into_iter()
             .map(|tenant| {
@@ -348,10 +367,51 @@ impl ApiTrafficLimits {
             concurrency: Arc::new(tokio::sync::Semaphore::new(config.api_max_in_flight)),
             unauthenticated: TrafficBudget::new(config.api_requests_per_second, shared_cap),
             tenants: Arc::new(tenants),
+            service_tenants: Arc::new(Mutex::new(ServiceTrafficBudgets {
+                entries: HashMap::new(),
+                last_sweep: Instant::now(),
+            })),
             config: Arc::new(config.clone()),
             tenant_isolation: true,
             timeout: Duration::from_millis(config.api_request_timeout_ms),
         }
+    }
+
+    fn budget(&self, identity: Option<&ApiIdentity>) -> Option<TrafficBudget> {
+        let Some(identity) = identity else {
+            return Some(self.unauthenticated.clone());
+        };
+        if let Some(budget) = self.tenants.get(&identity.tenant) {
+            return Some(budget.clone());
+        }
+        if !identity.is_service() {
+            return Some(self.unauthenticated.clone());
+        }
+        let mut tenants = self.service_tenants.lock().ok()?;
+        let now = Instant::now();
+        // After one second the rate bucket is full again. Active requests
+        // hold the semaphore even if their caller has already timed out.
+        let refill = Duration::from_secs(1);
+        if now.duration_since(tenants.last_sweep) >= refill {
+            tenants.entries.retain(|_, (used, budget)| {
+                now.duration_since(*used) < refill || Arc::strong_count(&budget.concurrency) > 1
+            });
+            tenants.last_sweep = now;
+        }
+        let (used, budget) = tenants
+            .entries
+            .entry(identity.tenant.clone())
+            .or_insert_with(|| {
+                (
+                    now,
+                    TrafficBudget::new(
+                        self.config.api_requests_per_second,
+                        (self.config.api_max_in_flight / 2).max(1),
+                    ),
+                )
+            });
+        *used = now;
+        Some(budget.clone())
     }
 }
 
@@ -368,10 +428,9 @@ pub(crate) async fn enforce_api_traffic(
     } else {
         None
     };
-    let budget = identity
-        .as_ref()
-        .and_then(|identity| limits.tenants.get(&identity.tenant))
-        .unwrap_or(&limits.unauthenticated);
+    let Some(budget) = limits.budget(identity.as_ref()) else {
+        return overloaded_response("API traffic budget unavailable");
+    };
     if !budget.take_rate_token() {
         return overloaded_response("API rate limit exceeded");
     }
@@ -406,6 +465,7 @@ pub(crate) async fn enforce_api_traffic(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
                     error: "API handler failed".into(),
+                    code: None,
                 }),
             )
                 .into_response()
@@ -414,6 +474,7 @@ pub(crate) async fn enforce_api_traffic(
             StatusCode::GATEWAY_TIMEOUT,
             Json(ErrorBody {
                 error: "API request deadline exceeded".into(),
+                code: None,
             }),
         )
             .into_response(),
@@ -425,6 +486,7 @@ fn overloaded_response(message: &str) -> Response {
         StatusCode::TOO_MANY_REQUESTS,
         Json(ErrorBody {
             error: message.to_string(),
+            code: None,
         }),
     )
         .into_response();
@@ -464,7 +526,8 @@ impl IntoResponse for ApiError {
         }
         let status =
             StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut response = (status, Json(ErrorBody { error })).into_response();
+        let code = err.code().map(str::to_owned);
+        let mut response = (status, Json(ErrorBody { error, code })).into_response();
         if let Some(retry_after_secs) = err.retry_after_secs() {
             if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
@@ -566,6 +629,7 @@ impl IntoResponse for ShareApiError {
             status,
             Json(ErrorBody {
                 error: error.into(),
+                code: None,
             }),
         )
             .into_response()
@@ -692,11 +756,46 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/pty/sessions/{pty_id}/resize",
             post(crate::pty::resize_session),
         )
+        .route(
+            "/v1/vms/{id}/idle-policy",
+            get(crate::idle::get_idle_policy).put(crate::idle::put_idle_policy),
+        )
+        .route("/v1/vms/{id}/exec", post(crate::sandbox_api::exec_vm))
+        .route(
+            "/v1/vms/{id}/files",
+            get(crate::sandbox_api::read_file)
+                .put(crate::sandbox_api::write_file)
+                .delete(crate::sandbox_api::remove_file),
+        )
+        .route(
+            "/v1/vms/{id}/files/list",
+            get(crate::sandbox_api::list_files),
+        )
+        .route(
+            "/v1/vms/{id}/files/stat",
+            get(crate::sandbox_api::stat_file),
+        )
+        .route(
+            "/v1/vms/{id}/files/mkdir",
+            post(crate::sandbox_api::make_dir),
+        )
+        .route(
+            "/v1/vms/{id}/files/move",
+            post(crate::sandbox_api::move_file),
+        )
         .route("/v1/vms/{id}/pause", post(pause_vm))
         .route("/v1/vms/{id}/suspend", post(suspend_vm))
         .route("/v1/vms/{id}/hibernate", post(hibernate_vm))
         .route("/v1/vms/{id}/resume", post(resume_vm))
         .route("/v1/vms/{id}/snapshot", post(snapshot_vm))
+        .route(
+            "/v1/vms/{id}/snapshots",
+            get(crate::checkpoints::list_vm_snapshots),
+        )
+        .route(
+            "/v1/vms/{id}/rollback",
+            post(crate::checkpoints::rollback_vm),
+        )
         .route("/v1/snapshots", get(list_snapshots))
         .route("/v1/snapshots/{id}", delete(delete_snapshot))
         .route("/v1/vms/{id}/fork", post(fork_vm))
@@ -719,6 +818,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/vms/{id}/egress-policy",
             get(get_egress_policy).put(put_egress_policy),
+        )
+        .route(
+            "/v1/vms/{id}/egress-policy/resolved",
+            get(crate::egress_names::get_resolved_egress),
         )
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
@@ -783,6 +886,7 @@ async fn not_found() -> Response {
         StatusCode::NOT_FOUND,
         Json(ErrorBody {
             error: "not found".into(),
+            code: None,
         }),
     )
         .into_response()
@@ -1883,7 +1987,10 @@ async fn create_vm_impl(
     // applied once the VM exists, wherever it was placed.
     let egress = req.egress.take();
     if let Some(egress) = &egress {
-        crate::net::normalize_tenant_egress_allowlist(&egress.allowlist)?;
+        crate::egress_names::normalize_declared(&egress.allowlist)?;
+    }
+    if let Some(secs) = req.idle_timeout_secs {
+        crate::idle::validate_idle_timeout(secs)?;
     }
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
@@ -1929,7 +2036,7 @@ async fn apply_create_egress(
     Ok(())
 }
 
-async fn inherit_source_egress(
+pub(crate) async fn inherit_source_egress(
     state: &AppState,
     identity: &ApiIdentity,
     source_id: Uuid,
@@ -1951,7 +2058,7 @@ async fn inherit_source_egress(
     .await
 }
 
-async fn delete_owned_vm(
+pub(crate) async fn delete_owned_vm(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -1971,7 +2078,7 @@ async fn delete_owned_vm(
     Ok(())
 }
 
-fn enforce_image_admission_policy(
+pub(crate) fn enforce_image_admission_policy(
     identity: &ApiIdentity,
     request: &CreateVmRequest,
     policy: &crate::image::ImageAdmissionPolicy,
@@ -2230,7 +2337,8 @@ async fn restore_vm_after_quota(
     id: Uuid,
     target_memory_mib: Option<u64>,
 ) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
-    let (host_id, snapshot_path) = resolve_snapshot_locator(state, identity, snapshot_id).await?;
+    let (host_id, snapshot_path) =
+        resolve_snapshot_locator_for(state, &identity.tenant, snapshot_id).await?;
     let on_peer = if host_id != state.config.host_id {
         cluster::peer_rpc(state, &host_id).await?
     } else {
@@ -2253,7 +2361,6 @@ async fn restore_vm_after_quota(
                 Some(id),
                 Some(identity.tenant.clone()),
                 Some(identity.api_key_id.clone()),
-                identity.is_admin(),
                 target_memory_mib,
             )
             .await?
@@ -2270,24 +2377,11 @@ async fn restore_vm_after_quota(
     Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))))
 }
 
-async fn resolve_snapshot_locator(
-    state: &AppState,
-    identity: &ApiIdentity,
-    snapshot_id: Uuid,
-) -> Result<(String, String), ApiError> {
-    resolve_snapshot_locator_for(
-        state,
-        (!identity.is_admin()).then_some(identity.tenant.as_str()),
-        snapshot_id,
-    )
-    .await
-}
-
-/// Resolve a snapshot handle to its private locator. With `Some(tenant)`, a
+/// Resolve a snapshot handle to its private locator. A
 /// snapshot of any other tenant answers exactly like one that does not exist.
 async fn resolve_snapshot_locator_for(
     state: &AppState,
-    tenant: Option<&str>,
+    tenant: &str,
     snapshot_id: Uuid,
 ) -> Result<(String, String), ApiError> {
     let local = state
@@ -2297,7 +2391,7 @@ async fn resolve_snapshot_locator_for(
         .get_snapshot_by_id(snapshot_id)
         .map_err(store_err)?;
     if let Some(snapshot) = local {
-        if tenant.is_some_and(|tenant| snapshot.owner_key.as_deref() != Some(tenant)) {
+        if snapshot.owner_key.as_deref() != Some(tenant) {
             return Err(OrchError::NotFound("snapshot not found".into()).into());
         }
         return Ok((snapshot.host_id, snapshot.path));
@@ -2308,7 +2402,7 @@ async fn resolve_snapshot_locator_for(
             .await
             .map_err(|error| OrchError::Internal(format!("fleet snapshot lookup: {error}")))?
         {
-            if tenant.is_some_and(|tenant| snapshot.owner_key != tenant) {
+            if snapshot.owner_key != tenant {
                 return Err(OrchError::NotFound("snapshot not found".into()).into());
             }
             return Ok((snapshot.host_id, snapshot.snapshot_path));
@@ -2368,6 +2462,17 @@ pub(crate) fn identity_can_access_vm(identity: &ApiIdentity, vm: &VmRecord) -> b
     identity.is_admin() || vm.owner_key.as_deref() == Some(identity.tenant.as_str())
 }
 
+/// Capturing customer state is restricted to its tenant, including for admins.
+pub(crate) fn ensure_vm_ancestry_owner(tenant: &str, vm: &VmRecord) -> Result<(), OrchError> {
+    if vm.owner_key.as_deref() == Some(tenant) {
+        Ok(())
+    } else {
+        Err(OrchError::Forbidden(
+            "VM ancestry belongs to another tenant".into(),
+        ))
+    }
+}
+
 fn require_admin(identity: &ApiIdentity) -> Result<(), OrchError> {
     if identity.role == ApiRole::Admin {
         Ok(())
@@ -2394,7 +2499,7 @@ async fn enforce_vm_quota(state: &AppState, identity: &ApiIdentity) -> Result<()
 /// Reserve quota before placement, rather than merely counting active rows.
 /// The reservation id is the VM id carried through local and peer placement, so
 /// exactly one slot is consumed for the whole admission loop.
-async fn reserve_vm_quota(
+pub(crate) async fn reserve_vm_quota(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -2446,7 +2551,7 @@ async fn reserve_vm_quota(
     }
 }
 
-async fn release_vm_quota(
+pub(crate) async fn release_vm_quota(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -2791,7 +2896,7 @@ async fn resume_vm(
         Ok(Owner::Local) => match ops::get_local(&state, id) {
             Ok(vm) => {
                 ensure_vm_access(&identity, &vm)?;
-                ops::resume_local(&state, id).await?
+                ops::resume_local(&state, id, &identity.tenant).await?
             }
             Err(OrchError::NotFound(_)) => {
                 ops::recover_hibernated_on_stale_owner(&state, id, &identity).await?
@@ -2823,29 +2928,28 @@ async fn snapshot_vm(
     Path(id): Path<Uuid>,
     Json(body): Json<SnapshotRequest>,
 ) -> Result<Json<SnapshotResponse>, ApiError> {
+    let name = ops::validate_snapshot_name(body.name.clone())?;
     let out = match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(&state, id)?;
-            ensure_vm_access(&identity, &vm)?;
-            let path = ops::snapshot_local(&state, id, body.diff).await?;
-            let snapshot = state
-                .store
-                .lock()
-                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-                .get_snapshot(&path)
-                .map_err(store_err)?
-                .ok_or_else(|| OrchError::Internal("snapshot publication missing".into()))?;
+            // The caller's own tenant only, admins included; checked before
+            // the lifecycle state so another tenant never learns it.
+            ensure_vm_ancestry_owner(&identity.tenant, &ops::get_local(&state, id)?)?;
+            let node = ops::snapshot_local_named(&state, id, &identity.tenant, name).await?;
             SnapshotResponse {
-                snapshot_id: snapshot.snapshot_id,
+                snapshot_id: node.snapshot.snapshot_id,
+                parent_snapshot_id: node.parent_snapshot_id,
+                name: node.name,
             }
         }
         Owner::Remote(rpc) => {
             let diff = body.diff;
             let peer = Arc::clone(&state.peer);
             let identity = identity.clone();
-            tokio::task::spawn_blocking(move || peer.snapshot_remote(&rpc, id, diff, &identity))
-                .await
-                .map_err(|e| OrchError::Internal(format!("join: {e}")))??
+            tokio::task::spawn_blocking(move || {
+                peer.snapshot_remote(&rpc, id, diff, name, &identity)
+            })
+            .await
+            .map_err(|e| OrchError::Internal(format!("join: {e}")))??
         }
     };
     audit::record(
@@ -3068,6 +3172,32 @@ async fn fork_vm(
     Path(source_id): Path<Uuid>,
     Json(body): Json<ForkVmRequest>,
 ) -> Result<(StatusCode, Json<ForkVmResponse>), ApiError> {
+    let count = body.count.unwrap_or(1);
+    if count == 0 || count > tarit_types::MAX_FORK_COUNT {
+        return Err(OrchError::BadRequest(format!(
+            "count must be between 1 and {}",
+            tarit_types::MAX_FORK_COUNT
+        ))
+        .into());
+    }
+    if count > 1 || body.keep_snapshot {
+        if body.id.is_some() {
+            return Err(OrchError::BadRequest(
+                "id names the child of a single fork; it cannot be combined with count or \
+                 keep_snapshot"
+                    .into(),
+            )
+            .into());
+        }
+        return crate::checkpoints::fork_many(
+            &state,
+            &identity,
+            source_id,
+            count,
+            body.keep_snapshot,
+        )
+        .await;
+    }
     let fork_started = Instant::now();
     let child_id = body.id.unwrap_or_else(Uuid::new_v4);
     let existing_operation = if body.id.is_some() {
@@ -3088,6 +3218,7 @@ async fn fork_vm(
         }
         match get_vm_for_fork_replay(&state, &identity, child_id).await {
             Ok(child) => {
+                ensure_vm_ancestry_owner(&identity.tenant, &child)?;
                 if child.host_id != operation.target_host_id {
                     return Err(OrchError::Conflict(format!(
                         "fork child {child_id} is owned by unexpected host {}",
@@ -3128,11 +3259,14 @@ async fn fork_vm(
                     ))
                     .into());
                 }
+                let child = PublicVmRecord::from(child);
                 return Ok((
                     StatusCode::OK,
                     Json(ForkVmResponse {
                         source_vm_id: source_id,
-                        vm: PublicVmRecord::from(child),
+                        vm: child.clone(),
+                        vms: vec![child],
+                        snapshot_id: None,
                         metrics: None,
                     }),
                 ));
@@ -3158,7 +3292,7 @@ async fn fork_vm(
     let (source, remote_source) = match &owner {
         Owner::Local => {
             let source = ops::get_local(&state, source_id)?;
-            ensure_vm_access(&identity, &source)?;
+            ensure_vm_ancestry_owner(&identity.tenant, &source)?;
             (source, None)
         }
         Owner::Remote(rpc) => {
@@ -3178,6 +3312,7 @@ async fn fork_vm(
             .map_err(|error| {
                 OrchError::Internal(format!("cross-node fork lookup join: {error}"))
             })??;
+            ensure_vm_ancestry_owner(&identity.tenant, &source)?;
             (source, Some(rpc.clone()))
         }
     };
@@ -3276,7 +3411,6 @@ async fn fork_vm(
                 Some(child_id),
                 Some(identity.tenant.clone()),
                 Some(identity.api_key_id.clone()),
-                identity.is_admin(),
             )
             .await
             {
@@ -3302,7 +3436,7 @@ async fn fork_vm(
             )
         } else {
             let snapshot_started = Instant::now();
-            let snapshot = ops::snapshot_local_for_fork(&state, source_id, child_id).await?;
+            let snapshot = ops::snapshot_local_for_fork(&state, source_id, &identity.tenant, child_id).await?;
             let snapshot_artifact_us = elapsed_micros(snapshot_started);
             fork_phase_failpoint(child_id, "after_snapshot").await;
             let child_started = Instant::now();
@@ -3312,7 +3446,6 @@ async fn fork_vm(
                 Some(child_id),
                 Some(identity.tenant.clone()),
                 Some(identity.api_key_id.clone()),
-                identity.is_admin(),
             )
             .await
             {
@@ -3380,6 +3513,27 @@ async fn fork_vm(
             }
             return Err(error);
         }
+        // The child also keeps the source's idle timeout. Both policies are
+        // on this node only when the source runs here; a fork from another
+        // node starts without one.
+        if let (None, Some(source_owner)) = (&source_host, source.owner_key.as_deref()) {
+            if let Err(error) = crate::idle::inherit_idle_timeout(
+                &state,
+                source_id,
+                source_owner,
+                child_id,
+                &identity.tenant,
+            ) {
+                tracing::warn!(vm = %child_id, %error,
+                    "fork child did not inherit its source's idle timeout");
+            }
+        }
+        // The child descends from whatever snapshot its source did.
+        if source_host.is_none() {
+            if let Some(head) = ops::snapshot_head_local(&state, &source)? {
+                ops::set_snapshot_head_local(&state, child_id, &identity.tenant, Some(head));
+            }
+        }
         audit::record(
             &state,
             &identity,
@@ -3394,11 +3548,14 @@ async fn fork_vm(
                 None => format!("child_vm_id={child_id}"),
             }),
         );
+        let child = PublicVmRecord::from(child);
         Ok::<_, OrchError>((
             StatusCode::CREATED,
             Json(ForkVmResponse {
                 source_vm_id: source_id,
-                vm: PublicVmRecord::from(child),
+                vm: child.clone(),
+                vms: vec![child],
+                snapshot_id: None,
                 metrics: Some(metrics),
             }),
         ))
@@ -3463,6 +3620,7 @@ async fn execute_async(
     Extension(admission): Extension<AsyncExecutionAdmission>,
     Json(req): Json<ExecuteRequest>,
 ) -> Result<(StatusCode, Json<ExecutionRecord>), ApiError> {
+    state.config.api_keys.ensure_native_shell(&identity)?;
     // Tenant capacity first; VM and global capacity only once the caller is
     // authorised for the VM (see `execute_async_impl`).
     let tenant = admission.acquire_tenant(&identity.tenant)?;
@@ -3531,6 +3689,7 @@ async fn execute_async_impl(
             Owner::Local => {
                 ops::exec_local(
                     &state2,
+                    &identity.tenant,
                     &vm,
                     command.clone(),
                     timeout_ms,
@@ -3627,6 +3786,7 @@ async fn execute(
     Extension(identity): Extension<ApiIdentity>,
     Json(req): Json<ExecuteRequest>,
 ) -> Result<Json<ExecutionRecord>, ApiError> {
+    state.config.api_keys.ensure_native_shell(&identity)?;
     let result = execute_impl(&state, &identity, req).await;
     if result.is_ok() {
         state.metrics.inc_exec_total();
@@ -3651,7 +3811,15 @@ async fn execute_impl(
 
     let result = match owner {
         Owner::Local => {
-            ops::exec_local(state, &vm, command.clone(), timeout_ms, Some(gate_deadline)).await
+            ops::exec_local(
+                state,
+                &identity.tenant,
+                &vm,
+                command.clone(),
+                timeout_ms,
+                Some(gate_deadline),
+            )
+            .await
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
@@ -4116,6 +4284,27 @@ pub(crate) struct PublicSnapshot {
     memory_mib: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vcpus: Option<u8>,
+    /// The snapshot its VM descended from when this one was taken, if that
+    /// snapshot (or an ancestor of it) still exists on the same node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_snapshot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl From<ops::SnapshotNode> for PublicSnapshot {
+    fn from(node: ops::SnapshotNode) -> Self {
+        Self {
+            snapshot_id: node.snapshot.snapshot_id,
+            source_vm_id: node.snapshot.vm_id,
+            created_at: node.snapshot.created_at,
+            size_bytes: node.snapshot.size_bytes,
+            memory_mib: node.snapshot.memory_mib,
+            vcpus: node.snapshot.vcpus,
+            parent_snapshot_id: node.parent_snapshot_id,
+            name: node.name,
+        }
+    }
 }
 
 /// The caller tenant's snapshots on this node. Snapshot listing is scoped to
@@ -4126,16 +4315,9 @@ pub(crate) fn public_snapshots_local(
     identity: &ApiIdentity,
 ) -> Result<Vec<PublicSnapshot>, OrchError> {
     Ok(
-        ops::list_snapshots_local(state, Some(identity.tenant.as_str()))?
+        ops::snapshot_tree_local(state, Some(identity.tenant.as_str()))?
             .into_iter()
-            .map(|snapshot| PublicSnapshot {
-                snapshot_id: snapshot.snapshot_id,
-                source_vm_id: snapshot.vm_id,
-                created_at: snapshot.created_at,
-                size_bytes: snapshot.size_bytes,
-                memory_mib: snapshot.memory_mib,
-                vcpus: snapshot.vcpus,
-            })
+            .map(PublicSnapshot::from)
             .collect(),
     )
 }
@@ -4233,7 +4415,7 @@ async fn delete_snapshot(
 ) -> Result<StatusCode, ApiError> {
     // Scoped to the caller's own tenant for every role, admin included
     // (owner decision, 2026-11-13).
-    let (host_id, _) = resolve_snapshot_locator_for(&state, Some(&identity.tenant), id).await?;
+    let (host_id, _) = resolve_snapshot_locator_for(&state, &identity.tenant, id).await?;
     if host_id == state.config.host_id {
         ops::delete_snapshot_local(&state, Some(identity.tenant.as_str()), id).await?;
     } else {
@@ -4334,7 +4516,6 @@ async fn restore_branch(
             Some(child_id),
             Some(identity.tenant.clone()),
             Some(identity.api_key_id.clone()),
-            identity.is_admin(),
         )
         .await?;
         audit::record(
@@ -4741,22 +4922,13 @@ pub(crate) mod tests {
     pub(crate) static API_POSTGRES_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn admin_fork_reads_source_tenant_egress_without_granting_cross_tenant_access() {
+    fn admin_can_read_egress_policy_across_tenants() {
         let state = test_state();
         let source = Uuid::new_v4();
         insert_vm(&state, source, "tenant-b", VmStatus::Running);
         let admin = state.config.api_keys.resolve("admin-key").unwrap();
         let other = state.config.api_keys.resolve("tenant-a-key").unwrap();
         test_runtime().block_on(async {
-            // The empty default policy requires no child update. This exact
-            // inheritance path used to fail after creating an admin's child.
-            inherit_source_egress(&state, &admin, source, Uuid::new_v4())
-                .await
-                .unwrap();
-            assert!(matches!(
-                inherit_source_egress(&state, &other, source, Uuid::new_v4()).await,
-                Err(OrchError::Forbidden(_))
-            ));
             let expected = state
                 .store
                 .lock()
@@ -5367,7 +5539,14 @@ pub(crate) mod tests {
                 .install_test_control_runtime(id, PathBuf::from("must-not-receive-exec.sock"));
             let gate = state.supervisor.operation_gate(id).unwrap();
             let held = gate.lock_owned().await;
-            let queued = ops::exec_local(&state, &expected, "private command".into(), 1000, None);
+            let queued = ops::exec_local(
+                &state,
+                "tenant-a",
+                &expected,
+                "private command".into(),
+                1000,
+                None,
+            );
             tokio::pin!(queued);
             assert!(futures_util::poll!(&mut queued).is_pending());
             {
@@ -5380,7 +5559,15 @@ pub(crate) mod tests {
             assert!(matches!(queued.await, Err(OrchError::Conflict(_))));
             state.vm_cache.write().unwrap().get_mut(&id).unwrap().status = VmStatus::Hibernated;
             assert!(matches!(
-                ops::exec_local(&state, &expected, "private command".into(), 1000, None).await,
+                ops::exec_local(
+                    &state,
+                    "tenant-a",
+                    &expected,
+                    "private command".into(),
+                    1000,
+                    None
+                )
+                .await,
                 Err(OrchError::Conflict(_))
             ));
             assert!(state.lifecycle.lock().unwrap().is_empty());
@@ -5919,6 +6106,18 @@ pub(crate) mod tests {
             1
         );
 
+        for key in ["tenant-b-key", "admin-key"] {
+            for action in ["restore", "fork"] {
+                let response = runtime.block_on(request_json(
+                    app.clone(),
+                    "POST",
+                    &format!("/v1/branches/{branch_id}/{action}"),
+                    key,
+                    serde_json::json!({}),
+                ));
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
         let foreign_get = runtime.block_on(request_json(
             app.clone(),
             "GET",
@@ -6066,6 +6265,18 @@ pub(crate) mod tests {
             serde_json::json!({}),
         ));
         assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        for key in ["tenant-b-key", "admin-key"] {
+            for mode in ["read_only", "read_write"] {
+                let attach = runtime.block_on(request_json(
+                    app.clone(),
+                    "POST",
+                    "/v1/vms",
+                    key,
+                    serde_json::json!({"volumes":[{"volume_id":id,"mode":mode}]}),
+                ));
+                assert_eq!(attach.status(), StatusCode::NOT_FOUND, "{mode}");
+            }
+        }
         let foreign_delete = runtime.block_on(request_json(
             app.clone(),
             "DELETE",
@@ -6139,6 +6350,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn restore_and_wake_require_the_source_tenant_for_every_role() {
+        let state = test_state();
+        let snapshot = snapshot_fixture(&state, "tenant-b", false);
+        let id = Uuid::new_v4();
+        insert_vm(&state, id, "tenant-b", VmStatus::Hibernated);
+        let app = router(state);
+        let rt = test_runtime();
+        for key in ["tenant-a-key", "admin-key"] {
+            let response = rt.block_on(request_json(
+                app.clone(),
+                "POST",
+                "/v1/restore",
+                key,
+                serde_json::json!({"snapshot_id":snapshot.snapshot_id}),
+            ));
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let wake = rt.block_on(request_json(
+                app.clone(),
+                "POST",
+                &format!("/v1/vms/{id}/resume"),
+                key,
+                serde_json::json!({}),
+            ));
+            assert_eq!(wake.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[test]
     fn live_fork_rejects_foreign_and_nonrunning_sources_before_vmm_access() {
         let state = test_state();
         let foreign = Uuid::new_v4();
@@ -6148,14 +6387,18 @@ pub(crate) mod tests {
         let app = router(state);
         let rt = test_runtime();
 
-        let foreign_response = rt.block_on(request_json(
-            app.clone(),
-            "POST",
-            &format!("/v1/vms/{foreign}/fork"),
-            "tenant-a-key",
-            serde_json::json!({}),
-        ));
-        assert_eq!(foreign_response.status(), StatusCode::FORBIDDEN);
+        for key in ["tenant-a-key", "admin-key"] {
+            for action in ["fork", "snapshot", "hibernate"] {
+                let response = rt.block_on(request_json(
+                    app.clone(),
+                    "POST",
+                    &format!("/v1/vms/{foreign}/{action}"),
+                    key,
+                    serde_json::json!({}),
+                ));
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
+            }
+        }
 
         let paused_response = rt.block_on(request_json(
             app,
@@ -6651,6 +6894,342 @@ pub(crate) mod tests {
         });
     }
 
+    fn service_test_state() -> AppState {
+        let mut state = test_state();
+        state.config.api_keys = ApiKeyRegistry::from_plaintext_entries(vec![
+            ("tenant-a-key".into(), "tenant-a".into(), ApiRole::User, 1),
+            ("tenant-b-key".into(), "tenant-b".into(), ApiRole::User, 2),
+            ("admin-key".into(), "admin".into(), ApiRole::Admin, 0),
+            ("alice-key".into(), "svc.alice".into(), ApiRole::User, 1),
+            ("service-key".into(), "svc".into(), ApiRole::Service, 3),
+        ])
+        .unwrap();
+        state
+    }
+
+    fn acting_for(state: &AppState, tenant: &str) -> ApiIdentity {
+        state
+            .config
+            .api_keys
+            .resolve_acting("service-key", &[tenant.as_bytes()])
+            .unwrap()
+    }
+
+    async fn send_as(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        api_key: &str,
+        on_behalf_of: &[&str],
+        body: Option<serde_json::Value>,
+    ) -> Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("X-API-Key", api_key);
+        for tenant in on_behalf_of {
+            request = request.header("X-Tarit-On-Behalf-Of", *tenant);
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        app.clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn service_key_is_refused_without_a_tenant_in_its_namespace() {
+        let app = router(service_test_state());
+        let overlong = format!("svc.{}", "a".repeat(4096));
+        test_runtime().block_on(async {
+            for (key, tenants, expected) in [
+                (
+                    "service-key",
+                    &[overlong.as_str()][..],
+                    StatusCode::BAD_REQUEST,
+                ),
+                ("service-key", &[][..], StatusCode::FORBIDDEN),
+                ("service-key", &["svc"][..], StatusCode::FORBIDDEN),
+                ("service-key", &["tenant-a"][..], StatusCode::FORBIDDEN),
+                ("service-key", &["admin"][..], StatusCode::FORBIDDEN),
+                (
+                    "service-key",
+                    &["svc.a", "svc.b"][..],
+                    StatusCode::BAD_REQUEST,
+                ),
+                ("service-key", &["svc.a/b"][..], StatusCode::BAD_REQUEST),
+                ("tenant-a-key", &["svc.alice"][..], StatusCode::OK),
+                ("admin-key", &["svc.alice"][..], StatusCode::OK),
+                ("unknown-key", &["svc.alice"][..], StatusCode::UNAUTHORIZED),
+                // Unchanged: existing keys without the header.
+                ("tenant-a-key", &[][..], StatusCode::OK),
+                ("admin-key", &[][..], StatusCode::OK),
+                ("service-key", &["svc.alice"][..], StatusCode::OK),
+            ] {
+                let response = send_as(&app, "GET", "/v1/vms", key, tenants, None).await;
+                assert_eq!(response.status(), expected, "{key} {tenants:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn service_tenants_get_the_same_ownership_checks_as_their_own_keys() {
+        let state = service_test_state();
+        let alice_vm = Uuid::new_v4();
+        let bob_vm = Uuid::new_v4();
+        insert_vm(&state, alice_vm, "svc.alice", VmStatus::Running);
+        insert_vm(&state, bob_vm, "svc.bob", VmStatus::Hibernated);
+        let mut result = test_execution(bob_vm, ExecutionStatus::Completed);
+        result.owner_key = Some("svc.bob".into());
+        cache_execution(&state, &result);
+        let app = router(state.clone());
+        test_runtime().block_on(async {
+            let private_share = serde_json::json!({
+                "vm_id": bob_vm,
+                "guest_port": 8002,
+                "visibility": "private"
+            });
+            for (key, headers) in [
+                ("service-key", &["svc.alice"][..]),
+                ("alice-key", &["svc.bob"][..]),
+            ] {
+                let listed = send_as(&app, "GET", "/v1/vms", key, headers, None).await;
+                assert_eq!(listed.status(), StatusCode::OK);
+                let records: Vec<PublicVmRecord> =
+                    serde_json::from_value(response_json(listed).await).unwrap();
+                assert_eq!(
+                    records.iter().map(|vm| vm.id).collect::<Vec<_>>(),
+                    [alice_vm]
+                );
+                for (method, uri, body) in [
+                    ("GET", format!("/v1/vms/{bob_vm}"), None),
+                    ("GET", format!("/v1/executions/{}", result.id), None),
+                    ("POST", format!("/v1/vms/{bob_vm}/resume"), None),
+                    ("POST", "/v1/shares".into(), Some(private_share.clone())),
+                ] {
+                    let res = send_as(&app, method, &uri, key, headers, body).await;
+                    assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri}");
+                }
+            }
+            assert_eq!(
+                ops::get_local(&state, bob_vm).unwrap().status,
+                VmStatus::Hibernated
+            );
+        });
+    }
+
+    #[test]
+    fn service_tenants_have_per_tenant_quota_and_no_admin_bypass() {
+        let state = service_test_state();
+        insert_vm(&state, Uuid::new_v4(), "svc.alice", VmStatus::Running);
+        let alice = acting_for(&state, "svc.alice");
+        let bob = acting_for(&state, "svc.bob");
+        let rt = test_runtime();
+        // Alice's own limit is stricter than the service default.
+        assert_eq!(alice.max_vms, Some(1));
+        assert_eq!(bob.max_vms, Some(3));
+        assert!(matches!(
+            rt.block_on(reserve_vm_quota(&state, &alice, Uuid::new_v4())),
+            Err(OrchError::Forbidden(_))
+        ));
+        assert!(rt
+            .block_on(reserve_vm_quota(&state, &bob, Uuid::new_v4()))
+            .unwrap());
+
+        assert!(!alice.is_admin());
+        assert!(require_admin(&alice).is_err());
+        let mut req = CreateVmRequest {
+            boot_memory_mib: None,
+            id: None,
+            owner_key: None,
+            api_key_id: None,
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: Some("/dev/mem".into()),
+            image: None,
+            rootfs_path: None,
+            cmdline: None,
+            volumes: Vec::new(),
+            egress: None,
+            idle_timeout_secs: None,
+        };
+        assert!(matches!(
+            enforce_create_path_policy(&alice, &req),
+            Err(OrchError::Forbidden(_))
+        ));
+        req.kernel_path = None;
+        req.rootfs_path = Some("/etc/shadow".into());
+        assert!(matches!(
+            enforce_create_path_policy(&alice, &req),
+            Err(OrchError::Forbidden(_))
+        ));
+        req.rootfs_path = None;
+        let signed_policy = crate::image::ImageAdmissionPolicy {
+            require_signature: true,
+            cosign_key: Some("trusted.pub".into()),
+        };
+        assert!(matches!(
+            enforce_image_admission_policy(&alice, &req, &signed_policy),
+            Err(OrchError::Unprocessable(_))
+        ));
+        let admin = state.config.api_keys.resolve("admin-key").unwrap();
+        assert!(enforce_image_admission_policy(&admin, &req, &signed_policy).is_ok());
+    }
+
+    #[test]
+    fn service_tenants_cannot_restore_another_tenants_snapshot() {
+        let state = service_test_state();
+        let bob_snapshot = snapshot_fixture(&state, "svc.bob", false);
+        let admin_snapshot = snapshot_fixture(&state, "admin", false);
+        let tenant_snapshot = snapshot_fixture(&state, "tenant-a", false);
+        let alice = acting_for(&state, "svc.alice");
+        test_runtime().block_on(async {
+            let restore = |snapshot_id| {
+                restore_vm(
+                    State(state.clone()),
+                    Extension(alice.clone()),
+                    Json(RestoreRequest {
+                        target_memory_mib: None,
+                        snapshot_id,
+                        id: None,
+                    }),
+                )
+            };
+            let missing =
+                snapshot_error_response(restore(Uuid::new_v4()).await.err().unwrap()).await;
+            assert_eq!(missing.0, StatusCode::NOT_FOUND);
+            for snapshot in [&bob_snapshot, &admin_snapshot, &tenant_snapshot] {
+                let foreign =
+                    snapshot_error_response(restore(snapshot.snapshot_id).await.err().unwrap())
+                        .await;
+                assert_eq!(foreign, missing);
+            }
+        });
+        // Customer snapshots restore only into their own tenant, admin included.
+        let admin = state.config.api_keys.resolve("admin-key").unwrap();
+        assert!(test_runtime()
+            .block_on(resolve_snapshot_locator_for(
+                &state,
+                &admin.tenant,
+                bob_snapshot.snapshot_id
+            ))
+            .is_err());
+    }
+
+    #[test]
+    fn native_shell_routes_refuse_service_tenants_by_default() {
+        let state = service_test_state();
+        let alice_vm = Uuid::new_v4();
+        insert_vm(&state, alice_vm, "svc.alice", VmStatus::Running);
+        let app = router(state.clone());
+        let ssh_key = serde_json::json!({
+            "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g test@example"
+        });
+        // The operator can enable native shells for service tenants.
+        let mut enabled = service_test_state();
+        enabled.config.api_keys = enabled
+            .config
+            .api_keys
+            .clone()
+            .with_service_shell_access(true);
+        let enabled = router(enabled);
+        test_runtime().block_on(async {
+            for (method, uri, body) in [
+                (
+                    "POST",
+                    "/v1/execute".to_owned(),
+                    serde_json::json!({"vm_id": alice_vm, "command": "id"}),
+                ),
+                (
+                    "POST",
+                    "/v1/execute_async".to_owned(),
+                    serde_json::json!({"vm_id": alice_vm, "command": "id"}),
+                ),
+                (
+                    "POST",
+                    format!("/v1/vms/{alice_vm}/pty/sessions"),
+                    serde_json::json!({"cols": 80, "rows": 24}),
+                ),
+                ("POST", "/v1/ssh-keys".to_owned(), ssh_key.clone()),
+            ] {
+                let response = send_as(
+                    &app,
+                    method,
+                    &uri,
+                    "service-key",
+                    &["svc.alice"],
+                    Some(body),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+            }
+            let listed = send_as(
+                &app,
+                "GET",
+                &format!("/v1/vms/{alice_vm}/pty/sessions"),
+                "service-key",
+                &["svc.alice"],
+                None,
+            )
+            .await;
+            assert_eq!(listed.status(), StatusCode::FORBIDDEN);
+            assert!(state.pty_registry.list(alice_vm).is_empty());
+            // A direct tenant key keeps its SSH key registration.
+            let direct = send_as(
+                &app,
+                "POST",
+                "/v1/ssh-keys",
+                "tenant-a-key",
+                &[],
+                Some(ssh_key.clone()),
+            )
+            .await;
+            assert_eq!(direct.status(), StatusCode::CREATED);
+
+            let response = send_as(
+                &enabled,
+                "POST",
+                "/v1/ssh-keys",
+                "service-key",
+                &["svc.alice"],
+                Some(ssh_key),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+        });
+    }
+
+    #[test]
+    fn service_tenants_have_separate_rate_budgets_shared_with_their_direct_keys() {
+        let mut state = service_test_state();
+        state.config.api_requests_per_second = 1;
+        let app = router(state);
+        test_runtime().block_on(async {
+            for (key, tenants, expected) in [
+                ("service-key", &["svc.alice"][..], StatusCode::OK),
+                ("alice-key", &[][..], StatusCode::TOO_MANY_REQUESTS),
+                ("service-key", &["svc.bob"][..], StatusCode::OK),
+                (
+                    "service-key",
+                    &["svc.bob"][..],
+                    StatusCode::TOO_MANY_REQUESTS,
+                ),
+                ("service-key", &["svc.carol"][..], StatusCode::OK),
+                ("invalid-key", &[][..], StatusCode::UNAUTHORIZED),
+                ("tenant-a-key", &[][..], StatusCode::OK),
+            ] {
+                let response = send_as(&app, "GET", "/v1/vms", key, tenants, None).await;
+                assert_eq!(response.status(), expected, "{key} {tenants:?}");
+            }
+        });
+    }
+
     #[test]
     fn one_tenant_with_two_keys_can_use_the_full_authenticated_budget() {
         let mut state = test_state();
@@ -6913,6 +7492,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn busy_vm_conflict_adds_the_busy_code_and_keeps_its_text() {
+        let rt = test_runtime();
+        let id = Uuid::new_v4();
+        let busy = ApiError(OrchError::vm_busy(id)).into_response();
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        let value = rt.block_on(response_json(busy));
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "error": format!("conflict: VM {id} is busy with another operation"),
+                "code": "busy",
+            })
+        );
+
+        // Every other error keeps the plain envelope.
+        let conflict =
+            ApiError(OrchError::Conflict(format!("VM {id} already exists"))).into_response();
+        let value = rt.block_on(response_json(conflict));
+        assert_eq!(
+            value,
+            serde_json::json!({ "error": format!("conflict: VM {id} already exists") })
+        );
+    }
+
+    #[test]
     fn stopped_vms_are_deleted_from_public_list_semantics() {
         let state = test_state();
         insert_vm(&state, Uuid::new_v4(), "tenant-a", VmStatus::Stopped);
@@ -7138,6 +7742,7 @@ pub(crate) mod tests {
             cmdline: None,
             volumes: Vec::new(),
             egress: None,
+            idle_timeout_secs: None,
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),
@@ -8152,7 +8757,7 @@ pub(crate) mod tests {
         test_state_with_audit().0
     }
 
-    fn test_state_with_audit() -> (AppState, tokio::sync::mpsc::Receiver<StoreWrite>) {
+    pub(crate) fn test_state_with_audit() -> (AppState, tokio::sync::mpsc::Receiver<StoreWrite>) {
         let test_root = PathBuf::from(format!("target/taritd-api-test-{}", unsafe {
             libc::geteuid()
         }));
@@ -8186,6 +8791,8 @@ pub(crate) mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -8217,6 +8824,7 @@ pub(crate) mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 10_000,
             share_idle_timeout_secs: 300,
+            share_private_forward_headers: None,
         };
         let store = Arc::new(Mutex::new(Store::open(":memory:").unwrap()));
         let shares = ShareRepository::new(Arc::clone(&store), None);
@@ -8235,6 +8843,9 @@ pub(crate) mod tests {
                 lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
                 terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
                 pty_registry: Arc::new(PtyRegistry::default()),
+                activity: Default::default(),
+                agent_limits: Default::default(),
+                egress_names: Default::default(),
                 supervisor: Arc::new(VmmSupervisor::new(config.clone())),
                 scheduler: Arc::new(Scheduler::new(config)),
                 peer: Arc::new(PeerClient::new("peer-secret".into())),
@@ -8247,7 +8858,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn test_runtime() -> tokio::runtime::Runtime {
+    pub(crate) fn test_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -8280,7 +8891,7 @@ pub(crate) mod tests {
         state.vm_cache.write().unwrap().insert(id, record);
     }
 
-    async fn request_json(
+    pub(crate) async fn request_json(
         app: Router,
         method: &str,
         uri: &str,
@@ -8339,7 +8950,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    async fn response_json(response: Response) -> serde_json::Value {
+    pub(crate) async fn response_json(response: Response) -> serde_json::Value {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&body).unwrap()
     }

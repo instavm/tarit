@@ -40,6 +40,7 @@ pub(crate) async fn create_ssh_key(
     Extension(identity): Extension<ApiIdentity>,
     Json(req): Json<CreateSshKeyRequest>,
 ) -> Result<(StatusCode, Json<SshKeyResponse>), ApiError> {
+    state.config.api_keys.ensure_native_shell(&identity)?;
     let parsed = parse_openssh_public_key(&req.public_key)?;
     let record = SshKeyRecord {
         id: Uuid::new_v4(),

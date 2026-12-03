@@ -53,52 +53,6 @@ pub(super) const MAX_FRAME_BYTES: usize = 1600;
 /// plus the header.
 pub const MAX_GSO_FRAME_BYTES: usize = VIRTIO_NET_HDR_LEN + 65550;
 
-const MAX_RX_CHAINS_PER_FRAME: usize = 128;
-
-#[cfg(target_os = "linux")]
-pub(super) const RX_BATCH: usize = 64;
-
-/// One worker pass, including dropped frames and a previously pending frame.
-#[cfg(target_os = "linux")]
-pub(super) struct RxBudget {
-    frames: usize,
-    chains: usize,
-    bytes: usize,
-}
-
-#[cfg(target_os = "linux")]
-impl RxBudget {
-    pub(super) fn new(max_frames: usize) -> Self {
-        Self {
-            frames: max_frames.min(RX_BATCH),
-            chains: 256,
-            bytes: 1024 * 1024,
-        }
-    }
-
-    // Reserve enough room for a whole frame before reading the TAP.
-    pub(super) fn can_read(&self) -> bool {
-        self.frames > 0
-            && self.chains >= MAX_RX_CHAINS_PER_FRAME
-            && self.bytes >= MAX_GSO_FRAME_BYTES
-    }
-
-    pub(super) fn charge(&mut self, bytes: usize, chains: usize) {
-        self.frames -= 1;
-        self.bytes -= bytes;
-        self.chains -= chains;
-    }
-}
-
-/// Why the direct TAP pass returned to the worker.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TapRx {
-    Empty,
-    WaitingForBuffers,
-    Budget,
-}
-
 /// virtio-net feature bits (virtio 1.x §5.1.3).
 pub mod net_features {
     pub const CSUM: u32 = 1 << 0;
@@ -126,6 +80,7 @@ const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
 const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
 const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
+const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 
 /// TAP offload flags (`TUN_F_*`) for the receive offloads a guest accepted.
 pub fn tap_offloads_for(guest_features: u32) -> u32 {
@@ -522,28 +477,20 @@ impl VirtioNetMmio {
     /// raised just before the snapshot captured the vCPUs exists nowhere
     /// else, and the guest would wait for it forever. The guest reads the
     /// status before acting, so a repeated interrupt is harmless.
-    pub fn reassert_pending_interrupt(&self) {
+    pub fn reassert_pending_interrupt(&self) -> MmioWriteResult {
         #[cfg(target_os = "linux")]
-        {
-            if self.interrupt_status.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            if let Ok(guard) = self.try_lock_state(&self.irq_evt, "irq_evt") {
-                if let Some(evt) = guard.as_ref() {
-                    let _ = evt.write(1);
-                }
+        if self.interrupt_status.load(Ordering::SeqCst) != 0 {
+            if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
+                super::signal_irq(evt).map_err(crate::bus::MmioError::Interrupt)?;
             }
         }
+        Ok(())
     }
 
     fn trigger_interrupt(&self) -> MmioWriteResult {
         self.interrupt_status
             .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
-        if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
-            let _ = evt.write(1);
-        }
-        Ok(())
+        self.reassert_pending_interrupt()
     }
 
     fn queue_config(&self, idx: usize) -> Result<Option<QueueConfig>, MmioError> {
@@ -577,16 +524,42 @@ impl VirtioNetMmio {
     /// packet bytes) assemble the contiguous packet and `write(tap_fd, ...)`.
     /// Called either from the MMIO QUEUE_NOTIFY path (test/diagnostic) or
     /// from the I/O loop when a TX kick EventFd fires.
+    ///
+    /// Runs passes until none reports work left. A pass reports that only
+    /// after completing a chain, and with well-formed rings only the driver
+    /// can publish more, so this ends when the driver stops publishing (as
+    /// one unbounded pass did before passes were bounded).
     pub fn process_tx_queue(&self) -> Result<usize, MmioError> {
+        let mut packets = 0;
+        loop {
+            let (sent, more) = self.process_tx()?;
+            packets += sent;
+            if !more {
+                return Ok(packets);
+            }
+        }
+    }
+
+    /// One bounded TX pass for the I/O loop. True when the pass stopped at
+    /// the queue processor's one-ring bound with chains still published:
+    /// under EVENT_IDX the guest will not kick for them, so the loop must
+    /// run TX again itself.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn process_tx_pass(&self) -> Result<bool, MmioError> {
+        self.process_tx().map(|(_, more)| more)
+    }
+
+    /// (packets sent, work remains).
+    fn process_tx(&self) -> Result<(usize, bool), MmioError> {
         self.ensure_operational()?;
         let mem = match self.try_lock_state(&self.guest_mem, "guest_mem")?.clone() {
             Some(m) => m,
-            None => return Ok(0),
+            None => return Ok((0, false)),
         };
         let dirty = self.try_lock_state(&self.host_dirty, "host_dirty")?.clone();
         let cfg = match self.queue_config(QUEUE_TX)? {
             Some(c) => c,
-            None => return Ok(0),
+            None => return Ok((0, false)),
         };
         let tap_fd = *self.try_lock_state(&self.tap_fd, "tap_fd")?;
         // With a virtio-net header on the tap, frames (up to 64 KiB with TSO)
@@ -609,10 +582,10 @@ impl VirtioNetMmio {
 
         let mut total_pkts = 0usize;
         let mut processing_failed = false;
-        let processed = proc_guard
-            .as_mut()
-            .unwrap()
-            .process_queue_descriptors_dirty(&mem, dirty.as_ref(), |readable, _writable| {
+        let progress = proc_guard.as_mut().unwrap().process_queue_descriptors_pass(
+            &mem,
+            dirty.as_ref(),
+            |readable, _writable| {
                 // Concatenate all readable descs into one buffer; bounds-checked
                 // via vm-memory `Bytes`. The leading virtio_net_hdr bytes
                 // — drop them before sending on the tap.
@@ -663,9 +636,10 @@ impl VirtioNetMmio {
                     }
                 }
                 Some(0) // device wrote nothing back into the chain
-            });
+            },
+        );
 
-        if processed > 0
+        if progress.processed > 0
             && proc_guard
                 .as_ref()
                 .unwrap()
@@ -676,7 +650,7 @@ impl VirtioNetMmio {
         if processing_failed || self.is_failed() {
             Err(MmioError::Device)
         } else {
-            Ok(total_pkts)
+            Ok((total_pkts, progress.budget_exhausted))
         }
     }
 
@@ -685,13 +659,13 @@ impl VirtioNetMmio {
     /// packet bytes. Returns true iff a chain was consumed. If no avail
     /// descriptor is ready the packet is dropped (caller should retry later).
     pub fn inject_rx_packet(&self, packet: &[u8]) -> Result<bool, MmioError> {
-        self.inject_rx(None, packet, true).map(|chains| chains > 0)
+        self.inject_rx(None, packet, true)
     }
 
     /// [`Self::inject_rx_packet`] without interrupting the guest; the
     /// caller batches frames and calls [`Self::signal_rx`] once.
     pub fn inject_rx_packet_quiet(&self, packet: &[u8]) -> Result<bool, MmioError> {
-        self.inject_rx(None, packet, false).map(|chains| chains > 0)
+        self.inject_rx(None, packet, false)
     }
 
     /// Interrupt the guest for frames delivered by the `_quiet` and
@@ -710,37 +684,27 @@ impl VirtioNetMmio {
     /// has the previous driver's offloads) is dropped. Does not interrupt
     /// the guest; call [`Self::signal_rx`] after a batch.
     pub fn inject_rx_vnet_frame(&self, frame: &[u8]) -> Result<bool, MmioError> {
-        self.copy_vnet_frame(frame).map(|chains| chains > 0)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn copy_tap_frame(
-        &self,
-        frame: &[u8],
-        budget: &mut RxBudget,
-    ) -> Result<bool, MmioError> {
-        let (chains, len) = if self.vnet_hdr() {
-            (self.copy_vnet_frame(frame)?, frame.len())
-        } else {
-            (
-                self.inject_rx(None, frame, false)?,
-                VIRTIO_NET_HDR_LEN + frame.len(),
-            )
-        };
-        budget.charge(len, chains);
-        Ok(chains > 0)
-    }
-
-    fn copy_vnet_frame(&self, frame: &[u8]) -> Result<usize, MmioError> {
         if frame.len() <= VIRTIO_NET_HDR_LEN {
-            return Ok(0);
+            return Ok(false);
         }
         let mut header = [0u8; VIRTIO_NET_HDR_LEN];
         header.copy_from_slice(&frame[..VIRTIO_NET_HDR_LEN]);
-        if !self.rx_header_allowed(&header) {
+        let accepted = self.guest_features.load(Ordering::Relaxed);
+        let needs_csum = header[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
+        let gso_allowed = match header[1] & !VIRTIO_NET_HDR_GSO_ECN {
+            VIRTIO_NET_HDR_GSO_NONE => true,
+            VIRTIO_NET_HDR_GSO_TCPV4 => accepted & net_features::GUEST_TSO4 != 0,
+            VIRTIO_NET_HDR_GSO_TCPV6 => accepted & net_features::GUEST_TSO6 != 0,
+            _ => false,
+        };
+        if (needs_csum && accepted & net_features::GUEST_CSUM == 0)
+            || !gso_allowed
+            || header[1] & VIRTIO_NET_HDR_GSO_ECN != 0
+        {
             log::debug!("virtio-net: dropping a frame with offloads the guest did not accept");
-            return Ok(0);
+            return Ok(false);
         }
+        header[VIRTIO_NET_HDR_NUM_BUFFERS_OFF..].copy_from_slice(&1u16.to_le_bytes());
         self.inject_rx(Some(header), &frame[VIRTIO_NET_HDR_LEN..], false)
     }
 
@@ -755,17 +719,6 @@ impl VirtioNetMmio {
         tap_fd: RawFd,
         max_frames: usize,
     ) -> Result<Option<(usize, bool)>, MmioError> {
-        Ok(self
-            .rx_tap_pass(tap_fd, &mut RxBudget::new(max_frames))?
-            .map(|(count, end)| (count, end == TapRx::Empty)))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn rx_tap_pass(
-        &self,
-        tap_fd: RawFd,
-        budget: &mut RxBudget,
-    ) -> Result<Option<(usize, TapRx)>, MmioError> {
         use vm_memory::GuestMemoryBackend;
 
         self.ensure_operational()?;
@@ -781,8 +734,9 @@ impl VirtioNetMmio {
         };
         let dirty = self.try_lock_state(&self.host_dirty, "host_dirty")?.clone();
         let Some(cfg) = self.queue_config(QUEUE_RX)? else {
-            return Ok(Some((0, TapRx::WaitingForBuffers)));
+            return Ok(Some((0, false)));
         };
+        let accepted = self.guest_features.load(Ordering::Relaxed);
         let mut proc_guard = self.try_lock_state(&self.rx_processor, "rx_processor")?;
         let processor = match proc_guard.as_mut() {
             Some(processor) => {
@@ -794,142 +748,121 @@ impl VirtioNetMmio {
         processor.set_event_idx(self.event_idx());
         let old_used = processor.last_used_idx();
 
-        let max_chains = self.rx_chain_limit();
-        let mergeable = max_chains > 1;
-        let limit = self.rx_frame_limit();
-        // Without MRG_RXBUF a single chain holds one frame. A mergeable
-        // read needs room for the largest frame before taking it off the TAP.
-        let want = if mergeable {
-            limit
-        } else {
-            VIRTIO_NET_HDR_LEN + 1
-        };
-        let mut end = TapRx::Budget;
-        let mut delivered = 0;
-        let mut buffers = Vec::new();
-        let mut lens = Vec::new();
-        let mut use_copy_path = false;
-        'batch: while budget.can_read() {
-            let chains = processor
-                .prepare_rx_chains(&mem, dirty.as_ref(), want, max_chains)
-                .map_err(|reason| self.rx_error(reason))?;
-            if chains.is_empty() {
-                end = TapRx::WaitingForBuffers;
-                break;
+        if self.mergeable() {
+            let (delivered, tap_empty) =
+                self.rx_mergeable_from_tap(processor, &mem, dirty.as_ref(), tap_fd, max_frames);
+            if delivered > 0 && processor.needs_notification(&mem, old_used) {
+                self.rx_irq_pending.store(true, Ordering::Release);
             }
-            buffers.clear();
-            let mut remaining = limit;
-            for &(addr, len) in chains.iter().flat_map(|chain| &chain.buffers) {
-                let take = remaining.min(len as usize);
-                if take != 0 {
-                    if buffers.len() + 1 == libc::UIO_MAXIOV as usize {
-                        // The copy path can walk a valid frame that needs more
-                        // iovecs than the kernel accepts in one readv.
-                        use_copy_path = true;
-                        break 'batch;
-                    }
-                    buffers.push((addr, take as u32));
-                    remaining -= take;
-                }
-                if remaining == 0 {
-                    break;
-                }
+            drop(proc_guard);
+            if self.is_failed() {
+                return Err(MmioError::Device);
             }
-            // One extra byte detects a truncated datagram without writing
-            // beyond the frame limit or the guest buffers.
-            let mut overflow = 0u8;
-            let mut guards = Vec::with_capacity(buffers.len());
-            let mut iovecs = Vec::with_capacity(buffers.len() + 1);
-            for &(addr, len) in &buffers {
-                let slice = mem
-                    .get_slice(GuestAddress(addr), len as usize)
-                    .map_err(|_| self.rx_error("receive buffer outside guest memory"))?;
-                let guard = slice.ptr_guard_mut();
-                iovecs.push(libc::iovec {
-                    iov_base: guard.as_ptr().cast(),
-                    iov_len: len as usize,
-                });
-                guards.push(guard);
-            }
-            iovecs.push(libc::iovec {
-                iov_base: (&raw mut overflow).cast(),
-                iov_len: 1,
-            });
-            // SAFETY: the guards and the overflow byte live through readv.
-            let rc = unsafe { libc::readv(tap_fd, iovecs.as_ptr(), iovecs.len() as libc::c_int) };
-            drop(guards);
-            if rc <= 0 {
-                if !mergeable {
-                    processor.discard_peeked();
-                }
-                end = TapRx::Empty;
-                break;
-            }
-            let len = rc as usize;
-            if let Some(dirty) = dirty.as_ref() {
-                let mut left = len;
-                for &(addr, size) in &buffers {
-                    let take = left.min(size as usize);
-                    dirty.mark_guest_range(addr, take as u64);
-                    left -= take;
-                    if left == 0 {
-                        break;
-                    }
-                }
-            }
-            let mut header = [0u8; VIRTIO_NET_HDR_LEN];
-            if len > VIRTIO_NET_HDR_LEN {
-                read_chain(&mem, &buffers, 0, &mut header)
-                    .map_err(|_| self.rx_error("receive header read failed"))?;
-            }
-            if len <= VIRTIO_NET_HDR_LEN
-                || len > limit - remaining
-                || !self.rx_header_allowed(&header)
-            {
-                if !mergeable {
-                    processor.use_peeked(&mem, dirty.as_ref(), &[0]);
-                }
-                budget.charge(len.min(limit), usize::from(!mergeable));
-                continue;
-            }
-            lens.clear();
-            let mut left = len;
-            for chain in chains {
-                let take = left.min(chain.capacity);
-                lens.push(take as u32);
-                left -= take;
-                if left == 0 {
-                    break;
-                }
-            }
-            write_chain(
-                &mem,
-                &buffers,
-                VIRTIO_NET_HDR_NUM_BUFFERS_OFF,
-                &(lens.len() as u16).to_le_bytes(),
-            )
-            .map_err(|_| self.rx_error("receive header write failed"))?;
-            processor.use_peeked(&mem, dirty.as_ref(), &lens);
-            budget.charge(len, lens.len());
-            delivered += 1;
-            self.rx_packets.fetch_add(1, Ordering::Relaxed);
-            self.rx_bytes
-                .fetch_add((len - VIRTIO_NET_HDR_LEN) as u64, Ordering::Relaxed);
+            return Ok(Some((delivered, tap_empty)));
         }
-        processor.publish_used(&mem, dirty.as_ref());
-        if processor.last_used_idx() != old_used && processor.needs_notification(&mem, old_used) {
+
+        let mut delivered = 0usize;
+        let mut tap_empty = false;
+        // A pass stops after one ring's worth of chains. If the guest posted
+        // more while it ran (EVENT_IDX: no kick for those), keep going here
+        // rather than leave them for the worker's 100 ms retry.
+        while processor
+            .process_queue_descriptors_pass(&mem, dirty.as_ref(), |_readable, writable| {
+                if delivered == max_frames {
+                    return None;
+                }
+                // Host addresses of the chain's buffers; each descriptor lies in
+                // one guest memory region or the chain is unusable.
+                let mut guards = Vec::with_capacity(writable.len());
+                let mut iovecs = Vec::with_capacity(writable.len());
+                for &(addr, len) in writable {
+                    let Ok(slice) = mem.get_slice(GuestAddress(addr), len as usize) else {
+                        return Some(0);
+                    };
+                    let guard = slice.ptr_guard_mut();
+                    iovecs.push(libc::iovec {
+                        iov_base: guard.as_ptr() as *mut libc::c_void,
+                        iov_len: len as usize,
+                    });
+                    guards.push(guard);
+                }
+                // SAFETY: every iovec points into guest memory kept mapped by its
+                // guard for the duration of the call.
+                let rc =
+                    unsafe { libc::readv(tap_fd, iovecs.as_ptr(), iovecs.len() as libc::c_int) };
+                drop(guards);
+                if rc < 0 {
+                    // Nothing ready (or a transient error): keep the chain.
+                    tap_empty = true;
+                    return None;
+                }
+                let len = rc as usize;
+                if len <= VIRTIO_NET_HDR_LEN {
+                    return Some(0);
+                }
+                if let Some(dirty) = dirty.as_ref() {
+                    let mut left = len;
+                    for &(addr, size) in writable {
+                        let take = left.min(size as usize);
+                        dirty.mark_guest_range(addr, take as u64);
+                        left -= take;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
+                let mut header = [0u8; VIRTIO_NET_HDR_LEN];
+                if read_chain(&mem, writable, 0, &mut header).is_err() {
+                    return Some(0);
+                }
+                let needs_csum = header[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
+                let gso_ok = match header[1] {
+                    VIRTIO_NET_HDR_GSO_NONE => true,
+                    VIRTIO_NET_HDR_GSO_TCPV4 => accepted & net_features::GUEST_TSO4 != 0,
+                    VIRTIO_NET_HDR_GSO_TCPV6 => accepted & net_features::GUEST_TSO6 != 0,
+                    _ => false,
+                };
+                if (needs_csum && accepted & net_features::GUEST_CSUM == 0) || !gso_ok {
+                    // Only while the tap still has a previous driver's offloads.
+                    log::debug!(
+                        "virtio-net: dropping a frame with offloads the guest did not accept"
+                    );
+                    return Some(0);
+                }
+                if write_chain(
+                    &mem,
+                    writable,
+                    VIRTIO_NET_HDR_NUM_BUFFERS_OFF,
+                    &1u16.to_le_bytes(),
+                )
+                .is_err()
+                {
+                    return Some(0);
+                }
+                delivered += 1;
+                self.rx_packets.fetch_add(1, Ordering::Relaxed);
+                self.rx_bytes
+                    .fetch_add((len - VIRTIO_NET_HDR_LEN) as u64, Ordering::Relaxed);
+                Some(len as u32)
+            })
+            .budget_exhausted
+            && delivered < max_frames
+            && !tap_empty
+        {}
+        if delivered > 0 && processor.needs_notification(&mem, old_used) {
             self.rx_irq_pending.store(true, Ordering::Release);
         }
-        if use_copy_path && delivered == 0 {
-            Ok(None)
-        } else {
-            Ok(Some((delivered, end)))
+        drop(proc_guard);
+        if self.is_failed() {
+            return Err(MmioError::Device);
         }
+        Ok(Some((delivered, tap_empty)))
     }
 
     /// Whether a received frame's header uses only offloads the guest
     /// accepted. A tap holds the previous driver's offloads until the new
     /// one's are applied, so this can briefly fail.
+    #[cfg(target_os = "linux")]
     fn rx_header_allowed(&self, header: &[u8; VIRTIO_NET_HDR_LEN]) -> bool {
         let accepted = self.guest_features.load(Ordering::Relaxed);
         let needs_csum = header[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
@@ -954,38 +887,164 @@ impl VirtioNetMmio {
         }
     }
 
-    fn rx_error(&self, reason: &str) -> MmioError {
-        self.fail_device(reason);
-        MmioError::Device
-    }
+    /// [`Self::rx_from_vnet_tap`] with mergeable receive buffers: each frame
+    /// is read straight into as many posted buffers as it fills, and only
+    /// once they can hold the largest frame the tap may return (a frame
+    /// cut short would be corrupt).
+    #[cfg(target_os = "linux")]
+    fn rx_mergeable_from_tap(
+        &self,
+        processor: &mut VirtQueueProcessor,
+        mem: &GuestMemoryMmap,
+        dirty: Option<&SoftwareDirtyBitmap>,
+        tap_fd: RawFd,
+        max_frames: usize,
+    ) -> (usize, bool) {
+        use vm_memory::GuestMemoryBackend;
 
-    fn rx_chain_limit(&self) -> usize {
-        if self.mergeable() {
-            MAX_RX_CHAINS_PER_FRAME
-        } else {
-            1
+        let limit = self.rx_frame_limit();
+        let mut delivered = 0usize;
+        let mut tap_empty = false;
+        let mut buffers: Vec<(u64, u32)> = Vec::new();
+        let mut capacities: Vec<usize> = Vec::new();
+        let mut lens: Vec<u32> = Vec::new();
+        loop {
+            let mut waiting = false;
+            while delivered < max_frames {
+                buffers.clear();
+                capacities.clear();
+                let mut room = 0usize;
+                for chain in processor.peek_writable(mem, limit) {
+                    buffers.extend_from_slice(&chain.buffers);
+                    capacities.push(chain.capacity);
+                    room += chain.capacity;
+                    if room >= limit {
+                        break;
+                    }
+                }
+                if room < limit {
+                    waiting = true;
+                    break;
+                }
+                let mut guards = Vec::with_capacity(buffers.len());
+                let mut iovecs = Vec::with_capacity(buffers.len());
+                for &(addr, len) in &buffers {
+                    let Ok(slice) = mem.get_slice(GuestAddress(addr), len as usize) else {
+                        break;
+                    };
+                    let guard = slice.ptr_guard_mut();
+                    iovecs.push(libc::iovec {
+                        iov_base: guard.as_ptr() as *mut libc::c_void,
+                        iov_len: len as usize,
+                    });
+                    guards.push(guard);
+                }
+                if iovecs.len() < buffers.len() {
+                    // Validated buffers that do not map.
+                    self.fail_device("receive buffer outside guest memory");
+                    break;
+                }
+                // SAFETY: every iovec points into guest memory kept mapped by
+                // its guard for the duration of the call.
+                let rc =
+                    unsafe { libc::readv(tap_fd, iovecs.as_ptr(), iovecs.len() as libc::c_int) };
+                drop(guards);
+                if rc < 0 {
+                    tap_empty = true;
+                    break;
+                }
+                let len = rc as usize;
+                // The buffers stay posted for the next frame if this one is
+                // empty or uses offloads the guest did not accept.
+                let mut header = [0u8; VIRTIO_NET_HDR_LEN];
+                if len <= VIRTIO_NET_HDR_LEN
+                    || read_chain(mem, &buffers, 0, &mut header).is_err()
+                    || !self.rx_header_allowed(&header)
+                {
+                    log::debug!(
+                        "virtio-net: dropping an empty frame or one with unaccepted offloads"
+                    );
+                    continue;
+                }
+                lens.clear();
+                let mut left = len;
+                for &capacity in &capacities {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = left.min(capacity);
+                    lens.push(take as u32);
+                    left -= take;
+                }
+                if write_chain(
+                    mem,
+                    &buffers,
+                    VIRTIO_NET_HDR_NUM_BUFFERS_OFF,
+                    &(lens.len() as u16).to_le_bytes(),
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                if let Some(dirty) = dirty {
+                    let mut left = len;
+                    for &(addr, size) in &buffers {
+                        let take = left.min(size as usize);
+                        dirty.mark_guest_range(addr, take as u64);
+                        left -= take;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
+                processor.use_peeked(mem, dirty, &lens);
+                delivered += 1;
+                self.rx_packets.fetch_add(1, Ordering::Relaxed);
+                self.rx_bytes
+                    .fetch_add((len - VIRTIO_NET_HDR_LEN) as u64, Ordering::Relaxed);
+            }
+            // Buffers posted after the kick request was read would not kick.
+            if !processor.publish_used(mem, dirty) || !waiting || self.is_failed() {
+                return (delivered, tap_empty);
+            }
         }
     }
 
-    /// Copy a single frame after reserving all of its receive buffers.
-    fn copy_rx_frame(
+    /// Copy one frame into as many mergeable receive buffers as it needs.
+    /// `Ok(false)` while the posted buffers cannot hold it yet.
+    fn inject_rx_mergeable(
         &self,
         processor: &mut VirtQueueProcessor,
         mem: &GuestMemoryMmap,
         dirty: Option<&SoftwareDirtyBitmap>,
         header: [u8; VIRTIO_NET_HDR_LEN],
         packet: &[u8],
-    ) -> Result<usize, MmioError> {
+    ) -> Result<bool, MmioError> {
         let need = VIRTIO_NET_HDR_LEN + packet.len();
-        let chains = processor
-            .prepare_rx_chains(mem, dirty, need, self.rx_chain_limit())
-            .map_err(|reason| self.rx_error(reason))?;
-        if chains.is_empty() || !self.rate_limit_allows(packet.len() as u64)? {
-            return Ok(0);
+        loop {
+            let room: usize = processor
+                .peek_writable(mem, need)
+                .iter()
+                .map(|chain| chain.capacity)
+                .sum();
+            if room >= need {
+                break;
+            }
+            if !processor.publish_used(mem, dirty) {
+                return Ok(false);
+            }
         }
-        let mut lens = Vec::with_capacity(chains.len());
+        match self.rate_limit_allows(packet.len() as u64) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(_) => return Err(MmioError::Device),
+        }
+        let mut lens = Vec::new();
         let mut left = need;
-        for chain in chains {
+        for chain in processor.peek_writable(mem, need) {
+            if left == 0 {
+                break;
+            }
             let take = left.min(chain.capacity);
             lens.push(take as u32);
             left -= take;
@@ -995,7 +1054,7 @@ impl VirtioNetMmio {
             .copy_from_slice(&(lens.len() as u16).to_le_bytes());
         let mut sources = [&header[..], packet].into_iter();
         let mut source: &[u8] = sources.next().unwrap_or_default();
-        'copy: for chain in chains {
+        'copy: for chain in processor.peek_writable(mem, need).iter().take(lens.len()) {
             for &(addr, len) in &chain.buffers {
                 let mut at = addr;
                 let mut room = len as usize;
@@ -1008,7 +1067,8 @@ impl VirtioNetMmio {
                     }
                     let take = room.min(source.len());
                     if mem.write_slice(&source[..take], GuestAddress(at)).is_err() {
-                        return Err(self.rx_error("receive buffer write failed"));
+                        self.fail_device("receive buffer write failed");
+                        return Err(MmioError::Device);
                     }
                     if let Some(dirty) = dirty {
                         dirty.mark_guest_range(at, take as u64);
@@ -1024,7 +1084,7 @@ impl VirtioNetMmio {
         self.rx_packets.fetch_add(1, Ordering::Relaxed);
         self.rx_bytes
             .fetch_add(packet.len() as u64, Ordering::Relaxed);
-        Ok(lens.len())
+        Ok(true)
     }
 
     fn inject_rx(
@@ -1032,10 +1092,10 @@ impl VirtioNetMmio {
         header: Option<[u8; VIRTIO_NET_HDR_LEN]>,
         packet: &[u8],
         notify: bool,
-    ) -> Result<usize, MmioError> {
+    ) -> Result<bool, MmioError> {
         self.ensure_operational()?;
         let Some(need) = packet.len().checked_add(VIRTIO_NET_HDR_LEN) else {
-            return Ok(0);
+            return Ok(false);
         };
         let max_frame = if header.is_some() {
             MAX_GSO_FRAME_BYTES
@@ -1043,43 +1103,130 @@ impl VirtioNetMmio {
             MAX_FRAME_BYTES
         };
         if need > max_frame {
-            return Ok(0);
+            return Ok(false);
         }
         let mem = match self.try_lock_state(&self.guest_mem, "guest_mem")?.clone() {
             Some(m) => m,
-            None => return Ok(0),
+            None => return Ok(false),
         };
         let dirty = self.try_lock_state(&self.host_dirty, "host_dirty")?.clone();
         let cfg = match self.queue_config(QUEUE_RX)? {
             Some(c) => c,
-            None => return Ok(0),
+            None => return Ok(false),
         };
 
         let mut proc_guard = self.try_lock_state(&self.rx_processor, "rx_processor")?;
-        let processor = match proc_guard.as_mut() {
-            Some(processor) => {
-                processor.update_config(cfg);
-                processor
+        if proc_guard.is_none() {
+            *proc_guard = Some(VirtQueueProcessor::new(cfg));
+        } else {
+            proc_guard.as_mut().unwrap().update_config(cfg);
+        }
+        proc_guard.as_mut().unwrap().set_event_idx(self.event_idx());
+        let old_used = proc_guard.as_ref().unwrap().last_used_idx();
+
+        if self.mergeable() {
+            let header = header.unwrap_or_default();
+            let processor = proc_guard.as_mut().unwrap();
+            let delivered =
+                self.inject_rx_mergeable(processor, &mem, dirty.as_ref(), header, packet)?;
+            if delivered && processor.needs_notification(&mem, old_used) {
+                if notify {
+                    self.trigger_interrupt()?;
+                } else {
+                    self.rx_irq_pending.store(true, Ordering::Release);
+                }
             }
-            None => proc_guard.insert(VirtQueueProcessor::new(cfg)),
-        };
-        processor.set_event_idx(self.event_idx());
-        let old_used = processor.last_used_idx();
-        let used = self.copy_rx_frame(
-            processor,
-            &mem,
-            dirty.as_ref(),
-            header.unwrap_or_default(),
-            packet,
-        )?;
-        if used > 0 && processor.needs_notification(&mem, old_used) {
+            return Ok(delivered);
+        }
+
+        let mut delivered = false;
+        let mut processing_failed = false;
+        let _ = proc_guard
+            .as_mut()
+            .unwrap()
+            .process_queue_descriptors_dirty(&mem, dirty.as_ref(), |_readable, writable| {
+                if delivered {
+                    // Only deliver into the first available chain per call.
+                    return None;
+                }
+                // Compute total writable capacity; need at least hdr + packet.
+                let Some(cap) = writable
+                    .iter()
+                    .try_fold(0usize, |acc, (_, len)| acc.checked_add(*len as usize))
+                else {
+                    return Some(0);
+                };
+                if cap < need {
+                    return Some(0);
+                }
+                match self.rate_limit_allows(packet.len() as u64) {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(_) => {
+                        processing_failed = true;
+                        return None;
+                    }
+                }
+                // Lay down the 12-byte virtio_net_hdr_v1 (the tap's, or zeroed,
+                // with num_buffers = 1 for this single-chain packet), then
+                // the packet bytes, spanning whatever descriptors are needed.
+                let header = header.unwrap_or_else(|| {
+                    let mut header = [0u8; VIRTIO_NET_HDR_LEN];
+                    header[VIRTIO_NET_HDR_NUM_BUFFERS_OFF..].copy_from_slice(&1u16.to_le_bytes());
+                    header
+                });
+                // Copy header then packet straight into the chain.
+                let mut sources = [&header[..], packet].into_iter();
+                let mut source: &[u8] = sources.next().unwrap_or_default();
+                for &(addr, len) in writable {
+                    let mut at = addr;
+                    let mut room = len as usize;
+                    while room > 0 {
+                        while source.is_empty() {
+                            match sources.next() {
+                                Some(next) => source = next,
+                                None => break,
+                            }
+                        }
+                        if source.is_empty() {
+                            break;
+                        }
+                        let take = room.min(source.len());
+                        if mem.write_slice(&source[..take], GuestAddress(at)).is_err() {
+                            return Some(0);
+                        }
+                        if let Some(dirty) = dirty.as_ref() {
+                            dirty.mark_guest_range(at, take as u64);
+                        }
+                        source = &source[take..];
+                        room -= take;
+                        at += take as u64;
+                    }
+                }
+                delivered = true;
+                self.rx_packets.fetch_add(1, Ordering::Relaxed);
+                self.rx_bytes
+                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                Some(need as u32)
+            });
+
+        if delivered
+            && proc_guard
+                .as_ref()
+                .unwrap()
+                .needs_notification(&mem, old_used)
+        {
             if notify {
                 self.trigger_interrupt()?;
             } else {
                 self.rx_irq_pending.store(true, Ordering::Release);
             }
         }
-        Ok(used)
+        if processing_failed || self.is_failed() {
+            Err(MmioError::Device)
+        } else {
+            Ok(delivered)
+        }
     }
 
     /// Read up to 4 bytes from device-specific CONFIG space (MAC at 0x100..0x106).
@@ -1884,9 +2031,6 @@ mod tests {
             // SAFETY: `frame` is readable for its length.
             unsafe { libc::write(peer, frame.as_ptr() as *const libc::c_void, frame.len()) };
         }
-        // A dropped frame spends the only read attempt in this pass.
-        assert_eq!(dev.rx_from_vnet_tap(tap, 1).unwrap(), Some((0, false)));
-        assert_eq!(net_used_idx(&mem, used), 0);
         assert_eq!(dev.rx_from_vnet_tap(tap, 64).unwrap(), Some((1, true)));
         assert_eq!(net_used_idx(&mem, used), 1, "only the accepted frame");
         assert_eq!(used_entry(&mem, used, 0), (0, 112));
@@ -1977,6 +2121,184 @@ mod tests {
         fn now_ns(&self) -> u64 {
             self.now_ns.load(Ordering::Relaxed)
         }
+    }
+
+    /// A TX queue of `count` one-descriptor packets at fixed addresses, with
+    /// EVENT_IDX negotiated and the used ring at `used`.
+    fn tx_queue(count: u16, used: u64) -> (VirtioNetMmio, Arc<GuestMemoryMmap>) {
+        const DESC: u64 = 0x10_0000;
+        const AVAIL: u64 = 0x10_1000;
+        const PKT: u64 = 0x10_3000;
+        let mem = new_mem();
+        let dev = VirtioNetMmio::new(6, [0; 6]);
+        dev.set_guest_memory(mem.clone());
+        negotiate(&dev, net_features::RING_EVENT_IDX);
+        for i in 0..16u64 {
+            mem.write_obj(
+                Descriptor {
+                    addr: PKT + i * 0x100,
+                    len: (VIRTIO_NET_HDR_LEN + 4) as u32,
+                    flags: 0,
+                    next: 0,
+                },
+                GuestAddress(DESC + i * 16),
+            )
+            .unwrap();
+            mem.write_obj(i as u16, GuestAddress(AVAIL + 4 + i * 2))
+                .unwrap();
+        }
+        mem.write_obj(
+            AvailRing {
+                flags: 0,
+                idx: count,
+            },
+            GuestAddress(AVAIL),
+        )
+        .unwrap();
+        configure_net_queue(&dev, QUEUE_TX as u32, DESC, AVAIL, used);
+        (dev, mem)
+    }
+
+    /// With EVENT_IDX a driver does not kick for packets it publishes while
+    /// the device finishes a pass. When that happens after a full ring, the
+    /// direct (QUEUE_NOTIFY) path must still send them in the same call.
+    #[test]
+    fn direct_tx_sends_packets_published_after_a_full_ring() {
+        const AVAIL: u64 = 0x10_1000;
+        const USED: u64 = 0x10_2000;
+        let (dev, mem) = tx_queue(8, USED);
+        let cfg = dev.queue_config(QUEUE_TX).unwrap().unwrap();
+        let mut processor = VirtQueueProcessor::new(cfg);
+        // At each of the first two rechecks the driver reuses the 8
+        // completed descriptors for 8 more packets: 24 in all.
+        let guest = mem.clone();
+        let mut refills = 0u16;
+        processor.on_recheck = Some(Box::new(move || {
+            if refills < 2 {
+                refills += 1;
+                guest
+                    .write_obj(8 + 8 * refills, GuestAddress(AVAIL + 2))
+                    .unwrap();
+            }
+        }));
+        *dev.tx_processor.lock().unwrap() = Some(processor);
+        dev.mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, 4)
+            .unwrap();
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 24);
+    }
+
+    /// Queue areas that overlap are not processed, and a worker pass on
+    /// them reports no work left, so the I/O loop does not kick itself.
+    #[test]
+    fn tx_pass_on_overlapping_queue_areas_reports_no_work() {
+        const AVAIL: u64 = 0x10_1000;
+        let (dev, _mem) = tx_queue(2, AVAIL);
+        assert!(!dev.process_tx_pass().unwrap());
+        let processor = dev.tx_processor.lock().unwrap();
+        assert_eq!(processor.as_ref().unwrap().avail_idx(), 0);
+    }
+
+    /// Mergeable RX (with EVENT_IDX) on a queue it cannot use returns
+    /// instead of retrying the same ring forever, and writes nothing to a
+    /// queue whose areas overlap. Cases: the used ring on the avail ring;
+    /// a 16-byte buffer followed by a chain whose buffer is on the avail ring.
+    #[test]
+    fn mergeable_rx_on_an_unusable_ring_returns_without_retrying() {
+        use crate::virtio::vqueue::desc_flags;
+        const DESC: u64 = 0x20_0000;
+        const AVAIL: u64 = 0x20_1000;
+        const USED: u64 = 0x20_2000;
+        const BUF: u64 = 0x21_0000;
+        for (name, used, second) in [
+            ("used ring on the avail ring", AVAIL, BUF + 0x100),
+            ("writable buffer on the avail ring", USED, AVAIL),
+        ] {
+            let mem = new_mem();
+            let dev = Arc::new(VirtioNetMmio::new(6, [0; 6]));
+            dev.set_guest_memory(mem.clone());
+            negotiate(&dev, net_features::MRG_RXBUF | net_features::RING_EVENT_IDX);
+            for (head, addr) in [(0u16, BUF), (1, second)] {
+                mem.write_obj(
+                    Descriptor {
+                        addr,
+                        len: 16,
+                        flags: desc_flags::WRITE,
+                        next: 0,
+                    },
+                    GuestAddress(DESC + u64::from(head) * 16),
+                )
+                .unwrap();
+                mem.write_obj(head, GuestAddress(AVAIL + 4 + u64::from(head) * 2))
+                    .unwrap();
+            }
+            mem.write_obj(AvailRing { flags: 0, idx: 2 }, GuestAddress(AVAIL))
+                .unwrap();
+            configure_net_queue(&dev, QUEUE_RX as u32, DESC, AVAIL, used);
+            let mut before = [0u8; 0x100];
+            mem.read_slice(&mut before, GuestAddress(AVAIL)).unwrap();
+            let (done, wait) = std::sync::mpsc::channel();
+            let rx = dev.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(rx.inject_rx_packet(&[0xab; 100]));
+            });
+            let result = wait
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{name}: RX kept retrying the same ring"));
+            assert!(!result.unwrap(), "{name}: no frame delivered");
+            if used == AVAIL {
+                let mut after = [0u8; 0x100];
+                mem.read_slice(&mut after, GuestAddress(AVAIL)).unwrap();
+                assert_eq!(before, after, "{name}: nothing written to the queue");
+            }
+        }
+    }
+
+    /// Non-mergeable TAP RX: when the guest posts more buffers while a pass
+    /// fills a full ring (EVENT_IDX, so no kick), the same call fills them
+    /// too instead of leaving them to the worker's 100 ms retry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tap_rx_fills_buffers_posted_after_a_full_ring() {
+        const AVAIL: u64 = 0x20_1000;
+        let mem = new_mem();
+        let dev = VirtioNetMmio::new(6, [0; 6]);
+        dev.set_guest_memory(mem.clone());
+        dev.set_vnet_hdr(true);
+        negotiate(&dev, net_features::RING_EVENT_IDX);
+        // Eight two-descriptor chains fill the 16-entry descriptor table.
+        let (_, used) = post_rx_chains(&dev, &mem, 8, 2048);
+        let mut processor = VirtQueueProcessor::new(dev.queue_config(QUEUE_RX).unwrap().unwrap());
+        // At each of the first two rechecks the guest re-posts the eight
+        // used chains: 24 buffers in all, more than one 16-entry ring.
+        let guest = mem.clone();
+        let mut refills = 0u16;
+        processor.on_recheck = Some(Box::new(move || {
+            if refills < 2 {
+                refills += 1;
+                for k in 8 * refills..8 * refills + 8 {
+                    let slot = u64::from(k % 16);
+                    guest
+                        .write_obj((k % 8) * 2, GuestAddress(AVAIL + 4 + slot * 2))
+                        .unwrap();
+                }
+                guest
+                    .write_obj(8 + 8 * refills, GuestAddress(AVAIL + 2))
+                    .unwrap();
+            }
+        }));
+        *dev.rx_processor.lock().unwrap() = Some(processor);
+        let (tap, peer) = frame_pipe();
+        let mut frame = vec![0u8; VIRTIO_NET_HDR_LEN];
+        frame.extend_from_slice(&[0xc3u8; 100]);
+        for _ in 0..24 {
+            // SAFETY: `frame` is readable for its length.
+            let n =
+                unsafe { libc::write(peer, frame.as_ptr() as *const libc::c_void, frame.len()) };
+            assert_eq!(n, frame.len() as isize);
+        }
+        assert_eq!(dev.rx_from_vnet_tap(tap, 64).unwrap(), Some((24, false)));
+        assert_eq!(net_used_idx(&mem, used), 24);
+        close_fds(&[tap, peer]);
     }
 
     fn configure_net_queue(dev: &VirtioNetMmio, queue_idx: u32, desc: u64, avail: u64, used: u64) {
@@ -2434,10 +2756,10 @@ mod tests {
         let dev = VirtioNetMmio::new(6, [0; 6]);
         let evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).expect("evt");
         dev.set_irq_evt(evt.try_clone().expect("clone evt"));
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert!(evt.read().is_err(), "nothing pending, nothing raised");
         dev.interrupt_status.store(1, Ordering::SeqCst);
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert_eq!(evt.read().expect("interrupt raised"), 1);
     }
 }

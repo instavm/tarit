@@ -67,8 +67,38 @@ trim_storage() {
     fstrim "$mount_target" >/dev/null 2>&1 || true
   fi
 }
+# PIDs of `vmm serve` processes whose argv contains $1, running the configured
+# VMM or the private copy taritd stages in each jail (<jail>/vmm with the same
+# SHA-256 as the configured binary; the rule lifecycle_state_machine.py uses).
+vmm_serve_pids() {
+  python3 - "$VMM" "${1:-}" <<'PY'
+import hashlib
+import os
+import sys
+
+vmm, needle = os.path.realpath(sys.argv[1]), sys.argv[2].encode()
+with open(vmm, "rb") as f:
+    want = hashlib.sha256(f.read()).digest()
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+        exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        if len(argv) < 2 or argv[1] != b"serve" or needle not in b" ".join(argv):
+            continue
+        if exe != vmm:
+            if os.path.basename(exe) != "vmm" or "/tarit-" not in exe:
+                continue
+            # /proc/<pid>/exe still reads a copy whose jail was removed.
+            with open(f"/proc/{pid}/exe", "rb") as f:
+                if hashlib.sha256(f.read()).digest() != want:
+                    continue
+    except OSError:
+        continue
+    print(pid)
+PY
+}
 assert_no_test_runtime() {
-  if pgrep -f -- "^${VMM//./\\.} serve " >/dev/null; then
+  if [ -n "$(vmm_serve_pids)" ]; then
     echo "FAIL: soak round leaked the candidate VMM" >&2
     return 1
   fi
@@ -125,6 +155,30 @@ while IFS='|' read -r name kernel rootfs; do
       tail -80 "$log" >&2
       exit 1
     }
+    if [ "${TARIT_SOAK_TENANT_ISOLATION:-0}" = 1 ]; then
+      tenant_log="$LOG_DIR/${name}-round-${round}-tenants.log"
+      (
+        set -e
+        # A second gate owns its daemon, SQLite DB, socket tree and process group.
+        # Its local_block files also belong to this round.
+        tenant_images=$(mktemp -d "$SOCKET_ROOT/tarit-tenant-images.XXXXXX")
+        trap 'find "$tenant_images" -depth -delete' EXIT
+        secret=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+        export TARIT_SOAK_KEY_A="$secret-a" TARIT_SOAK_KEY_B="$secret-b"
+        export TARIT_SOAK_SERVICE_KEY="$secret-service" TARIT_SOAK_SERVICE_NAMESPACE=soak-svc
+        export TARIT_API_KEYS="$TARIT_SOAK_KEY_A:soak-a:user:2,$TARIT_SOAK_KEY_B:soak-b:user:2,$TARIT_SOAK_SERVICE_KEY:$TARIT_SOAK_SERVICE_NAMESPACE:service:2"
+        export TARIT_SERVICE_SHELL_ACCESS=1 TARIT_IMAGES_DIR="$tenant_images"
+        env TARITD_BIN="$TARITD" TARIT_VMM_BIN="$VMM" TARIT_KERNEL="$kernel" \
+          TARIT_ROOTFS="$rootfs" TARIT_TEST_SOCKET_ROOT="$SOCKET_ROOT" \
+          TARIT_LIFECYCLE_MAX_VMS=6 TARIT_LIFECYCLE_MAX_VCPUS=6 \
+          TARIT_LIFECYCLE_MAX_MEMORY_MIB=1536 TARIT_LIFECYCLE_SEEDS="$seed" \
+          TARIT_LIFECYCLE_STEPS="$STEPS" TARIT_LIFECYCLE_DRIVER_ARGS='' \
+          TARIT_LIFECYCLE_DRIVER="$ROOT/orch/tests/soak_phases/tenant_isolation.py" \
+          "$STATE_GATE"
+        test -z "$(find "$tenant_images" -type f -print -quit)"
+      ) >"$tenant_log" 2>&1
+      grep -Fx "TENANT_ISOLATION_PASS seed=$seed steps=$STEPS" "$tenant_log"
+    fi
     assert_no_test_runtime
     trim_storage
     current_free=$(available_bytes)
@@ -144,5 +198,10 @@ while IFS='|' read -r name kernel rootfs; do
 done <<<"$CASES"
 
 [ "$completed" -gt 0 ] || { echo "FAIL: no soak cases ran" >&2; exit 1; }
+if [ -n "${TARIT_SOAK_PHASES:-}" ]; then
+  # Optional, off by default: time-bounded soak phases and host leak checks.
+  # shellcheck source=orch/tests/soak_phases/mixed_soak_phases.sh
+  . "$ROOT/orch/tests/soak_phases/mixed_soak_phases.sh"
+fi
 assert_no_test_runtime
 echo "MIXED_OCI_SOAK_PASS rounds=$completed steps_per_round=$STEPS seeds=$SEEDS"

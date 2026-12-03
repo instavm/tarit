@@ -1,6 +1,6 @@
 # API reference
 
-This document reflects the Rust handlers in `crates/taritd/src/api.rs` and `crates/taritd/src/internal.rs`. The served `openapi.yaml` covers all public routes; it does not describe the internal peer routes, and this document remains the more detailed reference for behavior and status codes.
+This document reflects the Rust handlers in `crates/taritd/src/api.rs` and `crates/taritd/src/internal.rs`. The [OpenAPI contract](../openapi.yaml) lists public operations and wire schemas. This guide explains selected endpoints and fleet behavior.
 
 ## Authentication
 
@@ -17,6 +17,29 @@ Error responses from public handlers use:
 { "error": "message" }
 ```
 
+Some errors add a machine-readable `code` next to `error`. Clients should
+ignore codes they do not recognise; a body without `code` is the plain error
+above. The only code so far is `busy`:
+
+```json
+{ "error": "conflict: VM <id> is busy with another operation", "code": "busy" }
+```
+
+### Busy VM
+
+Each VM has one operation gate. Snapshot, fork (on the source VM), balloon
+reads and updates, pause, suspend, resume, hibernate, egress-policy updates
+and the live `/status` probe wait for it briefly: up to 100 ms or a quarter
+of the API request timeout, whichever is shorter. A synchronous execute waits
+until it would outlive the API request deadline. If another operation still
+holds the gate, the request returns `409` with `"code": "busy"` and leaves the
+VM unchanged. Retry after the current operation finishes. A snapshot or fork
+holds the source's gate for its whole capture, typically hundreds of
+milliseconds, so concurrent snapshots or forks of one VM get this answer.
+`DELETE /v1/vms/{id}` returns it too when an operation other than an exec
+holds the gate. The `error` text is unchanged from earlier releases; match on
+`code`, not on the text.
+
 The peer HMAC middleware returns a bare `401 Unauthorized` with no JSON body.
 
 API keys are configured either with legacy `TARIT_API_KEY` (tenant `default`,
@@ -29,9 +52,21 @@ or `[api_keys]` in `TARIT_CONFIG`:
 "key2" = { tenant = "tenantB", role = "admin", max_vms = 0 }
 ```
 
-Roles are `admin` or `user`; `max_vms = 0` means unlimited. Raw keys are hashed
-in memory before comparison. User keys only see and act on their tenant's VMs;
-admin keys can call admin-only routes such as `/v1/cluster`.
+Roles are `admin`, `user` or `service`. A `max_vms` of zero means unlimited.
+Taritd hashes raw keys in memory before comparison. User keys see and act on
+their tenant's VMs. Admin keys can call admin-only routes such as `/v1/cluster`.
+
+A service key must send `X-Tarit-On-Behalf-Of: <namespace>.<name>` on each
+authenticated request. The key's configured tenant supplies the namespace.
+Taritd checks the asserted tenant's ownership and VM quota. For a tenant
+without a direct key it uses the service key's quota. A missing or
+out-of-namespace assertion returns `403`. A repeated or malformed assertion,
+or one longer than 256 bytes, returns `400`. Admin and user keys ignore this
+header.
+
+Service requests to `/v1/execute`, `/v1/execute_async`, PTY routes and
+`POST /v1/ssh-keys` return `403` unless `TARIT_SERVICE_SHELL_ACCESS=1`.
+See [Service keys](CONFIGURATION.md#service-keys).
 
 ## Common data types
 
@@ -242,14 +277,12 @@ Request:
 
 ```json
 {
-  "id": "optional uuid",
   "memory_mib": 256,
   "vcpus": 1,
-  "kernel_path": "optional admin-only kernel override",
-  "image": "optional registered image name[:tag]",
-  "rootfs_path": "optional admin-only rootfs override, empty string means no rootfs",
-  "cmdline": "optional kernel command line override",
-  "egress": { "allowlist": ["0.0.0.0/0:443/tcp", "10.0.0.2/32:53/udp"], "allow_existing": false }
+  "image": "registered-image:tag",
+  "egress": { "allowlist": ["0.0.0.0/0:443/tcp", "10.0.0.2/32:53/udp"], "allow_existing": false },
+  "idle_timeout_secs": 300,
+  "volumes": [{ "volume_id": "uuid", "mode": "read_write" }]
 }
 ```
 
@@ -264,6 +297,8 @@ Defaults from `tarit-types` and `Config`:
 | `image` | unset; when present it resolves through the node-local image registry and cannot be combined with `rootfs_path` |
 | `rootfs_path` | `TARIT_ROOTFS`; admin-only override; empty string disables rootfs |
 | `cmdline` | default virtio block kernel cmdline when rootfs exists, otherwise `console=ttyS0 panic=1` |
+| `idle_timeout_secs` | unset: never hibernated for being idle. See [Idle timeout](#idle-timeout-v1vmsididle-policy). |
+| `volumes` | none. Up to 15 persistent volumes, each at most once. See [Volumes](#volumes-v1volumes). |
 | `egress` | unset. With `TARIT_ENABLE_NET=1` a VM can reach nothing until it has an egress policy; set one here (same form as `PATCH /v1/egress/vm/{id}`) to create the VM with it. An invalid policy is rejected with `400` before anything is created, and if it cannot be applied the new VM is removed and the create fails. |
 
 A fork inherits its source's egress policy. Networked guests get the resolvers
@@ -286,19 +321,13 @@ Status codes:
 
 ### `GET /v1/vms`
 
-List VM records visible to the caller. User keys only see their tenant's VMs; admin keys can see all local VM records.
+Return an array of public [VM records](#vmrecord). Fleet mode reads
+PostgreSQL across nodes. Single-host mode reads the local cache. A user key
+sees its tenant’s records and a service key sees those of the tenant named in
+`X-Tarit-On-Behalf-Of`. Admin keys see all tenants. Stopped VMs are omitted.
+Physical host IDs and paths stay private.
 
-Response `200`:
-
-```json
-[
-  { "id": "uuid", "host_id": "node-a", "status": "running" }
-]
-```
-
-The actual objects are full `VmRecord` values. In cluster mode this endpoint is not a cluster-wide list. It does not aggregate peer stores or read `fleet_vms`.
-
-Status codes: `200`, `401`, `500`.
+Status codes are `200`, `401` and `500`.
 
 ### `GET /v1/vms/{id}`
 
@@ -316,9 +345,22 @@ Status codes:
 | `200` | VM found. |
 | `401` | Missing or wrong `X-API-Key`. |
 | `403` | VM belongs to a different tenant. |
-| `404` | VM not found in fleet or local fallback. |
+| `404` | No visible active VM with that ID. |
 | `500` | Internal store or protocol failure. Details are not exposed. |
-| `503` | The owning host is unhealthy, stale, or unavailable. |
+| `503` | The owning host is unhealthy, stale, or unavailable, or the VM is in a [lifecycle transition](#lifecycle-transition). |
+
+#### Lifecycle transition
+
+While the VM is hibernating, or its lifecycle is being reconciled after it
+stopped or after a failed operation, the stored record is not a reliable
+account of the VM, so the request returns `503` with
+`{ "error": "service unavailable" }` and no `Retry-After` header. Nothing has
+changed and the answer is retryable: retry after a short delay, and the record
+is returned once the transition finishes, typically within a second or two.
+Idle hibernation (see [Idle timeout](#idle-timeout-v1vmsididle-policy)) starts
+on its own, so a client polling a VM that has an idle timeout can get this
+answer without having asked for a transition. The body is the same as for
+the other `503` answers and carries no `code`.
 
 ### `GET /v1/vms/{id}/status`
 
@@ -412,8 +454,9 @@ Status codes: `200`, `201`, `204`, `400`, `401`, `404`, `409`, `429`, `500`. A b
 Resolve owner, stop the VM on its owner, mark the owner's local record as `stopped`, release the local scheduler slot, and remove the VM ownership row from `fleet_vms`.
 
 If an exec owns the local VM gate, DELETE requests cancellation and waits for
-the worker before teardown. DELETE returns `409` when another operation still
-holds the gate or the worker fails to release it in time.
+the worker before teardown. DELETE returns `409` with `"code": "busy"` when
+another operation still holds the gate or the worker fails to release it in
+time (see [Busy VM](#busy-vm)).
 
 Response `204`: no body.
 
@@ -435,7 +478,7 @@ explicit resume or delete instead of leaving the control plane marked running.
 Response `200`: updated `VmRecord` with `status: "paused"`.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle
-transition), `500`.
+transition, or [busy](#busy-vm)), `500`.
 
 ### `POST /v1/vms/{id}/suspend`
 
@@ -447,7 +490,7 @@ and tenant quota remain reserved.
 Response `200`: updated `VmRecord` with `status: "suspended"`.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle
-transition), `500`.
+transition, or [busy](#busy-vm)), `500`.
 
 ### `POST /v1/vms/{id}/hibernate`
 
@@ -458,8 +501,40 @@ ownership remain durable for later activation.
 
 Response `200`: updated `VmRecord` with `status: "hibernated"`.
 
-Status codes: `200`, `401`, `403`, `404`, `409` (VM is not running), `500`,
-`503` (durable artifact or peer lifecycle requirements are unavailable).
+Status codes: `200`, `401`, `403`, `404`, `409` (VM is not running, or
+[busy](#busy-vm)), `500`, `503` (durable artifact or peer lifecycle requirements are unavailable).
+
+### Idle timeout: `/v1/vms/{id}/idle-policy`
+
+A VM with an idle timeout is hibernated once nothing has used it for that long, and is woken by the next request that needs it: exec, files, a PTY or SSH connection, or a share. Hibernation keeps memory and disk, so the VM continues where it stopped. While hibernated it holds no RAM or CPU on the host.
+
+Set the timeout when creating the VM (`"idle_timeout_secs": 300` in `POST /v1/vms`) or later:
+
+```sh
+curl -X PUT -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"idle_timeout_secs": 300}' http://127.0.0.1:8080/v1/vms/$VM/idle-policy
+```
+
+`idle_timeout_secs` is between `5` and `2592000` (30 days); `null` turns idle hibernation off. `GET` and `PUT` both return:
+
+```json
+{ "vm_id": "uuid", "idle_timeout_secs": 300, "in_use": false, "idle_secs": 42 }
+```
+
+What counts as use:
+
+- a command (`/exec`, `/v1/execute`) or file transfer in progress,
+- an open PTY or SSH connection,
+- a share request or WebSocket being proxied to the VM,
+- any request that reaches the VM, and setting the policy itself.
+
+A process running inside the guest with none of those open does not keep the VM awake. It is frozen with the VM and continues when the VM wakes, so a long background job should be given a timeout longer than the job, or polled.
+
+An idle VM is hibernated within about a second of its timeout passing. A request that arrives while it is being hibernated waits and then wakes it; it is never served by a VM that is going away. If hibernation fails (for example, no room for the snapshot) the VM keeps running and the attempt is retried after a minute. Each idle hibernation is recorded in the audit log as `hibernate` with `idle_secs` and `idle_timeout_secs` in the detail.
+
+The timeout survives hibernation and wake, including a wake on another fleet node, and is inherited by a fork made on the node that runs the source. A VM restored from a snapshot or branch starts without one. The policy is served by the node that runs the VM; a request to another node returns `409`.
+
+Status codes: `200`, `400` (out of range), `401`, `403`, `404`, `409`.
 
 ### `POST /v1/vms/{id}/resume`
 
@@ -472,9 +547,39 @@ not require a JSON body.
 
 Response `200`: updated `VmRecord` with `status: "running"`.
 
-Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle state),
-`429` (no placement capacity), `500`, `503` (owner or restore prerequisites are
+Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle state, or
+[busy](#busy-vm)), `429` (no placement capacity), `500`, `503` (owner or restore prerequisites are
 unavailable).
+
+### Balloon: `/v1/vms/{id}/balloon`
+
+Ask a guest to hand memory back to the host. The target is how much guest RAM
+the virtio-balloon driver should give up, not how much the guest keeps: a
+512 MiB VM with a target of 128 MiB is left with 384 MiB to use. Setting the
+target back to `0` returns the memory to the guest.
+
+```sh
+curl -sf -X PUT -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"target_mib": 128}' "$TARIT/v1/vms/$VM/balloon"
+curl -sf -H "X-API-Key: $KEY" "$TARIT/v1/vms/$VM/balloon"
+```
+
+Both return the balloon state:
+
+```json
+{ "target_mib": 128, "actual_mib": 128, "target_pages": 32768, "actual_pages": 32768 }
+```
+
+`actual_*` is what the guest has given up so far. It follows the target as the
+guest driver inflates or deflates, so read it again rather than assuming the
+`PUT` response is final. A guest kernel without `CONFIG_VIRTIO_BALLOON` never
+moves it. The guest decides which pages to give up; there is no free-page
+reporting, so memory the guest frees later is not returned by itself.
+
+The request is routed to the node that runs the VM, and a `PUT` is audited.
+
+Status codes: `200`, `400` (target larger than the VM's `memory_mib`), `401`,
+`403` (another tenant's VM), `404`, `409` (VM is not running or paused).
 
 ### `POST /v1/vms/{id}/snapshot`
 
@@ -491,21 +596,191 @@ resumes. `diff: true` is accepted and behaves the same way.
 Request:
 
 ```json
-{ "diff": false }
+{ "name": "deps-installed" }
 ```
 
-`diff` defaults to `false`.
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | none | A label, 1 to 64 bytes, no control characters. Names need not be unique. |
+| `diff` | boolean | `false` | Accepted for compatibility; changes nothing. |
 
 Response `200`:
 
 ```json
 {
+  "snapshot_id": "uuid",
+  "parent_snapshot_id": "uuid",
+  "name": "deps-installed"
+}
+```
+
+`parent_snapshot_id` and `name` are omitted when there is none.
+
+Status codes: `200`, `400` (bad `name`), `401`, `403`, `404`, `409` (the
+lifecycle state does not support snapshots, the VM has data volumes
+attached, or [busy](#busy-vm)), `429` (storage pressure or a busy disk; retry after
+the specified delay), `500`.
+
+#### Snapshots as checkpoints
+
+Snapshots form a tree. Each VM has a head: the snapshot it currently descends
+from. A new snapshot's parent is the VM's head, and the new snapshot becomes
+the head. The head also moves when the VM is rolled back, and a VM restored or
+forked from a snapshot starts with that snapshot as its head. So a task that
+snapshots, tries something, rolls back and tries something else leaves a tree
+with one branch per attempt:
+
+```
+clean ── deps-installed ─┬─ attempt-1
+                         └─ attempt-2      <- head after the second attempt
+```
+
+Deleting a snapshot removes it from the tree: its children, and any VM whose
+head it was, move up to its parent. The tree is kept on the node that stores
+the snapshots. In a fleet, a parent on another node is not reported.
+
+### `GET /v1/vms/{id}/snapshots`
+
+List the snapshots a VM can be rolled back to, newest first: every snapshot
+taken of this VM, plus the chain it descends from (the snapshot it was restored
+or forked from, and that snapshot's ancestors). Snapshots a parent VM took
+after the fork are not included.
+
+Response `200`:
+
+```json
+{
+  "vm_id": "uuid",
+  "head_snapshot_id": "uuid",
+  "snapshots": [
+    {
+      "snapshot_id": "uuid",
+      "source_vm_id": "uuid",
+      "created_at": "2026-12-02T10:15:00Z",
+      "size_bytes": 268435456,
+      "memory_mib": 256,
+      "vcpus": 1,
+      "parent_snapshot_id": "uuid",
+      "name": "attempt-2"
+    }
+  ]
+}
+```
+
+`head_snapshot_id` is omitted for a VM that has no snapshot and was not
+restored from one.
+
+Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
+this request is not forwarded between nodes).
+
+### `POST /v1/vms/{id}/rollback`
+
+Return a running VM to one of its snapshots, in place. The VM's memory and
+disk become those of the snapshot. It keeps its id, egress policy, shares and
+idle timeout, so everything that addresses the VM keeps working.
+
+Request:
+
+```json
+{ "snapshot_id": "uuid" }
+```
+
+`snapshot_id` must be one of the snapshots listed by
+`GET /v1/vms/{id}/snapshots`. Response `200` is the `VmRecord`, running.
+
+What to expect:
+
+- Everything the VM did since the snapshot is discarded. Take a snapshot first
+  to be able to return to the present state.
+- Commands, file transfers, PTY and SSH sessions in progress end. Requests
+  that arrive during the rollback wait and are then served by the rolled-back
+  VM.
+- The snapshot is not consumed. A VM can be rolled back to it any number of
+  times, and it can still be restored into new VMs.
+- The snapshot becomes the VM's head, so the next snapshot branches from it.
+- A rollback stops the VM and starts it from the snapshot. If the start fails
+  the request fails, and the VM is left hibernated on the snapshot: it starts
+  from it on its next use. The pre-rollback state is gone either way once the
+  VM has been stopped.
+
+Not available for a VM with data volumes attached (`409`), or on a node that
+is part of a fleet (`422`); there, restore the snapshot into a new VM with
+`POST /v1/restore`.
+
+Status codes: `200`, `401`, `403`, `404` (unknown VM, or the snapshot is not
+one this VM can be rolled back to), `409` (not running, data volumes attached,
+or the VM runs on another node), `422`.
+
+### `POST /v1/vms/{id}/fork`
+
+Copy a running VM into new, isolated VMs that continue from the same instant:
+same memory, same processes, same disk contents. The source keeps running.
+
+Request (every field optional):
+
+```json
+{ "count": 4, "keep_snapshot": false }
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `id` | UUID | generated | Id for the child of a single fork. Repeating the request with the same `id` returns the same child (`200`). Not allowed with `count` or `keep_snapshot`. |
+| `count` | integer | `1` | 1 to 16 children from one capture of the source. |
+| `keep_snapshot` | boolean | `false` | Keep the capture as a snapshot of the source, returned as `snapshot_id`. |
+
+Response `201`:
+
+```json
+{
+  "source_vm_id": "uuid",
+  "vm": { "id": "uuid", "status": "running" },
+  "vms": [
+    { "id": "uuid", "status": "running" }
+  ],
   "snapshot_id": "uuid"
 }
 ```
 
-Status codes: `200`, `401`, `403`, `404`, `409` (the lifecycle state does not
-support snapshots), `500`.
+`vms` holds every child as a `VmRecord`; `vm` is the first. `snapshot_id` is
+present only when the snapshot the children started from still exists. A
+single fork that this request executed also returns `metrics`: `path` (`local`
+or `cross_node`) and the phase timings `source_resolution_us`,
+`operation_claim_us`, `snapshot_artifact_us`, `child_ready_us`,
+`operation_commit_us` and `total_us`, plus `live_snapshot` with the pre-copy
+rounds, pages copied and guest downtime.
+
+A child has its own id, network address and writable disk; nothing it does
+reaches the source or its siblings. It inherits the source's egress policy
+and, when forked on the node that runs the source, its idle timeout. Shares
+belong to one VM and are not inherited. Each child counts against the tenant's
+VM quota.
+
+A single fork (no `count`, no `keep_snapshot`) uses a private capture that is
+deleted with the child. In a fleet it can be sent to any node: a node that does
+not run the source snapshots it over the peer channel and starts the child
+locally.
+
+A fork with `count` or `keep_snapshot` takes one snapshot of the source and
+restores every child from it:
+
+- All children are identical when they start.
+- All or nothing: if any child cannot be started, the ones that were are
+  deleted and the request fails.
+- The snapshot is deleted once the children run. With `keep_snapshot` it stays,
+  is listed, and becomes the head of the source and of every child, so any of
+  them can later be rolled back to the fork point. If the snapshot could not be
+  deleted, `snapshot_id` is returned so the caller can delete it.
+- The request must reach the node that runs the source (`409` otherwise) and
+  is not idempotent.
+
+A VM with data volumes attached cannot be forked.
+
+Status codes: `200` (replay of a single fork), `201`, `400` (`count` out of
+range, or `id` combined with `count` or `keep_snapshot`), `401`, `403`
+(another tenant's VM, or the VM quota is reached), `404`, `409` (source not
+running, child id taken, data volumes attached, or wrong node for `count`),
+`429` (no host capacity, or the source's storage was too busy to pause in
+time; retry after `Retry-After`), `503`.
 
 ### `GET /v1/snapshots`
 
@@ -527,10 +802,15 @@ Response `200`:
     "created_at": "2026-11-06T07:52:00Z",
     "size_bytes": 41943040,
     "memory_mib": 256,
-    "vcpus": 1
+    "vcpus": 1,
+    "parent_snapshot_id": "uuid",
+    "name": "deps-installed"
   }
 ]
 ```
+
+`parent_snapshot_id` and `name` are omitted when there is none; see
+[Snapshots as checkpoints](#snapshots-as-checkpoints).
 
 In cluster mode the list covers every node that holds one of the caller's
 snapshots. A node that cannot answer (down, unhealthy, stale, deregistered,
@@ -576,10 +856,13 @@ Request:
 
 ```json
 {
-  "snapshot_id": "uuid",
-  "id": "optional new vm uuid"
+  "snapshot_id": "5746f422-d767-4f01-82cf-20e71d76c57a"
 }
 ```
+
+The server generates the new VM ID unless you supply `id`. Eligible live
+snapshots can grow within their reserved maximum using `target_memory_mib`.
+[Memory growth requirements](../../docs/memory-growth.md)
 
 Response `201`: `VmRecord`.
 
@@ -595,6 +878,168 @@ Status codes:
 | `429` | The snapshot-owning node has no capacity; includes `Retry-After` in seconds. |
 | `500` | Internal restore failure. |
 | `503` | The snapshot-owning node is unhealthy, stale, or unavailable. |
+
+### Branches: `/v1/branches`
+
+A branch is a named pointer to a snapshot that can be moved. Snapshots are
+immutable and identified by UUID; a branch gives one a stable name ("main",
+"after-setup") and lets a client advance that name to a newer snapshot without
+changing what it restores from. `head_artifact_id` is a `snapshot_id`.
+
+| Method and path | Does |
+| --- | --- |
+| `POST /v1/branches` | Create a branch at a snapshot. |
+| `GET /v1/branches` | List the tenant's branches. |
+| `GET /v1/branches/{id}` | Read one. |
+| `PUT /v1/branches/{id}` | Move the head to another snapshot, compare-and-swap on `revision`. |
+| `DELETE /v1/branches/{id}` | Delete the branch. The snapshot it pointed at stays. |
+| `POST /v1/branches/{id}/restore` | Start a new VM from the head. |
+| `POST /v1/branches/{id}/fork` | The same operation under another name. |
+
+Create:
+
+```json
+{
+  "name": "after-setup",
+  "head_artifact_id": "snapshot uuid",
+  "branch_id": "optional uuid, makes an identical replay idempotent",
+  "source_vm_id": "optional uuid, recorded as provenance",
+  "source_branch_id": "optional uuid, recorded as provenance"
+}
+```
+
+Response `201` (or `200` for an identical replay with the same `branch_id`):
+
+```json
+{
+  "branch_id": "uuid",
+  "name": "after-setup",
+  "head_artifact_id": "snapshot uuid",
+  "source_vm_id": "uuid",
+  "revision": 1,
+  "created_at": "2026-01-01T00:00:00Z",
+  "updated_at": "2026-01-01T00:00:00Z"
+}
+```
+
+Move the head:
+
+```json
+{ "expected_revision": 1, "head_artifact_id": "newer snapshot uuid" }
+```
+
+`409` means another writer moved it first: read the branch and retry with its
+current `revision`.
+
+Restore and fork take `{"id": "optional new vm uuid"}` and answer `201` with a
+`VmRecord`. The new VM is independent of the branch and of every other VM
+restored from it. In a fleet, a node that does not hold the snapshot copies it
+from a peer and verifies it before booting.
+
+While a branch points at a snapshot, `DELETE /v1/snapshots/{id}` refuses it
+with `409`. Move or delete the branch first.
+
+Branches and the snapshot tree are separate. The tree
+(`GET /v1/vms/{id}/snapshots`, `parent_snapshot_id`) records where each
+snapshot came from and is what rollback uses; a branch is a label a client
+manages. A VM restored from a branch starts without an idle timeout.
+
+Status codes: `200`, `201`, `204`, `400` (invalid name or revision), `401`,
+`404` (branch or snapshot unknown, or another tenant's), `409` (branch id or
+name already used, stale `expected_revision`, or the requested VM id exists),
+`429` (tenant quota or node disk pressure on restore), `503` (no healthy,
+verified copy of the snapshot is reachable).
+
+### Volumes: `/v1/volumes`
+
+A volume is a block device that outlives the VMs it is attached to. The root
+disk of a VM is private to that VM and is removed with it; a volume is created
+and deleted on its own and attached when a VM is created.
+
+| Method and path | Does |
+| --- | --- |
+| `POST /v1/volumes` | Create a volume. |
+| `GET /v1/volumes` | List the tenant's volumes. |
+| `GET /v1/volumes/{id}` | Read one. |
+| `DELETE /v1/volumes/{id}` | Delete a volume that is not attached. |
+
+Create:
+
+```json
+{
+  "name": "workspace",
+  "size_bytes": 10737418240,
+  "id": "optional uuid, makes an identical replay idempotent",
+  "provider": "local_block"
+}
+```
+
+`name` is 1 to 128 characters from `A-Z a-z 0-9 . _ -`. `size_bytes` is at
+least 1 MiB and at most the provider's limit (the schema allows up to 1 TiB).
+`local_block` is the default provider and the only one in the published
+schema. A node configured with a shared block provider
+(`TARIT_SHARED_BLOCK_PROVIDER`) also accepts that provider's name; any other
+name is refused with `422`.
+
+Response `201` (or `200` for an identical replay with the same `id`):
+
+```json
+{
+  "id": "uuid",
+  "name": "workspace",
+  "provider": "local_block",
+  "storage_class": "block",
+  "size_bytes": 10737418240,
+  "status": "available",
+  "capabilities": {
+    "read_only_many": true,
+    "read_write_once": true,
+    "read_write_many": false,
+    "snapshots": false,
+    "clones": false
+  },
+  "region": null,
+  "zone": null,
+  "generation": 1,
+  "revision": 1,
+  "created_at": "2026-01-01T00:00:00Z",
+  "updated_at": "2026-01-01T00:00:00Z"
+}
+```
+
+`status` is `creating`, `available`, `deleting` or `error`. `capabilities` is
+what the provider allows; the values above are an example. Host identity,
+device paths and provider locators are never returned.
+
+Attach volumes when creating the VM:
+
+```json
+{ "memory_mib": 512, "volumes": [{ "volume_id": "uuid", "mode": "read_write" }] }
+```
+
+`mode` is `read_only` or `read_write`. The guest sees each volume as a virtio
+block device after the root disk, in the order given: `/dev/vdb` for the
+first on the default image. A new volume is raw; make a filesystem on it from
+inside the guest. There is no attach or detach for a running VM. Deleting the
+VM releases its attachments and leaves the volumes.
+
+What a VM with volumes can and cannot do:
+
+- It is created cold; the warm pool is not used. A `local_block` volume lives
+  on the node that created it, and a VM that attaches it must be created on
+  that node (`409` elsewhere).
+- Hibernate and resume work. The attachment is kept, and a VM with a
+  `local_block` volume resumes only on the host that holds it.
+- Snapshot, fork and rollback are refused with `409`. A snapshot would capture
+  memory and the root disk but not the volume, and a fork would give two VMs
+  the same writable device.
+- A volume that a VM has attached for writing cannot be attached for writing
+  to a second VM; the create fails with `409`.
+
+Status codes: `200`, `201`, `204`, `400` (invalid name or size), `401`, `404`
+(unknown, or another tenant's), `409` (id or name already used, the volume is
+attached or being deleted, or it is pinned to another host), `422` (the
+provider is not configured on this node).
 
 ### `POST /v1/execute`
 
@@ -623,12 +1068,12 @@ Status codes:
 | `401` | Missing or wrong `X-API-Key`. |
 | `403` | VM belongs to a different tenant. |
 | `404` | VM not found. |
-| `409` | VM is not running, or stayed busy with another operation for too long. |
+| `409` | VM is not running, or stayed busy with another operation for too long (`"code": "busy"`, see [Busy VM](#busy-vm)). |
 | `500` | Owner resolution, peer, or internal failure. |
 
 ### `POST /v1/execute_async`
 
-Resolve the VM owner and run a command asynchronously. The execution record is created on the API node that accepts the request, even when the VM owner is remote.
+Run a command asynchronously on the VM owner and return an execution ID.
 
 Request:
 
@@ -655,38 +1100,236 @@ Status codes:
 | `404` | VM not found. |
 | `500` | Store, peer, or VMM failure. |
 
-Polling note: `GET /v1/executions/{id}` must hit the same API node that accepted the execution request unless an external system replicates execution records. Execution status lookups are not routed through the fleet.
-
 ### `GET /v1/executions/{id}`
 
-Return an execution record from the receiving node's local SQLite store.
+In fleet mode, any healthy API node can read the execution record from PostgreSQL. A standalone node reads its local record.
 
 Response `200`: `ExecutionRecord`.
 
 Status codes: `200`, `401`, `403`, `404`, `500`.
 
+### `POST /v1/vms/{id}/exec`
+
+Run a command in a VM and return its output, or stream it. This is the endpoint to use for new integrations; `POST /v1/execute` remains for callers that depend on execution records.
+
+Differences from `/v1/execute`: the command takes an environment, a working directory, a user and standard input; standard output and error are separate; output can be streamed; a command can be started in the background; any number of commands run in one VM at once (up to `TARIT_AGENT_SESSIONS_PER_VM`, default 32); and a running command does not block a snapshot, fork or hibernate of the VM. A hibernated VM is woken first. No execution record is stored.
+
+Request. Every field is optional except that exactly one of `command` and `argv` is given:
+
+```json
+{
+  "command": "npm test",
+  "env": { "CI": "1" },
+  "cwd": "/work",
+  "stdin": "text",
+  "timeout_ms": 30000,
+  "uid": 1000,
+  "gid": 1000,
+  "background": false,
+  "log_path": "/tmp/server.log",
+  "stream": false
+}
+```
+
+- `command` is run with `sh -c`. `argv`, such as `["python3", "-c", "print(1)"]`, is run as given, without a shell, with `argv[0]` looked up in `PATH`.
+- `stdin` is text; `stdin_base64` carries bytes that are not text. Give at most one. Without either, standard input is `/dev/null`.
+- `cwd` and `log_path` are absolute paths. Unknown fields are rejected with `422`.
+- `timeout_ms` defaults to `30000`, at most `3600000`. A buffered request must also fit the API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default `180000`); a streamed or background one need not.
+- The command leads its own process group. The whole group is killed on timeout, or when a streaming client disconnects.
+- After the command exits, output from processes it left running is collected until they are quiet for 250 ms, at most 2 s. `server &` therefore returns, but the server is killed with the group when the request ends. To leave a process running, set `background`.
+- `background: true` returns as soon as the command has started, with `pid` set and `exit_code: null`. Its output is appended to `log_path`, or discarded. It takes no standard input, is not subject to `timeout_ms`, and is not counted against the per-VM limit once started.
+
+Response `200`, buffered:
+
+```json
+{
+  "exit_code": 0,
+  "stdout": "…",
+  "stderr": "",
+  "stdout_truncated": false,
+  "stderr_truncated": false,
+  "duration_ms": 412,
+  "pid": 1287,
+  "timed_out": false
+}
+```
+
+Each stream is returned up to 4 MiB; beyond that the rest is dropped and the `_truncated` flag is set. Bytes that are not UTF-8 are replaced with U+FFFD. A command that timed out returns `200` with `timed_out: true`, `exit_code: null`, and the output it produced.
+
+Response `200`, streamed (`"stream": true` or `Accept: text/event-stream`): server-sent events, each with a JSON object as data.
+
+| Event | Data |
+| --- | --- |
+| `start` | `{"pid": 1287}` |
+| `stdout`, `stderr` | `{"data": "text"}`, as the command writes it |
+| `exit` | `{"exit_code": 0, "timed_out": false, "duration_ms": 412}`; `exit_code` is `null` on timeout |
+| `error` | `{"error": "message"}` if the session failed after it started |
+
+The stream ends after `exit` or `error`. A command that cannot be started is an ordinary HTTP error in both modes.
+
+```sh
+curl -N -H "X-API-Key: $KEY" -H 'Accept: text/event-stream' \
+  -d '{"command":"for i in 1 2 3; do echo $i; sleep 1; done"}' \
+  http://127.0.0.1:8080/v1/vms/$VM/exec
+```
+
+Status codes:
+
+| Status | Meaning |
+| --- | --- |
+| `200` | The command ran (whatever its exit status), timed out, or was started in the background. |
+| `400` | Invalid request, or a buffered `timeout_ms` above the API request deadline. |
+| `401` | Missing or wrong `X-API-Key`. |
+| `403` | VM belongs to a different tenant; `uid`/`gid` refused by the guest; or native shell access is disabled for a service tenant. |
+| `404` | VM not found, or `cwd` does not exist. |
+| `409` | VM is not running and could not be woken, or it runs on another node. |
+| `422` | The image's guest agent predates this endpoint. |
+| `429` | The VM already runs its limit of concurrent commands and file transfers. |
+
+Exec and file requests are served by the node that runs the VM and are not forwarded between fleet nodes; a request to another node returns `409`.
+
+### Files: `/v1/vms/{id}/files`
+
+Paths are absolute paths in the guest, passed as the `path` query parameter (URL-encoded). All of these wake a hibernated VM, share the per-VM concurrency limit with exec, and return the exec status codes above, with `404` for a missing path, `400` for a path of the wrong kind, `403` when the guest denies access, and `409` for a conflict such as a non-empty directory.
+
+| Request | Does |
+| --- | --- |
+| `GET /v1/vms/{id}/files?path=` | Returns the bytes of a regular file as `application/octet-stream`. `offset` and `length` select a range. Streamed; no size limit. |
+| `PUT /v1/vms/{id}/files?path=` | Replaces the file with the request body. `mode` (octal, such as `0644`), `uid`, `gid`, `parents=true` to create missing directories. Returns `{"path", "bytes_written"}`. |
+| `DELETE /v1/vms/{id}/files?path=` | Removes a file or empty directory; `recursive=true` removes a tree without crossing mount points. `/` is refused. `204`. |
+| `GET /v1/vms/{id}/files/list?path=` | Returns `{"path", "entries": [FileEntry]}` sorted by name. |
+| `GET /v1/vms/{id}/files/stat?path=` | Returns one `FileEntry` with an empty `name`. A symbolic link is described, not followed. |
+| `POST /v1/vms/{id}/files/mkdir` | Body `{"path", "parents": false, "mode": "0755"}`. `204`. |
+| `POST /v1/vms/{id}/files/move` | Body `{"from", "to"}`. A `rename(2)`: replaces an existing file, fails across filesystems. `204`. |
+
+`FileEntry`:
+
+```json
+{ "name": "main.py", "type": "file", "size": 1204, "mode": "0644", "uid": 0, "gid": 0, "modified_at": "2026-01-01T00:00:00Z" }
+```
+
+`type` is `file`, `dir`, `symlink` or `other`.
+
+A write is streamed to a temporary file beside the target and renamed over it when the body is complete. Readers see the old content or the new, and an upload that fails or is cut off leaves the old file. An existing file keeps its mode and owner unless the request sets them. The body is not subject to `TARIT_API_MAX_BODY_BYTES`; it is bounded by `TARIT_FILE_MAX_BYTES` (default 512 MiB), and a larger body returns `422`. A read that fails after the first byte cannot change its status code; the connection is cut short instead, which clients report as an incomplete transfer.
+
+```sh
+curl -H "X-API-Key: $KEY" -T ./app.tar.gz "http://127.0.0.1:8080/v1/vms/$VM/files?path=/work/app.tar.gz&parents=true"
+curl -H "X-API-Key: $KEY" "http://127.0.0.1:8080/v1/vms/$VM/files?path=/work/out.json" -o out.json
+```
+
+File reads, writes and removals are recorded in the audit log as `read_file`, `write_file` and `delete_file` with the path as detail; `mkdir` and `move` are recorded as `write_file`.
+
 ### `PATCH /v1/egress/vm/{id}`
 
-Resolve owner and update the running VM's egress allowlist through the VMM.
+Replace the VM's egress allowlist. A networked VM can reach only what its
+allowlist names; without one it can reach nothing. taritd enforces the policy
+on the host with nftables, outside the guest.
 
 Request:
 
 ```json
 {
-  "allowlist": ["10.0.0.0/8:443/tcp"],
+  "allowlist": ["api.github.com:443", "pypi.org:443", "1.1.1.1:53/udp", "10.0.0.0/8:443/tcp"],
   "allow_existing": true
 }
 ```
 
-`allow_existing` defaults to `false`. Entries entirely inside IPv4 link-local `169.254.0.0/16` are rejected with `400`: the host always drops that range.
+Each entry is a destination, optionally followed by `:port` and `/tcp` or
+`/udp` (TCP when only a port is given; every port and protocol when there is
+no port):
+
+| Destination | Example | Notes |
+|---|---|---|
+| IPv4 address or CIDR | `10.0.0.0/8:443/tcp` | Entries entirely inside link-local `169.254.0.0/16` are rejected with `400`: the host always drops that range. |
+| Host name | `api.github.com:443` | Fully qualified ASCII name. No wildcards. At most 16 per policy. |
+
+A policy holds at most 256 rules, and a host name counts as 12. `allow_existing`
+(default `false`) keeps connections that are already established.
+
+The host also always drops Azure WireServer `168.63.129.16`, the guest pool
+`172.16.0.0/16` and the operator's `TARIT_DENY_EGRESS_CIDRS` ranges. An entry
+that covers them is accepted but opens nothing inside them, and a host name
+never opens them whatever it resolves to (see
+[ISOLATION.md](ISOLATION.md#network-boundary)).
 
 Response `200`:
 
 ```json
-{ "rules_applied": 1 }
+{ "rules_applied": 4 }
 ```
 
-Status codes: `200`, `401`, `403`, `404`, `409` (VM is stopped), `500`.
+Status codes: `200`, `400` (bad rule, or no host networking), `401`, `403`,
+`404`, `409` (VM is stopped, or [busy](#busy-vm)), `500`.
+
+The same policy can be given as `egress` on `POST /v1/vms`, and read or
+replaced with compare-and-swap at `GET`/`PUT /v1/vms/{id}/egress-policy`. It
+survives hibernation and is inherited by forks.
+
+#### Host names
+
+taritd resolves each host name and allows the public IPv4 addresses it
+resolves to. The stored policy keeps the name; the addresses follow it.
+
+- Names are resolved with the resolvers the guests are given
+  (`TARIT_GUEST_DNS`), or the host's resolver when none are configured, when
+  the policy is set, when the VM wakes, and every
+  `TARIT_EGRESS_DNS_REFRESH_SECS` (default 30) while it runs.
+- An address stays allowed for `TARIT_EGRESS_DNS_HOLD_SECS` (default 3600)
+  after a lookup last returned it, and at most the 12 most recently seen
+  addresses of a name are kept.
+- A name never opens a private, loopback, link-local or other special-purpose
+  address, whatever its DNS zone answers. Allow those by CIDR.
+- A name that does not resolve allows nothing.
+- The guest resolves names itself, so the policy must also let it reach its
+  resolver, for example `1.1.1.1:53/udp`.
+- When a name's addresses change, the VM's rules are replaced, which holds its
+  traffic for a moment.
+
+The guest and taritd resolve independently. A name served from a large
+rotating address pool can give the guest an address taritd has not seen yet,
+and that connection is refused until the next refresh. For such destinations
+allow the provider's published CIDRs. Connections are matched by address, so a
+name also opens any other site hosted on the same address and port.
+
+### `GET /v1/vms/{id}/egress-policy/resolved`
+
+Show what the VM's policy allows right now. Use it to find out why a
+connection from a VM is refused.
+
+Response `200`:
+
+```json
+{
+  "vm_id": "uuid",
+  "revision": 2,
+  "allow_existing": true,
+  "rules": [
+    { "rule": "1.1.1.1:53/udp", "kind": "address" },
+    {
+      "rule": "api.github.com:443/tcp",
+      "kind": "domain",
+      "addresses": ["140.82.112.5", "140.82.113.6"],
+      "resolved_at": "2026-12-02T10:15:00Z"
+    },
+    {
+      "rule": "internal.example.com:443/tcp",
+      "kind": "domain",
+      "addresses": [],
+      "error": "resolved to no public IPv4 address"
+    }
+  ],
+  "applied": ["1.1.1.1:53/udp", "140.82.112.5:443/tcp", "140.82.113.6:443/tcp"],
+  "refresh_interval_secs": 30,
+  "hold_secs": 3600
+}
+```
+
+`applied` lists the address rules installed on the host and is present only
+while the VM runs with host networking. `error` is the last lookup failure of
+a name; addresses from earlier lookups stay listed until they expire.
+
+Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
+this request is not forwarded between nodes).
 
 ### `GET /v1/cluster`
 
@@ -748,27 +1391,29 @@ Status codes: `200`, `401`, `500`.
 
 ## Internal peer API
 
-Internal routes are currently mounted on the same HTTP listener. Each request
-uses a short-lived HMAC bound to method, path, body hash, nonce, source host, and
-target host; caller identity is signed separately and replay protected. The
-shared key is never transmitted, and the legacy `X-Peer-Secret` header is
-rejected. This is not a substitute for a separate internal listener with mTLS
-and host-session fencing; keep `/internal/v1/*` unreachable from public
-networks.
+Internal routes are served only on the dedicated peer listener,
+`TARIT_PEER_LISTEN`, never on `TARIT_LISTEN`. In cluster mode that listener
+requires mutual TLS unless `TARIT_ALLOW_INSECURE_PEER_HTTP=1` is set for
+development. Each request uses a short-lived HMAC bound to method, path, body
+hash, nonce, source host, and target host; caller identity is signed separately
+and replay protected. The shared key is never transmitted, and the legacy
+`X-Peer-Secret` header is rejected. The client certificate must match the leaf
+certificate the source node registered for its current boot session. Keep the
+peer listener unreachable from public networks.
 
-### Internal endpoint table
+### Selected internal endpoints
 
 | Method | Path | Body | Success | Purpose |
 | --- | --- | --- | --- | --- |
 | POST | `/internal/v1/vms` | `CreateVmRequest` | `201 VmRecord` | Create on this node only. Returns 429 + `Retry-After` if this node is full. |
-| POST | `/internal/v1/restore` | `RestoreRequest` | `201 VmRecord` | Restore on this node only. |
+| POST | `/internal/v1/restore` | Private restore request | `201 VmRecord` | Restore on this node only. |
 | GET | `/internal/v1/vms/{id}` | none | `200 VmRecord` | Get from this node's local store. |
 | GET | `/internal/v1/vms/{id}/status` | none | `200 LiveVmStatus` | Query live status from this node's local VMM. |
 | DELETE | `/internal/v1/vms/{id}` | none | `204` | Stop on this node and clear local/fleet ownership. |
 | POST | `/internal/v1/vms/{id}/exec` | `{"command":"...","timeout_ms":30000}` | `200 {exit_code,stdout,stderr,duration_ms}` | Execute on this node's VM. |
 | POST | `/internal/v1/vms/{id}/pause` | none | `200 VmRecord` | Pause local VM. |
 | POST | `/internal/v1/vms/{id}/resume` | none | `200 VmRecord` | Resume local VM. |
-| POST | `/internal/v1/vms/{id}/snapshot` | `{"diff":false}` | `200 {path,host_id}` | Snapshot local VM. |
+| POST | `/internal/v1/vms/{id}/snapshot` | `{"diff":false}` | `200 {snapshot_id,live_snapshot?}` | Snapshot local VM. |
 | PATCH | `/internal/v1/vms/{id}/egress` | `EgressUpdateRequest` | `200 {rules_applied}` | Update local VM egress. |
 
 Internal handlers call the same `ops::*_local` functions as public handlers, so local behavior is shared. Peer-forwarded public requests carry the resolved caller identity in the `X-Tarit-Tenant`, `X-Tarit-Role`, and `X-Tarit-Api-Key-Id` headers so the owner node can enforce tenant access before local VM operations. Requests without a valid tenant and role are rejected with `401`; `X-Tarit-Api-Key-Id` may be empty. They intentionally do not perform owner resolution.
@@ -782,9 +1427,9 @@ Internal handlers call the same `ops::*_local` functions as public handlers, so 
 | `202` | Execution accepted. |
 | `204` | Successful delete/stop. |
 | `400` | Bad request. Usually malformed JSON or invalid payload shape. |
-| `401` | Missing or invalid API key or peer secret. |
+| `401` | Missing or invalid API credentials or peer request signature. |
 | `403` | Authenticated caller is not allowed to access the tenant resource, lacks admin role, or exceeded tenant VM quota. |
 | `404` | VM, execution, owner host, or snapshot owner not found. |
-| `409` | Genuine state conflict, such as a duplicate requested VM id or an operation invalid for the current VM state. |
+| `409` | Genuine state conflict, such as a duplicate requested VM id or an operation invalid for the current VM state, or a VM busy with another operation (`"code": "busy"`, see [Busy VM](#busy-vm)). |
 | `429` | Capacity or overload backpressure. Create/restore responses include `Retry-After` in seconds. |
 | `500` | Internal, VMM, peer, store, or fleet failure. |

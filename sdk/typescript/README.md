@@ -3,6 +3,23 @@
 Typed Node.js and browser client for the Tarit orchestrator API.
 
 ```typescript
+import { Sandbox } from "@tarit/sdk";
+
+// baseUrl and apiKey default to TARIT_URL and TARIT_API_KEY.
+const sbx = await Sandbox.create({ idleTimeoutSecs: 300, egress: ["registry.npmjs.org:443"] });
+await sbx.files.write("/work/app.js", "console.log('hello')", { parents: true });
+console.log((await sbx.run("node /work/app.js", { check: true })).stdout);
+const clean = await sbx.checkpoint("clean");
+await sbx.rollback(clean);
+const children = await sbx.forkMany(4);
+await sbx.delete();
+```
+
+`Sandbox` is one object per VM: commands (`run`, `stream`, `spawn`), `files`,
+checkpoints and rollback, forks, hibernation and egress. The lower-level client
+remains available:
+
+```typescript
 import { TaritClient } from "@tarit/sdk";
 
 const tarit = new TaritClient({

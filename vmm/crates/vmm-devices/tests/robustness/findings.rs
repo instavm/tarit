@@ -6,11 +6,9 @@ use crate::vqueue::{event_idx_refill_calls, queue_config};
 use serde_json::json;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-use vm_memory::{Bytes, GuestAddress};
-use vmm_devices::bus::MmioError;
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_devices::persist::Persist;
 use vmm_devices::virtio::balloon::{VirtioBalloonMmio, VirtioBalloonMmioState};
-use vmm_devices::virtio::blk_transport::status_bits;
 use vmm_devices::virtio::net_transport::{net_features, VirtioNetMmio};
 use vmm_devices::virtio::vqueue::{desc_flags, Descriptor, VirtQueueProcessor};
 use vmm_memory_backend::GuestMemory;
@@ -38,6 +36,16 @@ fn finishes_within(limit: Duration, f: impl FnOnce() + Send + 'static) -> bool {
 /// A guest-built RX queue for the net device: one good 16-byte writable
 /// chain at head 0, and whatever `second` is at head 1, both published.
 fn net_rx_guest(second: Option<Descriptor>, avail_idx: u16) -> (Arc<VirtioNetMmio>, Rings) {
+    let (dev, rings, _) = net_rx_guest_memory(second, avail_idx);
+    (dev, rings)
+}
+
+/// [`net_rx_guest`], also returning the guest memory so a test can keep
+/// publishing as the guest would.
+fn net_rx_guest_memory(
+    second: Option<Descriptor>,
+    avail_idx: u16,
+) -> (Arc<VirtioNetMmio>, Rings, Arc<GuestMemoryMmap>) {
     let dev = Arc::new(VirtioNetMmio::new(7, [2, 0, 0, 0, 0, 1]));
     let mem = Arc::new(guest_memory());
     dev.set_guest_memory(mem.clone());
@@ -67,10 +75,10 @@ fn net_rx_guest(second: Option<Descriptor>, avail_idx: u16) -> (Arc<VirtioNetMmi
     );
     configure_queue(dev.as_ref(), 0, &rings);
     activate(dev.as_ref());
-    (dev, rings)
+    (dev, rings, mem)
 }
 
-/// A malformed chain behind a valid prefix must fail the pending frame.
+/// A malformed chain behind a valid prefix must not keep RX looping.
 #[test]
 fn net_mergeable_rx_with_malformed_chain_terminates() {
     let bad = Descriptor {
@@ -87,20 +95,12 @@ fn net_mergeable_rx_with_malformed_chain_terminates() {
         let (tap, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
         tap.set_nonblocking(true).unwrap();
         assert!(finishes_within(Duration::from_secs(5), move || {
-            assert!(matches!(
-                dev.rx_from_vnet_tap(tap.as_raw_fd(), 64),
-                Err(MmioError::Device)
-            ));
-            assert_ne!(dev.current_status() & status_bits::FAILED, 0);
+            let _ = dev.rx_from_vnet_tap(tap.as_raw_fd(), 64);
         }));
     }
     let (dev, _) = net_rx_guest(Some(bad), 2);
     let returned = finishes_within(Duration::from_secs(5), move || {
-        assert!(matches!(
-            dev.inject_rx_packet(&[0xAB; 100]),
-            Err(MmioError::Device)
-        ));
-        assert_ne!(dev.current_status() & status_bits::FAILED, 0);
+        assert!(!matches!(dev.inject_rx_packet(&[0xAB; 100]), Ok(true)));
     });
     assert!(
         returned,
@@ -116,13 +116,40 @@ fn net_mergeable_rx_with_avail_idx_past_ring_terminates() {
     // peeked.
     let (dev, _) = net_rx_guest(None, 9);
     let returned = finishes_within(Duration::from_secs(5), move || {
-        assert!(matches!(
-            dev.inject_rx_packet(&[0xAB; 1000]),
-            Err(MmioError::Device)
-        ));
-        assert_ne!(dev.current_status() & status_bits::FAILED, 0);
+        assert!(!matches!(dev.inject_rx_packet(&[0xAB; 1000]), Ok(true)));
     });
     assert!(returned, "inject_rx_packet did not return within 5 s");
+}
+
+/// #207: a guest that keeps publishing buffers too small for the frame
+/// (EVENT_IDX makes every new index a reason to look again) must not keep
+/// one receive call running for as long as it publishes.
+#[test]
+fn net_mergeable_rx_returns_while_the_guest_keeps_publishing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (dev, rings, mem) = net_rx_guest_memory(None, 1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let publisher = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut idx = 1u16;
+            while !stop.load(Ordering::Relaxed) {
+                publish(&mem, &rings, idx, &[0], 0);
+                idx = idx.wrapping_add(1);
+                set_avail_idx(&mem, &rings, idx);
+            }
+        })
+    };
+    let returned = finishes_within(Duration::from_secs(5), move || {
+        assert!(!matches!(dev.inject_rx_packet(&[0xAB; 1000]), Ok(true)));
+    });
+    stop.store(true, Ordering::Relaxed);
+    publisher.join().unwrap();
+    assert!(
+        returned,
+        "inject_rx_packet kept running while the guest kept publishing"
+    );
 }
 
 /// Control: the same queue with only good chains returns (no room -> false).

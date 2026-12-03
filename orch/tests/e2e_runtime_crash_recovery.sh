@@ -192,6 +192,59 @@ assert json.load(sys.stdin)["status"] == sys.argv[1]
   done
   return 1
 }
+check_jail() {
+  local id=$1 launcher=$2
+  local pids
+  pids=$(control_runtime_pids "$id")
+  python3 - "$DIR/jails/tarit-$id" "$VMM" "$DIR/fd-sentinel" "$TARITD_PID" "$launcher" "$pids" <<'PY'
+import os
+import resource
+import sys
+from pathlib import Path
+
+jail, configured, sentinel = map(Path, sys.argv[1:4])
+daemon, launcher = (Path("/proc") / pid for pid in sys.argv[4:6])
+hard = resource.prlimit(int(daemon.name), resource.RLIMIT_NOFILE)[1]
+ceiling = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
+parent = os.environ.get("TARIT_VM_CGROUP_PARENT")
+processes = [Path("/proc") / pid for pid in sys.argv[6].split()]
+assert len(processes) == 2 and launcher in processes, "expected a launcher and namespace child"
+assert (daemon / "fd/9").samefile(sentinel), "missing test fd in taritd"
+staged = jail / "vmm"
+assert not staged.samefile(configured)
+allowed = {b"RUST_LOG", b"TMPDIR", b"VMM_KVM_FD", b"VMM_KERNEL_HUGEPAGES", b"VMM_VSOCK_EXEC"}
+if os.environ.get("TARIT_E2E_UFFD_HANDLER_FAILURE") == "1":
+    allowed.update({b"TARIT_TEST_UFFD_MAPPING_EVENT", b"TARIT_TEST_UFFD_HANDLER_FAILURE"})
+for proc in processes:
+    names = {v.partition(b"=")[0] for v in (proc / "environ").read_bytes().split(b"\0") if v}
+    assert {b"RUST_LOG", b"TMPDIR", b"VMM_KVM_FD"} <= names <= allowed, names
+    assert (proc / "exe").samefile(staged)
+    for fd in (proc / "fd").iterdir():
+        try:
+            assert not fd.samefile(sentinel), "inherited daemon fd"
+        except FileNotFoundError:  # Runtime I/O can close a descriptor during inspection.
+            pass
+    status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
+    assert status["Uid"].split() == ["300000"] * 4 and status["Gid"].split() == ["310000"] * 4
+    assert all(int(status[k], 16) == 0 for k in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"))
+    assert int(status["NoNewPrivs"]) == 1
+    assert resource.prlimit(int(proc.name), resource.RLIMIT_NOFILE) == (ceiling, ceiling)
+    assert (proc / "cgroup").read_bytes() == (launcher / "cgroup").read_bytes()
+    if parent:
+        assert proc.name in (Path(parent) / jail.name / "cgroup.procs").read_text().splitlines()
+    for ns in ("mnt", "pid", "net", "uts", "ipc"):
+        assert (proc / "ns" / ns).samefile(daemon / "ns" / ns) == (proc == launcher), ns
+    if proc == launcher:
+        assert (proc / "root").samefile(daemon / "root")
+        # Network and data volumes are disabled in this fixture.
+        extra = [os.readlink(fd) for fd in (proc / "fd").iterdir() if int(fd.name) > 2]
+        assert len(extra) == 2 and "/dev/kvm" in extra and any(fd.startswith("pipe:[") for fd in extra)
+    else:
+        assert (proc / "root").samefile(jail) and (proc / "cwd").samefile(jail)
+        assert [row.split()[4] for row in (proc / "mountinfo").read_text().splitlines()] == ["/"]
+PY
+}
+
 start_taritd() {
   TARIT_API_KEY="$KEY" \
   TARIT_LISTEN="127.0.0.1:$PORT" \
@@ -223,7 +276,7 @@ start_taritd() {
   TARIT_PRODUCTION=0 \
   RUST_LOG=taritd=info,vmm_core=info \
   TMPDIR="$DIR/runtime" \
-  setsid "$TARITD" serve >>"$DIR/taritd.log" 2>&1 &
+  setsid "$TARITD" serve 9<"$DIR/fd-sentinel" >>"$DIR/taritd.log" 2>&1 &
   TARITD_PID=$!
   TARITD_PGID=$TARITD_PID
   for _ in $(seq 1 100); do
@@ -235,6 +288,7 @@ start_taritd() {
   return 1
 }
 
+: >"$DIR/fd-sentinel"
 start_taritd
 VM_JSON=$(api -H 'Content-Type: application/json' -d '{"vcpus":1,"memory_mib":256}' "$BASE_URL/v1/vms")
 VM_ID=$(printf '%s' "$VM_JSON" | json_field id)
@@ -253,6 +307,8 @@ printf '%s\n' "$ORIGINAL_CONTROL_PIDS" | grep -Fxq "$ORIGINAL_VMM_PID" || {
   echo "FAIL: original VMM is not using its allocated jail UID" >&2
   exit 1
 }
+
+check_jail "$VM_ID" "$ORIGINAL_VMM_PID"
 
 echo "== SIGKILL taritd and re-adopt the exact surviving VMM =="
 OLD_TARITD_PID=$TARITD_PID
@@ -278,6 +334,8 @@ READOPTED_PID=$(vmm_pid_for_id "$VM_ID")
   exit 1
 }
 expect_exec "$VM_ID" 'cat /root/tarit-crash-proof' crash-recovery-proof
+
+check_jail "$VM_ID" "$READOPTED_PID"
 
 echo "== hibernate and HTTP-resume the re-adopted runtime =="
 api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$VM_ID/hibernate" | grep -q '"status":"hibernated"'
@@ -318,6 +376,8 @@ expect_exec "$VM_ID" 'cat /root/tarit-crash-proof' crash-recovery-proof
 RESUMED_PID=$(vmm_pid_for_id "$VM_ID")
 [ -n "$RESUMED_PID" ] && kill -0 "$RESUMED_PID"
 [ "$RESUMED_PID" != "$READOPTED_PID" ] || { echo "FAIL: resume reused the stopped PID" >&2; exit 1; }
+
+check_jail "$VM_ID" "$RESUMED_PID"
 
 echo "== SIGKILL VMM and reconcile terminal error plus released capacity =="
 kill -KILL "$RESUMED_PID"
