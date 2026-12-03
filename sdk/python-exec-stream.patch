@@ -1,0 +1,9 @@
+diff --git a/sdk/python/tarit_sdk/api/default/exec_vm.py b/sdk/python/tarit_sdk/api/default/exec_vm.py
+--- a/sdk/python/tarit_sdk/api/default/exec_vm.py
++++ b/sdk/python/tarit_sdk/api/default/exec_vm.py
+@@ -38,2 +38,5 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
+     if response.status_code == 200:
++        # A streamed command answers with server-sent events, not JSON.
++        if response.headers.get("content-type", "").startswith("text/event-stream"):
++            return response.text
+         response_200 = ExecResult.from_dict(response.json())

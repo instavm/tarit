@@ -40,6 +40,18 @@ the following additional controls.
   permissions with `SO_PEERCRED` checks, fail-closed seccomp on every VMM
   thread, an nftables egress allowlist for VMs that set an egress policy, and
   per-VM cgroup v2 limits when a parent cgroup is configured.
+
+  On the same path `taritd` applies a network boundary to every networked VM,
+  independent of the VM's egress policy: each TAP drops traffic to IPv4
+  link-local, Azure WireServer, the guest pool and the operator's
+  infrastructure ranges (`TARIT_DENY_EGRESS_CIDRS`, mandatory in production
+  mode) before routing or destination NAT and again after it, and forwarded
+  traffic toward a guest is dropped unless it answers the guest's own
+  connection. Egress policy entries are IPv4 CIDRs or host names that
+  `taritd` resolves to public addresses and matches by address; there is no
+  DNS-interception or TLS policy, and no entry opens the ranges above.
+  Details are in
+  [orch/docs/ISOLATION.md](orch/docs/ISOLATION.md#network-boundary).
 - taritd starts the VMM with an explicit environment allowlist. On Linux only
   stdio and the VM's selected KVM, TAP and volume descriptors survive exec.
 - Production mode requires a per-VM jail. Cold boot and restore execute a
@@ -86,6 +98,17 @@ is insufficient.
 API and drives one VMM per microVM over a Unix-domain socket. It is responsible
 for tenant isolation, API-key authentication, per-tenant network and egress
 policy, and resource accounting across a fleet.
+
+A fork inherits all captured RAM and disk, including application credentials.
+Customer-derived state and attached volumes stay with the source tenant,
+including for admin operations. Cross-tenant warm clones come only from
+operator-built, secret-free goldens. For images that carry application identity,
+set `TARIT_REQUIRE_POST_FORK_HOOK=1` on every worker and install
+`/usr/libexec/tarit/post-fork` to refresh credentials before ingress. The
+hook runs before the guest has any network egress, so it must not need the
+network. The VMM checks the acknowledgement against a fresh host-generated
+clone ID. Guest root controls the agent and hook, so an acknowledgement cannot
+attest to the contents of a customer image or authorize cross-tenant reuse.
 
 API keys have three roles. `admin` keys are fully trusted and bypass tenant
 ownership on some routes. `user` keys act as their own tenant. `service` keys

@@ -277,6 +277,7 @@ fn build_image_inner(
             .cosign_key
             .as_ref()
             .map(|_| Timestamp::now()),
+        operator_base: true,
         golden_snapshot_path: None,
         prewarm: opts.prewarm.clone(),
     };
@@ -306,6 +307,10 @@ fn resolve_warm_pool_image_refs_with_policy(
         let image = store
             .get_image(&image_ref.name, &image_ref.tag)
             .with_context(|| format!("resolve warm-pool image {}", image_ref.label()))?;
+        anyhow::ensure!(
+            image.operator_base,
+            "warm class image is not an operator-built base"
+        );
         if let Some(policy) = policy {
             verify_admitted_image(&image, policy)
                 .with_context(|| format!("admit warm-pool image {}", image_ref.label()))?;
@@ -368,6 +373,11 @@ fn resolve_request_image_with(
             })
     };
     let image = lookup()?;
+    if !image.operator_base {
+        return Err(OrchError::Forbidden(
+            "image is not an operator-built base".into(),
+        ));
+    }
     /* lookup returns owned metadata and drops the guard before verification. */
     verify(&image, policy).map_err(|error| {
         OrchError::Unprocessable(format!(
@@ -1007,6 +1017,7 @@ mod tests {
                 agent_digest: Some(format!("sha256:{}", "b".repeat(64))),
                 provenance_key_digest: None,
                 provenance_verified_at: None,
+                operator_base: true,
                 golden_snapshot_path: None,
                 prewarm: None,
             };
@@ -1165,6 +1176,7 @@ mod tests {
             agent_digest: None,
             provenance_key_digest: None,
             provenance_verified_at: None,
+            operator_base: true,
             golden_snapshot_path: None,
             prewarm: None,
         }
@@ -1270,6 +1282,7 @@ mod tests {
             agent_digest: Some(format!("sha256:{}", "c".repeat(64))),
             provenance_key_digest: Some(sha256_regular_file(&trusted_key).unwrap()),
             provenance_verified_at: Some(Timestamp::now()),
+            operator_base: true,
             golden_snapshot_path: None,
             prewarm: None,
         };

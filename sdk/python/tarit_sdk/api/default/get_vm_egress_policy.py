@@ -65,8 +65,8 @@ def sync_detailed(
 ) -> Response[Any | EgressPolicy]:
     """Read durable desired egress policy
 
-     Returns the tenant-scoped policy that survives hibernation. A VM with no explicit policy has
-    revision 1 and default-deny semantics.
+     Returns the tenant-scoped policy that survives hibernation, as declared (host names are returned as
+    names). A VM with no explicit policy has revision 1 and default-deny semantics.
 
     Args:
         id (UUID):
@@ -97,8 +97,8 @@ def sync(
 ) -> Any | EgressPolicy | None:
     """Read durable desired egress policy
 
-     Returns the tenant-scoped policy that survives hibernation. A VM with no explicit policy has
-    revision 1 and default-deny semantics.
+     Returns the tenant-scoped policy that survives hibernation, as declared (host names are returned as
+    names). A VM with no explicit policy has revision 1 and default-deny semantics.
 
     Args:
         id (UUID):
@@ -124,8 +124,8 @@ async def asyncio_detailed(
 ) -> Response[Any | EgressPolicy]:
     """Read durable desired egress policy
 
-     Returns the tenant-scoped policy that survives hibernation. A VM with no explicit policy has
-    revision 1 and default-deny semantics.
+     Returns the tenant-scoped policy that survives hibernation, as declared (host names are returned as
+    names). A VM with no explicit policy has revision 1 and default-deny semantics.
 
     Args:
         id (UUID):
@@ -154,8 +154,8 @@ async def asyncio(
 ) -> Any | EgressPolicy | None:
     """Read durable desired egress policy
 
-     Returns the tenant-scoped policy that survives hibernation. A VM with no explicit policy has
-    revision 1 and default-deny semantics.
+     Returns the tenant-scoped policy that survives hibernation, as declared (host names are returned as
+    names). A VM with no explicit policy has revision 1 and default-deny semantics.
 
     Args:
         id (UUID):

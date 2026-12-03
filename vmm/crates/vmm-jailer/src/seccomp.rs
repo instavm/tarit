@@ -1249,7 +1249,13 @@ mod tests {
             .expect("start a thread under the baseline");
         std::fs::read("/proc/self/status").expect("open a path under the baseline");
         for entry in std::fs::read_dir("/proc/self/task").unwrap() {
-            let status = std::fs::read_to_string(entry.unwrap().path().join("status")).unwrap();
+            // A thread that has just exited (such as the joined role thread above)
+            // can still be listed and then be gone when its status is read.
+            let status = match std::fs::read_to_string(entry.unwrap().path().join("status")) {
+                Ok(status) => status,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => panic!("read thread status: {error}"),
+            };
             assert!(status.lines().any(|line| line == "Seccomp:\t2"));
             assert!(count(&status) > inherited);
         }
