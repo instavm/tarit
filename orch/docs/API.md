@@ -260,6 +260,17 @@ shares do not need a token; share tokens are not accepted in query parameters.
 For `POST /v1/shares/{id}/tokens`, `400` means an invalid identifier or a
 request for a public or revoked share; an unknown share is `404`.
 
+The gateway bounds concurrent share work on each node: at most 256 requests in
+flight (including unknown-slug lookups), 32 per share-owning tenant and 8 per
+share. A request over any of these limits gets `429 Too Many Requests` with
+`{ "error": "too many share requests" }` and is not queued; retry later. HTTP
+responses hold their slot until the body is finished, and WebSocket
+connections hold it for the life of the connection. A request forwarded to the
+VM's owner node also counts against the owner node's limits; when the owner
+node is full the client still gets `429`. Share authorization that takes longer than 10
+seconds returns `503`. See
+[share-gateway-admission.md](share-gateway-admission.md).
+
 Share control error bodies are JSON: `{ "error": "..." }`. Across the six
 control operations, `400` means an invalid identifier or request body (plus
 the public/revoked token cases above), `401`
