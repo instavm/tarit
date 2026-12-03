@@ -513,14 +513,17 @@ impl IntoResponse for ApiError {
             }
             OrchError::Unavailable(_) => "service unavailable".into(),
             OrchError::Internal(_) => "internal error".into(),
-            OrchError::Vmm(_) => "VM operation failed".into(),
+            OrchError::Vmm(_) | OrchError::ReflinkRequired(_) => "VM operation failed".into(),
             _ => err.to_string(),
         };
         // The response body hides internal detail; keep the full cause
         // observable server-side or failures become undiagnosable.
         if matches!(
             &err,
-            OrchError::Unavailable(_) | OrchError::Internal(_) | OrchError::Vmm(_)
+            OrchError::Unavailable(_)
+                | OrchError::Internal(_)
+                | OrchError::Vmm(_)
+                | OrchError::ReflinkRequired(_)
         ) {
             tracing::error!(error = %err, "request failed");
         }
@@ -555,7 +558,7 @@ pub(crate) fn public_operation_error(error: &OrchError) -> String {
     match error {
         OrchError::Unavailable(_) => "service unavailable".into(),
         OrchError::Internal(_) => "internal error".into(),
-        OrchError::Vmm(_) => "VM operation failed".into(),
+        OrchError::Vmm(_) | OrchError::ReflinkRequired(_) => "VM operation failed".into(),
         _ => error.to_string(),
     }
 }
@@ -7500,6 +7503,16 @@ pub(crate) mod tests {
         assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
         let value = rt.block_on(response_json(unavailable));
         assert_eq!(value["error"], "service unavailable");
+
+        // A classified VMM failure is redacted like any other VMM failure.
+        let reflink = OrchError::ReflinkRequired(
+            "atomic live disk snapshot requires reflink/FICLONE for /srv/tarit/disk".into(),
+        );
+        assert_eq!(public_operation_error(&reflink), "VM operation failed");
+        let response = ApiError(reflink).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let value = rt.block_on(response_json(response));
+        assert_eq!(value["error"], "VM operation failed");
     }
 
     #[test]

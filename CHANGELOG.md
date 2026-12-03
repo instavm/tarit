@@ -133,6 +133,12 @@ versions may contain breaking changes.
 
 ### Changed
 
+- `tarit_proto::ApiResponse::Err` gains an optional `code` field
+  (`reflink_required` for now; unknown codes decode as `Unknown`). The JSON on
+  the VMM control socket is unchanged for older peers, which ignore the field,
+  but Rust code that builds or matches `Err { msg }` needs `code: None` or `..`.
+  See [failure classifications](docs/typed-failure-compatibility.md).
+
 - Python `TaritApiError` is a plain exception class instead of a frozen
   dataclass, so it passes through `@contextmanager` blocks unchanged. Its
   constructor, attributes and message are the same.
