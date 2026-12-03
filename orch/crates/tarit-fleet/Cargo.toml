@@ -13,6 +13,7 @@ tarit-types = { path = "../tarit-types", features = ["postgres"] }
 serde = { workspace = true }
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tokio-postgres = { workspace = true }
 tokio-postgres-rustls = { workspace = true }
 rustls = { workspace = true }
@@ -21,5 +22,3 @@ webpki-roots = { workspace = true }
 tracing.workspace = true
 uuid.workspace = true
 
-[dev-dependencies]
-tokio.workspace = true
