@@ -175,6 +175,22 @@ jobs:
           RESULTS_DIR: ${{ github.workspace }}/perf-orch/warm
         run: sudo -E env "PATH=$PATH" bash orch/scripts/bench-warmpool.sh
 
+      - name: Record host state before the performance gate
+        # Diagnostic only. Resume -> first exec has measured ~290 ms instead of
+        # ~75 ms on some runs with no VMM change; this shows whether earlier
+        # steps left VMMs or taritd running, and the memory and load the gate
+        # starts with.
+        continue-on-error: true
+        run: |
+          echo "== leftover vmm processes"; pgrep -a -x vmm || echo none
+          echo "== leftover taritd processes"; pgrep -a -x taritd || echo none
+          echo "== memory"; free -m
+          grep -E '^(MemAvailable|Cached|Dirty|Writeback|SwapFree):' /proc/meminfo
+          echo "== load"; cat /proc/loadavg
+          echo "== busiest processes"
+          ps -eo pid,pcpu,pmem,rss,etime,comm --sort=-pcpu | head -12
+          echo "== scratch space"; df -h "${TMPDIR:-/tmp}" /mnt/reflink
+
       - name: Enforce startup performance ceilings
         working-directory: vmm
         run: |
