@@ -1261,9 +1261,10 @@ async fn cleanup_ephemeral_snapshots(
                 {
                     Ok(_) | Err(tarit_fleet::FleetError::NotFound) => {}
                     Err(error) => {
-                        return Err(OrchError::Internal(format!(
-                            "retire fork artifact from fleet: {error}"
-                        )))
+                        return Err(crate::cluster::fleet_error(
+                            "retire fork artifact from fleet",
+                            error,
+                        ))
                     }
                 }
             }
@@ -1271,7 +1272,7 @@ async fn cleanup_ephemeral_snapshots(
                 .delete_snapshot_by_id(owner_key, snapshot.snapshot_id)
                 .await
                 .map_err(|error| {
-                    OrchError::Internal(format!("retire fork snapshot from fleet: {error}"))
+                    crate::cluster::fleet_error("retire fork snapshot from fleet", error)
                 })?;
         }
         removed_files = removed_files.saturating_add(
@@ -2456,9 +2457,7 @@ async fn restore_local_owned(
         fleet
             .acquire_vm_artifact_ref(&record, artifact.artifact_id)
             .await
-            .map_err(|error| {
-                OrchError::Internal(format!("acquire VM artifact reference: {error}"))
-            })?;
+            .map_err(|error| crate::cluster::fleet_error("acquire VM artifact reference", error))?;
     }
     let binding_record = record.clone();
     let result = async {
@@ -3235,7 +3234,7 @@ async fn finish_hibernation(state: &AppState, id: Uuid) -> Result<(), OrchError>
             })
             .await
             .map_err(|error| {
-                OrchError::Internal(format!("publish durable fleet hibernation: {error}"))
+                crate::cluster::fleet_error("publish durable fleet hibernation", error)
             })?;
     }
     let stopped_at = match stopped_at {
@@ -3378,7 +3377,7 @@ pub async fn recover_hibernated_on_stale_owner(
         .map_err(|error| match error {
             tarit_fleet::FleetError::NotFound => OrchError::NotFound(format!("vm {id} not found")),
             tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
-            other => OrchError::Internal(format!("claim hibernated VM: {other}")),
+            other => crate::cluster::fleet_error("claim hibernated VM", other),
         })?;
     claimed.memory_mib = snapshot.memory_mib.ok_or_else(|| {
         OrchError::Unavailable("hibernation snapshot is missing memory metadata".into())
@@ -4528,9 +4527,10 @@ async fn snapshot_local_locked(
                 let _ = store.delete_snapshot(&record.path);
             }
             drop(bundle);
-            return Err(OrchError::Internal(format!(
-                "publish opaque snapshot locator: {error}"
-            )));
+            return Err(crate::cluster::fleet_error(
+                "publish opaque snapshot locator",
+                error,
+            ));
         }
         if let Some(artifact) = artifact.as_ref() {
             if let Err(error) = fleet.insert_artifact(artifact).await {
@@ -4541,9 +4541,10 @@ async fn snapshot_local_locked(
                     let _ = store.delete_snapshot(&record.path);
                 }
                 drop(bundle);
-                return Err(OrchError::Internal(format!(
-                    "publish immutable artifact: {error}"
-                )));
+                return Err(crate::cluster::fleet_error(
+                    "publish immutable artifact",
+                    error,
+                ));
             }
             let primary_replica = tarit_types::ArtifactReplicaRecord {
                 artifact_id: artifact.artifact_id,
@@ -4570,9 +4571,10 @@ async fn snapshot_local_locked(
                     let _ = store.delete_snapshot(&record.path);
                 }
                 drop(bundle);
-                return Err(OrchError::Internal(format!(
-                    "publish primary artifact replica: {error}"
-                )));
+                return Err(crate::cluster::fleet_error(
+                    "publish primary artifact replica",
+                    error,
+                ));
             }
         }
     }
@@ -4812,9 +4814,7 @@ pub async fn localize_branch_artifact(
                         .upsert_artifact_replica(&replica)
                         .await
                         .map_err(|error| {
-                            OrchError::Internal(format!(
-                                "repair fleet replica publication: {error}"
-                            ))
+                            crate::cluster::fleet_error("repair fleet replica publication", error)
                         })?;
                 if require_replication_ready && replication_state != ArtifactReplicationState::Ready
                 {
@@ -4833,7 +4833,7 @@ pub async fn localize_branch_artifact(
     let mut replicas = fleet
         .list_artifact_replicas(&identity.tenant, artifact.artifact_id)
         .await
-        .map_err(|error| OrchError::Internal(format!("list fleet replicas: {error}")))?;
+        .map_err(|error| crate::cluster::fleet_error("list fleet replicas", error))?;
     replicas.retain(|replica| {
         replica.status == tarit_types::ArtifactReplicaStatus::Available
             && replica.verified_at.is_some()
@@ -5270,7 +5270,7 @@ pub async fn localize_branch_artifact(
     let state_value = fleet
         .upsert_artifact_replica(&replica)
         .await
-        .map_err(|error| OrchError::Internal(format!("publish fleet replica: {error}")))?;
+        .map_err(|error| crate::cluster::fleet_error("publish fleet replica", error))?;
     if require_replication_ready && state_value != ArtifactReplicationState::Ready {
         return Err(OrchError::Unavailable(
             "artifact replica was verified but the failure-domain policy is not yet satisfied"

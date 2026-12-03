@@ -2556,9 +2556,7 @@ pub(crate) async fn reserve_vm_quota(
                 )))
             }
             Err(tarit_fleet::FleetError::Conflict(message)) => Err(OrchError::Conflict(message)),
-            Err(error) => Err(OrchError::Internal(format!(
-                "reserve fleet tenant quota: {error}"
-            ))),
+            Err(error) => Err(cluster::fleet_error("reserve fleet tenant quota", error)),
         };
     }
     let outcome = state
@@ -2590,7 +2588,7 @@ pub(crate) async fn release_vm_quota(
         fleet
             .release_vm_quota(&identity.tenant, id)
             .await
-            .map_err(|error| OrchError::Internal(format!("release fleet tenant quota: {error}")))
+            .map_err(|error| cluster::fleet_error("release fleet tenant quota", error))
     } else {
         state
             .store
@@ -3030,7 +3028,7 @@ async fn get_fork_operation(
         return fleet
             .get_fork_operation(child_vm_id)
             .await
-            .map_err(|error| OrchError::Internal(format!("fork operation lookup: {error}")));
+            .map_err(|error| cluster::fleet_error("fork operation lookup", error));
     }
     state
         .store
@@ -3088,7 +3086,7 @@ async fn commit_fork_operation(
                 Timestamp::now(),
             )
             .await
-            .map_err(|error| OrchError::Internal(format!("commit fork operation: {error}")));
+            .map_err(|error| cluster::fleet_error("commit fork operation", error));
     }
     state
         .store
@@ -3142,9 +3140,7 @@ async fn claim_fork_operation(
                 )))
             }
             Err(tarit_fleet::FleetError::Conflict(message)) => Err(OrchError::Conflict(message)),
-            Err(error) => Err(OrchError::Internal(format!(
-                "claim fleet fork operation: {error}"
-            ))),
+            Err(error) => Err(cluster::fleet_error("claim fleet fork operation", error)),
         };
     }
     match state
@@ -4616,7 +4612,7 @@ fn branch_fleet_err(error: tarit_fleet::FleetError) -> OrchError {
             OrchError::NotFound("branch or artifact not found".into())
         }
         tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
-        error => OrchError::Internal(format!("branch store: {error}")),
+        error => cluster::fleet_error("branch store", error),
     }
 }
 
@@ -4767,7 +4763,7 @@ async fn usage_stats(
         Some(fleet) => fleet
             .usage_summary(key_filter, from, to)
             .await
-            .map_err(|e| OrchError::Internal(format!("usage summary: {e}")))?,
+            .map_err(|e| cluster::fleet_error("usage summary", e))?,
         // A single host without a fleet store keeps its events in the local
         // outbox, which is then the source of truth.
         None => state
@@ -4805,7 +4801,7 @@ async fn audit_log(
         Some(fleet) => fleet
             .list_audit(key_filter, q.vm_id, limit)
             .await
-            .map_err(|e| OrchError::Internal(format!("audit list: {e}")))?,
+            .map_err(|e| cluster::fleet_error("audit list", e))?,
         None => state
             .store
             .lock()
@@ -4990,6 +4986,29 @@ pub(crate) mod tests {
     };
     use std::time::Duration;
     use tarit_store::Store;
+    use tower::ServiceExt;
+
+    pub(crate) static API_POSTGRES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_branch_store_outage_is_503_and_rejections_keep_their_status() {
+        let outage = branch_fleet_err(test_runtime().block_on(cluster::refused_fleet_error()));
+        assert_eq!(outage.http_status(), 503, "{outage}");
+        assert!(cluster::is_fleet_outage(&outage), "{outage}");
+        assert_eq!(
+            branch_fleet_err(tarit_fleet::FleetError::NotFound).http_status(),
+            404
+        );
+        assert_eq!(
+            branch_fleet_err(tarit_fleet::FleetError::Conflict("moved".into())).http_status(),
+            409
+        );
+        assert_eq!(
+            branch_fleet_err(tarit_fleet::FleetError::Config("bad".into())).http_status(),
+            500
+        );
+    }
+
     #[test]
     fn a_volume_store_outage_is_503_and_rejections_keep_their_status() {
         let outage = volume_fleet_err(test_runtime().block_on(cluster::refused_fleet_error()));
@@ -5004,10 +5023,6 @@ pub(crate) mod tests {
             409
         );
     }
-
-    use tower::ServiceExt;
-
-    pub(crate) static API_POSTGRES_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn admin_can_read_egress_policy_across_tenants() {
