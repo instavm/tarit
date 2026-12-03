@@ -13,7 +13,7 @@ with Sandbox.create(idle_timeout=300, egress=["pypi.org:443"]) as sbx:  # TARIT_
     children = sbx.fork_many(4)
 ```
 
-`Sandbox` is one object per VM: commands (`run`, `stream`, `spawn`), `files`,
+`Sandbox` is one object per VM: commands (`run`, `stream`, `start`, `spawn`), `files`,
 checkpoints and rollback, forks, hibernation and egress. `AsyncSandbox` is the
 asyncio variant. The lower-level client remains available:
 

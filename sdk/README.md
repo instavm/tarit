@@ -93,7 +93,9 @@ try {
 | `Sandbox.restore(checkpoint)` | `Sandbox.restore(checkpoint)` | Start a new VM from a checkpoint. |
 | `run(cmd, env=, cwd=, stdin=, timeout=, check=)` | `run(cmd, {env, cwd, stdin, timeoutMs, check})` | Run and wait. A string runs under `sh -c`; a list is an exact argument vector. |
 | `stream(cmd, ...)` | `stream(cmd, {...})` | Run and iterate over output as it is produced. Leaving the loop kills the command. |
-| `spawn(cmd, log_path=)` | `spawn(cmd, {logPath})` | Start a long-lived process, return its pid. |
+| `start(cmd, log_path=)` | `start(cmd, {logPath})` | Start a command in the background and return a `Process`: `wait()`, `logs()`, `output()`, `kill(signal)`, `remove()`. The guest keeps its exit code and the newest 1 MiB of each output stream, through hibernation and into forks. |
+| `processes()`, `process(id)` | same | Background commands the guest keeps records of, and a handle to one by id. |
+| `spawn(cmd, log_path=)` | `spawn(cmd, {logPath})` | Start a long-lived process, return its pid. Its output goes only to `log_path`. |
 | `files.read / read_text / write / list / stat / exists / mkdir / remove / move` | `files.read / readText / write / list / stat / exists / mkdir / remove / move` | Guest files by absolute path. Python also has `upload` and `download` for local files; TypeScript has `readStream`. |
 | `checkpoint(name)`, `checkpoints()`, `head()`, `rollback(cp)`, `delete_checkpoint(cp)` | same, `deleteCheckpoint(cp)` | Snapshot tree of this VM, and in-place rollback. Checkpoints are kept until deleted. |
 | `fork()`, `fork_many(n, keep_checkpoint=)` | `fork()`, `forkMany(n, {keepCheckpoint})` | Copies of the running VM from one capture. |
@@ -112,7 +114,7 @@ Behaviour worth knowing:
 - `run` waits for the command's `timeout` (30 seconds by default) plus 30
   seconds for wake-up and transfer. The server refuses a buffered `run` longer
   than its request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, 180 seconds by
-  default); use `stream` or `spawn` for longer commands.
+  default); use `stream` or `start` for longer commands.
 - Python: leaving a `with` block deletes a sandbox that `create`, `restore` or
   a fork made, and leaves one from `connect` running. Outside `with`, call
   `delete()`. A sandbox made without `client=` opens its own HTTP connection,
