@@ -3672,6 +3672,9 @@ pub struct VmmSupervisor {
     config: Config,
     running: Mutex<HashMap<Uuid, RunningVm>>,
     runtime_deaths: Mutex<HashMap<Uuid, tarit_types::Timestamp>>,
+    /// A death-journal removal whose directory sync failed; the next clear
+    /// syncs the directory even if it removes nothing.
+    runtime_death_sync_pending: AtomicBool,
     /// Authoritative ownership for UUID-scoped runtime artifacts. An id enters
     /// before any jail/overlay can be created and leaves only after teardown
     /// succeeds, so registry-to-registry lifecycle handoffs cannot expose a GC
@@ -3921,6 +3924,7 @@ impl VmmSupervisor {
             config,
             running: Mutex::new(HashMap::new()),
             runtime_deaths: Mutex::new(HashMap::new()),
+            runtime_death_sync_pending: AtomicBool::new(false),
             artifact_owners: Mutex::new(artifact_owners),
             network_leases: Mutex::new(HashMap::new()),
             booting: Mutex::new(HashMap::new()),
@@ -4038,11 +4042,30 @@ impl VmmSupervisor {
 
     pub(crate) fn clear_runtime_stopped(&self, id: Uuid) -> Result<(), OrchError> {
         let dir = self.config.socket_dir.join("runtime-deaths");
-        remove_file_if_present(&dir.join(id.to_string()))
-            .and_then(|()| File::open(dir)?.sync_all())
-            .map_err(|error| {
-                OrchError::Internal(format!("clear runtime death boundary for {id}: {error}"))
-            })?;
+        let removed = match std::fs::remove_file(dir.join(id.to_string())) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(OrchError::Internal(format!(
+                    "clear runtime death boundary for {id}: {error}"
+                )))
+            }
+        };
+        // Sync the directory only when there is a removal to make durable.
+        // Every restore clears the boundary of a VM id that has none, and
+        // the sync is an ext4 journal commit: under write load it takes
+        // seconds, and callers hold the artifact-owner lock across it.
+        if removed || self.runtime_death_sync_pending.load(Ordering::Acquire) {
+            self.runtime_death_sync_pending
+                .store(true, Ordering::Release);
+            File::open(&dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|error| {
+                    OrchError::Internal(format!("clear runtime death boundary for {id}: {error}"))
+                })?;
+            self.runtime_death_sync_pending
+                .store(false, Ordering::Release);
+        }
         self.runtime_deaths
             .lock()
             .map_err(|_| OrchError::Internal("runtime death registry poisoned".into()))?
@@ -12135,6 +12158,35 @@ mod tests {
         assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), Some(end));
         let restarted = VmmSupervisor::new(supervisor.config.clone());
         assert_eq!(restarted.runtime_stopped_at(id).unwrap(), Some(end));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clearing_a_death_boundary_syncs_only_a_real_removal() {
+        let root = PathBuf::from(format!("target/death-journal-clear-{}", Uuid::new_v4()));
+        let supervisor = VmmSupervisor::new(supervisor_config(&root));
+        // A fresh VM id has no boundary: nothing to remove, nothing to sync.
+        supervisor.clear_runtime_stopped(Uuid::new_v4()).unwrap();
+        assert!(!supervisor
+            .runtime_death_sync_pending
+            .load(Ordering::Acquire));
+
+        let id = Uuid::new_v4();
+        supervisor.record_runtime_stopped(id).unwrap();
+        supervisor.clear_runtime_stopped(id).unwrap();
+        assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), None);
+        let restarted = VmmSupervisor::new(supervisor.config.clone());
+        assert_eq!(restarted.runtime_stopped_at(id).unwrap(), None);
+
+        // A removal whose directory sync failed is synced by the next clear,
+        // even one that removes nothing.
+        supervisor
+            .runtime_death_sync_pending
+            .store(true, Ordering::Release);
+        supervisor.clear_runtime_stopped(Uuid::new_v4()).unwrap();
+        assert!(!supervisor
+            .runtime_death_sync_pending
+            .load(Ordering::Acquire));
         std::fs::remove_dir_all(root).unwrap();
     }
 
