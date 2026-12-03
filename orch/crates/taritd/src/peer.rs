@@ -85,11 +85,17 @@ pub struct ShareWebSocketRequest<'a> {
 // transit, and a wake that outlasts the owner's wait for the operation gate.
 const EXEC_RESPONSE_MARGIN: Duration = Duration::from_secs(60);
 
+/// Deadline for ordinary peer RPCs.
+const PEER_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// How long a forwarded exec can take on its owner. The owner waits for the
 /// VM's operation gate until `request_timeout_ms - timeout_ms` has passed
 /// (`ops::exec_gate_deadline`), then runs the command for up to `timeout_ms`.
+/// Never shorter than the ordinary RPC deadline, so a forwarded exec waits at
+/// least as long as it did before.
 pub(crate) fn exec_rpc_timeout(timeout_ms: u64, request_timeout_ms: u64) -> Duration {
-    Duration::from_millis(timeout_ms.max(request_timeout_ms)) + EXEC_RESPONSE_MARGIN
+    (Duration::from_millis(timeout_ms.max(request_timeout_ms)) + EXEC_RESPONSE_MARGIN)
+        .max(PEER_RPC_TIMEOUT)
 }
 
 #[derive(Serialize)]
@@ -176,7 +182,7 @@ impl PeerClient {
         tls: Option<&PeerTlsConfig>,
     ) -> Result<Self, OrchError> {
         let mut http_builder = Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(PEER_RPC_TIMEOUT)
             .connect_timeout(Duration::from_secs(5))
             // SSRF hardening: never follow redirects to an attacker-chosen host.
             .redirect(reqwest::redirect::Policy::none());
@@ -1503,6 +1509,8 @@ mod tests {
             exec_rpc_timeout(1_000, 180_000),
             Duration::from_secs(180 + 60)
         );
+        // A short forwarder deadline never waits less than before.
+        assert_eq!(exec_rpc_timeout(5_000, 30_000), PEER_RPC_TIMEOUT);
     }
 
     #[test]
