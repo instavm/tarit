@@ -133,12 +133,25 @@ struct InternalRestoreRequest {
 }
 
 /// The exec route's admission: the ordinary peer limits, whose deadline only
-/// a forwarded async exec (marked by `peer::LONG_EXEC_WAIT_HEADER`) extends.
-/// Both share one set of concurrency and rate budgets.
+/// a forwarded async exec extends, and only when its `peer::LONG_EXEC_WAIT_HEADER`
+/// marker verifies against this request's peer signature. Anything else,
+/// including an old forwarder or an unverifiable marker, gets the ordinary
+/// deadline. Both share one set of concurrency and rate budgets.
 #[derive(Clone)]
 struct ExecTrafficLimits {
     ordinary: ApiTrafficLimits,
     long: ApiTrafficLimits,
+    peer_secret: String,
+}
+
+fn has_valid_exec_wait_marker(headers: &HeaderMap, peer_secret: &str) -> bool {
+    let (Some(marker), Some(signature)) = (
+        single_header(headers, crate::peer::LONG_EXEC_WAIT_HEADER),
+        single_header(headers, "X-Tarit-Peer-Signature"),
+    ) else {
+        return false;
+    };
+    crate::peer::exec_wait_marker_is_valid(peer_secret, signature, marker)
 }
 
 async fn enforce_exec_traffic(
@@ -146,10 +159,7 @@ async fn enforce_exec_traffic(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let limits = if request
-        .headers()
-        .contains_key(crate::peer::LONG_EXEC_WAIT_HEADER)
-    {
+    let limits = if has_valid_exec_wait_marker(request.headers(), &limits.peer_secret) {
         limits.long
     } else {
         limits.ordinary
@@ -160,24 +170,16 @@ async fn enforce_exec_traffic(
 pub fn internal_router(state: AppState) -> Router {
     let traffic_limits = ApiTrafficLimits::new_peer(&state.config);
     let max_body_bytes = state.config.api_max_body_bytes;
-    let exec_routes = Router::new()
-        .route("/internal/v1/vms/{id}/exec", post(internal_exec))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            require_peer_signature,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            ExecTrafficLimits {
-                ordinary: traffic_limits.clone(),
-                long: traffic_limits
-                    .clone()
-                    .with_timeout(crate::peer::exec_rpc_timeout(
-                        tarit_types::MAX_EXEC_TIMEOUT_MS,
-                        state.config.api_request_timeout_ms,
-                    )),
-            },
-            enforce_exec_traffic,
-        ));
+    let exec_limits = ExecTrafficLimits {
+        ordinary: traffic_limits.clone(),
+        long: traffic_limits
+            .clone()
+            .with_timeout(crate::peer::exec_rpc_timeout(
+                tarit_types::MAX_EXEC_TIMEOUT_MS,
+                state.config.api_request_timeout_ms,
+            )),
+        peer_secret: state.config.peer_secret.clone(),
+    };
     let mut router = Router::new();
     if state.config.require_post_fork_hook {
         router = router.route(
@@ -238,7 +240,20 @@ pub fn internal_router(state: AppState) -> Router {
             traffic_limits,
             enforce_api_traffic,
         ))
-        .merge(exec_routes)
+        // Added after the shared layers so they do not wrap it twice, with its
+        // own on the route alone; unmatched paths keep the shared fallback.
+        .route(
+            "/internal/v1/vms/{id}/exec",
+            post(internal_exec)
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    require_peer_signature,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    exec_limits,
+                    enforce_exec_traffic,
+                )),
+        )
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
 }
@@ -1638,11 +1653,13 @@ mod tests {
         use tower::ServiceExt;
         let state = crate::api::tests::test_state();
         let ordinary = ApiTrafficLimits::new_peer(&state.config);
+        let secret = state.config.peer_secret.clone();
         let limits = ExecTrafficLimits {
             ordinary: ordinary
                 .clone()
                 .with_timeout(std::time::Duration::from_millis(50)),
             long: ordinary.with_timeout(std::time::Duration::from_secs(5)),
+            peer_secret: secret.clone(),
         };
         let app = Router::new()
             .route(
@@ -1656,26 +1673,66 @@ mod tests {
                 limits,
                 enforce_exec_traffic,
             ));
-        let request = |marked: bool| {
-            let mut request = Request::post("/exec");
-            if marked {
-                request = request.header(crate::peer::LONG_EXEC_WAIT_HEADER, "long");
+        let request = |marker: Option<String>| {
+            let mut request = Request::post("/exec").header("X-Tarit-Peer-Signature", "sig");
+            if let Some(marker) = marker {
+                request = request.header(crate::peer::LONG_EXEC_WAIT_HEADER, marker);
             }
             request.body(Body::empty()).unwrap()
+        };
+        let valid = crate::peer::exec_wait_marker(&secret, "sig");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Unmarked, or marked without proof of the peer secret for this
+            // request's signature: the ordinary deadline, as on main.
+            for marker in [
+                None,
+                Some("long".to_string()),
+                Some(crate::peer::exec_wait_marker("wrong-secret", "sig")),
+                Some(crate::peer::exec_wait_marker(&secret, "other-signature")),
+            ] {
+                assert_eq!(
+                    app.clone().oneshot(request(marker)).await.unwrap().status(),
+                    StatusCode::GATEWAY_TIMEOUT
+                );
+            }
+            assert_eq!(
+                app.oneshot(request(Some(valid))).await.unwrap().status(),
+                StatusCode::OK
+            );
+        });
+    }
+
+    #[test]
+    fn unknown_peer_paths_keep_the_shared_layers() {
+        use tower::ServiceExt;
+        let state = crate::api::tests::test_state();
+        let signature = "sig";
+        let marker = crate::peer::exec_wait_marker(&state.config.peer_secret, signature);
+        let app = internal_router(state);
+        let request = |path: &str| {
+            Request::post(path)
+                .header("X-Tarit-Peer-Signature", signature)
+                .header(crate::peer::LONG_EXEC_WAIT_HEADER, marker.as_str())
+                .body(Body::empty())
+                .unwrap()
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
-            assert_eq!(
-                app.clone().oneshot(request(false)).await.unwrap().status(),
-                StatusCode::GATEWAY_TIMEOUT
-            );
-            assert_eq!(
-                app.oneshot(request(true)).await.unwrap().status(),
-                StatusCode::OK
-            );
+            // Both reach the peer signature check (unsigned here), as on main.
+            for path in ["/internal/v1/unknown", "/internal/v1/vms/x/exec"] {
+                assert_eq!(
+                    app.clone().oneshot(request(path)).await.unwrap().status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{path}"
+                );
+            }
         });
     }
 

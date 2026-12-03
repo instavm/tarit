@@ -99,9 +99,48 @@ pub(crate) fn exec_rpc_timeout(timeout_ms: u64, request_timeout_ms: u64) -> Dura
 }
 
 /// Sent with a forwarded async exec, asking the owner to keep its exec route
-/// open for the long wait instead of its ordinary API deadline. An owner that
-/// does not know it applies its ordinary deadline, as before.
+/// open for the long wait instead of its ordinary API deadline. Its value is
+/// `exec_wait_marker` of the request's own `X-Tarit-Peer-Signature`, so only a
+/// peer holding the secret can attach it, and only to that signed request. An
+/// owner that does not know it, or cannot verify it, applies its ordinary
+/// deadline, as before.
 pub(crate) const LONG_EXEC_WAIT_HEADER: &str = "x-tarit-exec-wait";
+const EXEC_WAIT_MARKER_VERSION: &str = "tarit-exec-wait-v1";
+
+fn exec_wait_mac(secret: &str, request_signature: &str) -> Hmac<Sha256> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    for component in [EXEC_WAIT_MARKER_VERSION, request_signature] {
+        mac.update(component.as_bytes());
+        mac.update(b"\n");
+    }
+    mac
+}
+
+pub(crate) fn exec_wait_marker(secret: &str, request_signature: &str) -> String {
+    URL_SAFE_NO_PAD.encode(
+        exec_wait_mac(secret, request_signature)
+            .finalize()
+            .into_bytes(),
+    )
+}
+
+/// Whether `marker` was made by a holder of `secret` for this request signature.
+pub(crate) fn exec_wait_marker_is_valid(
+    secret: &str,
+    request_signature: &str,
+    marker: &str,
+) -> bool {
+    URL_SAFE_NO_PAD.decode(marker).is_ok_and(|marker| {
+        exec_wait_mac(secret, request_signature)
+            .verify_slice(&marker)
+            .is_ok()
+    })
+}
+
+/// The ordinary peer client allows this long again for the response body once
+/// the headers have arrived; a long exec wait keeps that allowance.
+const PEER_BODY_READ_ALLOWANCE: Duration = PEER_RPC_TIMEOUT;
 
 #[derive(Serialize)]
 struct RemoteExecRequest {
@@ -338,6 +377,29 @@ impl PeerClient {
         payload_hash: &str,
         identity: Option<&ApiIdentity>,
     ) -> reqwest::blocking::RequestBuilder {
+        self.with_signature_and_marker(
+            request,
+            target,
+            method,
+            canonical_path,
+            payload_hash,
+            identity,
+            false,
+        )
+    }
+
+    /// `with_request_signature`, adding the long exec wait marker when asked.
+    #[allow(clippy::too_many_arguments)]
+    fn with_signature_and_marker(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        target: &PeerTarget,
+        method: &str,
+        canonical_path: &str,
+        payload_hash: &str,
+        identity: Option<&ApiIdentity>,
+        long_exec_wait: bool,
+    ) -> reqwest::blocking::RequestBuilder {
         let signed_identity = identity.map(|identity| (identity, self.sign_identity(identity)));
         let identity_signature = signed_identity
             .as_ref()
@@ -359,21 +421,27 @@ impl PeerClient {
             )
             .header("X-Tarit-Peer-Timestamp", issued_at)
             .header("X-Tarit-Peer-Nonce", &nonce)
-            .header("X-Tarit-Peer-Body-SHA256", payload_hash)
-            .header(
-                "X-Tarit-Peer-Signature",
-                self.request_signature(
-                    method,
-                    canonical_path,
-                    payload_hash,
-                    issued_at,
-                    &nonce,
-                    &target.host_id,
-                    self.source_session_id,
-                    target.boot_session_id,
-                    identity_signature,
-                ),
-            );
+            .header("X-Tarit-Peer-Body-SHA256", payload_hash);
+        let signature = self.request_signature(
+            method,
+            canonical_path,
+            payload_hash,
+            issued_at,
+            &nonce,
+            &target.host_id,
+            self.source_session_id,
+            target.boot_session_id,
+            identity_signature,
+        );
+        let request = if long_exec_wait {
+            request.header(
+                LONG_EXEC_WAIT_HEADER,
+                exec_wait_marker(&self.secret, &signature),
+            )
+        } else {
+            request
+        };
+        let request = request.header("X-Tarit-Peer-Signature", signature);
         match signed_identity {
             Some((identity, signed)) => request
                 .header("X-Tarit-Tenant", &identity.tenant)
@@ -695,12 +763,22 @@ impl PeerClient {
             .post(Self::peer_url(&target.rpc_addr, path))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
-        let req = if let Some(wait) = long_exec_wait {
-            req.timeout(wait).header(LONG_EXEC_WAIT_HEADER, "long")
-        } else {
-            req
+        // A per-request timeout spans the response body too, so add the
+        // ordinary body allowance: every response main would read in time
+        // (headers within 120 s, then the body within 120 s) still fits.
+        let req = match long_exec_wait {
+            Some(wait) => req.timeout(wait + PEER_BODY_READ_ALLOWANCE),
+            None => req,
         };
-        let req = self.with_request_signature(req, target, "POST", path, &payload_hash, identity);
+        let req = self.with_signature_and_marker(
+            req,
+            target,
+            "POST",
+            path,
+            &payload_hash,
+            identity,
+            long_exec_wait.is_some(),
+        );
         let resp = req
             .send()
             .map_err(|e| OrchError::Internal(format!("peer {what} request: {e}")))?;
@@ -1433,13 +1511,33 @@ mod tests {
                     .unwrap();
                 let mut request = [0; 8192];
                 let read = stream.read(&mut request).unwrap();
-                let request = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
-                assert!(request.starts_with("post /internal/v1/vms/"));
-                // Only the long exec wait asks the owner for the long deadline.
-                assert_eq!(
-                    request.contains(&format!("{LONG_EXEC_WAIT_HEADER}: long")),
-                    marked
-                );
+                let request = String::from_utf8_lossy(&request[..read]).to_string();
+                assert!(request.starts_with("POST /internal/v1/vms/"));
+                // Only the long exec wait asks the owner for the long deadline,
+                // with a marker bound to this request's signature.
+                let header = |name: &str| {
+                    request.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case(name)
+                            .then(|| value.trim().to_string())
+                    })
+                };
+                let marker = header(LONG_EXEC_WAIT_HEADER);
+                assert_eq!(marker.is_some(), marked);
+                if let Some(marker) = marker {
+                    let signature = header("x-tarit-peer-signature").unwrap();
+                    assert!(exec_wait_marker_is_valid(
+                        "peer-secret",
+                        &signature,
+                        &marker
+                    ));
+                    assert!(!exec_wait_marker_is_valid(
+                        "other-secret",
+                        &signature,
+                        &marker
+                    ));
+                    assert!(!exec_wait_marker_is_valid("peer-secret", "other", &marker));
+                }
                 std::thread::sleep(Duration::from_millis(150));
                 let body = r#"{"exit_code":0,"stdout":"retained","stderr":"","duration_ms":150}"#;
                 let _ = write!(
