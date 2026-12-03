@@ -1830,6 +1830,7 @@ async fn shutdown_signal() -> &'static str {
 async fn shutdown_sweep(state: &AppState, reason: &'static str) -> anyhow::Result<()> {
     let started = Instant::now();
     if !state.config.reap_on_shutdown {
+        state.supervisor.wait_all_owned_tasks().await?;
         tracing::warn!(
             reason = reason,
             "shutdown drain summary: local VM reaping disabled by TARIT_REAP_ON_SHUTDOWN"
@@ -2558,6 +2559,36 @@ mod tests {
         wait_for_shutdown(shutdown_rx).await;
         event(&events, name);
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_without_reaping_waits_for_owned_work() {
+        let mut state = test_state();
+        state.config.reap_on_shutdown = false;
+        let task = state
+            .supervisor
+            .begin_owned_task(Uuid::new_v4(), supervisor::SpawnPurpose::Live)
+            .unwrap();
+        state.supervisor.begin_shutdown();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut sweep = Box::pin(shutdown_sweep(&state, "test"));
+                let pending = futures_util::poll!(&mut sweep).is_pending();
+                state.supervisor.finish_owned_task(
+                    &task,
+                    Err(tarit_types::OrchError::Internal("restore failed".into())),
+                );
+                assert!(pending, "shutdown returned while the worker was registered");
+                assert!(sweep
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("restore failed"));
+                assert!(!task.is_cancelled());
+            });
     }
 
     #[tokio::test]
