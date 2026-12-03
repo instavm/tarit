@@ -235,7 +235,7 @@ pub fn pull_and_convert_with_agent(
 
     // Reject a registry image whose declared layers or staging needs already
     // exceed the budgets, before downloading any layer.
-    preflight_registry_admission(image, limits, size_mb, output_dir)?;
+    preflight_registry_admission(image, limits, output_dir)?;
 
     // Step 1: Pull the image via skopeo.
     log::info!("oci: pulling {} via skopeo", image.reference);
@@ -1706,13 +1706,11 @@ fn check_tool(name: &str) -> Result<(), OciError> {
     }
 }
 
-// Only the fields admission uses. Older skopeo (e.g. 1.9 in Debian 12) emits `Layers`
-// without `LayersData`; schema 1 manifests report a layer size of -1.
+// Only the field admission uses. Older skopeo (e.g. 1.9 in Debian 12) omits
+// `LayersData`; schema 1 manifests report a layer size of -1.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct SkopeoInspection {
-    #[serde(default)]
-    layers: Option<Vec<serde::de::IgnoredAny>>,
     #[serde(default)]
     layers_data: Option<Vec<SkopeoLayer>>,
 }
@@ -1724,41 +1722,40 @@ struct SkopeoLayer {
 }
 
 /// Declared compressed bytes, when every layer declares its size. Errors only
-/// when the declared layers definitely exceed a budget.
+/// when the declared layers definitely exceed a budget. Without sizes for
+/// every layer (older skopeo, or schema 1, whose metadata-only entries the
+/// copy drops) even the layer count is not trusted.
 fn registry_layer_admission(
     inspection: &SkopeoInspection,
     limits: OciResourceLimits,
 ) -> Result<Option<u64>, OciError> {
-    let layers = match (&inspection.layers_data, &inspection.layers) {
-        (Some(data), _) => data.len(),
-        (None, Some(layers)) => layers.len(),
-        (None, None) => return Ok(None),
-    };
-    if layers > limits.max_layers {
-        return Err(OciError::ResourceLimit(format!(
-            "registry image declares {layers} layers; limit is {}",
-            limits.max_layers
-        )));
-    }
     let Some(data) = &inspection.layers_data else {
         return Ok(None);
     };
-    let mut compressed = 0u64;
-    let mut complete = true;
-    for layer in data {
-        let Ok(size) = u64::try_from(layer.size) else {
-            complete = false;
-            continue;
-        };
-        compressed = compressed.saturating_add(size);
-        if compressed > limits.max_compressed_bytes {
-            return Err(OciError::ResourceLimit(format!(
-                "registry image declares more than {} compressed layer bytes",
-                limits.max_compressed_bytes
-            )));
-        }
+    let Ok(sizes) = data
+        .iter()
+        .map(|layer| u64::try_from(layer.size))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return Ok(None);
+    };
+    if sizes.len() > limits.max_layers {
+        return Err(OciError::ResourceLimit(format!(
+            "registry image declares {} layers; limit is {}",
+            sizes.len(),
+            limits.max_layers
+        )));
     }
-    Ok(complete.then_some(compressed))
+    let compressed = sizes
+        .iter()
+        .fold(0u64, |total, size| total.saturating_add(*size));
+    if compressed > limits.max_compressed_bytes {
+        return Err(OciError::ResourceLimit(format!(
+            "registry image declares more than {} compressed layer bytes",
+            limits.max_compressed_bytes
+        )));
+    }
+    Ok(Some(compressed))
 }
 
 /// Fail fast on a registry image that the post-copy checks would reject anyway.
@@ -1768,14 +1765,17 @@ fn registry_layer_admission(
 fn preflight_registry_admission(
     image: &OciImageRef,
     limits: OciResourceLimits,
-    size_mb: u64,
     output_dir: &Path,
 ) -> Result<(), OciError> {
     if !image.reference.starts_with("docker://") {
         return Ok(());
     }
     let mut inspect = Command::new("skopeo");
-    inspect.args(["inspect", "--no-tags"]).arg(&image.reference);
+    // A stalled registry must not hold the pull: on timeout skopeo exits
+    // non-zero and the copy proceeds as before.
+    inspect
+        .args(["--command-timeout", "60s", "inspect", "--no-tags"])
+        .arg(&image.reference);
     if let Some(auth) = &image.auth_file {
         inspect.arg("--authfile").arg(auth);
     }
@@ -1786,10 +1786,12 @@ fn preflight_registry_admission(
             None
         }
     };
-    let required = size_mb
-        .saturating_mul(1024 * 1024)
-        .saturating_add(compressed.unwrap_or(0))
-        .saturating_add(2 * MAX_OCI_JSON_BYTES);
+    // The copied layers must land on the staging filesystem; the ext4 disk is
+    // sparse, so its logical size is not a lower bound on the space it needs.
+    let Some(compressed) = compressed else {
+        return Ok(());
+    };
+    let required = compressed.saturating_add(2 * MAX_OCI_JSON_BYTES);
     match staging_available_bytes(output_dir) {
         Ok(available) if available < u128::from(required) => Err(OciError::ResourceLimit(format!(
             "staging needs at least {required} free bytes; available {available}"
@@ -3004,13 +3006,8 @@ mod tests {
                 reference: reference.into(),
                 auth_file: None,
             };
-            preflight_registry_admission(
-                &image,
-                test_limits(1, 1),
-                u64::MAX,
-                Path::new("/missing/staging"),
-            )
-            .unwrap();
+            preflight_registry_admission(&image, test_limits(1, 1), Path::new("/missing/staging"))
+                .unwrap();
         }
     }
 
@@ -3041,17 +3038,20 @@ mod tests {
         }));
         assert!(registry_layer_admission(&huge, limits).is_err());
         let too_many = inspection(serde_json::json!({
-            "Layers": vec!["sha256:a"; limits.max_layers + 1],
+            "LayersData": vec![serde_json::json!({"Size": 0}); limits.max_layers + 1],
         }));
         assert!(matches!(
             registry_layer_admission(&too_many, limits),
             Err(OciError::ResourceLimit(_))
         ));
-        // Older skopeo without LayersData, schema 1 sizes (-1) and output
-        // without layers leave admission to the post-copy checks.
+        // Older skopeo without LayersData and schema 1 (sizes of -1, with
+        // metadata-only entries the copy drops) leave even the layer count to
+        // the post-copy checks.
         for unknown in [
-            serde_json::json!({"Layers": ["sha256:a"]}),
-            serde_json::json!({"LayersData": [{"Size": -1}, {"Size": 10}]}),
+            serde_json::json!({"Layers": vec!["sha256:a"; limits.max_layers + 1]}),
+            serde_json::json!({
+                "LayersData": vec![serde_json::json!({"Size": -1}); limits.max_layers + 1],
+            }),
             serde_json::json!({"Name": "registry.test/image"}),
         ] {
             assert_eq!(
