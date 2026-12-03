@@ -2426,7 +2426,7 @@ impl PostgresFleet {
                     }
                     ForkOperationClaimOutcome::Resumed
                 }
-                None => {
+                Some(ForkOperationStatus::Failed) | None => {
                     return Err(FleetError::Conflict(format!(
                         "fork child {} has invalid durable status {status}",
                         operation.child_vm_id

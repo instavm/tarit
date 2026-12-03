@@ -512,7 +512,7 @@ pub(crate) fn evict_stopped_vms_from_cache(state: &AppState, grace: Duration) ->
 const STOPPED_VM_PRUNE_BATCH: usize = 2_000;
 
 /// Drop durable rows of VMs deleted more than `retention_hours` ago (0 keeps
-/// them forever), then the committed fork records of children that are gone.
+/// them forever), then expired failures and commits whose children are gone.
 /// While a row exists its id cannot be reused, so this is also how long a
 /// client-chosen VM or fork id stays reserved.
 async fn prune_stopped_vms(state: &AppState, retention_hours: u64) {
@@ -531,7 +531,7 @@ async fn prune_stopped_vms(state: &AppState, retention_hours: u64) {
         loop {
             let deleted = match state.store.lock() {
                 Ok(store) if prune_forks => {
-                    store.prune_committed_fork_operations(cutoff, STOPPED_VM_PRUNE_BATCH)
+                    store.prune_finished_fork_operations(cutoff, STOPPED_VM_PRUNE_BATCH)
                 }
                 Ok(store) => store.prune_stopped_vms(cutoff, STOPPED_VM_PRUNE_BATCH),
                 Err(_) => return,
