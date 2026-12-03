@@ -2162,7 +2162,10 @@ async fn create_vm_after_quota(
         // Neither a full network pool nor a host shutting down frees a slot by
         // waiting, and a create waiting out its deadline during shutdown would
         // hold the HTTP drain open to its own timeout.
-        if is_network_pool_exhausted(&last_overloaded) || state.supervisor.is_shutting_down() {
+        if is_network_pool_exhausted(&last_overloaded)
+            || state.supervisor.is_shutting_down()
+            || state.supervisor.is_cordoned()
+        {
             return Err(OrchError::Overloaded {
                 message: last_overloaded,
                 retry_after_secs: 1,

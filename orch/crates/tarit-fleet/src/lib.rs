@@ -4,6 +4,7 @@
 
 use deadpool_postgres::{Config as PoolConfig, Pool, Runtime};
 use rustls::{ClientConfig, RootCertStore};
+use std::collections::HashSet;
 use tarit_store::{HostRecord, SnapshotRecord, VolumeTransition};
 use tarit_types::Timestamp;
 use tarit_types::{
@@ -64,6 +65,20 @@ pub enum FleetError {
 /// Tries of the startup schema migration when PostgreSQL picks it as a
 /// deadlock victim.
 const SCHEMA_MIGRATION_ATTEMPTS: u64 = 5;
+
+/// One node as `taritd node ls` and `taritd node drain` see it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct NodeState {
+    pub host_id: String,
+    /// Healthy with a heartbeat in the last 15 seconds.
+    pub live: bool,
+    pub heartbeat_age_secs: f64,
+    pub schedulable: bool,
+    pub cordon_reason: Option<String>,
+    /// VMs creating, running, paused or suspended on the node.
+    pub active_vms: u64,
+    pub hibernated_vms: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotLocation {
@@ -564,6 +579,92 @@ impl PostgresFleet {
         }
         tx.commit().await?;
         Ok(vm)
+    }
+
+    /// Cordon (`schedulable = false`) or uncordon a registered node. A cordoned
+    /// node keeps running and serving its VMs but receives no new placements.
+    /// Cordoning without a reason keeps the reason already recorded, so a
+    /// drain of a node cordoned for an upgrade still says why; uncordoning
+    /// clears it.
+    pub async fn set_host_schedulable(
+        &self,
+        host_id: &str,
+        schedulable: bool,
+        reason: Option<&str>,
+    ) -> Result<(), FleetError> {
+        let client = self.pool.get().await?;
+        let changed = client
+            .execute(
+                "UPDATE fleet_hosts SET schedulable = $2, \
+                 cordon_reason = CASE WHEN $2 THEN NULL ELSE COALESCE($3, cordon_reason) END \
+                 WHERE host_id = $1",
+                &[&host_id, &schedulable, &reason],
+            )
+            .await?;
+        if changed == 0 {
+            return Err(FleetError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Whether new VMs may be placed on `host_id`. A host without a row is
+    /// schedulable: it registers before it serves.
+    pub async fn host_is_schedulable(&self, host_id: &str) -> Result<bool, FleetError> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query_opt(
+                "SELECT schedulable FROM fleet_hosts WHERE host_id = $1",
+                &[&host_id],
+            )
+            .await?
+            .is_none_or(|row| row.get::<_, bool>(0)))
+    }
+
+    /// Hosts that must not receive new VMs.
+    pub async fn unschedulable_hosts(&self) -> Result<HashSet<String>, FleetError> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query("SELECT host_id FROM fleet_hosts WHERE NOT schedulable", &[])
+            .await?
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect())
+    }
+
+    /// Every registered node with its scheduling state and VM counts, for
+    /// operators draining or upgrading nodes.
+    pub async fn list_node_states(&self) -> Result<Vec<NodeState>, FleetError> {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT h.host_id,
+                        h.healthy
+                          AND h.last_heartbeat > statement_timestamp() - INTERVAL '15 seconds'
+                          AND h.last_heartbeat <= statement_timestamp() + INTERVAL '5 seconds',
+                        EXTRACT(EPOCH FROM statement_timestamp() - h.last_heartbeat)::float8,
+                        h.schedulable,
+                        h.cordon_reason,
+                        (SELECT COUNT(*) FROM fleet_vms v WHERE v.host_id = h.host_id
+                           AND v.status IN ('creating', 'running', 'paused', 'suspended')),
+                        (SELECT COUNT(*) FROM fleet_vms v WHERE v.host_id = h.host_id
+                           AND v.status = 'hibernated')
+                   FROM fleet_hosts h
+                  ORDER BY h.host_id",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| NodeState {
+                host_id: row.get(0),
+                live: row.get(1),
+                heartbeat_age_secs: row.get(2),
+                schedulable: row.get(3),
+                cordon_reason: row.get(4),
+                active_vms: u64::try_from(row.get::<_, i64>(5)).unwrap_or(0),
+                hibernated_vms: u64::try_from(row.get::<_, i64>(6)).unwrap_or(0),
+            })
+            .collect())
     }
 
     pub async fn count_active_vms_for_owner(&self, owner_key: &str) -> Result<usize, FleetError> {
@@ -3177,6 +3278,10 @@ CREATE TABLE IF NOT EXISTS fleet_hosts (
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS boot_session_id UUID;
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS required_hook_session UUID;
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS peer_certificate_sha256 TEXT;
+-- Operator-owned: set by 'taritd node cordon', never by heartbeats, so a
+-- cordon survives restarts of the node it applies to.
+ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS schedulable BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS cordon_reason TEXT;
 CREATE TABLE IF NOT EXISTS fleet_snapshots (
   snapshot_id UUID PRIMARY KEY,
   host_id TEXT NOT NULL,
@@ -4563,6 +4668,91 @@ mod tests {
                 "DELETE FROM fleet_vm_fork_operations WHERE child_vm_id = $1",
                 &[&operation.child_vm_id],
             )
+            .await?;
+        result
+    }
+
+    #[tokio::test]
+    async fn cordon_survives_heartbeats_and_counts_only_live_vms() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL cordon test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        if database_url.is_empty() {
+            return Ok(());
+        }
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let suffix = Uuid::new_v4();
+        let host = format!("cordon-host-{suffix}");
+        let owner = format!("cordon-owner-{suffix}");
+        let heartbeat = host_record_from_capacity(
+            &host,
+            Uuid::new_v4(),
+            None,
+            Some("https://cordon.invalid:8443".into()),
+            1,
+            4,
+            4096,
+        );
+        let running = test_vm(Uuid::new_v4(), &host, &owner);
+        let mut hibernated = test_vm(Uuid::new_v4(), &host, &owner);
+        hibernated.status = VmStatus::Hibernated;
+
+        let result = async {
+            assert!(matches!(
+                fleet.set_host_schedulable(&host, false, None).await,
+                Err(FleetError::NotFound)
+            ));
+            fleet.upsert_host(&heartbeat).await?;
+            assert!(fleet.host_is_schedulable(&host).await?);
+            fleet.upsert_vm(&running).await?;
+            fleet.upsert_vm(&hibernated).await?;
+
+            fleet
+                .set_host_schedulable(&host, false, Some("upgrade"))
+                .await?;
+            fleet.upsert_host(&heartbeat).await?;
+            assert!(!fleet.host_is_schedulable(&host).await?);
+            assert!(fleet.unschedulable_hosts().await?.contains(&host));
+            let node = fleet
+                .list_node_states()
+                .await?
+                .into_iter()
+                .find(|node| node.host_id == host)
+                .expect("registered node is listed");
+            assert!(!node.schedulable);
+            assert_eq!(node.cordon_reason.as_deref(), Some("upgrade"));
+            assert_eq!((node.active_vms, node.hibernated_vms), (1, 1));
+
+            // A drain cordons again without a reason; the recorded one stays.
+            fleet.set_host_schedulable(&host, false, None).await?;
+            let reason = |nodes: Vec<NodeState>| {
+                nodes
+                    .into_iter()
+                    .find(|node| node.host_id == host)
+                    .and_then(|node| node.cordon_reason)
+            };
+            assert_eq!(
+                reason(fleet.list_node_states().await?).as_deref(),
+                Some("upgrade")
+            );
+
+            fleet
+                .set_host_schedulable(&host, true, Some("ignored"))
+                .await?;
+            assert!(fleet.host_is_schedulable(&host).await?);
+            assert_eq!(reason(fleet.list_node_states().await?), None);
+            assert!(!fleet.unschedulable_hosts().await?.contains(&host));
+            Ok::<_, FleetError>(())
+        }
+        .await;
+        let client = fleet.pool.get().await?;
+        client
+            .execute("DELETE FROM fleet_vms WHERE host_id = $1", &[&host])
+            .await?;
+        client
+            .execute("DELETE FROM fleet_hosts WHERE host_id = $1", &[&host])
             .await?;
         result
     }

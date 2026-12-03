@@ -1689,7 +1689,17 @@ where
 /// local host is at capacity — the caller (public create) orchestrates cluster
 /// spill; the internal create just reports back so the placer tries another
 /// peer. Writes the local store and the fleet ownership map on success.
+pub(crate) const NODE_CORDONED: &str = "this node is cordoned; new VMs are placed on other nodes";
+
 pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmRecord, OrchError> {
+    // Reported as capacity, so a local create spills to peers and a peer that
+    // raced the cordon tries its next candidate.
+    if state.supervisor.is_cordoned() {
+        return Err(OrchError::Overloaded {
+            message: NODE_CORDONED.into(),
+            retry_after_secs: 1,
+        });
+    }
     let id = req.id.unwrap_or_else(Uuid::new_v4);
     let state = state.clone();
     let req = req.clone();

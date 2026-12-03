@@ -965,8 +965,9 @@ pub struct Config {
     /// slot) before giving up, so bursts past capacity degrade in latency
     /// instead of erroring. Env TARIT_ADMISSION_TIMEOUT_MS.
     pub admission_timeout_ms: u64,
-    /// Reap local `vmm serve` children on SIGTERM/SIGINT shutdown. Env
-    /// TARIT_REAP_ON_SHUTDOWN; default true.
+    /// Stop local `vmm serve` children on SIGTERM/SIGINT shutdown. Env
+    /// TARIT_REAP_ON_SHUTDOWN; default false with TARIT_PRODUCTION, true
+    /// otherwise (see [`default_reap_on_shutdown`]).
     pub reap_on_shutdown: bool,
     /// Topology labels advertised to the fleet for locality-aware placement and
     /// per-region autoscaling. Env TARIT_REGION / TARIT_ZONE / TARIT_CLOUD.
@@ -1249,7 +1250,10 @@ impl Config {
         let warm_pool = load_warm_pool(file_config.as_ref())?;
 
         let admission_timeout_ms = env_positive_u64("TARIT_ADMISSION_TIMEOUT_MS", 60_000)?;
-        let reap_on_shutdown = env_bool_checked("TARIT_REAP_ON_SHUTDOWN", true)?;
+        let reap_on_shutdown = env_bool_checked(
+            "TARIT_REAP_ON_SHUTDOWN",
+            default_reap_on_shutdown(production_mode),
+        )?;
 
         // CPU overcommit: unless TARIT_MAX_VCPUS is pinned, derive the vCPU
         // ceiling from this host's cores * overcommit, so the default tracks
@@ -2470,6 +2474,15 @@ fn default_hostname() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
+/// Whether stopping taritd stops its VMs when TARIT_REAP_ON_SHUTDOWN is unset.
+/// A production node keeps them: a restart or upgrade re-adopts every VMM
+/// that is still running, so stopping the service must not destroy tenant
+/// VMs. Development and test hosts keep the old behaviour, where stopping
+/// taritd cleans up everything it started.
+fn default_reap_on_shutdown(production: bool) -> bool {
+    !production
+}
+
 fn env_bool_checked(key: &str, default: bool) -> Result<bool> {
     match env::var(key) {
         Ok(raw) => parse_bool(&raw).ok_or_else(|| {
@@ -2909,6 +2922,12 @@ mod tests {
     fn reap_on_shutdown_defaults_true() {
         assert!(parse_reap(None));
         assert!(parse_reap(Some("unexpected")));
+    }
+
+    #[test]
+    fn production_keeps_vms_running_when_taritd_stops() {
+        assert!(!default_reap_on_shutdown(true));
+        assert!(default_reap_on_shutdown(false));
     }
 
     #[test]

@@ -178,10 +178,14 @@ pub async fn place_candidates(state: &AppState, vcpus: u8, mem_mib: u64) -> Vec<
     let Ok((now, hosts)) = fleet.list_hosts_with_clock().await else {
         return Vec::new();
     };
+    let Ok(cordoned) = fleet.unschedulable_hosts().await else {
+        return Vec::new();
+    };
     let mut candidates: Vec<_> = hosts
         .into_iter()
         .filter(|h| {
             h.host_id != state.config.host_id
+                && !cordoned.contains(&h.host_id)
                 && h.healthy
                 && h.rpc_addr.is_some()
                 && h.boot_session_id.is_some()

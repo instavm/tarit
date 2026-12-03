@@ -207,6 +207,8 @@ tested, and consumed on its own. Both depend on `proto/` for the wire types.
   [orch/docs/API.md](orch/docs/API.md)
 - Sandboxes for agents, with the SDKs: [orch/docs/SANDBOX.md](orch/docs/SANDBOX.md),
   [sdk/README.md](sdk/README.md)
+- Production deployment: [docs/PRODUCTION.md](docs/PRODUCTION.md)
+- Upgrading without losing VMs: [docs/UPGRADING.md](docs/UPGRADING.md)
 - Resilience and scale (tested scenarios): [orch/docs/RESILIENCE.md](orch/docs/RESILIENCE.md)
 - Usage stats and audit trail: [orch/docs/USAGE-AND-AUDIT.md](orch/docs/USAGE-AND-AUDIT.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)

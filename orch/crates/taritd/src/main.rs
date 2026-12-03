@@ -712,6 +712,12 @@ async fn run_server(
             .upsert_host_with_repair_policy(&initial_host, config.require_post_fork_hook)
             .await
             .context("publish initial host boot session")?;
+        supervisor.set_cordoned(
+            !fleet
+                .host_is_schedulable(&config.host_id)
+                .await
+                .context("read this node's cordon state")?,
+        );
         // SQLite and the local read cache already contain the restart-fenced
         // VMM observation. Publish that same record to the fleet before any
         // listener can serve or route traffic.
@@ -816,6 +822,7 @@ async fn run_server(
             config.clone(),
             peer_certificate_sha256.clone(),
             Arc::clone(&scheduler),
+            Arc::clone(&supervisor),
             shutdown_rx.clone(),
         );
         let autoscaler = autoscale::spawn(
@@ -2023,6 +2030,7 @@ fn spawn_fleet_sync(
     config: Config,
     peer_certificate_sha256: Option<String>,
     scheduler: Arc<Scheduler>,
+    supervisor: Arc<VmmSupervisor>,
     shutdown_rx: watch::Receiver<Option<&'static str>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -2051,6 +2059,10 @@ fn spawn_fleet_sync(
             {
                 tracing::warn!("fleet heartbeat failed");
                 continue;
+            }
+            match fleet.host_is_schedulable(&config.host_id).await {
+                Ok(schedulable) => supervisor.set_cordoned(!schedulable),
+                Err(error) => tracing::warn!(%error, "fleet cordon state read failed"),
             }
             if let Err(error) = fleet.refresh_artifact_replication_health().await {
                 tracing::warn!(%error, "fleet artifact health reconciliation failed");

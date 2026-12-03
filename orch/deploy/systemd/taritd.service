@@ -1,0 +1,53 @@
+# systemd unit for one taritd node. Install it as
+# /etc/systemd/system/taritd.service and put the settings in
+# /etc/tarit/taritd.env (see taritd.env.example next to this file).
+#
+# Restarting or upgrading taritd must not stop the VMs it runs. Three things
+# make that hold, and all three are needed:
+#   - TARIT_REAP_ON_SHUTDOWN=false (the default with TARIT_PRODUCTION=1), so
+#     taritd leaves its VMMs running when it stops;
+#   - KillMode=process, so systemd signals only taritd itself and not the
+#     VMM processes it started;
+#   - TARIT_VM_CGROUP_PARENT outside this unit's cgroup (for example
+#     /sys/fs/cgroup/tarit), so VMMs are not members of the unit and a later
+#     "systemctl stop" or cgroup-wide kill cannot reach them.
+# On the next start taritd re-adopts every VMM that is still running.
+#
+# The reaping setting is read when taritd starts. A taritd that was started
+# with reaping on (the default before 0.2.0, and without TARIT_PRODUCTION)
+# stops its VMs on its next stop even after this file changes: drain the node
+# before that first restart (docs/UPGRADING.md).
+#
+# Set TARIT_VM_CGROUP_PARENT only while the node runs no VMs. A VMM that is
+# not in <parent>/tarit-<id> when taritd starts is not re-adopted: it is
+# stopped and its VM marked failed.
+
+[Unit]
+Description=Tarit orchestrator (taritd)
+Documentation=https://github.com/instavm/tarit/blob/main/docs/PRODUCTION.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/tarit/taritd.env
+# The VM cgroup parent lives outside this unit and does not survive a reboot.
+# Keep this path equal to TARIT_VM_CGROUP_PARENT.
+ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/tarit
+# cpu, memory and pids are required. io is needed only for the
+# TARIT_VM_IO_* limits and is enabled where the kernel offers it.
+ExecStartPre=/bin/sh -c 'echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control'
+ExecStartPre=/bin/sh -c 'if grep -qw io /sys/fs/cgroup/cgroup.controllers; then echo +io > /sys/fs/cgroup/cgroup.subtree_control; fi'
+ExecStart=/usr/local/bin/taritd serve
+KillMode=process
+KillSignal=SIGTERM
+# HTTP drain takes up to 30 s, then lifecycle work finishes.
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=1048576
+# taritd needs root for KVM, TAP devices, nftables, cgroups and jails.
+User=root
+
+[Install]
+WantedBy=multi-user.target
