@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -27,6 +28,7 @@ pub enum VmmError {
     Busy(String),
 }
 
+#[cfg(test)]
 fn read_api_frame(stream: &mut UnixStream) -> Result<Vec<u8>, VmmError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
@@ -42,8 +44,27 @@ fn read_api_frame(stream: &mut UnixStream) -> Result<Vec<u8>, VmmError> {
     Ok(body)
 }
 
+fn checked_api_frame_len(len: usize) -> Result<u32, VmmError> {
+    if len > MAX_API_FRAME_LEN {
+        return Err(VmmError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "request frame too large",
+        )));
+    }
+    u32::try_from(len).map_err(|_| {
+        VmmError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "request frame length exceeds wire format",
+        ))
+    })
+}
+
+/// Default total request budget. Explicit request timeouts take precedence;
+/// exec requests receive at least their guest execution budget plus five seconds.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn write_api_frame(stream: &mut UnixStream, body: &[u8]) -> Result<(), VmmError> {
-    let len = body.len() as u32;
+    let len = checked_api_frame_len(body.len())?;
     stream.write_all(&len.to_be_bytes())?;
     stream.write_all(body)?;
     stream.flush()?;
@@ -191,7 +212,7 @@ fn write_api_frame_until(
     body: &[u8],
     deadline: Instant,
 ) -> Result<(), VmmError> {
-    let len = body.len() as u32;
+    let len = checked_api_frame_len(body.len())?;
     write_all_until(stream, &len.to_be_bytes(), deadline)?;
     write_all_until(stream, body, deadline)?;
     stream
@@ -333,11 +354,41 @@ fn connect_nonblocking(path: &Path, deadline: Instant) -> Result<UnixStream, Vmm
     Ok(stream)
 }
 
+/// Cancellation of one request's transport, used only when its VM is being
+/// deleted. This does not promise to cancel guest side effects by itself.
+#[derive(Debug, Default)]
+pub struct RequestCancellation {
+    state: Mutex<(bool, Option<UnixStream>)>,
+}
+
+impl RequestCancellation {
+    pub fn cancel(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.0 = true;
+        if let Some(stream) = &state.1 {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn register(&self, stream: &UnixStream) -> Result<(), VmmError> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.0 {
+            return Err(VmmError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "VM execution cancelled for deletion",
+            )));
+        }
+        state.1 = Some(stream.try_clone()?);
+        Ok(())
+    }
+}
+
 /// Client for a single VMM instance (one UDS, one VM).
 pub struct VmmClient {
     socket_path: String,
     connect_timeout: Duration,
     request_timeout: Option<Duration>,
+    cancellation: Option<Arc<RequestCancellation>>,
 }
 
 impl VmmClient {
@@ -346,6 +397,7 @@ impl VmmClient {
             socket_path: socket_path.as_ref().display().to_string(),
             connect_timeout: Duration::from_secs(5),
             request_timeout: None,
+            cancellation: None,
         }
     }
 
@@ -354,9 +406,16 @@ impl VmmClient {
         self
     }
 
-    /// Limit a request's total connect, write, and response-read time.
+    /// Override the default total connect, write, and response-read deadline.
+    /// A timeout does not establish whether a mutating request was applied;
+    /// callers must not blindly replay non-idempotent operations.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_cancellation(mut self, cancellation: Arc<RequestCancellation>) -> Self {
+        self.cancellation = Some(cancellation);
         self
     }
 
@@ -394,7 +453,9 @@ impl VmmClient {
         };
         let path = Path::new(&self.socket_path);
         let started = Instant::now();
-        let connect_deadline = deadline.min(started + self.connect_timeout);
+        let connect_deadline = started
+            .checked_add(self.connect_timeout)
+            .map_or(deadline, |connect| deadline.min(connect));
 
         loop {
             request_phase_timeout(Some(connect_deadline), Instant::now(), Duration::MAX)?;
@@ -413,17 +474,32 @@ impl VmmClient {
         }
     }
 
+    fn request_budget(&self, req: &ApiRequest) -> Duration {
+        self.request_timeout.unwrap_or_else(|| match req {
+            ApiRequest::Exec { timeout_ms, .. } => Duration::from_millis(*timeout_ms)
+                .saturating_add(Duration::from_secs(5))
+                .max(DEFAULT_REQUEST_TIMEOUT),
+            _ => DEFAULT_REQUEST_TIMEOUT,
+        })
+    }
+
     pub fn request(&self, req: &ApiRequest) -> Result<ApiResponse, VmmError> {
         let body = serde_json::to_vec(req)?;
-        let deadline = self.request_timeout.map(|timeout| Instant::now() + timeout);
-        let mut stream = self.connect_for_request(deadline)?;
-        let resp_body = if let Some(deadline) = deadline {
-            write_api_frame_until(&mut stream, &body, deadline)?;
-            read_api_frame_until(&mut stream, deadline)?
-        } else {
-            write_api_frame(&mut stream, &body)?;
-            read_api_frame(&mut stream)?
-        };
+        checked_api_frame_len(body.len())?;
+        let deadline = Instant::now()
+            .checked_add(self.request_budget(req))
+            .ok_or_else(|| {
+                VmmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "request deadline exceeds monotonic clock range",
+                ))
+            })?;
+        let mut stream = self.connect_for_request(Some(deadline))?;
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.register(&stream)?;
+        }
+        write_api_frame_until(&mut stream, &body, deadline)?;
+        let resp_body = read_api_frame_until(&mut stream, deadline)?;
         let resp: ApiResponse = serde_json::from_slice(&resp_body)?;
         Ok(resp)
     }
@@ -689,8 +765,41 @@ impl VmmClient {
         rows: u16,
         shell: Option<String>,
     ) -> Result<UnixStream, VmmError> {
-        let mut stream = self.connect()?;
+        Self::attach_pty_on(self.connect()?, cols, rows, shell)
+    }
+
+    /// Open a fresh UDS connection and send nothing on it yet. A caller that
+    /// must check something once connected does so before passing it to
+    /// `attach_pty_on` or `attach_agent_on`, so a refused attach sends nothing.
+    pub fn connect_attach(&self) -> Result<UnixStream, VmmError> {
+        self.connect()
+    }
+
+    /// Send the `AttachPty` request on a connection from `connect_attach`.
+    pub fn attach_pty_on(
+        mut stream: UnixStream,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+    ) -> Result<UnixStream, VmmError> {
         let body = serde_json::to_vec(&ApiRequest::AttachPty { cols, rows, shell })?;
+        write_api_frame(&mut stream, &body)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        Ok(stream)
+    }
+
+    /// Open a guest agent session. This opens a fresh UDS connection, sends
+    /// one `AttachAgent` request frame, then returns the stream: from here on
+    /// it is a byte relay to the guest agent, and the caller speaks
+    /// `tarit_proto::agent` over it.
+    pub fn attach_agent(&self) -> Result<UnixStream, VmmError> {
+        Self::attach_agent_on(self.connect()?)
+    }
+
+    /// Send the `AttachAgent` request on a connection from `connect_attach`.
+    pub fn attach_agent_on(mut stream: UnixStream) -> Result<UnixStream, VmmError> {
+        let body = serde_json::to_vec(&ApiRequest::AttachAgent)?;
         write_api_frame(&mut stream, &body)?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
@@ -776,7 +885,32 @@ impl VmmClient {
         memory_integrity: Option<MemoryIntegrity>,
         target_memory_mib: Option<u64>,
     ) -> Result<(), VmmError> {
-        match self.request_ok(&ApiRequest::Restore {
+        self.restore_with_repair_policy(
+            snapshot_path,
+            overlay,
+            net,
+            volumes,
+            memory_policy,
+            memory_integrity,
+            target_memory_mib,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
+    pub fn restore_with_repair_policy(
+        &self,
+        snapshot_path: &str,
+        overlay: Option<String>,
+        net: Option<Vec<NetConfig>>,
+        volumes: Option<Vec<VolumeConfig>>,
+        memory_policy: RestoreMemoryPolicy,
+        memory_integrity: Option<MemoryIntegrity>,
+        target_memory_mib: Option<u64>,
+        repair: Option<CloneRepairPolicy>,
+    ) -> Result<(), VmmError> {
+        let response = self.request_ok(&ApiRequest::Restore {
+            repair,
             target_memory_mib,
             snapshot_path: snapshot_path.to_string(),
             overlay,
@@ -784,10 +918,8 @@ impl VmmClient {
             volumes,
             memory_policy,
             memory_integrity,
-        })? {
-            ApiResponse::Restored | ApiResponse::Ok => Ok(()),
-            other => Err(VmmError::Api(format!("unexpected response: {other:?}"))),
-        }
+        })?;
+        verify_restore_response(response, repair)
     }
 
     pub fn repair_guest_network(&self, network: GuestNetworkRepair) -> Result<(), VmmError> {
@@ -795,6 +927,19 @@ impl VmmClient {
             ApiResponse::GuestNetworkRepaired | ApiResponse::Ok => Ok(()),
             other => Err(VmmError::Api(format!("unexpected response: {other:?}"))),
         }
+    }
+}
+
+fn verify_restore_response(
+    response: ApiResponse,
+    repair: Option<CloneRepairPolicy>,
+) -> Result<(), VmmError> {
+    match response {
+        ApiResponse::CloneRepaired { policy } if repair == Some(policy) => Ok(()),
+        ApiResponse::Restored | ApiResponse::Ok if repair.is_none() => Ok(()),
+        _ => Err(VmmError::Api(
+            "missing matching restore acknowledgement".into(),
+        )),
     }
 }
 
@@ -839,8 +984,41 @@ mod tests {
     }
 
     #[test]
-    fn request_timeout_is_opt_in() {
-        assert_eq!(VmmClient::new("/vmm.sock").request_timeout, None);
+    fn cancellation_before_connect_sends_no_exec_request() {
+        let socket =
+            std::env::temp_dir().join(format!("tarit-cancel-before-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let cancellation = Arc::new(RequestCancellation::default());
+        cancellation.cancel();
+        let result = VmmClient::new(&socket)
+            .with_request_timeout(Duration::from_secs(1))
+            .with_cancellation(cancellation)
+            .exec("must not run", 3_600_000);
+        assert!(result.is_err());
+        let (mut stream, _) = listener.accept().unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn request_timeout_defaults_and_explicit_exec_budgets() {
+        let client = VmmClient::new("/vmm.sock");
+        assert_eq!(
+            client.request_budget(&ApiRequest::Status),
+            DEFAULT_REQUEST_TIMEOUT
+        );
+        let exec = ApiRequest::Exec {
+            command: "sleep 60".into(),
+            timeout_ms: 60000,
+        };
+        assert_eq!(client.request_budget(&exec), Duration::from_secs(65));
+        assert_eq!(
+            client
+                .with_request_timeout(Duration::from_secs(1))
+                .request_budget(&exec),
+            Duration::from_secs(1)
+        );
         assert_eq!(
             VmmClient::new("/vmm.sock")
                 .with_request_timeout(Duration::from_millis(200))
@@ -850,8 +1028,30 @@ mod tests {
     }
 
     #[test]
+    fn managed_restore_requires_an_explicit_matching_repair_acknowledgement() {
+        use CloneRepairPolicy::{Identity, RequireHook};
+        for policy in [Identity, RequireHook] {
+            for reply in [ApiResponse::Restored, ApiResponse::Ok] {
+                assert!(verify_restore_response(reply, Some(policy)).is_err());
+            }
+            for reported in [Identity, RequireHook] {
+                assert_eq!(
+                    verify_restore_response(
+                        ApiResponse::CloneRepaired { policy: reported },
+                        Some(policy)
+                    )
+                    .is_ok(),
+                    reported == policy
+                );
+            }
+        }
+        assert!(verify_restore_response(ApiResponse::Restored, None).is_ok());
+    }
+
+    #[test]
     fn restore_request_round_trips_with_lazy_memory_policy() {
         let req = ApiRequest::Restore {
+            repair: None,
             target_memory_mib: None,
             snapshot_path: "/snapshots/golden.snap".into(),
             memory_integrity: None,
@@ -921,6 +1121,26 @@ mod tests {
     }
 
     #[test]
+    fn extreme_timeouts_do_not_overflow_monotonic_deadlines() {
+        let socket = socket_path();
+        let error = VmmClient::new(&socket.0)
+            .with_connect_timeout(Duration::MAX)
+            .with_request_timeout(Duration::from_millis(10))
+            .status()
+            .unwrap_err();
+        assert!(
+            matches!(error, VmmError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        let error = VmmClient::new(&socket.0)
+            .with_request_timeout(Duration::MAX)
+            .status()
+            .unwrap_err();
+        assert!(
+            matches!(error, VmmError::Io(error) if error.kind() == std::io::ErrorKind::InvalidInput)
+        );
+    }
+
+    #[test]
     fn request_timeout_covers_connect_retry() {
         let socket = socket_path();
 
@@ -933,6 +1153,105 @@ mod tests {
             error,
             VmmError::Io(ref error) if error.kind() == std::io::ErrorKind::TimedOut
         ));
+    }
+
+    #[test]
+    fn request_deadline_covers_partial_response_header_and_body() {
+        for partial in [&[0_u8, 0][..], &[0, 0, 0, 4, b'{'][..]] {
+            let socket = socket_path();
+            let listener = std::os::unix::net::UnixListener::bind(&socket.0).unwrap();
+            let (release_tx, release_rx) = mpsc::channel();
+            let partial = partial.to_vec();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_api_frame(&mut stream).unwrap();
+                stream.write_all(&partial).unwrap();
+                release_rx.recv().unwrap();
+            });
+            let result = VmmClient::new(&socket.0)
+                .with_request_timeout(Duration::from_millis(100))
+                .status();
+            release_tx.send(()).unwrap();
+            server.join().unwrap();
+            assert!(
+                matches!(result, Err(VmmError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_request_under_the_default_deadline() {
+        // Requests without an explicit timeout now always take the deadline
+        // path; delete-time cancellation must still cut them short.
+        let socket = socket_path();
+        let listener = std::os::unix::net::UnixListener::bind(&socket.0).unwrap();
+        let (received_tx, received_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_api_frame(&mut stream).unwrap();
+            received_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let cancellation = Arc::new(RequestCancellation::default());
+        let client = VmmClient::new(&socket.0).with_cancellation(Arc::clone(&cancellation));
+        let started = Instant::now();
+        let request = std::thread::spawn(move || client.exec("sleep 60", 60_000));
+        received_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("exec request reached the VMM");
+        cancellation.cancel();
+        let result = request.join().unwrap();
+        let elapsed = started.elapsed();
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "cancelled exec waited {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn default_request_deadline_bounds_a_silent_peer() {
+        let socket = socket_path();
+        let listener = std::os::unix::net::UnixListener::bind(&socket.0).unwrap();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_api_frame(&mut stream).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let started = Instant::now();
+        let result = VmmClient::new(&socket.0).status();
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        assert!(
+            matches!(result, Err(VmmError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert!(started.elapsed() < DEFAULT_REQUEST_TIMEOUT + Duration::from_secs(5));
+    }
+
+    #[test]
+    fn oversized_request_frames_are_rejected_before_writing() {
+        assert!(checked_api_frame_len(usize::MAX).is_err());
+        let body = vec![0; MAX_API_FRAME_LEN + 1];
+        for bounded in [false, true] {
+            let (mut writer, mut reader) = UnixStream::pair().unwrap();
+            let result = if bounded {
+                write_api_frame_until(&mut writer, &body, Instant::now() + Duration::from_secs(1))
+            } else {
+                write_api_frame(&mut writer, &body)
+            };
+            assert!(
+                matches!(result, Err(VmmError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput)
+            );
+            reader.set_nonblocking(true).unwrap();
+            assert_eq!(
+                reader.read(&mut [0; 1]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]
@@ -1054,6 +1373,7 @@ mod tests {
     #[test]
     fn restore_request_round_trips_without_overlay() {
         let req = ApiRequest::Restore {
+            repair: None,
             target_memory_mib: None,
             snapshot_path: "/snapshots/golden.snap".into(),
             memory_integrity: None,
@@ -1075,6 +1395,7 @@ mod tests {
         let decoded: ApiRequest = serde_json::from_value(value).unwrap();
         match decoded {
             ApiRequest::Restore {
+                repair: None,
                 target_memory_mib: None,
                 snapshot_path,
                 memory_integrity,
@@ -1097,6 +1418,7 @@ mod tests {
     #[test]
     fn restore_request_round_trips_with_overlay() {
         let req = ApiRequest::Restore {
+            repair: None,
             target_memory_mib: None,
             snapshot_path: "/snapshots/golden.snap".into(),
             memory_integrity: None,
@@ -1119,6 +1441,7 @@ mod tests {
         let decoded: ApiRequest = serde_json::from_value(value).unwrap();
         match decoded {
             ApiRequest::Restore {
+                repair: None,
                 target_memory_mib: None,
                 snapshot_path,
                 memory_integrity,

@@ -13,13 +13,13 @@
 use std::time::Duration;
 use tokio::sync::watch;
 
-use chrono::{DateTime, Utc};
+use tarit_types::Timestamp;
 use uuid::Uuid;
 
 use tarit_fleet::PostgresFleet;
-use tarit_types::{UsageEvent, UsageKind, VmStatus};
+use tarit_types::{UsageEvent, UsageKind, VmRecord, VmStatus};
 
-use crate::api::{AppState, StoreWrite};
+use crate::api::{AppState, LifecycleState, StoreWrite};
 
 const FLUSH_BATCH: usize = 500;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
@@ -29,9 +29,6 @@ const CACHE_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 /// answers 404 for it; the grace only lets in-flight work that looked it up
 /// finish against the same record.
 pub(crate) const STOPPED_VM_CACHE_GRACE: Duration = Duration::from_secs(300);
-
-/// A local alive VM the meter needs: id, key id, tenant, and creation time.
-type AliveVm = (Uuid, Option<String>, Option<String>, DateTime<Utc>);
 
 /// Spawn the VM-runtime meter. Every `interval_secs` it bills each alive local
 /// VM for the wall-clock seconds since its last billed watermark.
@@ -55,7 +52,7 @@ pub fn spawn_usage_meter(
 
 /// Emit VM-runtime usage for every alive local VM in one pass.
 fn meter_runtime_once(state: &AppState) {
-    let alive: Vec<AliveVm> = match state.vm_cache.read() {
+    let alive: Vec<VmRecord> = match state.vm_cache.read() {
         Ok(cache) => cache
             .values()
             .filter(|v| {
@@ -65,76 +62,188 @@ fn meter_runtime_once(state: &AppState) {
                         VmStatus::Running | VmStatus::Paused | VmStatus::Suspended
                     )
             })
-            .map(|v| {
-                (
-                    v.id,
-                    v.api_key_id.clone(),
-                    v.owner_key.clone(),
-                    v.created_at,
-                )
-            })
+            .cloned()
             .collect(),
         Err(_) => return,
     };
+    meter_runtime_snapshot(state, alive, Timestamp::now());
+}
+
+// A UUID can be reused once its old durable row is pruned. Revalidate the
+// captured incarnation and billing identity while holding the same store lock
+// as the watermark transaction, before consulting any UUID-keyed runtime data.
+fn same_billing_incarnation(captured: &VmRecord, current: &VmRecord) -> bool {
+    captured.created_at == current.created_at
+        && captured.host_id == current.host_id
+        && captured.owner_key == current.owner_key
+        && captured.api_key_id == current.api_key_id
+}
+
+fn meter_runtime_snapshot(state: &AppState, alive: Vec<VmRecord>, now: Timestamp) {
     if alive.is_empty() {
         return;
     }
-    let now = Utc::now();
     let Ok(store) = state.store.lock() else {
         return;
     };
-    for (vm_id, api_key_id, owner_key, created_at) in alive {
-        let (Some(api_key_id), Some(owner_key)) = (api_key_id, owner_key) else {
+    for vm in alive {
+        let Ok(current) = store.get_vm(vm.id) else {
             continue;
         };
-        let start = store
-            .get_billing_watermark(vm_id)
-            .ok()
-            .flatten()
-            .unwrap_or(created_at);
-        let seconds = (now - start).num_milliseconds() as f64 / 1000.0;
+        if !same_billing_incarnation(&vm, &current) {
+            continue;
+        }
+        let vm_id = vm.id;
+        let (Some(api_key_id), Some(owner_key)) = (vm.api_key_id, vm.owner_key) else {
+            continue;
+        };
+        // Read the cutoff under the store mutex, before extending usage.
+        // A confirmed guest stop and process death are different observations;
+        // use whichever came first. Unknown reconciliation must still meter.
+        let Ok((stopped, closed)) = state.lifecycle.lock().map(|lifecycle| {
+            let entry = lifecycle.get(&vm_id);
+            let stopped = match entry {
+                Some(LifecycleState::Reconciling { stopped_at, .. }) => *stopped_at,
+                _ => None,
+            };
+            let closed = matches!(
+                entry,
+                Some(
+                    LifecycleState::Terminal { .. }
+                        | LifecycleState::Hibernating {
+                            stopped_at: Some(_),
+                            ..
+                        }
+                )
+            );
+            (stopped, closed)
+        }) else {
+            continue;
+        };
+        match usage_stop_boundary(state, vm_id, stopped) {
+            Ok(Some(end)) => {
+                let Ok(Some(start)) = store.get_billing_watermark(vm_id) else {
+                    continue;
+                };
+                let Ok(Some(end)) = store.freeze_billing_end(vm_id, end) else {
+                    continue;
+                };
+                if end > start {
+                    let event = runtime_event(state, vm_id, api_key_id, owner_key, start, end);
+                    let _ = store.commit_runtime_usage(&event, true);
+                } else {
+                    let _ = store.clear_billing_watermark(vm_id);
+                }
+                continue;
+            }
+            Err(_) => continue, // Unreadable boundary must never extend billing.
+            Ok(None) => {}
+        }
+        if closed || !matches!(store.get_billing_end(vm_id), Ok(None)) {
+            continue;
+        }
+        let Ok(Some(start)) = store.get_billing_watermark(vm_id) else {
+            continue;
+        };
+        let seconds = (now - start).whole_milliseconds() as f64 / 1000.0;
         if seconds <= 0.0 {
             continue;
         }
         let event = runtime_event(state, vm_id, api_key_id, owner_key, start, now);
-        if store.enqueue_usage(&event).is_ok() {
-            let _ = store.set_billing_watermark(vm_id, now);
-        }
+        let _ = store.commit_runtime_usage(&event, false);
     }
 }
 
 /// Emit the final runtime interval when a VM stops, then drop its watermark.
-/// Called off the delete/teardown path; best effort.
-pub fn meter_vm_final(state: &AppState, vm_id: Uuid) {
+/// Called after successful teardown; failures keep the interval open for retry.
+#[cfg(test)]
+pub fn meter_vm_final(state: &AppState, vm_id: Uuid) -> Result<(), tarit_types::OrchError> {
+    meter_vm_final_at(state, vm_id, Timestamp::now())
+}
+
+fn usage_stop_boundary(
+    state: &AppState,
+    vm_id: Uuid,
+    confirmed_guest_stop: Option<Timestamp>,
+) -> Result<Option<Timestamp>, tarit_types::OrchError> {
+    match (
+        confirmed_guest_stop,
+        state.supervisor.runtime_stopped_at(vm_id),
+    ) {
+        (Some(guest), Ok(Some(process))) => Ok(Some(guest.min(process))),
+        (Some(guest), _) => Ok(Some(guest)),
+        (None, outcome) => outcome,
+    }
+}
+
+pub(crate) fn meter_vm_final_at(
+    state: &AppState,
+    vm_id: Uuid,
+    now: Timestamp,
+) -> Result<(), tarit_types::OrchError> {
+    use tarit_types::OrchError;
     let vm = state
         .vm_cache
         .read()
-        .ok()
-        .and_then(|c| c.get(&vm_id).cloned());
+        .map_err(|_| OrchError::Internal("vm cache lock poisoned".into()))?
+        .get(&vm_id)
+        .cloned();
     let Some(vm) = vm else {
-        return;
+        return Ok(());
     };
     if vm.host_id != state.config.host_id {
-        return;
+        return Ok(());
     }
     let (Some(api_key_id), Some(owner_key)) = (vm.api_key_id.clone(), vm.owner_key.clone()) else {
-        return;
+        return Ok(());
     };
-    let now = Utc::now();
-    let Ok(store) = state.store.lock() else {
-        return;
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+    let current = match store.get_vm(vm_id) {
+        Ok(current) => current,
+        Err(tarit_store::StoreError::NotFound) => return Ok(()),
+        Err(error) => return Err(crate::api::store_err(error)),
     };
-    let start = store
-        .get_billing_watermark(vm_id)
-        .ok()
-        .flatten()
-        .unwrap_or(vm.created_at);
-    let seconds = (now - start).num_milliseconds() as f64 / 1000.0;
-    if seconds > 0.0 {
-        let event = runtime_event(state, vm_id, api_key_id, owner_key, start, now);
-        let _ = store.enqueue_usage(&event);
+    if !same_billing_incarnation(&vm, &current) {
+        return Ok(());
     }
-    let _ = store.clear_billing_watermark(vm_id);
+    let confirmed_guest_stop = match state
+        .lifecycle
+        .lock()
+        .map_err(|_| OrchError::Internal("lifecycle lock poisoned".into()))?
+        .get(&vm_id)
+    {
+        Some(LifecycleState::Reconciling { stopped_at, .. }) => *stopped_at,
+        _ => None,
+    };
+    let now = usage_stop_boundary(state, vm_id, confirmed_guest_stop)?.unwrap_or(now);
+    // Missing means never published live, or already finalized. In particular,
+    // deleting an Error VM must not reconstruct its entire lifetime.
+    let Some(start) = store
+        .get_billing_watermark(vm_id)
+        .map_err(crate::api::store_err)?
+    else {
+        return Ok(());
+    };
+    let Some(end) = store
+        .freeze_billing_end(vm_id, now)
+        .map_err(crate::api::store_err)?
+    else {
+        return Ok(());
+    };
+    if end > start {
+        let event = runtime_event(state, vm_id, api_key_id, owner_key, start, end);
+        store
+            .commit_runtime_usage(&event, true)
+            .map_err(crate::api::store_err)?;
+    } else {
+        store
+            .clear_billing_watermark(vm_id)
+            .map_err(crate::api::store_err)?;
+    }
+    Ok(())
 }
 
 /// Enqueue an exec usage stat (secondary metering). Fire-and-forget.
@@ -145,7 +254,7 @@ pub fn meter_exec(
     vm_id: Uuid,
     duration_ms: u64,
 ) {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let event = UsageEvent {
         id: Uuid::new_v4(),
         api_key_id: api_key_id.to_string(),
@@ -177,8 +286,8 @@ fn runtime_event(
     vm_id: Uuid,
     api_key_id: String,
     owner_key: String,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) -> UsageEvent {
     UsageEvent {
         id: Uuid::new_v4(),
@@ -187,11 +296,11 @@ fn runtime_event(
         host_id: state.config.host_id.clone(),
         vm_id,
         kind: UsageKind::VmRuntime,
-        seconds: Some((end - start).num_milliseconds() as f64 / 1000.0),
+        seconds: Some((end - start).whole_milliseconds() as f64 / 1000.0),
         duration_ms: None,
         window_start: start,
         window_end: end,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     }
 }
 
@@ -243,12 +352,14 @@ fn prune_outbox(state: &AppState, has_fleet: bool, local_retention_days: u64) {
         return;
     };
     let result = if has_fleet {
-        store.prune_sent_outbox(Utc::now() - chrono::Duration::days(1))
+        store.prune_sent_outbox(Timestamp::now() - time::SignedDuration::days(1))
     } else if local_retention_days > 0 {
         let days = i64::try_from(local_retention_days).unwrap_or(i64::MAX);
-        let cutoff = chrono::Duration::try_days(days)
-            .and_then(|age| Utc::now().checked_sub_signed(age))
-            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        let cutoff = days
+            .checked_mul(86_400)
+            .map(time::SignedDuration::seconds)
+            .and_then(|age| Timestamp::now().checked_sub(age))
+            .unwrap_or(Timestamp::MIN);
         store.prune_local_outbox(cutoff)
     } else {
         Ok(())
@@ -266,21 +377,23 @@ const EXECUTION_PRUNE_BATCH: usize = 2_000;
 /// and commands are not held off the store behind one large delete.
 pub(crate) fn execution_retention_cutoff(
     retention_hours: u64,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    now: Timestamp,
+) -> Option<Timestamp> {
     if retention_hours == 0 {
         return None;
     }
     let hours = i64::try_from(retention_hours).unwrap_or(i64::MAX);
     Some(
-        chrono::Duration::try_hours(hours)
-            .and_then(|age| now.checked_sub_signed(age))
-            .unwrap_or(DateTime::<Utc>::MIN_UTC),
+        hours
+            .checked_mul(3_600)
+            .map(time::SignedDuration::seconds)
+            .and_then(|age| now.checked_sub(age))
+            .unwrap_or(Timestamp::MIN),
     )
 }
 
 pub(crate) async fn prune_executions(state: &AppState, retention_hours: u64) {
-    let Some(cutoff) = execution_retention_cutoff(retention_hours, Utc::now()) else {
+    let Some(cutoff) = execution_retention_cutoff(retention_hours, Timestamp::now()) else {
         return;
     };
     // Independently prune both durable stores. A failed fleet pass must not
@@ -337,13 +450,13 @@ pub(crate) async fn prune_executions(state: &AppState, retention_hours: u64) {
 /// Whether a cached record is a deleted VM old enough to leave the cache.
 pub(crate) fn stopped_vm_is_evictable(
     vm: &tarit_types::VmRecord,
-    now: DateTime<Utc>,
+    now: Timestamp,
     grace: Duration,
 ) -> bool {
     vm.status == VmStatus::Stopped
-        && chrono::Duration::from_std(grace)
+        && time::SignedDuration::try_from(grace)
             .ok()
-            .and_then(|grace| now.checked_sub_signed(grace))
+            .and_then(|grace| now.checked_sub(grace))
             .is_some_and(|cutoff| vm.updated_at < cutoff)
 }
 
@@ -352,7 +465,7 @@ pub(crate) fn stopped_vm_is_evictable(
 /// is stopped, so without this the cache (and every scan of it) grew with
 /// every VM ever deleted. Durable rows are pruned separately.
 pub(crate) fn evict_stopped_vms_from_cache(state: &AppState, grace: Duration) -> usize {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let candidates = match state.vm_cache.read() {
         Ok(cache) => cache
             .values()
@@ -407,9 +520,11 @@ async fn prune_stopped_vms(state: &AppState, retention_hours: u64) {
         return;
     }
     let hours = i64::try_from(retention_hours).unwrap_or(i64::MAX);
-    let cutoff = chrono::Duration::try_hours(hours)
-        .and_then(|age| Utc::now().checked_sub_signed(age))
-        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let cutoff = hours
+        .checked_mul(3_600)
+        .map(time::SignedDuration::seconds)
+        .and_then(|age| Timestamp::now().checked_sub(age))
+        .unwrap_or(Timestamp::MIN);
     let mut vms = 0usize;
     let mut forks = 0usize;
     for prune_forks in [false, true] {
@@ -487,5 +602,237 @@ async fn flush_once(state: &AppState, fleet: &PostgresFleet) {
         if let Ok(s) = state.store.lock() {
             let _ = s.mark_audit_sent(&ids);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tests::{insert_vm, test_state};
+
+    fn owned_vm(state: &AppState, status: VmStatus) -> Uuid {
+        let id = Uuid::new_v4();
+        insert_vm(state, id, "tenant", status);
+        let mut cache = state.vm_cache.write().unwrap();
+        let vm = cache.get_mut(&id).unwrap();
+        vm.api_key_id = Some("key".into());
+        vm.revision += 1;
+        state.store.lock().unwrap().insert_vm(vm).unwrap();
+        id
+    }
+
+    #[test]
+    fn runtime_finalization_is_consuming_and_failed_boot_is_not_billed() {
+        let state = test_state();
+        let failed = owned_vm(&state, VmStatus::Creating);
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .get_mut(&failed)
+            .unwrap()
+            .status = VmStatus::Error;
+        meter_vm_final(&state, failed).unwrap();
+        assert!(state
+            .store
+            .lock()
+            .unwrap()
+            .list_unsent_usage(100)
+            .unwrap()
+            .is_empty());
+
+        let running = owned_vm(&state, VmStatus::Running);
+        let start = Timestamp::now() - time::SignedDuration::seconds(10);
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_billing_watermark(running, start)
+            .unwrap();
+        meter_vm_final(&state, running).unwrap();
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .get_mut(&running)
+            .unwrap()
+            .status = VmStatus::Error;
+        meter_vm_final(&state, running).unwrap();
+        // Also exercise a stale meter snapshot after teardown: it must never
+        // reopen a consumed interval while terminal publication is pending.
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .get_mut(&running)
+            .unwrap()
+            .status = VmStatus::Running;
+        meter_runtime_once(&state);
+        let events = state.store.lock().unwrap().list_unsent_usage(100).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].window_start, start);
+        assert!(events[0].seconds.unwrap() >= 10.0);
+    }
+
+    #[test]
+    fn stale_runtime_snapshot_cannot_bill_reused_uuid() {
+        for same_tenant in [false, true] {
+            let state = test_state();
+            let id = owned_vm(&state, VmStatus::Running);
+            // Capture exactly what a tick obtains before it waits for the store.
+            let stale = state.vm_cache.read().unwrap()[&id].clone();
+            let mut replacement = stale.clone();
+            replacement.created_at += time::SignedDuration::seconds(1);
+            replacement.updated_at = replacement.created_at;
+            replacement.revision = 1;
+            if !same_tenant {
+                replacement.owner_key = Some("replacement-tenant".into());
+                replacement.api_key_id = Some("replacement-key".into());
+            }
+            let start = replacement.created_at;
+            let end = start + time::SignedDuration::seconds(10);
+            {
+                let store = state.store.lock().unwrap();
+                // The old interval has already been settled before retention
+                // removes the row and permits reuse of the client-chosen UUID.
+                store.clear_billing_watermark(id).unwrap();
+                store.delete_vm(id).unwrap();
+                store.insert_vm(&replacement).unwrap();
+            }
+            meter_runtime_snapshot(&state, vec![stale.clone()], end);
+            // The finalizer can also have captured the old cache record before
+            // replacement publication. It must not consume the new interval.
+            meter_vm_final_at(&state, id, end).unwrap();
+            {
+                let store = state.store.lock().unwrap();
+                assert_eq!(store.get_billing_watermark(id).unwrap(), Some(start));
+                assert_eq!(store.get_billing_end(id).unwrap(), None);
+                assert!(store.list_unsent_usage(10).unwrap().is_empty());
+            }
+            // Even a death marker for the replacement cannot make the stale
+            // tick charge that new incarnation to its captured billing identity.
+            state.supervisor.record_runtime_stopped(id).unwrap();
+            meter_runtime_snapshot(&state, vec![stale], end);
+            {
+                let store = state.store.lock().unwrap();
+                assert_eq!(store.get_billing_watermark(id).unwrap(), Some(start));
+                assert_eq!(store.get_billing_end(id).unwrap(), None);
+                assert!(store.list_unsent_usage(10).unwrap().is_empty());
+            }
+            state.supervisor.clear_runtime_stopped(id).unwrap();
+            meter_runtime_snapshot(&state, vec![replacement.clone()], end);
+            let store = state.store.lock().unwrap();
+            let events = store.list_unsent_usage(10).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].owner_key, replacement.owner_key.unwrap());
+            assert_eq!(events[0].api_key_id, replacement.api_key_id.unwrap());
+            assert_eq!(events[0].window_start, start);
+            assert_eq!(events[0].window_end, end);
+            assert_eq!(store.get_billing_watermark(id).unwrap(), Some(end));
+        }
+    }
+
+    #[test]
+    fn confirmed_death_closes_usage_while_cleanup_leaves_status_running() {
+        let state = test_state();
+        let id = owned_vm(&state, VmStatus::Running);
+        let start = Timestamp::now() - time::SignedDuration::hours(1);
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_billing_watermark(id, start)
+            .unwrap();
+        state.supervisor.record_runtime_stopped(id).unwrap();
+        let end = state.supervisor.runtime_stopped_at(id).unwrap().unwrap();
+        meter_runtime_once(&state);
+        meter_runtime_once(&state);
+        meter_vm_final_at(&state, id, end + time::SignedDuration::hours(8)).unwrap();
+        let store = state.store.lock().unwrap();
+        let events = store.list_unsent_usage(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].window_start, start);
+        assert_eq!(events[0].window_end, end);
+        assert_eq!(store.get_billing_watermark(id).unwrap(), None);
+        assert_eq!(
+            state.vm_cache.read().unwrap()[&id].status,
+            VmStatus::Running
+        );
+    }
+
+    #[test]
+    fn runtime_final_retry_keeps_teardown_end_and_meter_cannot_extend_it() {
+        let state = test_state();
+        let id = owned_vm(&state, VmStatus::Running);
+        let start = Timestamp::now() - time::SignedDuration::seconds(20);
+        let stopped_at = start + time::SignedDuration::seconds(10);
+        {
+            let store = state.store.lock().unwrap();
+            store.set_billing_watermark(id, start).unwrap();
+            // This marker survives an unsuccessful final outbox transaction.
+            store.freeze_billing_end(id, stopped_at).unwrap();
+        }
+        meter_runtime_once(&state);
+        assert!(state
+            .store
+            .lock()
+            .unwrap()
+            .list_unsent_usage(100)
+            .unwrap()
+            .is_empty());
+        meter_vm_final_at(&state, id, stopped_at + time::SignedDuration::hours(8)).unwrap();
+        let events = state.store.lock().unwrap().list_unsent_usage(100).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].window_end, stopped_at);
+        assert_eq!(events[0].seconds, Some(10.0));
+    }
+
+    #[test]
+    fn runtime_hibernate_wake_bills_only_live_intervals() {
+        let state = test_state();
+        let id = owned_vm(&state, VmStatus::Running);
+        let first_start = Timestamp::now() - time::SignedDuration::seconds(20);
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_billing_watermark(id, first_start)
+            .unwrap();
+        meter_vm_final_at(
+            &state,
+            id,
+            Timestamp::now() - time::SignedDuration::seconds(10),
+        )
+        .unwrap();
+        let mut vm = state.store.lock().unwrap().get_vm(id).unwrap();
+        vm.api_key_id = Some("key".into());
+        vm.status = VmStatus::Hibernated;
+        vm.revision += 1;
+        state.store.lock().unwrap().insert_vm(&vm).unwrap();
+        state.vm_cache.write().unwrap().insert(id, vm.clone());
+        meter_runtime_once(&state);
+        // Failed wake leaves Hibernated and does not reopen billing.
+        meter_vm_final(&state, id).unwrap();
+        assert!(state
+            .store
+            .lock()
+            .unwrap()
+            .get_billing_watermark(id)
+            .unwrap()
+            .is_none());
+        vm.status = VmStatus::Running;
+        vm.revision += 1;
+        vm.updated_at = Timestamp::now() - time::SignedDuration::seconds(2);
+        let wake_start = vm.updated_at;
+        state.store.lock().unwrap().insert_vm(&vm).unwrap();
+        // Retry publication must not reset an already advanced watermark.
+        state.store.lock().unwrap().insert_vm(&vm).unwrap();
+        state.vm_cache.write().unwrap().insert(id, vm);
+        meter_vm_final(&state, id).unwrap();
+        let events = state.store.lock().unwrap().list_unsent_usage(100).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].window_start, first_start);
+        assert_eq!(events[1].window_start, wake_start);
+        assert!(events[0].window_end <= events[1].window_start);
     }
 }

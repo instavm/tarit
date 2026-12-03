@@ -15,3 +15,21 @@ export {
   type PtyWebSocketFactory,
   type TaritClientOptions,
 } from "./tarit.js";
+export {
+  CommandFailed,
+  Sandbox,
+  SandboxFiles,
+  type Checkpoint,
+  type CommandResult,
+  type CreateSandboxOptions,
+  type Egress,
+  type EgressRule,
+  type ExecEvent,
+  type FileInfo,
+  type IdleStatus,
+  type RunOptions,
+  type SandboxConnectionOptions,
+  type SandboxInfo,
+  type SpawnOptions,
+  type WriteFileOptions,
+} from "./sandbox.js";

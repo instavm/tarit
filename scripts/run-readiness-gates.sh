@@ -75,7 +75,7 @@ wanted kvm-suite && gate kvm-suite env \
   VMM_TEST_KERNEL="$KERNEL" VMM_TEST_ROOTFS="$ROOTFS" \
   CARGO_TARGET_DIR="$OUT/../cargo-target" \
   bash -c "cd '$REPO/vmm' && cargo test --release --locked --no-fail-fast --workspace \
-    --features vmm-core/kvm --features vmm-core/boot \
+    --features vmm-core/kvm --features vmm/boot \
     --features vmm-memory-backend/kvm --features vmm-integration/kvm \
     -- --include-ignored --test-threads=1"
 
