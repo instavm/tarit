@@ -1971,7 +1971,9 @@ async fn create_vm(
                 audit_action::CREATE,
                 None,
                 audit_outcome::ERROR,
-                Some(e.0.to_string()),
+                // The tenant reads this record; the full cause is logged
+                // when the error response is built.
+                Some(public_operation_error(&e.0)),
             );
         }
     }
@@ -3825,7 +3827,7 @@ async fn execute_async_impl(
                     audit_action::EXEC,
                     Some(vm_id),
                     audit_outcome::ERROR,
-                    Some(e.to_string()),
+                    Some(public_operation_error(&e)),
                 );
                 if let Err(persist_error) = update_exec_status(
                     &state2,
@@ -7902,6 +7904,33 @@ pub(crate) mod tests {
             .unwrap();
         let error: ErrorBody = serde_json::from_slice(&body).unwrap();
         assert!(error.error.contains("quota"));
+        drop(rt);
+    }
+
+    #[test]
+    fn a_failed_create_audits_the_public_error_not_the_internal_cause() {
+        let (mut state, mut writes) = test_state_with_audit();
+        state.fleet = Some(cluster::unreachable_fleet());
+        let app = router(state);
+        let rt = test_runtime();
+
+        let response = rt.block_on(request_json(
+            app,
+            "POST",
+            "/v1/vms",
+            "tenant-a-key",
+            serde_json::json!({"memory_mib": 256, "vcpus": 1}),
+        ));
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let audit = std::iter::from_fn(|| writes.try_recv().ok())
+            .find_map(|write| match write {
+                StoreWrite::Audit(event) if event.action == audit_action::CREATE => Some(event),
+                _ => None,
+            })
+            .expect("the failed create must emit an audit event");
+        assert_eq!(audit.outcome, audit_outcome::ERROR);
+        assert_eq!(audit.detail.as_deref(), Some("service unavailable"));
         drop(rt);
     }
 
