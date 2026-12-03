@@ -232,7 +232,30 @@ pub fn usable(mem: &GuestMemoryMmap, rings: &Rings) -> bool {
 /// size, at most `size` descriptors, readable buffers before writable ones
 /// is NOT required here (the device classifies each one), each buffer in
 /// RAM, and the strict payload limits.
-pub fn model_walk(mem: &GuestMemoryMmap, rings: &Rings, head: u16) -> Option<Chain> {
+/// Whether a device-writable buffer lies on one of the queue's own areas
+/// (descriptor table, avail ring, used ring, with their EVENT_IDX fields):
+/// the device rejects such a chain, since filling it would rewrite the rings.
+fn on_rings(rings: &Rings, event_idx: bool, addr: u64, len: u32) -> bool {
+    let size = u64::from(rings.size);
+    let event = if event_idx { 2 } else { 0 };
+    let areas = [
+        (rings.desc, size * 16),
+        (rings.avail, 4 + event + size * 2),
+        (rings.used, 4 + event + size * 8),
+    ];
+    let end = addr.saturating_add(u64::from(len));
+    len > 0
+        && areas
+            .iter()
+            .any(|&(start, area)| area > 0 && addr < start.saturating_add(area) && start < end)
+}
+
+pub fn model_walk(
+    mem: &GuestMemoryMmap,
+    rings: &Rings,
+    event_idx: bool,
+    head: u16,
+) -> Option<Chain> {
     let size = rings.size;
     let mut index = head;
     let (mut readable, mut writable) = (Vec::new(), Vec::new());
@@ -252,6 +275,9 @@ pub fn model_walk(mem: &GuestMemoryMmap, rings: &Rings, head: u16) -> Option<Cha
             return None;
         }
         if desc.flags & desc_flags::WRITE != 0 {
+            if on_rings(rings, event_idx, desc.addr, desc.len) {
+                return None;
+            }
             writable.push((desc.addr, desc.len));
         } else {
             readable.push((desc.addr, desc.len));
@@ -275,7 +301,8 @@ fn model_chains(mem: &GuestMemoryMmap, s: &Scenario, avail_idx: u16) -> Vec<Chai
     let mut out = Vec::new();
     let mut position = s.start;
     while position != avail_idx {
-        if let Some(chain) = model_walk(mem, &s.rings, model_head(mem, &s.rings, position)) {
+        let head = model_head(mem, &s.rings, position);
+        if let Some(chain) = model_walk(mem, &s.rings, s.event_idx, head) {
             out.push(chain);
         }
         position = position.wrapping_add(1);
@@ -314,7 +341,9 @@ fn run(s: &Scenario, api: Api) {
     let avail_idx = lay_out(&mem, s);
     let before = snapshot(&mem);
     let delta = avail_idx.wrapping_sub(s.start);
-    let is_usable = usable(&mem, &s.rings);
+    // A driver has at most a ring's worth outstanding (virtio 1.2, 2.7); the
+    // device consumes nothing from a ring whose avail index runs further.
+    let is_usable = usable(&mem, &s.rings) && delta <= s.rings.size;
     let mut processor =
         VirtQueueProcessor::new_with_indices(queue_config(&s.rings), s.start, s.start);
     processor.set_event_idx(s.event_idx);
@@ -485,7 +514,10 @@ proptest! {
         let processed = processor.process_queue_descriptors(&mem, |_, _| { calls += 1; Some(0) });
         prop_assert_eq!(processed, calls);
         prop_assert!(calls <= usize::from(avail.wrapping_sub(start)));
-        prop_assert_eq!(processor.avail_idx(), avail);
+        // An avail index more than a ring ahead is malformed: nothing is
+        // consumed, and the next kick looks again.
+        let expected = if avail.wrapping_sub(start) <= size { avail } else { start };
+        prop_assert_eq!(processor.avail_idx(), expected);
     }
 }
 
