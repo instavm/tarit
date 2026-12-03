@@ -83,16 +83,12 @@ or newer. Keep `vm.unprivileged_userfaultfd=0` and restrict device access
 to the launcher or VMM service account. A jailed VMM opens the device before
 dropping privileges. Authenticated restore fails if the device is unavailable.
 
-Snapshot and migration streams are treated as untrusted input when they can
-originate off-node. Raw snapshot restore validates the current CRC-based format,
-which detects corruption but is not cryptographic authenticity, and full restore
-currently scans the memory payload before arming lazy paging. Production use of
-off-node artifacts therefore requires trusted storage or an external
-authenticated artifact layer. End-to-end fs-verity sealing, trusted measurement
-metadata, and restore propagation are still required before that scan can be
-safely skipped. Networked restore is not production-ready until the resumed
-guest also rebinds its IP, routes, gateway, and DNS; replacing only the host TAP
-is insufficient.
+Raw VMM snapshots have corruption checks. The orchestrator additionally
+authenticates artifacts and verifies RAM chunks during lazy restore. It repairs
+guest network configuration and waits for guest identity and entropy repair
+before admitting workload requests. Applications own the rotation of secrets
+cached in their processes. [Guest repair
+hook](vmm/guest/agent/README.md#post-fork-repair)
 
 **Client to control plane (the orchestrator, `orch/`).** `taritd` exposes an HTTP
 API and drives one VMM per microVM over a Unix-domain socket. It is responsible

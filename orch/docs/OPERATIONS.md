@@ -17,7 +17,7 @@ This guide covers building, running, clustering, load balancing, deployment help
   through the API) and explicit lazy restores fail; other restores use the
   mapped or eager path.
 - Rust stable toolchain.
-- The rust-vmm based `vmm` binary from the sibling VMM repository.
+- The `vmm` binary from this repository’s VMM workspace.
 - The release ELF `vmlinux` and optional rootfs image readable by `taritd`.
 - `umoci`, `skopeo`, and `e2fsck` on hosts that run `taritd image build`;
   `cosign` is additionally required when provenance verification is configured.
@@ -26,26 +26,11 @@ This guide covers building, running, clustering, load balancing, deployment help
 
 ## Build
 
-Build the orchestrator:
-
-```sh
-cd /path/to/tarit/orch
-cargo build --release -p taritd
-```
-
-Build the VMM binary used by `TARIT_VMM_BIN`:
-
-```sh
-cd /path/to/tarit/vmm
-cargo build --release --features "vmm-core/kvm vmm-core/boot vmm-memory-backend/kvm"
-```
-
-The deploy script uses the command above when the `vmm` binary is not found on `PATH`.
-
-Prepare and install the kernel and rootfs:
+Build the orchestrator, VMM and guest agent, then stage the guest assets:
 
 ```sh
 cd /path/to/tarit
+make build
 sudo make guest
 sudo install -d -m 0755 /var/lib/taritd
 sudo install -m 0644 guest-assets/vmlinux guest-assets/rootfs.ext4 /var/lib/taritd/
@@ -91,20 +76,14 @@ taritd image build --oci node:20-slim --name node20 --size 2048
 taritd image ls
 ```
 
-The build command writes a temporary ext4 under `TARIT_IMAGES_DIR`, runs:
-
-```sh
-$TARIT_VMM_BIN pull --agent node:20-slim <out.ext4>
-e2fsck -fy <out.ext4>
-```
-
-then atomically moves the file into place and registers `name:tag`, rootfs path,
+The build resolves the image digest, injects the guest agent from `TARIT_VMM_AGENT` (default: the agent built or installed with `TARIT_VMM_BIN`) into a
+temporary ext4 filesystem and runs `e2fsck -fy`. It installs the file and registers `name:tag`, rootfs path,
 size, source ref, and creation time in `TARIT_DB`. Create VMs from a registered
 image:
 
 ```sh
-taritd vm create --image node20 --vcpus 1 --memory-mib 256
-taritd exec <vm-id> 'node -v'
+vm=$(taritd --json vm create --image node20 --vcpus 1 --memory-mib 256 | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+taritd exec "$vm" 'node -v'
 ```
 
 Remove unused records/files with `taritd image rm node20`. Garbage collection is
@@ -132,6 +111,7 @@ All nodes share:
 export TARIT_API_KEY='replace-with-a-long-random-token'
 export TARIT_PEER_SECRET='replace-with-a-long-random-peer-secret'
 export TARIT_DATABASE_URL='postgres://taritd:password@postgres.example:5432/taritd?sslmode=require'
+export TARIT_PEER_TLS_CLIENT_CA='/etc/taritd/peer/ca.pem'
 export TARIT_VMM_BIN='/opt/taritd/bin/vmm'
 export TARIT_KERNEL='/var/lib/taritd/vmlinux'
 export TARIT_ROOTFS='/var/lib/taritd/rootfs.ext4'
@@ -140,23 +120,23 @@ export TARIT_MAX_MEMORY_MIB='65536'
 export RUST_LOG='taritd=info,tower_http=info'
 ```
 
-Each node must differ:
-
-The `:8443` origins below assume a private TLS proxy that denies every route
-except `/internal/v1/*` and forwards those requests to the node's HTTP listener
-on `:8080`. The proxy must support WebSocket upgrades and preserve method, path,
-query, body, and `X-Tarit-*` headers exactly because `taritd` validates them as
-part of the request HMAC. Its certificate SAN must match the advertised
-hostname and chain to the WebPKI roots built into the Rustls clients; a custom
-peer CA cannot currently be configured. For an isolated development cluster
-without a compatible proxy, use the private `http://...:8080` origin and set
+Peer requests go to a dedicated mutual-TLS listener, `TARIT_PEER_LISTEN`, which
+serves only `/internal/v1/*`. `TARIT_RPC_ADDR` is the HTTPS origin other nodes
+use to reach it. Every node needs its own certificate and key from a CA in the
+shared `TARIT_PEER_TLS_CLIENT_CA` bundle; the certificate's SAN must match its
+`TARIT_RPC_ADDR` host, and it needs both the `serverAuth` and `clientAuth`
+extended key usages. See [Configuration](CONFIGURATION.md#one-node-of-a-three-node-cluster-with-postgresql)
+for certificate rotation. For an isolated development cluster, omit the
+`TARIT_PEER_TLS_*` variables, use private `http://` origins and set
 `TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
+
+Each node must differ:
 
 | Node | Required differences |
 | --- | --- |
-| A | `TARIT_HOST_ID=node-a`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_RPC_ADDR=https://node-a.peer.example.com:8443`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-a/sockets`, `TARIT_DB=$HOME/.taritd/node-a/fleet.db` |
-| B | `TARIT_HOST_ID=node-b`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_RPC_ADDR=https://node-b.peer.example.com:8443`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-b/sockets`, `TARIT_DB=$HOME/.taritd/node-b/fleet.db` |
-| C | `TARIT_HOST_ID=node-c`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_RPC_ADDR=https://node-c.peer.example.com:8443`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-c/sockets`, `TARIT_DB=$HOME/.taritd/node-c/fleet.db` |
+| A | `TARIT_HOST_ID=node-a`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_PEER_LISTEN=10.0.1.10:8443`, `TARIT_RPC_ADDR=https://node-a.peer.example.com:8443`, `TARIT_PEER_TLS_CERT=/etc/taritd/peer/node-a.pem`, `TARIT_PEER_TLS_KEY=/etc/taritd/peer/node-a.key`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-a/sockets`, `TARIT_DB=$HOME/.taritd/node-a/fleet.db` |
+| B | `TARIT_HOST_ID=node-b`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_PEER_LISTEN=10.0.1.11:8443`, `TARIT_RPC_ADDR=https://node-b.peer.example.com:8443`, `TARIT_PEER_TLS_CERT=/etc/taritd/peer/node-b.pem`, `TARIT_PEER_TLS_KEY=/etc/taritd/peer/node-b.key`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-b/sockets`, `TARIT_DB=$HOME/.taritd/node-b/fleet.db` |
+| C | `TARIT_HOST_ID=node-c`, `TARIT_LISTEN=0.0.0.0:8080`, `TARIT_PEER_LISTEN=10.0.1.12:8443`, `TARIT_RPC_ADDR=https://node-c.peer.example.com:8443`, `TARIT_PEER_TLS_CERT=/etc/taritd/peer/node-c.pem`, `TARIT_PEER_TLS_KEY=/etc/taritd/peer/node-c.key`, `TARIT_SOCKET_DIR=$HOME/.taritd/node-c/sockets`, `TARIT_DB=$HOME/.taritd/node-c/fleet.db` |
 
 Start `./target/release/taritd` on each node. Within one heartbeat interval, every node should show in:
 
@@ -167,7 +147,7 @@ curl -sf -H "X-API-Key: $TARIT_API_KEY" http://10.0.1.10:8080/v1/cluster
 Cluster startup checks:
 
 1. `TARIT_PEER_SECRET` is the same strong value on every node. The process refuses missing or weak values when `TARIT_DATABASE_URL` is set.
-2. `TARIT_RPC_ADDR` values are reachable from all peers.
+2. `TARIT_RPC_ADDR` values reach each node's `TARIT_PEER_LISTEN` from all peers, and each peer certificate matches its `TARIT_RPC_ADDR` host.
 3. All nodes can connect to PostgreSQL with the same database URL.
 4. Each node has its own socket directory and SQLite DB path.
 5. Kernel, rootfs, and VMM binary paths are valid on every node.
@@ -182,10 +162,11 @@ Recommended public routing:
 | --- | --- |
 | `/health` | Public or load balancer only. |
 | `/v1/*` | Public through TLS and `X-API-Key`. |
+| `/metrics` | Monitoring access with an admin API key. |
 | `/openapi.yaml`, `/docs` | Optional public exposure. Useful during development, consider restricting in production. |
 | `/internal/v1/*` | Private only. Never route from the public listener. |
 
-The current binary mounts public and internal routes on the same listener. In production, isolate internal access with network policy, security groups, firewall rules, or a sidecar/proxy that blocks `/internal/v1/*` from public networks.
+taritd serves internal routes on its dedicated peer listener. Restrict that listener to fleet peers.
 
 In fleet mode, asynchronous execution records are stored in PostgreSQL, so
 `GET /v1/executions/{id}` can be polled through any healthy API node.
@@ -471,6 +452,8 @@ pre-copy rounds, copied and residual dirty pages, downtime, convergence reason,
 and local versus cross-node path counts. Retained snapshots are bounded per
 epoch; live fork artifacts are deleted with their transient children.
 
+Update [production readiness](../../PRODUCTION_READINESS.md) when a release gate changes and the [failure audit](../../docs/LIVE_FORK_KNOWN_FAILURE_AUDIT.md) when a failure is confirmed or resolved. Keep traces with the run logs.
+
 For focused reproduction, pass `--actions` through
 `TARIT_LIFECYCLE_DRIVER_ARGS`. Supported comma-separated actions are `assert`,
 `mutate`, `fork`, `hibernate`, `pause`, `balloon`, `guest-work`,
@@ -490,10 +473,10 @@ it while the three resident anchors continue working. At epoch completion,
 concurrent execute requests must single-flight its restore. The driver verifies
 the minimum zero-VMM hold, host-relative realtime repair, paused monotonic time,
 timer delivery, clone identity and session rotation, database state, artifact
-ownership, and capacity cleanup. The installed c8i unit requires at least a
+ownership, and capacity cleanup. The checked-in systemd unit requires at least a
 one-hour hold; its six-hour workload epoch normally yields a hold longer than
 six hours.
-`tests/tarit-continuous-soak.service` is the c8i systemd unit. It archives a
+`tests/tarit-continuous-soak.service` is the systemd unit for the continuous runner. It archives a
 failed epoch and restarts after 30 seconds so an isolated failure does not stop
 subsequent qualification. Repeated failures remain visible in
 `failures/index.jsonl`; they are not treated as passing epochs.
@@ -554,7 +537,7 @@ Modes are `sequential`, `staggered`, `burst`, or `all`.
 - Do not expose `/internal/v1/*` publicly.
 - Use TLS for public clients, usually at the load balancer.
 - Peer requests use a replay-protected HMAC; the shared key is never transmitted.
-- A separate internal listener with mandatory mTLS and host-session fencing is still required before hostile multi-tenant production use.
+- Fleet peers use a dedicated listener, mTLS by default, and host-session fencing. Keep the peer listener private.
 - Keep `TARIT_RPC_ADDR` values private and stable.
 - Use PostgreSQL TLS and CA validation where available.
 - Restrict VMM, kernel, rootfs, socket, and SQLite paths to trusted local directories.
@@ -566,16 +549,17 @@ Modes are `sequential`, `staggered`, `burst`, or `all`.
 | Symptom | Likely cause | What to check |
 | --- | --- | --- |
 | Startup fails with `configure at least one API key ...` | No API key configured. | Set `TARIT_API_KEY`, `TARIT_API_KEYS`, or `[api_keys]` in `TARIT_CONFIG`. |
+| Startup fails with `fleet mode requires a dedicated TARIT_PEER_LISTEN` or `fleet peer RPC requires mutual TLS ...` | Cluster mode without a peer listener or without the three `TARIT_PEER_TLS_*` variables. | Set `TARIT_PEER_LISTEN` and the peer TLS certificate, key and CA bundle, or `TARIT_ALLOW_INSECURE_PEER_HTTP=1` on an isolated development network. |
 | Startup fails with peer secret error | Cluster mode without a strong `TARIT_PEER_SECRET`, or an explicit secret shorter than 32 characters. | Set a strong `TARIT_PEER_SECRET` on every node. |
 | `401 unauthorized` on `/v1/*` | Missing or wrong `X-API-Key`. | Check client header and environment value. |
-| `401` on `/internal/v1/*` | Missing or wrong `X-Peer-Secret`. | Ensure all nodes share the same peer secret. |
+| `401` on `/internal/v1/*` | The request HMAC does not verify, or the client certificate does not match the one the source node registered. | Ensure all nodes share the same `TARIT_PEER_SECRET` and CA bundle, and restart a node after replacing its certificate. |
 | Create returns 429 | All visible nodes are full for the admission window. Response carries `Retry-After`. | Check `/v1/cluster`, `TARIT_MAX_VMS`, max vCPUs, max memory, and stale heartbeats. |
 | Create returns 409 | A VM with the same explicit `id` already exists in the fleet. | Use a fresh id or look up the existing VM. |
 | Peer placement never happens | No PostgreSQL fleet or no healthy peers. | Check `TARIT_DATABASE_URL`, heartbeats, `rpc_addr`, and peer reachability. |
 | A node shows `up: false` | Heartbeat older than about 15 seconds or unhealthy row. | Check node process, PostgreSQL connectivity, and clock skew. |
 | Owner operations fail with peer HTTP errors | `fleet_vms` points to a host that is down or unreachable. | Check owner `rpc_addr`, firewalls, and node status. |
-| Restore fails on another node | Snapshot path is node-local. | Pass `host_id` returned by snapshot or use external shared storage. |
-| Execution polling returns 404 through LB | `GET /v1/executions/{id}` hit a different node. | Enable sticky routing or poll the accepting node. |
+| Restore fails on another node | Snapshot owner or locator unavailable. | Use the returned `snapshot_id` and check the holding node and fleet registry. |
+| Execution polling returns 404 | Unknown or expired execution ID. | Check the ID returned on submission and the configured execution retention. |
 | `spawn vmm` fails | Wrong `TARIT_VMM_BIN` or missing execute bit. | Verify path and permissions. |
 | `wait for socket` times out | VMM child failed to create UDS. | Check VMM logs, kernel/rootfs paths, and KVM availability. |
 | Network provisioning fails | Missing privileges or `ip`/`nft`. | Run with required capabilities and verify host networking tools. |
