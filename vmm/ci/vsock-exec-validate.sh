@@ -14,11 +14,13 @@ set -uo pipefail
 VMM="${VMM:-$HOME/tarit/vmm/target/release/vmm}"
 KERNEL="${KERNEL:-/tmp/vmlinux.microvm}"
 ROOTFS="${ROOTFS:-/tmp/vsock-rootfs.ext4}"
-SOCK=/tmp/vmm-vsock-val.sock
-LOG=/tmp/vmm-vsock-val.log
-SNAP_DIR=$(mktemp -d)
-SNAP_COPY="$SNAP_DIR/restore.snap"
-rm -f "$SOCK" "$LOG"
+# Everything this run creates lives in its own directory, so concurrent runs
+# cannot share a socket or a snapshot copy. The log stays there afterwards.
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/vmm-vsock-val.XXXXXX") || { echo "ERROR: mktemp failed" >&2; exit 1; }
+SOCK="$RUN_DIR/vmm.sock"
+LOG="$RUN_DIR/vmm.log"
+SNAP_COPY="$RUN_DIR/restore.snap"
+echo "  run dir: $RUN_DIR"
 
 req() { python3 -c 'import json,sys;print(json.dumps({"op":"exec","command":sys.argv[1],"timeout_ms":8000}))' "$1"; }
 api() {
@@ -62,8 +64,9 @@ echo "  snap=$SNAP"
 # One vmm process owns one VM and refuses a restore while that VM exists.
 # Stop releases the vmm's scratch snapshot, so restore a private copy.
 if [ -z "$SNAP" ] || ! cp --reflink=auto --sparse=always "$SNAP" "$SNAP_COPY"; then
-  echo "  ERROR: could not copy the snapshot to restore from"
-  kill "$SP" 2>/dev/null || true
+  # Stopping the VMM would delete its snapshot, so leave it running.
+  echo "  ERROR: could not copy the snapshot to restore from; VM left running"
+  echo "  vmm pid=$SP socket=$SOCK snapshot=$SNAP"
   exit 1
 fi
 api '{"op":"stop"}' >/dev/null
@@ -83,7 +86,7 @@ if [ "$pre" != "pre-snapshot-vsock" ] || [ "$post" != "post-restore-vsock" ] || 
   echo "  ERROR: restore did not re-establish exec over vsock"
   api "{\"op\":\"stop\"}" >/dev/null
   kill "$SP" 2>/dev/null || true
-  rm -f "$SNAP_COPY"; rmdir "$SNAP_DIR"
+  rm -f "$SNAP_COPY"
   exit 1
 fi
 
@@ -104,4 +107,4 @@ grep -c "guest agent connected" "$LOG" | sed 's/^/  vsock connections: /'
 
 api "{\"op\":\"stop\"}" >/dev/null
 kill "$SP" 2>/dev/null || true
-rm -f "$SNAP_COPY"; rmdir "$SNAP_DIR"
+rm -f "$SNAP_COPY"
