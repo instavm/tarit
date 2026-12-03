@@ -48,6 +48,7 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tarit-fleet = { path = "../tarit-fleet", features = ["test-util"] }
 rcgen = "0.13"
 tower = { version = "0.5", features = ["util"] }
 

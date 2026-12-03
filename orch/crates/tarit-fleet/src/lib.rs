@@ -247,6 +247,18 @@ impl PostgresFleet {
         Self::connect_with_replication_policy(database_url, min_replicas, min_failure_domains).await
     }
 
+    /// A handle whose pool connects on first use and whose schema is never
+    /// migrated, so a URL nothing listens on yields a store that is down.
+    /// Only for tests of how callers handle an unreachable store.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn unmigrated(database_url: &str) -> Result<Self, FleetError> {
+        Ok(Self {
+            pool: fleet_pool(database_url)?,
+            min_artifact_replicas: 1,
+            min_artifact_failure_domains: 1,
+        })
+    }
+
     pub async fn connect_with_replication_policy(
         database_url: &str,
         min_artifact_replicas: u64,

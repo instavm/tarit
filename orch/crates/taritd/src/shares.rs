@@ -855,6 +855,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn share_mutations_answer_503_when_the_fleet_store_is_unreachable() {
+        let repository = ShareRepository::new(
+            Arc::new(Mutex::new(Store::open(":memory:").unwrap())),
+            Some(crate::cluster::unreachable_fleet()),
+        );
+        let identity = ApiIdentity {
+            tenant: "tenant-a".into(),
+            role: ApiRole::User,
+            max_vms: None,
+            api_key_id: "tenant-a-key".into(),
+        };
+        let error = revoke_for_share(&repository, &identity, Uuid::new_v4(), Timestamp::now())
+            .await
+            .expect_err("an unreachable store cannot revoke");
+        assert_eq!(error.http_status(), 503, "{error}");
+        assert!(crate::cluster::is_fleet_outage(&error), "{error}");
+        // The mutation lock is not held by a failed call.
+        assert!(repository.mutation_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
     async fn repository_rejects_a_stale_share_mutation() {
         let repository =
             ShareRepository::new(Arc::new(Mutex::new(Store::open(":memory:").unwrap())), None);

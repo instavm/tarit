@@ -6469,6 +6469,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn volume_create_answers_503_and_writes_nothing_when_the_fleet_store_is_unreachable() {
+        let mut state = test_state();
+        state.fleet = Some(cluster::unreachable_fleet());
+        let app = router(state.clone());
+        let runtime = test_runtime();
+        let id = Uuid::new_v4();
+        let response = runtime.block_on(request_json(
+            app,
+            "POST",
+            "/v1/volumes",
+            "tenant-a-key",
+            serde_json::json!({
+                "id": id,
+                "name": format!("workspace-{}", id.simple()),
+                "size_bytes": 4 * 1024 * 1024,
+                "provider": "local_block",
+            }),
+        ));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(matches!(
+            state.store.lock().unwrap().get_volume("tenant-a", id),
+            Err(tarit_store::StoreError::NotFound)
+        ));
+    }
+
+    #[test]
     fn volume_api_is_idempotent_tenant_scoped_private_and_physically_deletes() {
         let state = test_state();
         let app = router(state.clone());
