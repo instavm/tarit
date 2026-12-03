@@ -6369,7 +6369,8 @@ fn write_diff_snapshot_to_file(
     dirty: &vmm_memory_backend::dirty::DirtyBitmap,
     reader: Option<&crate::snapshot_memory::LazySnapshotReader>,
 ) -> Result<usize> {
-    use std::io::Write;
+    use std::io::{Seek, Write};
+    use std::os::unix::fs::FileExt;
 
     let runs = dirty_page_runs(dirty, mem.len());
     let mut index = Vec::with_capacity(runs.len() * DIFF_RUN_ENTRY_BYTES);
@@ -6377,27 +6378,6 @@ fn write_diff_snapshot_to_file(
         index.extend_from_slice(&offset.to_le_bytes());
         index.extend_from_slice(&pages.to_le_bytes());
     }
-    let mut data_crc = crc32fast::Hasher::new();
-    let mut data_len = 0usize;
-    for &(offset, pages) in &runs {
-        let start = offset as usize;
-        let full_end = start + pages as usize * DIFF_PAGE_BYTES;
-        let end = full_end.min(mem.len());
-        for at in (start..end).step_by(2 * 1024 * 1024) {
-            let bytes = crate::snapshot_memory::read_snapshot_bytes(
-                mem,
-                reader,
-                at,
-                (at + 2 * 1024 * 1024).min(end),
-            )?;
-            data_crc.update(&bytes);
-        }
-        // The reader checks the padded run, so pad the CRC the same way.
-        data_crc.update(&vec![0u8; full_end - end]);
-        data_len += end - start;
-    }
-    let data_crc = data_crc.finalize();
-
     let pbytes = parent.as_bytes();
     let parent_len = u32::try_from(pbytes.len())
         .map_err(|_| VmmError::Snapshot("parent path too long".into()))?;
@@ -6417,14 +6397,23 @@ fn write_diff_snapshot_to_file(
     header.extend_from_slice(&run_count.to_le_bytes());
     header.extend_from_slice(&crc32fast::hash(&index).to_le_bytes());
     header.extend_from_slice(&index);
-    header.extend_from_slice(&data_crc.to_le_bytes());
+    // The data CRC is written once the data is: each range is read once, so
+    // the CRC always covers the bytes written (a lazily restored page read
+    // from its backing file twice could differ between reads).
+    let data_crc_at = header.len();
+    header.extend_from_slice(&0u32.to_le_bytes());
     header.resize(header.len().next_multiple_of(DIFF_PAGE_BYTES), 0);
 
+    let header_start = file
+        .stream_position()
+        .map_err(|e| VmmError::Snapshot(e.to_string()))?;
     let mut wr = |b: &[u8]| -> Result<()> {
         file.write_all(b)
             .map_err(|e| VmmError::Snapshot(e.to_string()))
     };
     wr(&header)?;
+    let mut data_crc = crc32fast::Hasher::new();
+    let mut data_len = 0usize;
     for &(offset, pages) in &runs {
         let start = offset as usize;
         let full_end = start + pages as usize * DIFF_PAGE_BYTES;
@@ -6436,10 +6425,18 @@ fn write_diff_snapshot_to_file(
                 at,
                 (at + 2 * 1024 * 1024).min(end),
             )?;
+            data_crc.update(&bytes);
             wr(&bytes)?;
         }
-        wr(&vec![0u8; full_end - end])?;
+        // The reader checks the padded run, so pad the CRC the same way.
+        let padding = vec![0u8; full_end - end];
+        data_crc.update(&padding);
+        wr(&padding)?;
+        data_len += end - start;
     }
+    let data_crc = data_crc.finalize();
+    file.write_all_at(&data_crc.to_le_bytes(), header_start + data_crc_at as u64)
+        .map_err(|e| VmmError::Snapshot(e.to_string()))?;
     file.flush()
         .map_err(|e| VmmError::Snapshot(e.to_string()))?;
     let padded_len: u64 =

@@ -43,7 +43,7 @@ pub(crate) fn read_snapshot_bytes<'a>(
             let mut bytes = vec![0; end - start];
             reader
                 .lazy
-                .read_snapshot_range(start, &mut bytes, &reader.populated)
+                .read_snapshot_range(memory, start, &mut bytes, &reader.populated)
                 .map_err(|error| {
                     VmmError::Snapshot(format!("read lazy snapshot range: {error}"))
                 })?;

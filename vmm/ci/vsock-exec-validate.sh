@@ -16,8 +16,9 @@ KERNEL="${KERNEL:-/tmp/vmlinux.microvm}"
 ROOTFS="${ROOTFS:-/tmp/vsock-rootfs.ext4}"
 SOCK=/tmp/vmm-vsock-val.sock
 LOG=/tmp/vmm-vsock-val.log
-SNAP_COPY=/tmp/vmm-vsock-val.snap
-rm -f "$SOCK" "$LOG" "$SNAP_COPY"
+SNAP_DIR=$(mktemp -d)
+SNAP_COPY="$SNAP_DIR/restore.snap"
+rm -f "$SOCK" "$LOG"
 
 req() { python3 -c 'import json,sys;print(json.dumps({"op":"exec","command":sys.argv[1],"timeout_ms":8000}))' "$1"; }
 api() {
@@ -60,7 +61,11 @@ SNAP=$(echo "$RA" | python3 -c "import sys,json;print(json.loads(sys.stdin.read(
 echo "  snap=$SNAP"
 # One vmm process owns one VM and refuses a restore while that VM exists.
 # Stop releases the vmm's scratch snapshot, so restore a private copy.
-cp --reflink=auto --sparse=always "$SNAP" "$SNAP_COPY"
+if [ -z "$SNAP" ] || ! cp --reflink=auto --sparse=always "$SNAP" "$SNAP_COPY"; then
+  echo "  ERROR: could not copy the snapshot to restore from"
+  kill "$SP" 2>/dev/null || true
+  exit 1
+fi
 api '{"op":"stop"}' >/dev/null
 MARK=$(wc -l < "$LOG")
 RESTORED=$(api '{"op":"restore","snapshot_path":"'"$SNAP_COPY"'"}')
@@ -78,7 +83,7 @@ if [ "$pre" != "pre-snapshot-vsock" ] || [ "$post" != "post-restore-vsock" ] || 
   echo "  ERROR: restore did not re-establish exec over vsock"
   api "{\"op\":\"stop\"}" >/dev/null
   kill "$SP" 2>/dev/null || true
-  rm -f "$SNAP_COPY"
+  rm -f "$SNAP_COPY"; rmdir "$SNAP_DIR"
   exit 1
 fi
 
@@ -99,4 +104,4 @@ grep -c "guest agent connected" "$LOG" | sed 's/^/  vsock connections: /'
 
 api "{\"op\":\"stop\"}" >/dev/null
 kill "$SP" 2>/dev/null || true
-rm -f "$SNAP_COPY"
+rm -f "$SNAP_COPY"; rmdir "$SNAP_DIR"
