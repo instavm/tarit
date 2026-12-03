@@ -3676,17 +3676,16 @@ fn migrate_fork_operations(conn: &Connection) -> Result<(), rusqlite::Error> {
              UPDATE vm_fork_operations AS f
                 SET status = 'failed', child_created_at = v.created_at, updated_at = v.updated_at
                FROM vms AS v
-              WHERE f.status = 'preparing' AND f.child_created_at IS NULL
-                AND v.status IN ('error','stopped') AND f.child_vm_id = v.id AND f.owner_key = v.owner_key AND f.target_host_id = v.host_id;",
+              WHERE f.status = 'preparing' AND f.child_created_at IS NULL AND v.status = 'error'
+                AND f.child_vm_id = v.id AND f.owner_key = v.owner_key AND f.target_host_id = v.host_id;",
         )?;
     }
     // Recording the failure in the VM write also covers process death before
-    // the fork handler can observe restore's result. A child that never
-    // committed and was stopped (deleted, or its restore cancelled) also failed.
+    // the fork handler can observe restore's result.
     for (trigger, event) in [("insert", "INSERT"), ("update", "UPDATE OF status")] {
         tx.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS fail_preparing_fork_on_{trigger}
-             AFTER {event} ON vms WHEN NEW.status IN ('error','stopped') BEGIN
+             AFTER {event} ON vms WHEN NEW.status = 'error' BEGIN
                UPDATE vm_fork_operations
                   SET status = 'failed', child_created_at = NEW.created_at, updated_at = NEW.updated_at
                 WHERE child_vm_id = NEW.id AND owner_key = NEW.owner_key AND target_host_id = NEW.host_id
@@ -5127,7 +5126,7 @@ mod tests {
             now - time::SignedDuration::hours(1),
         );
         let running = insert(Uuid::new_v4(), VmStatus::Running, old);
-        // A fork that never committed still names its child while it runs.
+        // A fork that never committed still names its child.
         let forking = Uuid::new_v4();
         let operation = ForkOperationRecord {
             child_vm_id: forking,
@@ -5146,7 +5145,7 @@ mod tests {
             .claim_fork_operation(&operation, usize::MAX, expiry)
             .unwrap();
         store.release_vm_quota("tenant-a", forking).unwrap();
-        insert(forking, VmStatus::Running, old);
+        insert(forking, VmStatus::Stopped, old);
 
         let cutoff = now - time::SignedDuration::days(1);
         assert_eq!(store.prune_stopped_vms(cutoff, 10).unwrap(), 1);
@@ -5155,18 +5154,6 @@ mod tests {
             store.get_vm(kept).unwrap();
         }
         assert_eq!(store.prune_stopped_vms(cutoff, 10).unwrap(), 0);
-        // A child stopped before its fork committed failed that fork, so
-        // retention may then release it.
-        let mut child = store.get_vm(forking).unwrap();
-        child.status = VmStatus::Stopped;
-        child.revision += 1;
-        store.insert_vm(&child).unwrap();
-        assert_eq!(
-            store.get_fork_operation(forking).unwrap().unwrap().status,
-            ForkOperationStatus::Failed
-        );
-        assert_eq!(store.prune_stopped_vms(cutoff, 10).unwrap(), 1);
-        assert!(matches!(store.get_vm(forking), Err(StoreError::NotFound)));
         // Once the record is gone its id is free again.
         assert_eq!(
             store
@@ -5292,8 +5279,7 @@ mod tests {
              INSERT INTO vms VALUES ('a', 'owner', 'host', 'error', '1', '2'),
                                     ('b', 'other', 'host', 'error', '1', '2'),
                                     ('c', 'owner', 'other', 'error', '1', '2'),
-                                    ('d', 'owner', 'host', 'creating', '1', '2'),
-                                    ('e', 'owner', 'host', 'stopped', '1', '2');
+                                    ('d', 'owner', 'host', 'creating', '1', '2');
              INSERT INTO vm_fork_operations SELECT id, 'source', 'owner', 'host', 'host',
                     'preparing', NULL, '0', '0' FROM vms;",
         ).unwrap();
@@ -5306,10 +5292,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(
-            statuses,
-            ["failed", "preparing", "preparing", "preparing", "failed"]
-        );
+        assert_eq!(statuses, ["failed", "preparing", "preparing", "preparing"]);
     }
 
     #[test]
