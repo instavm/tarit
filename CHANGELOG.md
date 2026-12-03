@@ -133,6 +133,23 @@ versions may contain breaking changes.
 
 ### Changed
 
+- The SSH gateway accepts at most 256 connections per node, at most 32 of them
+  unauthenticated and at most 64 authenticated for one tenant, and closes a
+  connection that has not authenticated within 15 seconds. Connections over any
+  of these limits are closed at once; for the tenant limit, when the login's key
+  is accepted.
+
+- `tarit_proto::ApiResponse::Err` gains an optional `code` field
+  (`reflink_required` for now; unknown codes decode as `Unknown`). The JSON on
+  the VMM control socket is unchanged for older peers, which ignore the field,
+  but Rust code that builds or matches `Err { msg }` needs `code: None` or `..`.
+  See [failure classifications](docs/typed-failure-compatibility.md).
+
+- The share gateway limits concurrent share requests per node: 256 in total,
+  32 per tenant and 8 per share. Requests over a limit get `429 Too Many
+  Requests` instead of queueing. See
+  [share gateway admission](orch/docs/share-gateway-admission.md).
+
 - Python `TaritApiError` is a plain exception class instead of a frozen
   dataclass, so it passes through `@contextmanager` blocks unchanged. Its
   constructor, attributes and message are the same.

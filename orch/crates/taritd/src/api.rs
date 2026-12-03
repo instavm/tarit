@@ -516,14 +516,17 @@ impl IntoResponse for ApiError {
             }
             OrchError::Unavailable(_) => "service unavailable".into(),
             OrchError::Internal(_) => "internal error".into(),
-            OrchError::Vmm(_) => "VM operation failed".into(),
+            OrchError::Vmm(_) | OrchError::ReflinkRequired(_) => "VM operation failed".into(),
             _ => err.to_string(),
         };
         // The response body hides internal detail; keep the full cause
         // observable server-side or failures become undiagnosable.
         if matches!(
             &err,
-            OrchError::Unavailable(_) | OrchError::Internal(_) | OrchError::Vmm(_)
+            OrchError::Unavailable(_)
+                | OrchError::Internal(_)
+                | OrchError::Vmm(_)
+                | OrchError::ReflinkRequired(_)
         ) {
             tracing::error!(error = %err, "request failed");
         }
@@ -561,7 +564,7 @@ pub(crate) fn public_operation_error(error: &OrchError) -> String {
     match error {
         OrchError::Unavailable(_) => "service unavailable".into(),
         OrchError::Internal(_) => "internal error".into(),
-        OrchError::Vmm(_) => "VM operation failed".into(),
+        OrchError::Vmm(_) | OrchError::ReflinkRequired(_) => "VM operation failed".into(),
         _ => error.to_string(),
     }
 }
@@ -588,7 +591,9 @@ impl ShareApiError {
                 tracing::debug!(%error, "share resource not found");
                 Self::NotFound
             }
-            OrchError::Conflict(error) => {
+            error @ (OrchError::Conflict(_)
+            | OrchError::ShareCollision(_)
+            | OrchError::ShareTargetChanged) => {
                 tracing::debug!(%error, "share request conflicted");
                 Self::Conflict
             }
@@ -603,7 +608,9 @@ impl ShareApiError {
             error @ (OrchError::Unavailable(_)
             | OrchError::Internal(_)
             | OrchError::Vmm(_)
-            | OrchError::Overloaded { .. }) => {
+            | OrchError::Overloaded { .. }
+            | OrchError::HostCapacity { .. }
+            | OrchError::ReflinkRequired(_)) => {
                 tracing::warn!(error = %error, "share service unavailable");
                 Self::ServiceUnavailable
             }
@@ -2147,9 +2154,10 @@ async fn create_vm_after_quota(
     let deadline = Instant::now() + Duration::from_millis(state.config.admission_timeout_ms);
     let mut capacity_wait = None;
     loop {
-        let last_overloaded = match ops::create_local(state, &req).await {
+        let (last_overloaded, host_capacity) = match ops::create_local(state, &req).await {
             Ok(record) => return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record)))),
-            Err(OrchError::Overloaded { message, .. }) => message, // local full — try the rest of the fleet
+            Err(OrchError::Overloaded { message, .. }) => (message, false),
+            Err(OrchError::HostCapacity { message, .. }) => (message, true),
             Err(e) => return Err(e.into()),
         };
 
@@ -2182,7 +2190,7 @@ async fn create_vm_after_quota(
 
         // Idle warm VMs of classes this create cannot use hold capacity that
         // nobody is using: stop one and try again at once.
-        if last_overloaded.contains(crate::supervisor::HOST_CAPACITY_EXHAUSTED) {
+        if host_capacity {
             capacity_wait.get_or_insert_with(|| state.supervisor.wait_for_capacity());
             let supervisor = Arc::clone(&state.supervisor);
             if tokio::task::spawn_blocking(move || supervisor.reclaim_idle_warm())
@@ -2310,7 +2318,11 @@ async fn place_on_peer(
             // Peer filled up or the VM vanished between the capacity read and the
             // call — just try the next candidate. A peer 409 is a real conflict
             // (for example a duplicate requested id), not capacity backpressure.
-            Err(OrchError::Overloaded { .. }) | Err(OrchError::NotFound(_)) => continue,
+            Err(
+                OrchError::Overloaded { .. }
+                | OrchError::HostCapacity { .. }
+                | OrchError::NotFound(_),
+            ) => continue,
             Err(e @ OrchError::Conflict(_)) => return Err(e.into()),
             Err(e) => {
                 tracing::warn!(peer = %rpc_for_log, "peer create failed: {e}; trying next");
@@ -4821,6 +4833,8 @@ pub(crate) fn store_err(e: tarit_store::StoreError) -> OrchError {
     match e {
         tarit_store::StoreError::NotFound => OrchError::NotFound("record not found".into()),
         tarit_store::StoreError::Conflict(message) => OrchError::Conflict(message),
+        tarit_store::StoreError::ShareCollision(message) => OrchError::ShareCollision(message),
+        tarit_store::StoreError::ShareTargetChanged => OrchError::ShareTargetChanged,
         tarit_store::StoreError::Sqlite(e) => OrchError::Internal(e.to_string()),
     }
 }
@@ -7825,6 +7839,16 @@ pub(crate) mod tests {
         assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
         let value = rt.block_on(response_json(unavailable));
         assert_eq!(value["error"], "service unavailable");
+
+        // A classified VMM failure is redacted like any other VMM failure.
+        let reflink = OrchError::ReflinkRequired(
+            "atomic live disk snapshot requires reflink/FICLONE for /srv/tarit/disk".into(),
+        );
+        assert_eq!(public_operation_error(&reflink), "VM operation failed");
+        let response = ApiError(reflink).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let value = rt.block_on(response_json(response));
+        assert_eq!(value["error"], "VM operation failed");
     }
 
     #[test]
