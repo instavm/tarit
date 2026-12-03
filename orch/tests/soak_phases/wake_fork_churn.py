@@ -168,7 +168,7 @@ TESTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if TESTS_DIR not in sys.path:
     sys.path.insert(0, TESTS_DIR)
 
-from lifecycle_state_machine import Gate, Vm  # noqa: E402
+from lifecycle_state_machine import Gate, Vm, is_busy_conflict as gate_is_busy  # noqa: E402
 
 PHASE = "wake_fork_churn"
 REQUIRES: Set[str] = set()
@@ -476,9 +476,12 @@ def ws_decode_frame(buf: bytes) -> Optional[Tuple[bool, int, bytes, int]]:
 
 
 def is_busy_conflict(status: int, body) -> bool:
-    """taritd's transient same-VM operation conflict, the only 409 worth retrying."""
-    text = body if isinstance(body, str) else json.dumps(body)
-    return status == 409 and BUSY_MARKER in text
+    """taritd's transient same-VM operation conflict, the only 409 worth retrying.
+    A JSON body is judged by the lifecycle gate's predicate (`"code": "busy"`,
+    or the text on servers older than the code); a text body by the text."""
+    if isinstance(body, dict):
+        return gate_is_busy(status, body)
+    return status == 409 and isinstance(body, str) and BUSY_MARKER in body
 
 
 def is_lifecycle_pending(method: str, path: str, status: int, body) -> bool:

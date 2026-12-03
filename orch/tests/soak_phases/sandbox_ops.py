@@ -77,7 +77,8 @@ from dataclasses import dataclass, field
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from lifecycle_state_machine import PRIVATE_VM_FIELDS, PUBLIC_VM_FIELDS, Vm as GateVm  # noqa: E402
+from lifecycle_state_machine import (  # noqa: E402
+    PRIVATE_VM_FIELDS, PUBLIC_VM_FIELDS, Vm as GateVm, is_busy_conflict)
 
 PHASE = "sandbox_ops"
 REQUIRES = {"guest_agent"}
@@ -233,7 +234,6 @@ def _url(ctx, path: str, query: dict | None = None) -> str:
     return url
 
 
-BUSY_MARKER = b"is busy with another operation"
 BUSY_RETRY_SECONDS = 30.0
 
 # GET /v1/vms/{id} answers 503 while the VM is hibernating or its lifecycle is
@@ -251,8 +251,15 @@ LIFECYCLE_PENDING_RETRY_SECONDS = 30.0
 
 def is_busy(status: int, payload: bytes) -> bool:
     """taritd's documented transient conflict: another operation holds the VM's
-    gate for more than 100 ms (orch/README.md). Retry it; any other 409 is real."""
-    return status == 409 and BUSY_MARKER in payload
+    gate for more than 100 ms (orch/docs/API.md, "Busy VM"). Retry it; any other
+    409 is real. Decided by the lifecycle gate's predicate: `"code": "busy"`,
+    or the error text for servers older than the code."""
+    if status != 409:
+        return False
+    try:
+        return is_busy_conflict(status, json.loads(payload))
+    except ValueError:
+        return False
 
 
 def is_lifecycle_pending(method: str, path: str, status: int, payload: bytes) -> bool:

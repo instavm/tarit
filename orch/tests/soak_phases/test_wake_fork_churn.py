@@ -239,6 +239,9 @@ class BusyRetry(unittest.TestCase):
         self.assertTrue(phase.is_busy_conflict(409, self.BUSY["error"]))
         self.assertFalse(phase.is_busy_conflict(503, self.BUSY))
         self.assertFalse(phase.is_busy_conflict(409, {"error": "fork child X failed; use a new child id"}))
+        # The code decides when present (#223).
+        self.assertTrue(phase.is_busy_conflict(409, {"error": "conflict", "code": "busy"}))
+        self.assertFalse(phase.is_busy_conflict(409, dict(self.BUSY, code="other")))
 
     def run_with(self, answers, budget_s=30.0, method="DELETE", path="/v1/vms/1"):
         calls = []

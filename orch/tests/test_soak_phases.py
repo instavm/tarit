@@ -433,11 +433,17 @@ class SandboxModelTests(unittest.TestCase):
         self.assertIn("did not finish", "\n".join(ops.compare(tree, ops.parse_scan("D\t/soak/a\n"))))
 
     def test_busy_conflict_is_retried_and_other_409s_are_not(self) -> None:
-        answers = iter([(409, b"conflict: VM x is busy with another operation"), (200, b"{}")])
+        self.assertTrue(ops.is_busy(409, b'{"error":"conflict","code":"busy"}'))
+        self.assertTrue(ops.is_busy(409, b'{"error":"conflict: VM x is busy with another operation"}'))
+        self.assertFalse(ops.is_busy(409, b'{"error":"is busy with another operation","code":"other"}'))
+        self.assertFalse(ops.is_busy(503, b'{"error":"x","code":"busy"}'))
+        self.assertFalse(ops.is_busy(409, b"conflict: VM x is busy with another operation"))
+        answers = iter([(409, b'{"error":"conflict: VM x is busy with another operation","code":"busy"}'),
+                        (200, b"{}")])
         with mock.patch.object(ops.time, "sleep", lambda seconds: None), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ops._request_through_busy(lambda: next(answers), "op"), (200, b"{}"))
-            real = iter([(409, b"VM is not running"), (200, b"")])
+            real = iter([(409, b'{"error":"VM is not running"}'), (200, b"")])
             self.assertEqual(ops._request_through_busy(lambda: next(real), "op")[0], 409)
 
     def test_only_the_lifecycle_503_of_get_vm_is_retried(self) -> None:
