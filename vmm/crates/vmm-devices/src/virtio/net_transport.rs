@@ -866,6 +866,8 @@ impl VirtioNetMmio {
                 if idle_passes == RX_RECHECKS {
                     break;
                 }
+            } else {
+                idle_passes = 0;
             }
             delivered_before = delivered;
         }
@@ -929,13 +931,16 @@ impl VirtioNetMmio {
         let mut capacities: Vec<usize> = Vec::new();
         let mut lens: Vec<u32> = Vec::new();
         // Frames read, delivered or dropped: a stream of frames the guest
-        // did not accept must not keep this call reading either.
+        // did not accept must not keep this call reading either. The slack
+        // over `max_frames` keeps an occasional dropped frame from ending a
+        // batch short, which the worker would read as out of buffers.
+        let max_attempts = max_frames.saturating_mul(4);
         let mut attempts = 0usize;
         let mut idle_rechecks = 0usize;
         let mut delivered_before = 0usize;
         loop {
             let mut waiting = false;
-            while attempts < max_frames {
+            while delivered < max_frames && attempts < max_attempts {
                 buffers.clear();
                 capacities.clear();
                 let mut room = 0usize;
@@ -1032,6 +1037,8 @@ impl VirtioNetMmio {
             // Buffers posted after the kick request was read would not kick.
             if delivered == delivered_before {
                 idle_rechecks += 1;
+            } else {
+                idle_rechecks = 0;
             }
             delivered_before = delivered;
             if !processor.publish_used(mem, dirty)
