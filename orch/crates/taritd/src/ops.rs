@@ -402,7 +402,7 @@ async fn rollback_shutdown_rejected_lifecycle(
         )));
     }
 
-    if let Err(cleanup) = finish_failed_boot(state, id).await {
+    if let Err(cleanup) = finish_failed_boot(state, id, None).await {
         return Err(OrchError::Internal(format!(
             "{cause}; shutdown rollback retained lifecycle for terminal retry: {cleanup}"
         )));
@@ -1301,8 +1301,47 @@ async fn cleanup_ephemeral_snapshots(
     Ok(removed_files)
 }
 
-async fn finish_failed_boot(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+/// `attempt` is the failed attempt's `created_at`, when the caller has one.
+/// It is checked again under the terminal gate: if another VM has taken the
+/// id meanwhile (recovery), or already holds its durable record, this attempt
+/// never became durable and removes only what it published.
+async fn finish_failed_boot(
+    state: &AppState,
+    id: Uuid,
+    attempt: Option<Timestamp>,
+) -> Result<(), OrchError> {
     let _terminal_gate = state.terminal_transition_gate.lock().await;
+    if let Some(attempt) = attempt {
+        let durable_elsewhere = match state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .get_vm(id)
+        {
+            Ok(durable) => durable.created_at != attempt,
+            Err(tarit_store::StoreError::NotFound) => false,
+            Err(error) => return Err(crate::api::store_err(error)),
+        };
+        let mut lifecycle = state
+            .lifecycle
+            .lock()
+            .map_err(|_| OrchError::Internal("lifecycle state lock poisoned".into()))?;
+        if lifecycle.get(&id).map(|l| l.record().created_at) != Some(attempt) {
+            return Ok(());
+        }
+        if durable_elsewhere {
+            lifecycle.remove(&id);
+            drop(lifecycle);
+            let mut cache = state
+                .vm_cache
+                .write()
+                .map_err(|_| OrchError::Internal("vm cache".into()))?;
+            if cache.get(&id).is_some_and(|vm| vm.created_at == attempt) {
+                cache.remove(&id);
+            }
+            return Ok(());
+        }
+    }
     if let Some(LifecycleState::Creating { phase, .. }) = lifecycle_state(state, id)? {
         tracing::debug!(?phase, %id, "finishing failed Creating lifecycle");
     }
@@ -1487,7 +1526,7 @@ async fn fail_create_or_restore(
     if is_shutdown_rejection(&cause) {
         return rollback_shutdown_rejected_lifecycle(state, id, None, cause).await;
     }
-    match finish_failed_boot(state, id).await {
+    match finish_failed_boot(state, id, Some(created_at)).await {
         Ok(()) => Err(cause),
         Err(cleanup) => Err(OrchError::Internal(format!(
             "{cause}; retained Creating lifecycle for terminal retry: {cleanup}"
@@ -7994,6 +8033,101 @@ mod tests {
         assert!(state.vm_cache.read().unwrap().get(&id).is_none());
         assert!(lifecycle_state(&state, id).unwrap().is_none());
         assert_eq!(state.scheduler.local_capacity(1, 1).sandbox_count, 0);
+    }
+
+    /// A recovered VM (another tenant's, another incarnation) and a failing
+    /// restore under the same id, set up the way recovery leaves them.
+    fn failed_restore_racing_recovery(state: &AppState) -> (VmRecord, VmRecord) {
+        let id = insert_running_vm(state);
+        let mut recovered = vm_get(state, id).unwrap();
+        recovered.owner_key = Some("tenant-b".into());
+        recovered.status = VmStatus::Hibernated;
+        recovered.revision = 3;
+        recovered.created_at -= time::SignedDuration::minutes(5);
+        let mut attempt = recovered.clone();
+        attempt.owner_key = Some("tenant-a".into());
+        attempt.status = VmStatus::Creating;
+        attempt.revision = 1;
+        attempt.created_at = Timestamp::now();
+        set_lifecycle_state(
+            state,
+            id,
+            LifecycleState::Creating {
+                record: attempt.clone(),
+                phase: CreatingPhase::CacheVisible,
+            },
+        )
+        .unwrap();
+        state.vm_cache.write().unwrap().insert(id, attempt.clone());
+        (recovered, attempt)
+    }
+
+    /// Recovery publishes the VM while the failed restore's cleanup waits for
+    /// the terminal gate: the cleanup must find it no longer owns the id.
+    #[test]
+    fn a_failed_restore_waiting_for_the_terminal_gate_leaves_a_recovered_vm_alone() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let (recovered, attempt) = failed_restore_racing_recovery(&state);
+        let id = recovered.id;
+        state.store.lock().unwrap().insert_vm(&recovered).unwrap();
+        test_runtime().block_on(async {
+            let gate = Arc::clone(&state.terminal_transition_gate);
+            let held = gate.lock().await;
+            let cleanup = tokio::spawn({
+                let state = state.clone();
+                async move {
+                    fail_create_or_restore(
+                        &state,
+                        id,
+                        attempt.created_at,
+                        OrchError::Internal("boot failed".into()),
+                    )
+                    .await
+                }
+            });
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            commit_vm_record(&state, recovered.clone()).unwrap();
+            mark_running(&state, recovered.clone()).unwrap();
+            drop(held);
+            cleanup.await.unwrap().expect_err("the restore still fails");
+        });
+        assert_eq!(vm_get(&state, id).unwrap(), recovered);
+        assert_eq!(state.store.lock().unwrap().get_vm(id).unwrap(), recovered);
+        assert!(matches!(
+            lifecycle_state(&state, id).unwrap(),
+            Some(LifecycleState::Running { record }) if record == recovered
+        ));
+    }
+
+    /// Recovery won the durable insert, so the failed restore never became
+    /// durable. Its cleanup removes only what it published and finishes,
+    /// instead of retrying a terminal write that can never land and that
+    /// would block the recovered VM's own lifecycle (DELETE included).
+    #[test]
+    fn a_failed_restore_that_lost_the_durable_insert_finishes_cleanly() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let (recovered, attempt) = failed_restore_racing_recovery(&state);
+        let id = recovered.id;
+        state.store.lock().unwrap().insert_vm(&recovered).unwrap();
+        let error = test_runtime()
+            .block_on(fail_create_or_restore(
+                &state,
+                id,
+                attempt.created_at,
+                OrchError::Conflict("VM belongs to another resource incarnation".into()),
+            ))
+            .expect_err("the restore still fails");
+        assert!(matches!(error, OrchError::Conflict(_)), "{error}");
+        assert!(lifecycle_state(&state, id).unwrap().is_none());
+        assert!(vm_get(&state, id).is_err(), "the attempt's record is gone");
+        assert_eq!(state.store.lock().unwrap().get_vm(id).unwrap(), recovered);
+        assert!(test_runtime()
+            .block_on(retry_pending_lifecycle(&state, false))
+            .is_empty());
     }
 
     /// A failing create's terminal record is its own, even when the cache
