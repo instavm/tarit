@@ -53,6 +53,8 @@ pub struct ImageRecord {
     /// SHA-256 of the trusted cosign public key used for verification.
     pub provenance_key_digest: Option<String>,
     pub provenance_verified_at: Option<Timestamp>,
+    /// Only the operator image builder may designate a cross-tenant base.
+    pub operator_base: bool,
     pub golden_snapshot_path: Option<String>,
     /// Command a warm golden VM of this image runs before its snapshot, so
     /// clones start with the image's runtime already read in.
@@ -90,6 +92,17 @@ pub struct SnapshotRecord {
     /// exact open inodes before publication. Absent only on legacy rows.
     pub content_digest: Option<String>,
     pub size_bytes: Option<u64>,
+    pub created_at: Timestamp,
+}
+
+/// Where a user snapshot sits in its tenant's snapshot tree: the snapshot its
+/// source VM was last restored from or checkpointed at when it was taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotLineage {
+    pub snapshot_id: Uuid,
+    pub owner_key: String,
+    pub parent_snapshot_id: Option<Uuid>,
+    pub name: Option<String>,
     pub created_at: Timestamp,
 }
 
@@ -254,6 +267,7 @@ impl Store {
                provenance_verified_at TEXT,
                golden_snapshot_path TEXT,
                prewarm TEXT,
+               operator_base INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY (name, tag)
              );
              CREATE TABLE IF NOT EXISTS volumes (
@@ -434,6 +448,29 @@ impl Store {
                created_at TEXT NOT NULL,
                updated_at TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS vm_idle_policies (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               idle_timeout_secs INTEGER NOT NULL CHECK (idle_timeout_secs > 0),
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS snapshot_lineage (
+               snapshot_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               parent_snapshot_id TEXT,
+               name TEXT,
+               created_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS vm_snapshot_heads (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               snapshot_id TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS snapshot_lineage_parent
+               ON snapshot_lineage(parent_snapshot_id);
+             CREATE INDEX IF NOT EXISTS vm_snapshot_heads_snapshot
+               ON vm_snapshot_heads(snapshot_id);
              CREATE INDEX IF NOT EXISTS usage_outbox_unsent ON usage_outbox(sent);
              CREATE INDEX IF NOT EXISTS audit_outbox_unsent ON audit_outbox(sent);
              CREATE INDEX IF NOT EXISTS usage_outbox_window_end ON usage_outbox(window_end);
@@ -477,6 +514,25 @@ impl Store {
         ensure_column(&conn, "snapshots", "memory_mib", "INTEGER")?;
         ensure_column(&conn, "snapshots", "overlay_path", "TEXT")?;
         ensure_column(&conn, "images", "prewarm", "TEXT")?;
+        // Before this column, only the operator image builder and peer
+        // localization registered images; peer localization always writes
+        // `peer-<artifact id>:immutable` under `peer-boot-inputs/`. Carry the
+        // builder's rows forward once, in the same transaction that adds the
+        // column, and leave anything with either peer marker unmarked.
+        if !has_column(&conn, "images", "operator_base")? {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "ALTER TABLE images ADD COLUMN operator_base INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE images SET operator_base = 1
+                  WHERE name NOT LIKE 'peer-%'
+                    AND rootfs_path NOT LIKE '%peer-boot-inputs%'",
+                [],
+            )?;
+            tx.commit()?;
+        }
         // Every create counts its tenant's active VMs; without this the count
         // read the whole table, deleted VMs included, under the store lock.
         conn.execute_batch(
@@ -757,8 +813,23 @@ impl Store {
 
     /// Record ownership of a node-local snapshot file. `INSERT OR REPLACE` so a
     /// path that is re-snapshotted keeps a single current owner record.
+    /// `OR REPLACE` would also delete another row holding the same unique
+    /// `snapshot_id`, so a row of another owner makes the insert fail instead.
     pub fn insert_snapshot(&self, snap: &SnapshotRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let id_owner = tx
+            .query_row(
+                "SELECT owner_key FROM snapshots WHERE snapshot_id = ?1 AND path <> ?2",
+                params![snap.snapshot_id.to_string(), snap.path],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        if id_owner.is_some_and(|owner| owner != snap.owner_key) {
+            return Err(StoreError::Conflict(
+                "snapshot identity belongs to another tenant".into(),
+            ));
+        }
+        tx.execute(
             "INSERT OR REPLACE INTO snapshots (
                path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
                kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest, size_bytes,
@@ -784,6 +855,7 @@ impl Store {
                 snap.snapshot_id.to_string(),
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1597,6 +1669,18 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Every stored egress policy, of every tenant.
+    pub fn list_egress_policies(&self) -> Result<Vec<EgressPolicyRecord>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT vm_id, owner_key, revision, allowlist_json, allow_existing,
+                    created_at, updated_at
+             FROM vm_egress_policies",
+        )?;
+        let rows = statement.query_map([], row_to_egress_policy)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Persist a desired policy with compare-and-swap semantics. A missing row
     /// behaves as the implicit default-deny revision 1 resource, so the first
     /// update must expect revision 1 and creates revision 2.
@@ -1713,6 +1797,219 @@ impl Store {
                 "egress policy belongs to another tenant".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// The idle timeout of one VM, if it has one.
+    pub fn get_idle_timeout(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<u64>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT idle_timeout_secs FROM vm_idle_policies
+                 WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| sql_i64_to_u64(row.get(0)?, 0, "invalid idle timeout"),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Set or, with `None`, clear a VM's idle timeout. A row that belongs to
+    /// another tenant is left alone and reported as a conflict.
+    pub fn set_idle_timeout(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        idle_timeout_secs: Option<u64>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let Some(secs) = idle_timeout_secs else {
+            self.conn.execute(
+                "DELETE FROM vm_idle_policies WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+            return Ok(());
+        };
+        if secs == 0 {
+            return Err(StoreError::Conflict("idle timeout must be positive".into()));
+        }
+        let changed = self.conn.execute(
+            "INSERT INTO vm_idle_policies (vm_id, owner_key, idle_timeout_secs, updated_at)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(vm_id) DO UPDATE SET
+               idle_timeout_secs = excluded.idle_timeout_secs,
+               updated_at = excluded.updated_at
+             WHERE vm_idle_policies.owner_key = excluded.owner_key",
+            params![
+                vm_id.to_string(),
+                owner_key,
+                u64_to_sql_i64(secs)?,
+                now.to_rfc3339(),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict(
+                "idle policy belongs to another tenant".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every VM with an idle timeout: `(vm_id, owner_key, idle_timeout_secs)`.
+    pub fn list_idle_timeouts(&self) -> Result<Vec<(Uuid, String, u64)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id, owner_key, idle_timeout_secs FROM vm_idle_policies")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            Ok((
+                parse_uuid_col(&vm_id, 0)?,
+                row.get::<_, String>(1)?,
+                sql_i64_to_u64(row.get(2)?, 2, "invalid idle timeout")?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Add a new snapshot of `vm_id` to the tenant's snapshot tree, under the
+    /// snapshot the VM currently descends from, and make it the VM's head.
+    /// Returns the parent it was given.
+    pub fn record_snapshot_lineage(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        snapshot_id: Uuid,
+        name: Option<&str>,
+        now: Timestamp,
+    ) -> Result<Option<Uuid>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let parent: Option<String> = tx
+            .query_row(
+                "SELECT snapshot_id FROM vm_snapshot_heads
+                 WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "INSERT INTO snapshot_lineage
+               (snapshot_id, owner_key, parent_snapshot_id, name, created_at)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![
+                snapshot_id.to_string(),
+                owner_key,
+                parent,
+                name,
+                now.to_rfc3339(),
+            ],
+        )?;
+        set_snapshot_head_in(&tx, owner_key, vm_id, snapshot_id, now)?;
+        tx.commit()?;
+        parse_optional_uuid_col(parent, 0).map_err(StoreError::from)
+    }
+
+    /// Tree position of every snapshot of one tenant, or of all tenants.
+    pub fn list_snapshot_lineage(
+        &self,
+        owner_key: Option<&str>,
+    ) -> Result<Vec<SnapshotLineage>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT snapshot_id, owner_key, parent_snapshot_id, name, created_at
+             FROM snapshot_lineage WHERE ?1 IS NULL OR owner_key = ?1",
+        )?;
+        let rows = statement.query_map(params![owner_key], |row| {
+            let snapshot_id: String = row.get(0)?;
+            let created_at: String = row.get(4)?;
+            Ok(SnapshotLineage {
+                snapshot_id: parse_uuid_col(&snapshot_id, 0)?,
+                owner_key: row.get(1)?,
+                parent_snapshot_id: parse_optional_uuid_col(row.get(2)?, 2)?,
+                name: row.get(3)?,
+                created_at: parse_ts(&created_at)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// The snapshot a VM currently descends from: the one it was last
+    /// restored from, rolled back to, or checkpointed at.
+    pub fn get_snapshot_head(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<Uuid>, StoreError> {
+        let head: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT snapshot_id FROM vm_snapshot_heads
+                 WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        parse_optional_uuid_col(head, 0).map_err(StoreError::from)
+    }
+
+    /// Point a VM at the snapshot it now descends from, or with `None` forget
+    /// it. A row that belongs to another tenant is reported as a conflict.
+    pub fn set_snapshot_head(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        snapshot_id: Option<Uuid>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        match snapshot_id {
+            Some(snapshot_id) => {
+                set_snapshot_head_in(&self.conn, owner_key, vm_id, snapshot_id, now)
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM vm_snapshot_heads WHERE vm_id = ?1 AND owner_key = ?2",
+                    params![vm_id.to_string(), owner_key],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Take a deleted snapshot out of the tree. Its children, and the VMs
+    /// that descend from it directly, move up to its parent.
+    pub fn delete_snapshot_lineage(&self, snapshot_id: Uuid) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = snapshot_id.to_string();
+        let parent: Option<String> = tx
+            .query_row(
+                "SELECT parent_snapshot_id FROM snapshot_lineage WHERE snapshot_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute(
+            "UPDATE snapshot_lineage SET parent_snapshot_id = ?2 WHERE parent_snapshot_id = ?1",
+            params![id, parent],
+        )?;
+        match &parent {
+            Some(parent) => tx.execute(
+                "UPDATE vm_snapshot_heads SET snapshot_id = ?2 WHERE snapshot_id = ?1",
+                params![id, parent],
+            )?,
+            None => tx.execute(
+                "DELETE FROM vm_snapshot_heads WHERE snapshot_id = ?1",
+                params![id],
+            )?,
+        };
+        tx.execute(
+            "DELETE FROM snapshot_lineage WHERE snapshot_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2458,8 +2755,8 @@ impl Store {
             "INSERT INTO images (
                name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                rootfs_digest, agent_digest, provenance_key_digest, provenance_verified_at,
-               golden_snapshot_path, prewarm
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+               golden_snapshot_path, prewarm, operator_base
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(name, tag) DO UPDATE SET
                rootfs_path = excluded.rootfs_path,
                created_at = excluded.created_at,
@@ -2471,7 +2768,8 @@ impl Store {
                provenance_key_digest = excluded.provenance_key_digest,
                provenance_verified_at = excluded.provenance_verified_at,
                golden_snapshot_path = excluded.golden_snapshot_path,
-               prewarm = excluded.prewarm",
+               prewarm = excluded.prewarm,
+               operator_base = excluded.operator_base",
             params![
                 image.name,
                 image.tag,
@@ -2486,6 +2784,7 @@ impl Store {
                 image.provenance_verified_at.map(|time| time.to_rfc3339()),
                 image.golden_snapshot_path,
                 image.prewarm,
+                image.operator_base,
             ],
         )?;
         Ok(())
@@ -2496,7 +2795,7 @@ impl Store {
             .query_row(
                 "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                         rootfs_digest, agent_digest, provenance_key_digest,
-                        provenance_verified_at, golden_snapshot_path, prewarm
+                        provenance_verified_at, golden_snapshot_path, prewarm, operator_base
                  FROM images WHERE name = ?1 AND tag = ?2",
                 params![name, tag],
                 row_to_image,
@@ -2513,7 +2812,7 @@ impl Store {
             .query_row(
                 "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                         rootfs_digest, agent_digest, provenance_key_digest,
-                        provenance_verified_at, golden_snapshot_path, prewarm
+                        provenance_verified_at, golden_snapshot_path, prewarm, operator_base
                  FROM images WHERE rootfs_path = ?1",
                 params![rootfs_path],
                 row_to_image,
@@ -2530,7 +2829,7 @@ impl Store {
             .query_row(
                 "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                         rootfs_digest, agent_digest, provenance_key_digest,
-                        provenance_verified_at, golden_snapshot_path, prewarm
+                        provenance_verified_at, golden_snapshot_path, prewarm, operator_base
                  FROM images WHERE source_digest = ?1 ORDER BY created_at DESC LIMIT 1",
                 params![source_digest],
                 row_to_image,
@@ -2543,7 +2842,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                     rootfs_digest, agent_digest, provenance_key_digest,
-                    provenance_verified_at, golden_snapshot_path, prewarm
+                    provenance_verified_at, golden_snapshot_path, prewarm, operator_base
              FROM images ORDER BY name, tag",
         )?;
         let rows = stmt.query_map([], row_to_image)?;
@@ -2787,8 +3086,14 @@ impl Store {
                 .query_row(
                     "SELECT owner_key, status, generation, read_only_many, read_write_once,
                             read_write_many
-                     FROM volumes WHERE id = ?1",
-                    params![attachment.volume_id.to_string()],
+                     FROM volumes WHERE id = ?1 AND EXISTS (
+                         SELECT 1 FROM vms WHERE id = ?2 AND owner_key = ?3
+                     )",
+                    params![
+                        attachment.volume_id.to_string(),
+                        attachment.vm_id.to_string(),
+                        attachment.owner_key
+                    ],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
@@ -3346,6 +3651,17 @@ fn row_to_fork_operation(row: &rusqlite::Row<'_>) -> Result<ForkOperationRecord,
     })
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for existing in columns {
+        if existing? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn ensure_column(
     conn: &Connection,
     table: &str,
@@ -3446,6 +3762,7 @@ fn row_to_image(row: &rusqlite::Row<'_>) -> Result<ImageRecord, rusqlite::Error>
             .transpose()?,
         golden_snapshot_path: row.get(11)?,
         prewarm: row.get(12)?,
+        operator_base: row.get(13)?,
     })
 }
 
@@ -3771,6 +4088,35 @@ fn row_to_audit(row: &rusqlite::Row<'_>) -> Result<AuditEvent, rusqlite::Error> 
         detail: row.get(7)?,
         created_at: parse_ts(&created_at)?,
     })
+}
+
+fn set_snapshot_head_in(
+    conn: &Connection,
+    owner_key: &str,
+    vm_id: Uuid,
+    snapshot_id: Uuid,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let changed = conn.execute(
+        "INSERT INTO vm_snapshot_heads (vm_id, owner_key, snapshot_id, updated_at)
+         VALUES (?1,?2,?3,?4)
+         ON CONFLICT(vm_id) DO UPDATE SET
+           snapshot_id = excluded.snapshot_id,
+           updated_at = excluded.updated_at
+         WHERE vm_snapshot_heads.owner_key = excluded.owner_key",
+        params![
+            vm_id.to_string(),
+            owner_key,
+            snapshot_id.to_string(),
+            now.to_rfc3339(),
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::Conflict(
+            "snapshot head belongs to another tenant".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_uuid_col(s: &str, column: usize) -> Result<Uuid, rusqlite::Error> {
@@ -4531,6 +4877,59 @@ mod tests {
         ));
     }
 
+    /// `snapshot_id` is unique, so `INSERT OR REPLACE` would delete whichever
+    /// row already holds the id. Another tenant's row must make the insert
+    /// fail instead; the same tenant may still move its id to a new path.
+    #[test]
+    fn snapshot_insert_never_replaces_another_tenants_snapshot_id() {
+        let store = Store::open(":memory:").unwrap();
+        let owned = SnapshotRecord {
+            snapshot_id: Uuid::new_v4(),
+            path: "/run/tarit/tenant-a.snap".into(),
+            overlay_path: None,
+            host_id: "node0".into(),
+            owner_key: Some("tenant-a".into()),
+            api_key_id: None,
+            vm_id: Uuid::new_v4(),
+            ephemeral_owner_vm_id: None,
+            memory_mib: Some(256),
+            vcpus: Some(1),
+            kernel_path: None,
+            rootfs_path: None,
+            rootfs_read_only: None,
+            cmdline: None,
+            content_digest: None,
+            size_bytes: Some(1),
+            created_at: Timestamp::now(),
+        };
+        store.insert_snapshot(&owned).unwrap();
+        let foreign = SnapshotRecord {
+            path: "/run/tarit/tenant-b.snap".into(),
+            owner_key: Some("tenant-b".into()),
+            vm_id: Uuid::new_v4(),
+            ..owned.clone()
+        };
+        assert!(matches!(
+            store.insert_snapshot(&foreign),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(
+            store.get_snapshot(&owned.path).unwrap(),
+            Some(owned.clone())
+        );
+        assert_eq!(store.get_snapshot(&foreign.path).unwrap(), None);
+
+        let moved = SnapshotRecord {
+            path: "/run/tarit/tenant-a-localized.snap".into(),
+            ..owned.clone()
+        };
+        store.insert_snapshot(&moved).unwrap();
+        assert_eq!(
+            store.get_snapshot_by_id(owned.snapshot_id).unwrap(),
+            Some(moved)
+        );
+    }
+
     #[test]
     fn quota_reservation_distinguishes_limit_from_id_conflict_and_expires() {
         let store = Store::open(":memory:").unwrap();
@@ -4903,6 +5302,7 @@ mod tests {
             provenance_verified_at: None,
             golden_snapshot_path: Some("target/tarit-store-test/node__20.snap".into()),
             prewarm: Some("node -e 0".into()),
+            operator_base: true,
         };
 
         store.upsert_image(&image).unwrap();
@@ -5012,13 +5412,44 @@ mod tests {
                    PRIMARY KEY (name, tag));
                  INSERT INTO images VALUES ('py', '1', '/images/py.ext4',
                    '2026-11-01T00:00:00+00:00', 7, 'docker://python:3.12-slim',
-                   NULL, NULL, NULL, NULL, NULL, NULL);",
+                   NULL, NULL, NULL, NULL, NULL, NULL);
+                 INSERT INTO images VALUES
+                   ('peer-6f1c2d4e-0000-4000-8000-000000000001', 'immutable',
+                    '/images/peer-boot-inputs/rootfs-a.ext4',
+                    '2026-11-01T00:00:00+00:00', 7, 'docker://node:22', NULL, NULL,
+                    NULL, NULL, NULL, NULL),
+                   ('node', '22', '/images/peer-boot-inputs/rootfs-b.ext4',
+                    '2026-11-01T00:00:00+00:00', 7, 'docker://node:22', NULL, NULL,
+                    NULL, NULL, NULL, NULL);",
             )
             .unwrap();
         }
         let store = Store::open(path.to_str().unwrap()).unwrap();
         assert_eq!(store.get_image("py", "1").unwrap().prewarm, None);
         let mut image = store.get_image("py", "1").unwrap();
+        assert!(
+            image.operator_base,
+            "an image the operator builder registered before the column stays usable"
+        );
+        for (name, tag) in [
+            ("peer-6f1c2d4e-0000-4000-8000-000000000001", "immutable"),
+            ("node", "22"),
+        ] {
+            assert!(
+                !store.get_image(name, tag).unwrap().operator_base,
+                "a peer-localized image must never become a base: {name}:{tag}"
+            );
+        }
+        // The carry-forward happens only when the column is added.
+        image.operator_base = false;
+        store.upsert_image(&image).unwrap();
+        drop(store);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let mut image = store.get_image("py", "1").unwrap();
+        assert!(
+            !image.operator_base,
+            "a reopen must not promote images again"
+        );
         image.prewarm = Some("python3 -c pass".into());
         store.upsert_image(&image).unwrap();
         assert_eq!(
@@ -5173,6 +5604,22 @@ mod tests {
             volume_generation: 7,
             created_at: now,
         };
+        let foreign_vm = Uuid::new_v4();
+        store.insert_vm(&test_vm(foreign_vm, "tenant-b")).unwrap();
+        for mode in [
+            VolumeAttachmentMode::ReadOnly,
+            VolumeAttachmentMode::ReadWrite,
+        ] {
+            let binding = VmVolumeAttachmentRecord {
+                vm_id: foreign_vm,
+                mode,
+                ..first.clone()
+            };
+            assert!(matches!(
+                store.bind_vm_volumes(&[binding]),
+                Err(StoreError::NotFound)
+            ));
+        }
         store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
         store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
         assert_eq!(
@@ -5928,6 +6375,108 @@ mod tests {
         store
             .update_egress_policy("second", id, 1, &[], false, Timestamp::now())
             .unwrap();
+    }
+
+    #[test]
+    fn snapshot_lineage_follows_each_vm_and_closes_over_deleted_nodes() {
+        let store = Store::open(":memory:").unwrap();
+        let now = Timestamp::now();
+        let (vm, fork) = (Uuid::new_v4(), Uuid::new_v4());
+        let [a, b, c, d] = [(); 4].map(|_| Uuid::new_v4());
+        let record = |vm, snapshot, name| {
+            store
+                .record_snapshot_lineage("tenant-a", vm, snapshot, name, now)
+                .unwrap()
+        };
+        // Each snapshot of a VM hangs under the one before it.
+        assert_eq!(record(vm, a, Some("clean")), None);
+        assert_eq!(record(vm, b, None), Some(a));
+        assert_eq!(store.get_snapshot_head("tenant-a", vm).unwrap(), Some(b));
+        // Another tenant sees neither the head nor the tree.
+        assert_eq!(store.get_snapshot_head("tenant-b", vm).unwrap(), None);
+        assert!(store
+            .list_snapshot_lineage(Some("tenant-b"))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            store.set_snapshot_head("tenant-b", vm, Some(a), now),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // After a rollback to `a`, the next snapshot branches from `a`; a VM
+        // restored from `b` continues from `b`.
+        store
+            .set_snapshot_head("tenant-a", vm, Some(a), now)
+            .unwrap();
+        assert_eq!(record(vm, c, None), Some(a));
+        store
+            .set_snapshot_head("tenant-a", fork, Some(b), now)
+            .unwrap();
+        assert_eq!(record(fork, d, None), Some(b));
+
+        // Deleting `b` moves its child and any VM resting on it up to `a`.
+        store
+            .set_snapshot_head("tenant-a", fork, Some(b), now)
+            .unwrap();
+        store.delete_snapshot_lineage(b).unwrap();
+        assert_eq!(store.get_snapshot_head("tenant-a", fork).unwrap(), Some(a));
+        let tree = store.list_snapshot_lineage(Some("tenant-a")).unwrap();
+        let parent = |id| {
+            tree.iter()
+                .find(|node| node.snapshot_id == id)
+                .unwrap()
+                .parent_snapshot_id
+        };
+        assert_eq!(tree.len(), 3);
+        assert_eq!(parent(d), Some(a));
+        assert_eq!(parent(c), Some(a));
+        assert_eq!(
+            tree.iter().find(|node| node.snapshot_id == a).unwrap().name,
+            Some("clean".into())
+        );
+
+        // Deleting a root leaves its children as roots and drops heads on it.
+        store
+            .set_snapshot_head("tenant-a", fork, Some(a), now)
+            .unwrap();
+        store.delete_snapshot_lineage(a).unwrap();
+        assert_eq!(store.get_snapshot_head("tenant-a", fork).unwrap(), None);
+        let tree = store.list_snapshot_lineage(None).unwrap();
+        assert!(tree.iter().all(|node| node.parent_snapshot_id.is_none()));
+        store.set_snapshot_head("tenant-a", vm, None, now).unwrap();
+        assert_eq!(store.get_snapshot_head("tenant-a", vm).unwrap(), None);
+    }
+
+    #[test]
+    fn idle_timeout_is_tenant_scoped_and_clearable() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = Uuid::new_v4();
+        let now = Timestamp::now();
+        assert_eq!(store.get_idle_timeout("tenant-a", vm).unwrap(), None);
+        store
+            .set_idle_timeout("tenant-a", vm, Some(300), now)
+            .unwrap();
+        store
+            .set_idle_timeout("tenant-a", vm, Some(60), now)
+            .unwrap();
+        assert_eq!(store.get_idle_timeout("tenant-a", vm).unwrap(), Some(60));
+        // Another tenant can neither read, replace nor clear it.
+        assert_eq!(store.get_idle_timeout("tenant-b", vm).unwrap(), None);
+        assert!(matches!(
+            store.set_idle_timeout("tenant-b", vm, Some(5), now),
+            Err(StoreError::Conflict(_))
+        ));
+        store.set_idle_timeout("tenant-b", vm, None, now).unwrap();
+        assert_eq!(
+            store.list_idle_timeouts().unwrap(),
+            vec![(vm, "tenant-a".to_string(), 60)]
+        );
+        assert!(matches!(
+            store.set_idle_timeout("tenant-a", vm, Some(0), now),
+            Err(StoreError::Conflict(_))
+        ));
+        store.set_idle_timeout("tenant-a", vm, None, now).unwrap();
+        assert!(store.list_idle_timeouts().unwrap().is_empty());
     }
 
     #[test]

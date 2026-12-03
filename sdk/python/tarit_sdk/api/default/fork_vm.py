@@ -45,6 +45,10 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
 
         return response_201
 
+    if response.status_code == 400:
+        response_400 = cast(Any, None)
+        return response_400
+
     if response.status_code == 401:
         response_401 = cast(Any, None)
         return response_401
@@ -100,7 +104,13 @@ def sync_detailed(
     snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the
     configured replica policy, and starts the child on that receiving node. Placement identifiers and
     host paths are never caller-controlled or returned. The source and child must belong to the
-    authenticated tenant.
+    authenticated tenant, admin keys included.
+
+    With `count`, one capture of the source starts that many children at once, on the node that runs the
+    source. Either all of them are returned running or none is left behind. Each child inherits the
+    source's egress policy and idle timeout. The capture is deleted once the children run unless
+    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not
+    forwarded between nodes.
 
     Args:
         id (UUID):
@@ -140,7 +150,13 @@ def sync(
     snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the
     configured replica policy, and starts the child on that receiving node. Placement identifiers and
     host paths are never caller-controlled or returned. The source and child must belong to the
-    authenticated tenant.
+    authenticated tenant, admin keys included.
+
+    With `count`, one capture of the source starts that many children at once, on the node that runs the
+    source. Either all of them are returned running or none is left behind. Each child inherits the
+    source's egress policy and idle timeout. The capture is deleted once the children run unless
+    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not
+    forwarded between nodes.
 
     Args:
         id (UUID):
@@ -175,7 +191,13 @@ async def asyncio_detailed(
     snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the
     configured replica policy, and starts the child on that receiving node. Placement identifiers and
     host paths are never caller-controlled or returned. The source and child must belong to the
-    authenticated tenant.
+    authenticated tenant, admin keys included.
+
+    With `count`, one capture of the source starts that many children at once, on the node that runs the
+    source. Either all of them are returned running or none is left behind. Each child inherits the
+    source's egress policy and idle timeout. The capture is deleted once the children run unless
+    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not
+    forwarded between nodes.
 
     Args:
         id (UUID):
@@ -213,7 +235,13 @@ async def asyncio(
     snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the
     configured replica policy, and starts the child on that receiving node. Placement identifiers and
     host paths are never caller-controlled or returned. The source and child must belong to the
-    authenticated tenant.
+    authenticated tenant, admin keys included.
+
+    With `count`, one capture of the source starts that many children at once, on the node that runs the
+    source. Either all of them are returned running or none is left behind. Each child inherits the
+    source's egress policy and idle timeout. The capture is deleted once the children run unless
+    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not
+    forwarded between nodes.
 
     Args:
         id (UUID):

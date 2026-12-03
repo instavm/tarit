@@ -65,7 +65,8 @@ fn assert_threads_confined(pid: u32, main_depth: u32, expected: &[&str]) {
             let added = match name {
                 "vmm" => main_depth,
                 "vmm-shutdown" | "api-control" => 4,
-                "api-attach-pty" => 8, // baseline + RPC + PTY
+                // baseline + RPC + PTY; an agent session uses the same profile
+                "api-attach-pty" | "api-attach-agen" => 8,
                 "pty-host-to-gue" | "pty-guest-to-ho" => 10,
                 "virtio-net-io" | "virtio-blk-io" | "virtio-vsock-pu" | "uffd-restore"
                 | "virtio-level-ir" | "vsock-exec-acce" | "kvm-irqfd" | "vcpu-watchdog" => 6,
@@ -248,6 +249,33 @@ fn served_vmm_confines_every_thread() {
     );
     drop(pty);
 
+    // Agent session: a command's stream is relayed the way a PTY's is. The
+    // request is `tarit_proto::agent` framing, written out by hand: an OPEN
+    // frame holding the exec op and one command field.
+    let mut session = UnixStream::connect(socket).unwrap();
+    session
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let attach = serde_json::to_vec(&ApiRequest::AttachAgent).unwrap();
+    vmm_api::rpc::write_frame(&mut session, &attach).unwrap();
+    let command = b"echo confined; sleep 30";
+    let mut open = vec![1u8, 1]; // op Exec, field COMMAND
+    open.extend_from_slice(&(command.len() as u32).to_be_bytes());
+    open.extend_from_slice(command);
+    let mut frame = vec![1u8]; // frame OPEN
+    frame.extend_from_slice(&(open.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&open);
+    std::io::Write::write_all(&mut session, &frame).unwrap();
+    let mut started = [0u8; 9];
+    std::io::Read::read_exact(&mut session, &mut started).unwrap();
+    assert_eq!(started[0], 16, "expected a STARTED frame: {started:?}");
+    assert_threads_confined(
+        pid,
+        5,
+        &["api-attach-agen", "pty-host-to-gue", "pty-guest-to-ho"],
+    );
+    drop(session);
+
     // Snapshot, then a lazy restore, which starts the userfaultfd handler.
     let snapshot = call(&ApiRequest::Snapshot {
         diff: false,
@@ -283,6 +311,7 @@ fn served_vmm_confines_every_thread() {
         std::fs::rename(snapshot_overlay, overlay("restore.cow")).unwrap();
     }
     let restored = call(&ApiRequest::Restore {
+        repair: None,
         target_memory_mib: None,
         snapshot_path: path,
         memory_integrity: Some(vmm_api::types::MemoryIntegrity {

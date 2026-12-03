@@ -44,7 +44,7 @@ Connect to the Unix domain socket. For normal requests, send exactly one JSON `A
 [4-byte big-endian u32 length][JSON body]
 ```
 
-Each non-PTY connection handles one request and one response. The server rejects JSON frames larger than 16 MiB. `attach_pty` is different: after the request frame, the same connection switches to PTY stream framing and does not return an `ApiResponse`.
+Each connection handles one request and one response, with two exceptions. The server rejects JSON frames larger than 16 MiB. `attach_pty` and `attach_agent` are different: after the request frame, the same connection becomes a byte stream (PTY framing, or an agent session) and does not return an `ApiResponse`.
 
 All request JSON uses an `op` field in snake_case. There are no VM ids.
 
@@ -161,6 +161,14 @@ required.
 ```
 
 After this request, the connection becomes a PTY stream. No JSON `ApiResponse` is sent.
+
+### `attach_agent`
+
+```json
+{ "op": "attach_agent" }
+```
+
+After this request, the connection is one session with the guest agent: a single command or file operation. No JSON `ApiResponse` is sent. See [Agent sessions](#agent-sessions).
 
 ### `update_egress`
 
@@ -352,6 +360,48 @@ Frame type constants:
 | `TYPE_START` | `4` | JSON start payload: `{ "cols": 120, "rows": 40, "shell": "/bin/sh" }`. The VMM uses this on the guest-side vsock leg. UDS clients normally send the `attach_pty` request instead. |
 
 Use `tarit_proto::write_frame`, `tarit_proto::read_frame`, and `tarit_proto::write_json_frame` if you implement a Rust PTY client. PTY frames have a 16 MiB maximum payload length.
+
+## Agent sessions
+
+`attach_agent` opens a stream to the guest agent's session listener (guest vsock port 1021). The VMM relays bytes in both directions and does not interpret them; the caller speaks the protocol in `proto/src/agent.rs` to the agent. Each connection carries one operation, any number can be open at once, and none of them waits for the VMM's serialized `exec` or blocks a snapshot. The VM must be running.
+
+Frames use the PTY layout, with a 1 MiB payload limit:
+
+```text
+[1-byte type][4-byte big-endian u32 length][payload]
+```
+
+| Direction | Frame | Value | Payload |
+|---|---|---:|---|
+| host to guest | `OPEN` | `1` | The request: one op byte, then fields. Sent once, first. |
+| host to guest | `DATA` | `2` | Bytes for the command's standard input, or file content. At most 64 KiB. |
+| host to guest | `END` | `3` | End of input. Closes standard input, or commits an upload. |
+| host to guest | `SIGNAL` | `4` | One byte: a signal number for the command's process group. |
+| guest to host | `STARTED` | `16` | `u32` process id. |
+| guest to host | `OUT` | `17` | Standard output, file content, or encoded directory entries. |
+| guest to host | `ERR` | `18` | Standard error. |
+| guest to host | `EXIT` | `19` | `i32` exit status; 128 plus the signal number if a signal ended the command. Last frame of a command. |
+| guest to host | `OK` | `20` | `u64` count (bytes written or read, entries listed). Last frame of a file operation. |
+| guest to host | `ERROR` | `21` | `u32` Linux `errno`, then a message. Last frame. `errno` 0 means the VMM or agent refused the session itself. |
+
+A field in `OPEN` is `[1-byte tag][4-byte big-endian u32 length][value]`; numbers are big-endian. The agent ignores tags it does not know.
+
+| Op | Value | Fields |
+|---|---:|---|
+| `Exec` | `1` | `COMMAND` (a `sh -c` line) or one `ARG` per argument, never both; `ENV` (`NAME=value`, repeated); `CWD`; `FLAGS` (`STDIN`, `DETACH`); `PATH` (log file of a detached command); `UID`; `GID` |
+| `WriteFile` | `2` | `PATH`; `MODE`; `UID`; `GID`; `FLAGS` (`PARENTS`). Content follows as `DATA`, then `END`. |
+| `ReadFile` | `3` | `PATH`; `OFFSET`; `LENGTH` |
+| `ListDir` | `4` | `PATH` |
+| `Stat` | `5` | `PATH` |
+| `MakeDir` | `6` | `PATH`; `MODE`; `FLAGS` (`PARENTS`) |
+| `Remove` | `7` | `PATH`; `FLAGS` (`RECURSIVE`) |
+| `Rename` | `8` | `PATH` (from); `PATH2` (to) |
+
+Closing the connection ends the session. The agent then kills the process group of a command that is still attached; a command started with `DETACH` is not attached and keeps running. An upload that ends without `END` is discarded and the previous file is left as it was.
+
+If the VMM cannot open the session (the VM is not running, or the guest has no listener because its agent predates sessions), it sends one `ERROR` frame with `errno` 0, or closes the connection, instead of relaying.
+
+Rust clients can use `tarit_proto::agent::{SessionOpen, read_session_frame, write_session_frame, DirEntryDecoder}`.
 
 ## Operational notes
 

@@ -1249,9 +1249,8 @@ mod tests {
             .expect("start a thread under the baseline");
         std::fs::read("/proc/self/status").expect("open a path under the baseline");
         for entry in std::fs::read_dir("/proc/self/task").unwrap() {
-            // The joined helper thread can still be listed for a moment after
-            // it exits; its status file is then gone. An exited thread needs
-            // no confinement.
+            // A thread that has just exited (such as the joined role thread above)
+            // can still be listed and then be gone when its status is read.
             let status = match std::fs::read_to_string(entry.unwrap().path().join("status")) {
                 Ok(status) => status,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
