@@ -266,8 +266,8 @@ share. A request over any of these limits gets `429 Too Many Requests` with
 `{ "error": "too many share requests" }` and is not queued; retry later. HTTP
 responses hold their slot until the body is finished, and WebSocket
 connections hold it for the life of the connection. A request forwarded to the
-VM's owner node also counts against the owner node's limits, and an owner-side
-`429` is returned unchanged. Share authorization that takes longer than 10
+VM's owner node also counts against the owner node's limits; when the owner
+node is full the client still gets `429`. Share authorization that takes longer than 10
 seconds returns `503`. See
 [share-gateway-admission.md](share-gateway-admission.md).
 

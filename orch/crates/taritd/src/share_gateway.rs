@@ -161,15 +161,16 @@ async fn ensure_admitted_local_active(
     .await
 }
 
+fn admitted_body(body: Body, admission: &Arc<ShareAdmissionPermit>) -> Body {
+    Body::new(AdmittedShareBody {
+        body,
+        _admission: Arc::clone(admission),
+    })
+}
+
 fn hold_share_response(response: Response, admission: Arc<ShareAdmissionPermit>) -> Response {
     let (parts, body) = response.into_parts();
-    Response::from_parts(
-        parts,
-        Body::new(AdmittedShareBody {
-            body,
-            _admission: admission,
-        }),
-    )
+    Response::from_parts(parts, admitted_body(body, &admission))
 }
 
 struct PendingUpgradeState {
@@ -855,17 +856,15 @@ async fn reject_internal_path() -> Response {
 }
 
 async fn handle_request(State(state): State<AppState>, request: Request<Body>) -> Response {
-    // Bound work before any share lookup or activation, including unknown slugs.
-    let lookup = match state.share_runtime.admit_lookup() {
-        Ok(permit) => permit,
-        Err(error) => return error.into_response(),
-    };
-    let mut admission = None;
     let active_request = state.metrics.track_share_http();
+    // Bound work before any share lookup or activation, including unknown slugs.
+    let lookup = state.share_runtime.admit_lookup();
+    let mut admission = None;
     let metrics = Arc::clone(&state.metrics);
     let request_method = request.method().clone();
     let request = meter_request_body(request, Arc::clone(&metrics));
     let result = async {
+        let lookup = lookup?;
         let domain = state
             .config
             .share_domain
@@ -891,12 +890,18 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
             .await
             .map_err(|_| GatewayError::Unavailable)?
             .map_err(|_| GatewayError::Unavailable)??;
+        active_request.set_visibility(ShareMetricVisibility::from(share.visibility));
         let permit = state.share_runtime.admit_share(lookup, &share)?;
         admission = Some(Arc::clone(&permit));
-        active_request.set_visibility(ShareMetricVisibility::from(share.visibility));
         // Legacy shares may still reference a reused UUID. Check the durable
-        // tenant before stale-host recovery can claim or wake that VM.
-        let vm_key_id = verify_share_vm_owner(&state, &share).await?;
+        // tenant before stale-host recovery can claim or wake that VM. The
+        // lookup runs in the admitted task so cancellation keeps it charged.
+        let verify_state = state.clone();
+        let verify_share = share.clone();
+        let vm_key_id = admitted_activation(Arc::clone(&permit), async move {
+            verify_share_vm_owner(&verify_state, &verify_share).await
+        })
+        .await?;
         let forwarding = TrustedForwarding {
             peer,
             host: format!("{slug}.{domain}"),
@@ -967,7 +972,8 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
             }
         } else {
             parts.extensions.insert(forwarding);
-            let request = Request::from_parts(parts, body);
+            // An upstream may answer before it has read the whole upload.
+            let request = Request::from_parts(parts, admitted_body(body, &permit));
             match owner {
                 Owner::Local => proxy_local_http(&state, &share, request, Arc::clone(&permit)).await,
                 Owner::Remote(target) => proxy_remote_http(&state, &share, &target, request).await,
@@ -1227,7 +1233,7 @@ pub(crate) async fn proxy_authoritative_local_share(
         proxy_local_http(
             state,
             share,
-            Request::from_parts(parts, body),
+            Request::from_parts(parts, admitted_body(body, &permit)),
             Arc::clone(&permit),
         )
         .await
@@ -2429,22 +2435,46 @@ mod tests {
     #[tokio::test]
     async fn cancelled_activation_keeps_admission_until_restore_worker_and_cleanup_finish() {
         use sha2::Digest as _;
-        let state = gateway_test_state();
+        let mut state = gateway_test_state();
+        // The supervisor must release the same scheduler the test observes.
+        let scheduler = Arc::new(Scheduler::new(state.config.clone()));
+        state.supervisor = Arc::new(
+            VmmSupervisor::new_with_live_vms(
+                state.config.clone(),
+                std::iter::empty(),
+                &[],
+                Arc::clone(&scheduler),
+            )
+            .unwrap(),
+        );
+        state.scheduler = scheduler;
         let runtime = Arc::clone(&state.share_runtime);
-        let share = install_gateway_share(
-            &state,
-            "127.0.0.1:8080".parse().unwrap(),
-            ShareVisibility::Public,
-        )
-        .await;
-        let id = share.vm_id;
-        let record = {
-            let mut cache = state.vm_cache.write().unwrap();
-            let vm = cache.get_mut(&id).unwrap();
-            vm.status = VmStatus::Hibernated;
-            vm.rootfs_path = None;
-            vm.clone()
+        // A genuinely hibernated VM: a cached record but no running runtime.
+        let id = Uuid::new_v4();
+        let share = gateway_share(id, 8080, ShareVisibility::Public);
+        let now = Timestamp::now();
+        let record = VmRecord {
+            id,
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(share.owner_key.clone()),
+            api_key_id: None,
+            status: VmStatus::Hibernated,
+            revision: 1,
+            startup_path: None,
+            memory_mib: 128,
+            vcpus: 1,
+            kernel_path: state.config.kernel.display().to_string(),
+            rootfs_path: None,
+            rootfs_read_only: state.config.rootfs_read_only,
+            cmdline: String::new(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
         };
+        state.vm_cache.write().unwrap().insert(id, record.clone());
+        state.shares.insert(&share).await.unwrap();
         let root = std::env::temp_dir().join(format!("share-activation-cancel-{id}"));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("vm.snap");
@@ -2526,6 +2556,7 @@ mod tests {
             .await
             .expect("request must reach actual blocking restore")
             .unwrap();
+        assert!(state.scheduler.is_reserved(id));
         assert_eq!(
             runtime.admission_global.available_permits(),
             super::MAX_SHARE_REQUESTS - 1
