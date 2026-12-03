@@ -6,8 +6,7 @@ Raw output of the "KVM lifecycle and performance gates" job in
 on commit 18a8e9d, 2026-11-28. Copied from the run's artifacts
 `kvm-performance-46181132552` and `orchestrator-performance-46181132552`.
 
-- Host: Azure Standard_D4ds_v6, 4 vCPUs, KVM nested in the Azure VM
-  (`vm-tarit-kvm-1`, the repository's single-job KVM runner).
+- Host: Azure Standard_D4ds_v6, 4 vCPUs, KVM nested in the Azure VM.
 - Guest: 1 vCPU, 256 MiB, Linux 6.12.96 built from the pinned source.
 - Release builds. 100 iterations per measurement.
 
