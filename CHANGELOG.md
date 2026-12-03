@@ -134,7 +134,7 @@ versions may contain breaking changes.
 ### Changed
 
 - The SSH gateway accepts at most 256 connections per node, at most 32 of them
-  unauthenticated, and closes a connection that has not authenticated within
+  unauthenticated and at most 64 for one tenant, and closes a connection that has not authenticated within
   15 seconds. Connections over a limit are closed at once.
 
 - The share gateway limits concurrent share requests per node: 256 in total,

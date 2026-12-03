@@ -61,11 +61,13 @@ pub(crate) async fn run(state: AppState, listener: TcpListener) -> Result<()> {
 /// for its whole life and an unauthenticated slot until it authenticates,
 /// which it must do within `auth_timeout` of being accepted (identification,
 /// key exchange and the key lookup included). A connection over either limit
-/// is closed at once.
+/// is closed at once. Once authenticated, it also counts against its tenant's
+/// share, so one tenant cannot hold every session slot.
 #[derive(Clone)]
 struct SshAdmission {
     sessions: Arc<Semaphore>,
     unauthenticated: Arc<Semaphore>,
+    tenants: TenantSessions,
     auth_timeout: std::time::Duration,
 }
 
@@ -73,11 +75,16 @@ impl SshAdmission {
     fn new(
         max_sessions: usize,
         max_unauthenticated: usize,
+        max_per_tenant: usize,
         auth_timeout: std::time::Duration,
     ) -> Self {
         Self {
             sessions: Arc::new(Semaphore::new(max_sessions)),
             unauthenticated: Arc::new(Semaphore::new(max_unauthenticated)),
+            tenants: TenantSessions {
+                counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                max: max_per_tenant,
+            },
             auth_timeout,
         }
     }
@@ -85,7 +92,46 @@ impl SshAdmission {
 
 impl Default for SshAdmission {
     fn default() -> Self {
-        Self::new(256, 32, std::time::Duration::from_secs(15))
+        Self::new(256, 32, 64, std::time::Duration::from_secs(15))
+    }
+}
+
+/// Authenticated SSH connections per tenant on this node.
+#[derive(Clone)]
+struct TenantSessions {
+    counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    max: usize,
+}
+
+impl TenantSessions {
+    fn try_acquire(&self, tenant: &str) -> Option<TenantSessionSlot> {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(tenant.to_string()).or_insert(0);
+        if *count >= self.max {
+            return None;
+        }
+        *count += 1;
+        Some(TenantSessionSlot {
+            counts: Arc::clone(&self.counts),
+            tenant: tenant.to_string(),
+        })
+    }
+}
+
+struct TenantSessionSlot {
+    counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    tenant: String,
+}
+
+impl Drop for TenantSessionSlot {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.tenant) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.tenant);
+            }
+        }
     }
 }
 
@@ -127,9 +173,11 @@ async fn serve_ssh(
         handler._session_permit = Some(session_permit);
         handler.auth_permit = Some(auth_permit);
         handler.authenticated_tx = Some(authenticated_tx);
+        let deadline = tokio::time::Instant::now() + admission.auth_timeout;
+        handler.auth_deadline = Some(deadline);
+        handler.tenant_sessions = Some(admission.tenants.clone());
         let config = Arc::clone(&config);
         let mut shutdown = shutdown.subscribe();
-        let deadline = tokio::time::Instant::now() + admission.auth_timeout;
         tokio::spawn(async move {
             if config.nodelay {
                 if let Err(error) = socket.set_nodelay(true) {
@@ -159,6 +207,10 @@ async fn serve_ssh(
                 tokio::select! {
                     _ = shutdown.changed() => {
                         let _ = handle.disconnect(russh::Disconnect::ByApplication, "gateway stopped".into(), "".into()).await;
+                        // russh does not act on the disconnect during a key
+                        // exchange; close the socket if it has not ended.
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut session).await;
+                        let _ = closer.shutdown(std::net::Shutdown::Both);
                         return;
                     }
                     result = &mut session => {
@@ -269,6 +321,10 @@ struct GatewayHandler {
     // Released once the connection authenticates.
     auth_permit: Option<OwnedSemaphorePermit>,
     authenticated_tx: Option<oneshot::Sender<()>>,
+    // Authentication, including the key lookup, must finish by this instant.
+    auth_deadline: Option<tokio::time::Instant>,
+    tenant_sessions: Option<TenantSessions>,
+    _tenant_slot: Option<TenantSessionSlot>,
 }
 
 impl GatewayHandler {
@@ -281,6 +337,9 @@ impl GatewayHandler {
             _session_permit: None,
             auth_permit: None,
             authenticated_tx: None,
+            auth_deadline: None,
+            tenant_sessions: None,
+            _tenant_slot: None,
         }
     }
 
@@ -405,8 +464,22 @@ impl GatewayHandler {
             }
         };
 
-        match lookup_active_key(&self.state, vm_id, fingerprint.clone()).await {
+        let lookup = lookup_active_key(&self.state, vm_id, fingerprint.clone());
+        let lookup = match self.auth_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, lookup)
+                .await
+                .unwrap_or_else(|_| Err(OrchError::Unavailable("SSH key lookup timed out".into()))),
+            None => lookup.await,
+        };
+        match lookup {
             Ok(Some(record)) => {
+                if let Some(tenants) = &self.tenant_sessions {
+                    let Some(slot) = tenants.try_acquire(&record.owner_key) else {
+                        tracing::info!(user, peer = ?self.peer_addr, "SSH gateway auth rejected: tenant at its session limit");
+                        return Ok(server::Auth::reject());
+                    };
+                    self._tenant_slot = Some(slot);
+                }
                 let owner_key = record.owner_key.clone();
                 self.auth = Some(Authenticated {
                     owner_key: record.owner_key,
@@ -1149,7 +1222,7 @@ mod tests {
         runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let admission = SshAdmission::new(2, 1, std::time::Duration::from_secs(10));
+            let admission = SshAdmission::new(2, 1, 2, std::time::Duration::from_secs(10));
             let server = tokio::spawn(async move {
                 serve_ssh(
                     test_host_config(),
@@ -1195,7 +1268,7 @@ mod tests {
         runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let admission = SshAdmission::new(4, 1, std::time::Duration::from_millis(300));
+            let admission = SshAdmission::new(4, 1, 4, std::time::Duration::from_millis(300));
             let server = tokio::spawn(async move {
                 serve_ssh(
                     test_host_config(),
@@ -1224,6 +1297,137 @@ mod tests {
             })
             .await;
             assert!(freed.is_ok(), "the timed-out connection kept its slot");
+            server.abort();
+            let _ = server.await;
+        });
+    }
+
+    /// Registers a new key for `tenant` on a new VM and returns both.
+    fn register_test_key(state: &AppState, tenant: &str) -> (Uuid, PrivateKey) {
+        let vm_id = Uuid::new_v4();
+        insert_vm_record(state, vm_id, tenant);
+        let key =
+            PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .insert_ssh_key(&SshKeyRecord {
+                id: Uuid::new_v4(),
+                owner_key: tenant.into(),
+                fingerprint: public_key_fingerprint_sha256(key.public_key()).unwrap(),
+                public_key: key.public_key().to_openssh().unwrap(),
+                key_type: "ssh-ed25519".into(),
+                created_at: Timestamp::now(),
+                is_active: true,
+            })
+            .unwrap();
+        (vm_id, key)
+    }
+
+    async fn try_login(
+        address: SocketAddr,
+        vm_id: Uuid,
+        key: &PrivateKey,
+    ) -> Option<russh::client::Handle<AcceptAnyHostKey>> {
+        let mut client = russh::client::connect(
+            Arc::new(russh::client::Config::default()),
+            address,
+            AcceptAnyHostKey,
+        )
+        .await
+        .ok()?;
+        let authentication = client
+            .authenticate_publickey(
+                vm_id.to_string(),
+                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None),
+            )
+            .await
+            .ok()?;
+        authentication.success().then_some(client)
+    }
+
+    #[test]
+    fn one_tenant_cannot_take_every_session_slot() {
+        let state = test_state();
+        let (vm_a, key_a) = register_test_key(&state, "tenant-a");
+        let (vm_b, key_b) = register_test_key(&state, "tenant-b");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let admission = SshAdmission::new(8, 4, 1, std::time::Duration::from_secs(10));
+            let server = tokio::spawn(async move {
+                serve_ssh(
+                    test_host_config(),
+                    &listener,
+                    &mut GatewayServer { state },
+                    admission,
+                )
+                .await
+            });
+            let first = try_login(address, vm_a, &key_a).await.expect("first login");
+            assert!(try_login(address, vm_a, &key_a).await.is_none());
+            assert!(try_login(address, vm_b, &key_b).await.is_some());
+            first
+                .disconnect(russh::Disconnect::ByApplication, "done", "")
+                .await
+                .unwrap();
+            drop(first);
+            let freed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while try_login(address, vm_a, &key_a).await.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(freed.is_ok(), "the tenant's slot was not released");
+            server.abort();
+            let _ = server.await;
+        });
+    }
+
+    // Holding the store lock across the login is how the stall is made.
+    #[allow(clippy::await_holding_lock)]
+    #[test]
+    fn a_stalled_key_lookup_does_not_hold_slots_past_the_deadline() {
+        let state = test_state();
+        let (vm_id, key) = register_test_key(&state, "tenant-a");
+        let store = Arc::clone(&state.store);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let admission = SshAdmission::new(4, 1, 4, std::time::Duration::from_millis(500));
+            let server = tokio::spawn(async move {
+                serve_ssh(
+                    test_host_config(),
+                    &listener,
+                    &mut GatewayServer { state },
+                    admission,
+                )
+                .await
+            });
+            // The key lookup waits on the store for as long as this is held.
+            let held = store.lock().unwrap();
+            assert!(try_login(address, vm_id, &key).await.is_none());
+            let freed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let mut next = tokio::net::TcpStream::connect(address).await.unwrap();
+                    if read_banner(&mut next).await > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(freed.is_ok(), "the stalled login kept its slot");
+            drop(held);
             server.abort();
             let _ = server.await;
         });
