@@ -1047,6 +1047,8 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -1078,6 +1080,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 10_000,
             share_idle_timeout_secs: 300,
+            share_private_forward_headers: None,
         };
         let store = Arc::new(Mutex::new(Store::open(":memory:").unwrap()));
         let shares = crate::shares::ShareRepository::new(Arc::clone(&store), None);
@@ -1095,6 +1098,9 @@ mod tests {
             lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
             terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
             pty_registry: Arc::new(PtyRegistry::default()),
+            activity: Default::default(),
+            agent_limits: Default::default(),
+            egress_names: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

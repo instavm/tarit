@@ -317,6 +317,8 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: true,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -348,6 +350,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 1_000,
             share_idle_timeout_secs: 1,
+            share_private_forward_headers: None,
         }
     }
 

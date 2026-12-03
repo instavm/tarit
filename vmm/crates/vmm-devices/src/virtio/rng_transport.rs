@@ -159,13 +159,10 @@ impl VirtioRngMmio {
         *self.irq_evt.lock().unwrap() = Some(evt);
     }
 
-    fn trigger_interrupt(&self) {
+    fn trigger_interrupt(&self) -> MmioWriteResult {
         self.interrupt_status
             .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
-        if let Some(evt) = self.irq_evt.lock().unwrap().as_ref() {
-            let _ = evt.write(1);
-        }
+        self.reassert_pending_interrupt()
     }
 
     fn queue_config(&self, idx: usize) -> Option<QueueConfig> {
@@ -183,18 +180,18 @@ impl VirtioRngMmio {
         })
     }
 
-    fn process_queue(&self, queue_idx: u32) -> usize {
+    fn process_queue(&self, queue_idx: u32) -> Result<usize, crate::bus::MmioError> {
         if queue_idx as usize != QUEUE_RNG {
-            return 0;
+            return Ok(0);
         }
         let mem = match self.guest_mem.lock().unwrap().clone() {
             Some(m) => m,
-            None => return 0,
+            None => return Ok(0),
         };
         let dirty = self.host_dirty.lock().unwrap().clone();
         let cfg = match self.queue_config(QUEUE_RNG) {
             Some(c) => c,
-            None => return 0,
+            None => return Ok(0),
         };
 
         let mut proc_guard = self.processor.lock().unwrap();
@@ -233,9 +230,9 @@ impl VirtioRngMmio {
             });
 
         if processed > 0 {
-            self.trigger_interrupt();
+            self.trigger_interrupt()?;
         }
-        processed
+        Ok(processed)
     }
 
     fn reset(&self) {
@@ -324,9 +321,25 @@ impl VirtioRngMmio {
         self.activated.store(state.activated, Ordering::Relaxed);
         self.interrupt_status
             .store(state.interrupt_status, Ordering::SeqCst);
+        // Keep the cursor even for a queue the driver had stopped: if it
+        // re-enables the same ring, the device continues where it was. The
+        // live config replaces this one before every pass; only a device
+        // reset starts again from zero.
+        let config = self
+            .queues
+            .lock()
+            .unwrap()
+            .get(QUEUE_RNG)
+            .map(|q| QueueConfig {
+                size: q.size,
+                desc_table_addr: q.desc_table_addr,
+                avail_ring_addr: q.avail_ring_addr,
+                used_ring_addr: q.used_ring_addr,
+                ready: q.ready,
+            });
         let processor = state
             .processor
-            .zip(self.queue_config(QUEUE_RNG))
+            .zip(config)
             .map(|(cursor, config)| VirtQueueProcessor::from_state(config, cursor));
         *self.processor.lock().unwrap() = processor;
     }
@@ -336,16 +349,14 @@ impl VirtioRngMmio {
     /// raised just before the snapshot captured the vCPUs exists nowhere
     /// else, and the guest would wait for it forever. The guest reads the
     /// status before acting, so a repeated interrupt is harmless.
-    pub fn reassert_pending_interrupt(&self) {
+    pub fn reassert_pending_interrupt(&self) -> MmioWriteResult {
         #[cfg(target_os = "linux")]
-        {
-            if self.interrupt_status.load(Ordering::SeqCst) == 0 {
-                return;
-            }
+        if self.interrupt_status.load(Ordering::SeqCst) != 0 {
             if let Some(evt) = self.irq_evt.lock().unwrap().as_ref() {
-                let _ = evt.write(1);
+                super::signal_irq(evt).map_err(crate::bus::MmioError::Interrupt)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -443,7 +454,7 @@ impl MmioDevice for VirtioRngMmio {
             reg::QUEUE_READY => self.q_write(|q| q.set_ready(val != 0)),
             reg::QUEUE_NOTIFY => {
                 self.notify_count.fetch_add(1, Ordering::Relaxed);
-                self.process_queue(val);
+                self.process_queue(val)?;
             }
             reg::INTERRUPT_ACK => {
                 self.interrupt_status.fetch_and(!val, Ordering::SeqCst);
@@ -530,11 +541,11 @@ mod tests {
         assert_eq!(dev.mmio_read(reg::QUEUE_READY, 4).unwrap(), 1);
         assert_eq!(dev.mmio_read(reg::QUEUE_NUM, 4).unwrap(), 64);
 
-        dev.trigger_interrupt();
+        dev.trigger_interrupt().unwrap();
         assert_eq!(dev.mmio_read(reg::INTERRUPT_STATUS, 4).unwrap(), 1);
         dev.mmio_write(reg::INTERRUPT_ACK, 1, 4).unwrap();
         assert_eq!(dev.mmio_read(reg::INTERRUPT_STATUS, 4).unwrap(), 0);
-        dev.trigger_interrupt();
+        dev.trigger_interrupt().unwrap();
 
         dev.mmio_write(reg::STATUS, 0, 4).unwrap();
         assert_eq!(dev.mmio_read(reg::STATUS, 4).unwrap(), 0);
@@ -706,7 +717,7 @@ mod tests {
         dev.mmio_write(reg::QUEUE_READY, 1, 4).unwrap();
         dev.mmio_write(reg::STATUS, status_bits::DRIVER_OK as u64, 4)
             .unwrap();
-        dev.trigger_interrupt();
+        dev.trigger_interrupt().unwrap();
 
         let state = dev.save();
         let mut restored = new_dev();
@@ -774,16 +785,74 @@ mod tests {
         assert_eq!(used.id, 1);
     }
 
+    /// A snapshot taken while the driver had stopped the queue (QueueReady
+    /// 0) keeps the cursor: when the driver re-enables the same ring, the
+    /// next request is served. With a one-entry ring, a device that started
+    /// again from zero would see the avail index 3 ahead and ignore the
+    /// ring on every kick. A device reset still starts from zero.
+    #[test]
+    fn restore_of_a_stopped_queue_continues_when_it_is_re_enabled() {
+        const DESC: u64 = 0x10_0000;
+        const AVAIL: u64 = 0x10_1000;
+        const USED: u64 = 0x10_2000;
+        const BUF: u64 = 0x10_3000;
+        let mem = new_mem();
+        mem.write_obj(
+            Descriptor {
+                addr: BUF,
+                len: 32,
+                flags: desc_flags::WRITE,
+                next: 0,
+            },
+            GuestAddress(DESC),
+        )
+        .unwrap();
+        mem.write_obj(0u16, GuestAddress(AVAIL + 4)).unwrap();
+        let publish = |idx: u16| {
+            mem.write_obj(AvailRing { flags: 0, idx }, GuestAddress(AVAIL))
+                .unwrap()
+        };
+        let used_idx = || mem.read_obj::<u16>(GuestAddress(USED + 2)).unwrap();
+        let dev = new_dev();
+        dev.set_guest_memory(mem.clone());
+        configure_queue(&dev, DESC, AVAIL, USED, 1);
+        for request in 1..=2 {
+            publish(request);
+            dev.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+            assert_eq!(used_idx(), request);
+        }
+        dev.mmio_write(reg::QUEUE_READY, 0, 4).unwrap();
+        assert_eq!(dev.mmio_read(reg::QUEUE_READY, 4).unwrap(), 0);
+        let state = dev.save();
+
+        let mut restored = new_dev();
+        restored.set_guest_memory(mem.clone());
+        restored.restore(state);
+        restored.mmio_write(reg::QUEUE_SEL, 0, 4).unwrap();
+        restored.mmio_write(reg::QUEUE_READY, 1, 4).unwrap();
+        publish(3);
+        restored.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+        assert_eq!(used_idx(), 3, "request 3 is served after re-enabling");
+
+        // A reset forgets the cursor; the driver's fresh ring starts at 0.
+        restored.mmio_write(reg::STATUS, 0, 4).unwrap();
+        mem.write_obj(0u16, GuestAddress(USED + 2)).unwrap();
+        configure_queue(&restored, DESC, AVAIL, USED, 1);
+        publish(1);
+        restored.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+        assert_eq!(used_idx(), 1, "after a reset the ring starts from zero");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn restored_pending_interrupt_is_raised_again() {
         let dev = new_dev();
         let evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).expect("evt");
         dev.set_irq_evt(evt.try_clone().expect("clone evt"));
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert!(evt.read().is_err(), "nothing pending, nothing raised");
         dev.interrupt_status.store(1, Ordering::SeqCst);
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert_eq!(evt.read().expect("interrupt raised"), 1);
     }
 

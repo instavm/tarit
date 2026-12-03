@@ -41,14 +41,25 @@ _CLEANUP_SLOTS = threading.BoundedSemaphore(16)
 TERMINAL_EXECUTION_STATUS = {"completed", "failed"}
 
 
-@dataclass(frozen=True)
 class TaritApiError(Exception):
-    operation: str
-    status_code: int
-    message: str
+    """The server refused a request, or answered with something unusable."""
+
+    # Not a frozen dataclass: contextlib and unittest assign `__traceback__` on the exceptions
+    # that pass through them, and a frozen instance turns that into FrozenInstanceError.
+    def __init__(self, operation: str, status_code: int, message: str) -> None:
+        super().__init__(operation, status_code, message)
+        self.operation = operation
+        self.status_code = status_code
+        self.message = message
 
     def __str__(self) -> str:
         return f"{self.operation} failed with HTTP {self.status_code}: {self.message}"
+
+    def __eq__(self, other: object) -> bool:
+        return type(other) is type(self) and other.args == self.args
+
+    def __hash__(self) -> int:
+        return hash(self.args)
 
 
 class TaritDeadlineExceeded(TimeoutError):
