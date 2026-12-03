@@ -46,7 +46,7 @@ impl ShareRepository {
 
     pub async fn get(&self, id: Uuid) -> Result<Option<ShareRecord>, OrchError> {
         if let Some(fleet) = &self.fleet {
-            return fleet.get_share(id).await.map_err(map_fleet_error);
+            return fleet_call("fleet get_share", fleet.get_share(id)).await;
         }
         let store = self
             .local
@@ -61,7 +61,7 @@ impl ShareRepository {
 
     pub async fn get_by_slug(&self, slug: &str) -> Result<Option<ShareRecord>, OrchError> {
         if let Some(fleet) = &self.fleet {
-            return fleet.get_share_by_slug(slug).await.map_err(map_fleet_error);
+            return fleet_call("fleet get_share_by_slug", fleet.get_share_by_slug(slug)).await;
         }
         let store = self
             .local
@@ -72,7 +72,7 @@ impl ShareRepository {
 
     pub async fn insert(&self, share: &ShareRecord) -> Result<(), OrchError> {
         if let Some(fleet) = &self.fleet {
-            return fleet.insert_share(share).await.map_err(map_fleet_error);
+            return fleet_call("fleet insert_share", fleet.insert_share(share)).await;
         }
         let store = self
             .local
@@ -83,10 +83,11 @@ impl ShareRepository {
 
     pub async fn insert_for_vm(&self, share: &ShareRecord, vm: &VmRecord) -> Result<(), OrchError> {
         if let Some(fleet) = &self.fleet {
-            return fleet
-                .insert_share_for_vm(share, vm)
-                .await
-                .map_err(map_fleet_error);
+            return fleet_call(
+                "fleet insert_share_for_vm",
+                fleet.insert_share_for_vm(share, vm),
+            )
+            .await;
         }
         self.local
             .lock()
@@ -102,10 +103,11 @@ impl ShareRepository {
         vm: &VmRecord,
     ) -> Result<(), OrchError> {
         if let Some(fleet) = &self.fleet {
-            return fleet
-                .update_share_for_vm_if_current(share, expected_token_version, vm)
-                .await
-                .map_err(map_fleet_error);
+            return fleet_call(
+                "fleet update_share_for_vm_if_current",
+                fleet.update_share_for_vm_if_current(share, expected_token_version, vm),
+            )
+            .await;
         }
         self.local
             .lock()
@@ -116,7 +118,7 @@ impl ShareRepository {
 
     pub async fn update(&self, share: &ShareRecord) -> Result<(), OrchError> {
         if let Some(fleet) = &self.fleet {
-            return fleet.update_share(share).await.map_err(map_fleet_error);
+            return fleet_call("fleet update_share", fleet.update_share(share)).await;
         }
         let store = self
             .local
@@ -131,10 +133,11 @@ impl ShareRepository {
         expected_token_version: u64,
     ) -> Result<(), OrchError> {
         if let Some(fleet) = &self.fleet {
-            return fleet
-                .update_share_if_current(share, expected_token_version)
-                .await
-                .map_err(map_fleet_error);
+            return fleet_call(
+                "fleet update_share_if_current",
+                fleet.update_share_if_current(share, expected_token_version),
+            )
+            .await;
         }
         let store = self
             .local
@@ -147,7 +150,7 @@ impl ShareRepository {
 
     pub async fn list(&self, owner_key: &str) -> Result<Vec<ShareRecord>, OrchError> {
         if let Some(fleet) = &self.fleet {
-            return fleet.list_shares(owner_key).await.map_err(map_fleet_error);
+            return fleet_call("fleet list_shares", fleet.list_shares(owner_key)).await;
         }
         let store = self
             .local
@@ -165,11 +168,23 @@ fn map_store_error(error: StoreError) -> OrchError {
     }
 }
 
-fn map_fleet_error(error: FleetError) -> OrchError {
+/// Run one fleet share call within the fleet lookup deadline. Updates and
+/// revocations hold the node-wide `mutation_lock` across their calls, so an
+/// unbounded call would stall every share mutation on this node with it.
+async fn fleet_call<T>(
+    context: &str,
+    call: impl std::future::Future<Output = Result<T, FleetError>>,
+) -> Result<T, OrchError> {
+    cluster::fleet_lookup(context, call)
+        .await?
+        .map_err(|error| map_fleet_error(context, error))
+}
+
+fn map_fleet_error(context: &str, error: FleetError) -> OrchError {
     match error {
         FleetError::NotFound => OrchError::NotFound("share not found".into()),
         FleetError::Conflict(message) => OrchError::Conflict(message),
-        error => OrchError::Internal(format!("share fleet: {error}")),
+        error => cluster::fleet_error(context, error),
     }
 }
 
@@ -675,6 +690,28 @@ mod tests {
     };
     use time::SignedDuration;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn a_fleet_outage_is_503_and_rejections_keep_their_status() {
+        let outage = super::map_fleet_error(
+            "fleet update_share_if_current",
+            crate::cluster::refused_fleet_error().await,
+        );
+        assert_eq!(outage.http_status(), 503, "{outage}");
+        assert!(crate::cluster::is_fleet_outage(&outage), "{outage}");
+        let missing = super::map_fleet_error("fleet get_share", tarit_fleet::FleetError::NotFound);
+        assert_eq!(missing.http_status(), 404);
+        let raced = super::map_fleet_error(
+            "fleet update_share_if_current",
+            tarit_fleet::FleetError::Conflict("share changed".into()),
+        );
+        assert_eq!(raced.http_status(), 409);
+        let broken = super::map_fleet_error(
+            "fleet get_share",
+            tarit_fleet::FleetError::InvalidShareRow("bad".into()),
+        );
+        assert_eq!(broken.http_status(), 500);
+    }
 
     fn test_private_share(token_version: u64) -> ShareRecord {
         let now = Timestamp::now();

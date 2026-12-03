@@ -144,6 +144,23 @@ pub(crate) fn is_fleet_outage(error: &OrchError) -> bool {
     matches!(error, OrchError::Unavailable(message) if message.starts_with(FLEET_OUTAGE))
 }
 
+/// A real fleet error for a database that refuses connections, for tests of
+/// how callers map an outage.
+#[cfg(test)]
+pub(crate) async fn refused_fleet_error() -> tarit_fleet::FleetError {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let url = format!("postgres://u:p@127.0.0.1:{port}/tarit?sslmode=disable");
+    let error = tarit_fleet::PostgresFleet::connect_with_replication_policy(&url, 1, 1)
+        .await
+        .err()
+        .expect("nothing listens on the port");
+    assert!(error.is_unavailable(), "{error:?}");
+    error
+}
+
 /// Resolve the owner of `id`. In cluster mode the fleet ownership map is
 /// authoritative and unavailable authority fails closed: an unreachable fleet
 /// store answers 503 within [`FLEET_LOOKUP_DEADLINE`]. Single-host mode
