@@ -13,8 +13,14 @@
 #     "systemctl stop" or cgroup-wide kill cannot reach them.
 # On the next start taritd re-adopts every VMM that is still running.
 #
-# To stop the VMs on this node as well, drain it first (docs/UPGRADING.md),
-# or start taritd once with TARIT_REAP_ON_SHUTDOWN=true and stop it.
+# The reaping setting is read when taritd starts. A taritd that was started
+# with reaping on (the default before 0.2.0, and without TARIT_PRODUCTION)
+# stops its VMs on its next stop even after this file changes: drain the node
+# before that first restart (docs/UPGRADING.md).
+#
+# Set TARIT_VM_CGROUP_PARENT only while the node runs no VMs. A VMM that is
+# not in <parent>/tarit-<id> when taritd starts is not re-adopted: it is
+# stopped and its VM marked failed.
 
 [Unit]
 Description=Tarit orchestrator (taritd)
@@ -28,7 +34,10 @@ EnvironmentFile=/etc/tarit/taritd.env
 # The VM cgroup parent lives outside this unit and does not survive a reboot.
 # Keep this path equal to TARIT_VM_CGROUP_PARENT.
 ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/tarit
-ExecStartPre=/bin/sh -c 'echo "+cpu +memory +pids +io" > /sys/fs/cgroup/cgroup.subtree_control'
+# cpu, memory and pids are required. io is needed only for the
+# TARIT_VM_IO_* limits and is enabled where the kernel offers it.
+ExecStartPre=/bin/sh -c 'echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control'
+ExecStartPre=/bin/sh -c 'if grep -qw io /sys/fs/cgroup/cgroup.controllers; then echo +io > /sys/fs/cgroup/cgroup.subtree_control; fi'
 ExecStart=/usr/local/bin/taritd serve
 KillMode=process
 KillSignal=SIGTERM
