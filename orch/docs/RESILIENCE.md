@@ -225,11 +225,11 @@ any check fails.
 |---|---|---|
 | `taritd_sigkill` | SIGKILL one taritd, restart it | peers mark it down within 25 s; its VMMs keep running; its VMs answer 503 through peers; it serves them again after restart |
 | `node_freeze` | SIGSTOP one taritd for 45 s | marked down within 25 s; a create lands on a live node; after SIGCONT it still owns and serves its VMs |
-| `pg_stop` | stop PostgreSQL for 30 s | owners still run commands in their own VMs; requests fail within 10 s; no taritd exits; all nodes healthy within 60 s of PostgreSQL returning |
+| `pg_stop` | stop PostgreSQL for 30 s | requests for VMs answer 503 within 10 s, because ownership cannot be confirmed (fail closed); no taritd exits; all nodes healthy within 60 s of PostgreSQL returning |
 | `pg_blackhole` | `docker pause` PostgreSQL for 30 s (connections hang instead of failing) | same as `pg_stop` |
 | `leader_kill` | SIGKILL the autoscaler leader | the lease moves to a survivor within 50 s |
 | `vmm_kill` | SIGKILL one VMM | the VM is reported as failed, not as missing, and can be deleted |
-| `restart_keeps_vms` | each node in turn: SIGTERM with `TARIT_REAP_ON_SHUTDOWN=false`, then start again, optionally with `--upgrade-taritd` | VMMs survive the stop; every VM answers with its data afterwards |
+| `restart_keeps_vms` | each node in turn: SIGTERM with `TARIT_REAP_ON_SHUTDOWN=false`, then start again, optionally with `--upgrade-taritd`, and with `--upgrade-vmm` after replacing the VMM binary by rename | VMMs survive the stop; every VM answers with its data afterwards; with `--upgrade-vmm`, running VMMs keep the old binary and a new VM runs the new one |
 | `hibernate_failover` | hibernate a VM, SIGKILL its owner, wake it through another node, restart the old owner | the VM wakes elsewhere with its data; the old owner starts again; one VMM runs the VM |
 | `deleted_vm_stays_deleted` | as above, then delete the woken VM before the old owner restarts | the VM does not reappear; every node answers 404 |
 | `cordon_drain` | `taritd node cordon` one node, `node drain` it with a short timeout, then `node uncordon` it | a create sent to the cordoned node lands elsewhere; its VMs keep answering; drain exits non-zero while VMs remain; `node ls` shows it cordoned; after uncordon it takes creates again. Skipped when taritd has no `node` command |

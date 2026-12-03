@@ -61,6 +61,8 @@ class Fleet:
     def __init__(self, a):
         self.a = a
         self.run = os.path.abspath(a.work_dir)
+        # Nodes run a private copy, so --upgrade-vmm can replace it in place.
+        self.vmm_bin = f"{self.run}/vmm"
         self.out = os.path.abspath(a.out_dir)
         self.n = a.nodes
         self.api = [a.base_port + i for i in range(self.n)]
@@ -167,7 +169,7 @@ class Fleet:
             TARIT_LISTEN=f"127.0.0.1:{self.api[i]}", TARIT_PEER_LISTEN=f"127.0.0.1:{self.peer[i]}",
             TARIT_RPC_ADDR=f"http://127.0.0.1:{self.peer[i]}", TARIT_ALLOW_INSECURE_PEER_HTTP="1",
             TARIT_HOST_ID=self.hosts[i], TARIT_SOCKET_DIR=f"{nd}/sockets", TARIT_DB=f"{nd}/taritd.sqlite",
-            TARIT_IMAGES_DIR=f"{nd}/images", TARIT_VMM_BIN=os.path.abspath(self.a.vmm),
+            TARIT_IMAGES_DIR=f"{nd}/images", TARIT_VMM_BIN=self.vmm_bin,
             TARIT_KERNEL=os.path.abspath(self.a.kernel), TARIT_ROOTFS=f"{self.run}/rootfs.ext4",
             TARIT_CONFIG=f"{nd}/none.toml", TARIT_WARM_POOL="0",
             TARIT_MAX_VMS=str(self.a.vms_per_node + 2),
@@ -386,8 +388,10 @@ class Fleet:
         time.sleep(3)
         sample = list(self.vms.items())[: self.n]
         local = {v[:8]: self.exec_vm(o, v, timeout=30) for v, o in sample}
-        self.check(sc, "the owner node still runs commands in its own VMs",
-                   all(r[0] for r in local.values()),
+        # Ownership is unconfirmable without the fleet store, so the owner
+        # fails closed: 503, not 500, and never a command on an unconfirmed VM.
+        self.check(sc, "requests for VMs answer 503 while ownership cannot be confirmed",
+                   all(r[1] == 503 for r in local.values()),
                    {k: (r[1], round(r[3], 1)) for k, r in local.items()})
         slow = {k: round(r[3], 1) for k, r in local.items() if r[3] > 10}
         self.check(sc, "requests fail fast instead of hanging", not slow, slow or "")
@@ -437,9 +441,29 @@ class Fleet:
         d = self.req(i, "DELETE", f"/v1/vms/{vm}")[0]
         self.check(sc, "the failed VM can be deleted", d in (204, 404), d)
 
+    def replace_vmm(self, new):
+        """Install `new` over the nodes' VMM binary by rename, as `make install`
+        does: running VMMs keep the old file, later starts use the new one."""
+        staged = f"{self.vmm_bin}.new"
+        shutil.copy2(new, staged)
+        os.replace(staged, self.vmm_bin)
+
+    def vmm_exe(self, pid):
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return None
+
     def sc_restart_keeps_vms(self, sc):
         """The in-place upgrade path: stop taritd without reaping, start it again
-        (optionally a different binary), and keep every VM."""
+        (optionally a different taritd and VMM binary), and keep every VM."""
+        if self.a.upgrade_vmm:
+            old = self.vmm_pids()
+            self.replace_vmm(os.path.abspath(self.a.upgrade_vmm))
+            exes = {pid: self.vmm_exe(pid) for pid in old}
+            self.check(sc, "running VMMs keep the old binary after it is replaced",
+                       old and all(e and e.endswith(" (deleted)") for e in exes.values()),
+                       sorted(set(exes.values()), key=str))
         for i in range(self.n):
             victims = [v for v, o in self.vms.items() if o == i]
             self.fault = i
@@ -461,6 +485,13 @@ class Fleet:
             lost = [v[:8] for v in victims if not self.marker_ok(i, v)]
             self.check(sc, f"{self.hosts[i]}: VM data survived the restart", not lost, lost or "")
             self.fault = None
+        if self.a.upgrade_vmm:
+            vm = self.create_vm(0, marker=False, track=False)
+            exes = [self.vmm_exe(pid) for pid in self.vmm_pids(vm=vm)] if vm else []
+            self.check(sc, "a VM created after the upgrade runs the new VMM binary",
+                       exes and all(e == self.vmm_bin for e in exes), exes)
+            if vm:
+                self.req(0, "DELETE", f"/v1/vms/{vm}")
 
     def hibernate(self, node, vm):
         s, j, _ = self.req(node, "POST", f"/v1/vms/{vm}/hibernate", timeout=120)
@@ -587,6 +618,7 @@ class Fleet:
         shutil.rmtree(self.run, ignore_errors=True)
         os.makedirs(self.run)
         os.makedirs(self.out, exist_ok=True)
+        shutil.copy2(self.a.vmm, self.vmm_bin)
         self.sh(f"cp --reflink=auto --sparse=always {self.a.rootfs} {self.run}/rootfs.ext4", check=True)
         if self.a.oci_image:
             self.build_image()
@@ -615,7 +647,7 @@ class Fleet:
         nd = f"{self.run}/node1"
         os.makedirs(f"{nd}/sockets", exist_ok=True)
         env = dict(os.environ, TARIT_DB=f"{nd}/taritd.sqlite", TARIT_IMAGES_DIR=f"{nd}/images",
-                   TARIT_SOCKET_DIR=f"{nd}/sockets", TARIT_VMM_BIN=os.path.abspath(self.a.vmm),
+                   TARIT_SOCKET_DIR=f"{nd}/sockets", TARIT_VMM_BIN=self.vmm_bin,
                    TARIT_VMM_AGENT=os.path.abspath(self.a.vmm_agent), TARIT_KERNEL=os.path.abspath(self.a.kernel),
                    TARIT_ROOTFS=f"{self.run}/rootfs.ext4", TARIT_CONFIG=f"{nd}/none.toml")
         self.log(f"building image {self.a.oci_image} on {self.hosts[0]}")
@@ -698,6 +730,7 @@ def parse():
     p.add_argument("--oci-image", help="OCI reference (e.g. ubuntu:24.04) to admit for the hibernate scenarios; "
                    "needs skopeo and umoci")
     p.add_argument("--upgrade-taritd", help="taritd binary each node switches to in restart_keeps_vms")
+    p.add_argument("--upgrade-vmm", help="VMM binary installed by rename before restart_keeps_vms restarts the nodes")
     p.add_argument("--nodes", type=int, default=3)
     p.add_argument("--artifact-replicas", type=int, default=2,
                    help="TARIT_ARTIFACT_MIN_REPLICAS, one failure domain each; 1 makes owner-loss recovery impossible")
