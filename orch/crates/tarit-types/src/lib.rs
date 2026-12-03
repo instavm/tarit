@@ -543,6 +543,8 @@ pub struct ForkVmResponse {
 pub enum ForkOperationStatus {
     Preparing,
     Committed,
+    /// The local child reached Error before the fork committed.
+    Failed,
 }
 
 impl ForkOperationStatus {
@@ -550,6 +552,7 @@ impl ForkOperationStatus {
         match self {
             Self::Preparing => "preparing",
             Self::Committed => "committed",
+            Self::Failed => "failed",
         }
     }
 
@@ -557,6 +560,7 @@ impl ForkOperationStatus {
         match value {
             "preparing" => Some(Self::Preparing),
             "committed" => Some(Self::Committed),
+            "failed" => Some(Self::Failed),
             _ => None,
         }
     }

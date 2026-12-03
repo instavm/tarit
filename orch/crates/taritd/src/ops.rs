@@ -3087,8 +3087,7 @@ async fn hibernate_local_owned(
 ) -> Result<VmRecord, OrchError> {
     // Activation cleanup must not retire the newly captured wake image before
     // prepare_hibernation has installed its durable binding.
-    let activation = activation_gate(state, id)?;
-    let _activation = activation.lock().await;
+    task.hold_activation(activation_gate(state, id)?.lock_owned().await);
     let _operation = lock_live_operation_gate(state, id).await?;
     let current = ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
     crate::api::ensure_vm_ancestry_owner(&identity.tenant, &current)?;
@@ -3441,6 +3440,7 @@ type ActivationGateMap =
 
 /// Owns one caller's place in activation serialization, including time spent
 /// waiting. The map entry survives until the final caller releases its lease.
+#[derive(Debug)]
 pub(crate) struct ActivationGate {
     id: Uuid,
     gates: Arc<ActivationGateMap>,
@@ -3486,6 +3486,7 @@ impl ActivationGate {
 /// An activation guard that owns its lease. Fields drop in declaration order:
 /// the gate is unlocked first, then the lease is released (and the map entry
 /// retired if this was the final lease).
+#[derive(Debug)]
 pub(crate) struct OwnedActivationGuard {
     _guard: tokio::sync::OwnedMutexGuard<()>,
     _lease: ActivationGate,
@@ -3569,12 +3570,12 @@ async fn ensure_active_local_checked(
     wake_tenant: &str,
     check: impl FnOnce(&VmRecord) -> Result<(), OrchError>,
 ) -> Result<VmRecord, OrchError> {
-    let gate = activation_gate(state, id)?;
-    let _activation = gate.lock().await;
+    let activation = activation_gate(state, id)?.lock_owned().await;
     let current = get_local(state, id)?;
     check(&current)?;
     let active = if current.status == VmStatus::Hibernated {
-        resume_hibernated_local_locked(state, id, wake_tenant, false).await?
+        // The wake worker stamps the use before it releases the gate.
+        wake_hibernated_local(state, current, wake_tenant, false, activation).await?
     } else {
         if current.status == VmStatus::Running {
             cleanup_hibernation_snapshots_for_vm(state, id).await?;
@@ -3594,18 +3595,7 @@ async fn resume_hibernated_local(
     tenant: &str,
     allow_degraded_artifact: bool,
 ) -> Result<VmRecord, OrchError> {
-    let gate = activation_gate(state, id)?;
-    let _activation = gate.lock().await;
-    resume_hibernated_local_locked(state, id, tenant, allow_degraded_artifact).await
-}
-
-/// Caller holds the activation gate.
-async fn resume_hibernated_local_locked(
-    state: &AppState,
-    id: Uuid,
-    tenant: &str,
-    allow_degraded_artifact: bool,
-) -> Result<VmRecord, OrchError> {
+    let activation = activation_gate(state, id)?.lock_owned().await;
     // A waiter in the same ingress burst observes the first caller's durable
     // publication and never starts a second VMM.
     let current = get_local(state, id)?;
@@ -3619,8 +3609,50 @@ async fn resume_hibernated_local_locked(
             )))
         };
     }
+    wake_hibernated_local(state, current, tenant, allow_degraded_artifact, activation).await
+}
+
+async fn wake_hibernated_local(
+    state: &AppState,
+    current: VmRecord,
+    tenant: &str,
+    allow_degraded_artifact: bool,
+    activation: OwnedActivationGuard,
+) -> Result<VmRecord, OrchError> {
     crate::api::ensure_vm_ancestry_owner(tenant, &current)?;
+    let worker_state = state.clone();
     let owner_key = tenant.to_owned();
+    run_supervised_lifecycle(state, current.id, move |task| async move {
+        task.hold_activation(activation);
+        // DELETE/shutdown wait for the wake, then perform their ordinary teardown.
+        // A restore refusal is the request's result, not a failure of that wait.
+        let id = current.id;
+        let woken = restore_hibernated_vm(
+            &worker_state,
+            current,
+            owner_key,
+            allow_degraded_artifact,
+            &task,
+        )
+        .await;
+        if woken.is_ok() {
+            // Stamp the use while this worker still holds the activation gate,
+            // so an idle hibernation cannot slip in before the caller's use.
+            worker_state.activity.touch(id);
+        }
+        Ok(woken)
+    })
+    .await?
+}
+
+async fn restore_hibernated_vm(
+    state: &AppState,
+    current: VmRecord,
+    owner_key: String,
+    allow_degraded_artifact: bool,
+    task: &OwnedTaskControl,
+) -> Result<VmRecord, OrchError> {
+    let id = current.id;
     let desired_egress = {
         let store = state
             .store
@@ -3734,6 +3766,15 @@ async fn resume_hibernated_local_locked(
         Err(error) => return Err(error),
     };
     let boot = ticket.identity();
+    task.attach_boot(boot.clone());
+    if task.is_cancelled() {
+        state.supervisor.abort_unstarted_boot(&ticket).await;
+        return Err(release_failed_activation_reservation(
+            state,
+            id,
+            lifecycle_cancelled_error(),
+        ));
+    }
     let path = hibernation.snapshot_path.clone();
     let shape = restore_config.resource_shape();
     let supervisor = Arc::clone(&state.supervisor);
@@ -3960,7 +4001,7 @@ pub(crate) async fn rollback_local(
     run_supervised_lifecycle(state, id, move |task| async move {
         rollback_local_owned(&worker_state, id, &tenant, snapshot_id, &task).await
     })
-    .await
+    .await?
 }
 
 async fn rollback_local_owned(
@@ -3969,18 +4010,31 @@ async fn rollback_local_owned(
     tenant: &str,
     snapshot_id: Uuid,
     task: &OwnedTaskControl,
-) -> Result<VmRecord, OrchError> {
+) -> Result<Result<VmRecord, OrchError>, OrchError> {
     // Held across the stop and the start, so every request for the VM waits
-    // and then finds it running from the snapshot.
-    let activation = activation_gate(state, id)?;
-    let _activation = activation.lock().await;
+    // and then finds it running from the snapshot. The task holds it until
+    // its registry entry is removed, so a queued wake cannot collide with it.
+    task.hold_activation(activation_gate(state, id)?.lock_owned().await);
     hibernate_onto_snapshot(state, id, tenant, snapshot_id, task).await?;
-    resume_hibernated_local_locked(state, id, tenant, false)
-        .await
-        .inspect_err(|error| {
-            tracing::warn!(vm = %id, %snapshot_id, %error,
-                "rolled-back VM did not start; it is hibernated on the snapshot");
-        })
+    let hibernated = get_local(state, id)?;
+    if hibernated.status != VmStatus::Hibernated {
+        return Err(OrchError::Conflict(format!(
+            "cannot activate VM {id} from {}",
+            hibernated.status.as_str()
+        )));
+    }
+    crate::api::ensure_vm_ancestry_owner(tenant, &hibernated)?;
+    // As for a wake, a start that fails or is cancelled (DELETE, shutdown)
+    // leaves the VM hibernated on the snapshot. That is the request's result,
+    // not a failure of the worker that DELETE or shutdown waits for.
+    Ok(
+        restore_hibernated_vm(state, hibernated, tenant.to_owned(), false, task)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(vm = %id, %snapshot_id, %error,
+                    "rolled-back VM did not start; it is hibernated on the snapshot");
+            }),
+    )
 }
 
 /// The first half of a rollback: stop the running VM and leave it hibernated
@@ -5859,7 +5913,7 @@ mod tests {
     use std::io::{Read, Write};
     #[cfg(target_os = "linux")]
     use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::sync::{Mutex, RwLock};
@@ -9120,7 +9174,13 @@ mod tests {
     }
 
     fn test_state_with_durable_writer() -> (AppState, tokio::sync::mpsc::Receiver<StoreWrite>) {
-        let config = Config {
+        test_state_with_config(|_| {})
+    }
+
+    fn test_state_with_config(
+        configure: impl FnOnce(&mut Config),
+    ) -> (AppState, tokio::sync::mpsc::Receiver<StoreWrite>) {
+        let mut config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             api_keys: ApiKeyRegistry::from_plaintext_entries(vec![(
                 "test-key".into(),
@@ -9186,6 +9246,7 @@ mod tests {
             share_idle_timeout_secs: 1,
             share_private_forward_headers: None,
         };
+        configure(&mut config);
         let (store_tx, store_rx) = tokio::sync::mpsc::channel(128);
         let scheduler = Arc::new(Scheduler::new(config.clone()));
         let store = Arc::new(Mutex::new(Store::open(":memory:").unwrap()));
@@ -9841,12 +9902,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn failed_hibernated_wake_releases_its_boot_reservation() {
+    fn insert_hibernated_vm(state: &AppState, root: &Path) -> VmRecord {
         use sha2::Digest as _;
 
-        let (state, _writes) = test_state_with_durable_writer();
-        let id = insert_running_vm(&state);
+        let id = insert_running_vm(state);
         let record = {
             let mut cache = state.vm_cache.write().unwrap();
             let record = cache.get_mut(&id).unwrap();
@@ -9854,8 +9913,7 @@ mod tests {
             record.clone()
         };
         let now = Timestamp::now();
-        let root = PathBuf::from(format!("target/hibernated-wake-failure-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root).unwrap();
         let snapshot_path = root.join("vm.snap");
         let header = [0_u8; 32];
         let memory = b"hibernated RAM image";
@@ -9878,30 +9936,6 @@ mod tests {
         };
         let manifest_path = PathBuf::from(format!("{}.integrity", snapshot_path.display()));
         std::fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
-        let volume = tarit_types::VolumeRecord {
-            id: Uuid::new_v4(),
-            owner_key: "test".into(),
-            name: "data".into(),
-            provider: "local_block".into(),
-            storage_class: tarit_types::VolumeStorageClass::Block,
-            size_bytes: 4 * 1024 * 1024,
-            status: tarit_types::VolumeStatus::Available,
-            capabilities: tarit_types::VolumeCapabilities {
-                read_only_many: true,
-                read_write_once: true,
-                read_write_many: false,
-                snapshots: false,
-                clones: false,
-            },
-            host_id: Some(state.config.host_id.clone()),
-            region: None,
-            zone: None,
-            generation: 1,
-            revision: 1,
-            last_error: None,
-            created_at: now,
-            updated_at: now,
-        };
         {
             let store = state.store.lock().unwrap();
             store.insert_vm(&record).unwrap();
@@ -9935,6 +9969,42 @@ mod tests {
                     updated_at: now,
                 })
                 .unwrap();
+        }
+        record
+    }
+
+    #[test]
+    fn failed_hibernated_wake_releases_its_boot_reservation() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let root = PathBuf::from(format!("target/hibernated-wake-failure-{}", Uuid::new_v4()));
+        let id = insert_hibernated_vm(&state, &root).id;
+        let now = Timestamp::now();
+        let volume = tarit_types::VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "test".into(),
+            name: "data".into(),
+            provider: "local_block".into(),
+            storage_class: tarit_types::VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: tarit_types::VolumeStatus::Available,
+            capabilities: tarit_types::VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: false,
+            },
+            host_id: Some(state.config.host_id.clone()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        {
+            let store = state.store.lock().unwrap();
             store.insert_volume(&volume).unwrap();
             // The attached volume has no backing device, so runtime preparation
             // fails after the wake has reserved scheduler capacity.
@@ -9965,6 +10035,110 @@ mod tests {
         }
         assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Hibernated);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn drop_share_during_restore(fail_first: bool) {
+        let root = PathBuf::from(format!("target/wake-{}", Uuid::new_v4()));
+        // PeerClient constructs a blocking reqwest client outside the daemon runtime.
+        let (state, _) = test_state_with_config(|config| {
+            config.socket_dir = root.clone();
+            config.vmm_bin =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wake_vmm.py");
+            config.share_domain = Some("shares.test".into());
+        });
+        let vm = insert_hibernated_vm(&state, &root);
+        test_runtime().block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                exercise_share_disconnect(&state, &vm, fail_first),
+            )
+            .await
+            .expect("disconnected wake and teardown timed out");
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn exercise_share_disconnect(state: &AppState, vm: &VmRecord, fail_first: bool) {
+        use axum::{body::Body, http::Request};
+        use tokio::{io::AsyncWriteExt, net::UnixListener};
+        use tower::ServiceExt as _;
+
+        let id = vm.id;
+        let repair = UnixListener::bind(state.config.socket_dir.join("repair.sock")).unwrap();
+        let share = tarit_types::ShareRecord {
+            id: Uuid::new_v4(),
+            slug: "test-wake".into(),
+            owner_key: "test".into(),
+            vm_id: id,
+            guest_port: 80,
+            visibility: tarit_types::ShareVisibility::Public,
+            token_version: 0,
+            revoked_at: None,
+            created_at: vm.created_at,
+            updated_at: vm.created_at,
+        };
+        state.shares.insert(&share).await.unwrap();
+        let request = Request::builder()
+            .uri("/")
+            .header("host", "test-wake.shares.test")
+            .body(Body::empty())
+            .unwrap();
+        let mut response = Box::pin(crate::share_gateway::router(state.clone()).oneshot(request));
+        let (mut first, _) = tokio::select! {
+            response = &mut response => panic!("share returned before restore: {response:?}"),
+            connection = repair.accept() => connection.unwrap(),
+        };
+        assert!(state.scheduler.is_reserved(id));
+        drop(response);
+        assert!(state.supervisor.has_owned_task(id));
+        first
+            .write_all(if fail_first { b"-" } else { b"+" })
+            .await
+            .unwrap();
+        // Waiting for the gate does not trigger a second wake.
+        drop(activation_gate(state, id).unwrap().lock_owned().await);
+        assert!(!state.supervisor.has_owned_task(id));
+        assert!(!state.supervisor.has_retained_boot(id));
+        if fail_first {
+            assert!(!state.scheduler.is_reserved(id));
+            assert!(!state.supervisor.is_running(id));
+            assert_eq!(get_local(state, id).unwrap().status, VmStatus::Hibernated);
+            assert!(state
+                .store
+                .lock()
+                .unwrap()
+                .get_hibernation("test", id)
+                .is_ok());
+            let retry = resume_local(state, id, "test");
+            let acknowledge = async {
+                let (mut next, _) = repair.accept().await.unwrap();
+                next.write_all(b"+").await.unwrap();
+            };
+            let (record, ()) = tokio::join!(retry, acknowledge);
+            assert_eq!(record.unwrap().status, VmStatus::Running);
+        }
+        assert!(state.supervisor.is_running(id));
+        assert_eq!(get_local(state, id).unwrap().status, VmStatus::Running);
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(store.get_vm(id).unwrap().status, VmStatus::Running);
+            assert!(store.get_hibernation("test", id).is_err());
+        }
+        let (code, stdout, ..) = exec_local(state, "test", vm, "probe".into(), 1000, None)
+            .await
+            .unwrap();
+        assert_eq!((code, stdout.as_str()), (0, "probe"));
+        stop_local(state, id).await.unwrap();
+    }
+
+    #[test]
+    fn disconnected_share_wake_publishes_reachable_vm() {
+        drop_share_during_restore(false);
+    }
+
+    #[test]
+    fn disconnected_failed_share_wake_releases_reservation_for_retry() {
+        drop_share_during_restore(true);
     }
 
     /// A peer restore names its destination id. When that id already belongs

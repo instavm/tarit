@@ -511,6 +511,9 @@ impl IntoResponse for ApiError {
             OrchError::Overloaded { message, .. } if message == "taritd is shutting down" => {
                 message.clone()
             }
+            OrchError::Unavailable(message) if message == cluster::HOOK_PEER_UNAVAILABLE => {
+                message.clone()
+            }
             OrchError::Unavailable(_) => "service unavailable".into(),
             OrchError::Internal(_) => "internal error".into(),
             OrchError::Vmm(_) | OrchError::ReflinkRequired(_) => "VM operation failed".into(),
@@ -2269,6 +2272,11 @@ async fn place_on_peer(
 ) -> Result<Option<VmRecord>, ApiError> {
     let candidates = cluster::place_candidates(state, req.vcpus, req.memory_mib).await;
     for rpc in candidates {
+        // An old peer may hand out a warm clone restored without the hook.
+        if let Err(error) = cluster::ensure_peer_repair_policy(state, &rpc).await {
+            tracing::debug!(peer = %rpc, "create: skipping peer: {error}");
+            continue;
+        }
         let peer = Arc::clone(&state.peer);
         let req = req.clone();
         let identity = identity.clone();
@@ -2358,10 +2366,19 @@ async fn restore_vm_after_quota(
     };
     let record = match on_peer {
         Some(rpc) => {
+            cluster::ensure_peer_repair_policy(state, &rpc).await?;
+            let require_hook = state.config.require_post_fork_hook;
             let peer = Arc::clone(&state.peer);
             let identity = identity.clone();
             tokio::task::spawn_blocking(move || {
-                peer.restore_remote(&rpc, &snapshot_path, id, &identity, target_memory_mib)
+                peer.restore_remote(
+                    &rpc,
+                    &snapshot_path,
+                    id,
+                    &identity,
+                    target_memory_mib,
+                    require_hook,
+                )
             })
             .await
             .map_err(|e| OrchError::Internal(format!("join: {e}")))??
@@ -2864,6 +2881,31 @@ async fn suspend_vm(
     Ok(Json(PublicVmRecord::from(vm)))
 }
 
+/// The peer's repair policy, checked only after the peer confirms the caller
+/// may see this VM, so the answer reveals nothing about another tenant's VM.
+async fn ensure_remote_repair_policy(
+    state: &AppState,
+    rpc: &cluster::PeerTarget,
+    id: Uuid,
+    identity: &ApiIdentity,
+) -> Result<(), OrchError> {
+    if !state.config.require_post_fork_hook {
+        return Ok(());
+    }
+    let peer = Arc::clone(&state.peer);
+    let target = rpc.clone();
+    let identity = identity.clone();
+    tokio::task::spawn_blocking(move || peer.get_remote(&target, id, &identity))
+        .await
+        .map_err(|e| OrchError::Internal(format!("join: {e}")))?
+        .map_err(|error| match error {
+            // Another tenant's VM answers as a missing one.
+            OrchError::Forbidden(_) => cluster::vm_not_found(state, id),
+            error => error,
+        })?;
+    cluster::ensure_peer_repair_policy(state, rpc).await
+}
+
 async fn hibernate_vm(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
@@ -2876,6 +2918,8 @@ async fn hibernate_vm(
             ops::hibernate_local(&state, id, &identity).await?
         }
         Owner::Remote(rpc) => {
+            // An old peer would save a guest that a strict restore then refuses.
+            ensure_remote_repair_policy(&state, &rpc, id, &identity).await?;
             let peer = Arc::clone(&state.peer);
             let identity = identity.clone();
             tokio::task::spawn_blocking(move || peer.hibernate_remote(&rpc, id, &identity))
@@ -2916,6 +2960,7 @@ async fn resume_vm(
             Err(error) => return Err(error.into()),
         },
         Ok(Owner::Remote(rpc)) => {
+            ensure_remote_repair_policy(&state, &rpc, id, &identity).await?;
             let peer = Arc::clone(&state.peer);
             let identity = identity.clone();
             tokio::task::spawn_blocking(move || peer.resume_remote(&rpc, id, &identity))
@@ -3228,6 +3273,12 @@ async fn fork_vm(
             ))
             .into());
         }
+        if operation.status == ForkOperationStatus::Failed {
+            return Err(OrchError::Conflict(format!(
+                "fork child {child_id} failed; use a new child id"
+            ))
+            .into());
+        }
         match get_vm_for_fork_replay(&state, &identity, child_id).await {
             Ok(child) => {
                 ensure_vm_ancestry_owner(&identity.tenant, &child)?;
@@ -3325,6 +3376,7 @@ async fn fork_vm(
                 OrchError::Internal(format!("cross-node fork lookup join: {error}"))
             })??;
             ensure_vm_ancestry_owner(&identity.tenant, &source)?;
+            cluster::ensure_peer_repair_policy(&state, rpc).await?;
             (source, Some(rpc.clone()))
         }
     };
@@ -3596,11 +3648,14 @@ async fn authorize_vm_action(
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
-            let rpc = rpc.clone();
+            let target = rpc.clone();
             let identity = identity.clone();
-            let vm = tokio::task::spawn_blocking(move || peer.get_remote(&rpc, vm_id, &identity))
-                .await
-                .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+            let vm =
+                tokio::task::spawn_blocking(move || peer.get_remote(&target, vm_id, &identity))
+                    .await
+                    .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+            // Exec can wake even if the authorized VM hibernates after this lookup.
+            cluster::ensure_peer_repair_policy(state, rpc).await?;
             Ok(vm)
         }
     }
@@ -5067,6 +5122,156 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mixed_fleet_requires_hook_advertisement_for_restore_fork_and_wake() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1")
+        );
+        let Some(url) = url else { return };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut front = test_state();
+        let identity = front.config.api_keys.resolve("tenant-a-key").unwrap();
+        let old_host = format!("old-{}", Uuid::new_v4());
+        let capable_host = format!("capable-{}", Uuid::new_v4());
+        let source_id = Uuid::new_v4();
+        insert_vm(&front, source_id, &identity.tenant, VmStatus::Running);
+        let mut source_vm = front.store.lock().unwrap().get_vm(source_id).unwrap();
+        source_vm.host_id = old_host.clone();
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+            // Either target would return 201 even on the unsafe legacy route.
+            let template = source_vm.clone();
+            let mut source = serde_json::to_value(&source_vm).unwrap();
+            source["owner_key"] = serde_json::json!(identity.tenant);
+            let peer = Router::new()
+                .route(
+                    "/internal/v1/vms/{id}",
+                    get(move || async move { Json(source) }),
+                )
+                .fallback(
+                    move |uri: axum::http::Uri,
+                          headers: axum::http::HeaderMap,
+                          Json(body): Json<serde_json::Value>| {
+                        let mut vm = template.clone();
+                        vm.id = serde_json::from_value(body["id"].clone()).unwrap();
+                        tx.send((
+                            headers["X-Tarit-Peer-Target-Session"]
+                                .to_str()
+                                .unwrap()
+                                .to_owned(),
+                            uri.path().to_owned(),
+                            body,
+                        ))
+                        .unwrap();
+                        async move { (StatusCode::CREATED, Json(vm)) }
+                    },
+                );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, peer).await.unwrap();
+            });
+            let mut owners = Vec::new();
+            for (host_id, advertises) in [(capable_host, true), (old_host, false)] {
+                let mut owner = front.clone();
+                owner.config.host_id = host_id;
+                let session = Uuid::new_v4();
+                let host = tarit_fleet::host_record_from_capacity(
+                    &owner.config.host_id,
+                    session,
+                    None,
+                    Some(format!("http://{addr}")),
+                    0,
+                    1,
+                    256,
+                );
+                fleet
+                    .upsert_host_with_repair_policy(&host, advertises)
+                    .await
+                    .unwrap();
+                let snapshot = snapshot_fixture(&owner, &identity.tenant, false);
+                owners.push((host, snapshot, advertises));
+            }
+            for (host, snapshot, advertises) in &owners {
+                for (strict, memory, expected_path) in [
+                    (true, None, "/internal/v1/restore-require-hook"),
+                    (true, Some(512), "/internal/v1/restore-require-hook"),
+                    (false, None, "/internal/v1/restore"),
+                    (false, Some(512), "/internal/v1/restore-memory-target"),
+                ] {
+                    front.config.require_post_fork_hook = strict;
+                    let id = Uuid::new_v4();
+                    let response = restore_vm(
+                        State(front.clone()),
+                        Extension(identity.clone()),
+                        Json(RestoreRequest {
+                            snapshot_id: snapshot.snapshot_id,
+                            id: Some(id),
+                            target_memory_mib: memory,
+                        }),
+                    )
+                    .await;
+                    if strict && !*advertises {
+                        let (status, body) = snapshot_error_response(response.err().unwrap()).await;
+                        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                        assert!(body.contains(cluster::HOOK_PEER_UNAVAILABLE));
+                        assert!(
+                            calls.try_recv().is_err(),
+                            "sent a strict restore to an old peer"
+                        );
+                    } else {
+                        let (status, vm) = response.unwrap_or_else(|e| panic!("{}", e.0));
+                        assert_eq!(status, StatusCode::CREATED);
+                        assert_eq!(vm.id, id);
+                        let (target_session, path, body) = calls.try_recv().unwrap();
+                        assert_eq!(target_session, host.boot_session_id.unwrap().to_string());
+                        assert_eq!(path, expected_path);
+                        assert_eq!(body["target_memory_mib"].as_u64(), memory);
+                    }
+                }
+            }
+            // The fork can read the old owner's source record, but neither it,
+            // an explicit wake nor a hibernation may send a mutating RPC to
+            // that process.
+            fleet.upsert_vm(&source_vm).await.unwrap();
+            front.config.require_post_fork_hook = true;
+            let app = router(front.clone());
+            let command = serde_json::json!({"vm_id":source_id,"command":"true","timeout_ms":1000});
+            for (path, body) in [
+                (format!("/v1/vms/{source_id}/fork"), serde_json::json!({})),
+                (format!("/v1/vms/{source_id}/resume"), serde_json::json!({})),
+                (
+                    format!("/v1/vms/{source_id}/hibernate"),
+                    serde_json::json!({}),
+                ),
+                ("/v1/execute".into(), command.clone()),
+                ("/v1/execute_async".into(), command),
+            ] {
+                let response = request_json(app.clone(), "POST", &path, "tenant-a-key", body).await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&body).contains(cluster::HOOK_PEER_UNAVAILABLE),
+                    "{path}"
+                );
+            }
+            assert!(calls.try_recv().is_err());
+            fleet.delete_vm(&source_vm).await.unwrap();
+            for (mut host, _, _) in owners {
+                host.healthy = false;
+                fleet.upsert_host(&host).await.unwrap();
+            }
+            server.abort();
+        });
+    }
+
+    #[test]
     fn fleet_snapshot_listing_and_delete_reach_the_owner_and_stay_tenant_scoped() {
         let url = std::env::var("TARIT_TEST_DATABASE_URL")
             .ok()
@@ -6518,52 +6723,74 @@ pub(crate) mod tests {
             serde_json::json!({"id": child_id}),
         ));
         assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    }
 
-        let failed_source = Uuid::new_v4();
-        let failed_child = Uuid::new_v4();
-        let failed_operation = ForkOperationRecord {
-            child_vm_id: failed_child,
-            source_vm_id: failed_source,
+    #[test]
+    fn failed_local_fork_replays_as_conflict_only_for_its_owner_and_source() {
+        let state = test_state();
+        let source = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let now = Timestamp::now();
+        let operation = ForkOperationRecord {
+            child_vm_id: child,
+            source_vm_id: source,
             owner_key: "tenant-a".into(),
-            source_host_id: state_check.config.host_id.clone(),
-            target_host_id: state_check.config.host_id.clone(),
-            target_boot_session_id: Some(state_check.config.host_session_id),
+            source_host_id: state.config.host_id.clone(),
+            target_host_id: state.config.host_id.clone(),
+            target_boot_session_id: Some(state.config.host_session_id),
             status: ForkOperationStatus::Preparing,
             child_created_at: None,
-            created_at: Timestamp::now(),
-            updated_at: Timestamp::now(),
+            created_at: now,
+            updated_at: now,
         };
-        state_check
+        state
             .store
             .lock()
             .unwrap()
-            .claim_fork_operation(
-                &failed_operation,
-                3,
-                Timestamp::now() + time::SignedDuration::minutes(1),
-            )
+            .claim_fork_operation(&operation, 3, now + time::SignedDuration::minutes(1))
             .unwrap();
-        insert_vm(&state_check, failed_child, "tenant-a", VmStatus::Error);
-        let failed_replay = rt.block_on(request_json(
-            app,
-            "POST",
-            &format!("/v1/vms/{failed_source}/fork"),
-            "tenant-a-key",
-            serde_json::json!({"id": failed_child}),
-        ));
-        assert_eq!(failed_replay.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let app = router(state.clone());
+        let rt = test_runtime();
+        let replay = |source, key| {
+            rt.block_on(request_json(
+                app.clone(),
+                "POST",
+                &format!("/v1/vms/{source}/fork"),
+                key,
+                serde_json::json!({"id": child}),
+            ))
+        };
+
+        insert_vm(&state, child, "tenant-a", VmStatus::Creating);
         assert_eq!(
-            state_check
-                .store
-                .lock()
-                .unwrap()
-                .get_fork_operation(failed_child)
-                .unwrap()
-                .unwrap()
-                .status,
-            ForkOperationStatus::Preparing,
-            "an errored child must not be committed by retry recovery"
+            replay(source, "tenant-a-key").status(),
+            StatusCode::SERVICE_UNAVAILABLE
         );
+        let mut record = state.store.lock().unwrap().get_vm(child).unwrap();
+        record.status = VmStatus::Error;
+        record.revision += 1;
+        record.updated_at = Timestamp::now();
+        state.store.lock().unwrap().insert_vm(&record).unwrap();
+        state.vm_cache.write().unwrap().insert(child, record);
+        for _ in 0..2 {
+            let response = replay(source, "tenant-a-key");
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = rt
+                .block_on(to_bytes(response.into_body(), usize::MAX))
+                .unwrap();
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains("use a new child id"));
+        }
+        assert_eq!(replay(source, "admin-key").status(), StatusCode::NOT_FOUND);
+        let response = replay(Uuid::new_v4(), "tenant-a-key");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = rt
+            .block_on(to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .contains("bound to source"));
     }
 
     #[test]

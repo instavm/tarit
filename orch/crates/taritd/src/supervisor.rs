@@ -3202,6 +3202,8 @@ pub(crate) struct OwnedTaskControl {
     terminal_converged: AtomicBool,
     cancellation: (Mutex<bool>, Condvar),
     completion: (Mutex<Option<Result<(), String>>>, Condvar),
+    // Keep queued wakes behind this worker until its registry entry is removed.
+    activation: std::sync::OnceLock<crate::ops::OwnedActivationGuard>,
     /// The boot this worker registered, so a worker failure cleans up exactly
     /// that boot and never whatever later holds the same VM id.
     boot: Mutex<Option<BootIdentity>>,
@@ -3214,8 +3216,15 @@ impl OwnedTaskControl {
             terminal_converged: AtomicBool::new(false),
             cancellation: (Mutex::new(false), Condvar::new()),
             completion: (Mutex::new(None), Condvar::new()),
+            activation: Default::default(),
             boot: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn hold_activation(&self, guard: crate::ops::OwnedActivationGuard) {
+        self.activation
+            .set(guard)
+            .expect("one activation guard per lifecycle");
     }
 
     pub(crate) fn attach_boot(&self, boot: BootIdentity) {
@@ -4277,7 +4286,7 @@ impl VmmSupervisor {
         vm_config: &VmSpawnConfig,
         snapshot_path: Option<&Path>,
     ) -> Result<PreparedRuntime, OrchError> {
-        let data_volumes = self.prepare_data_volumes(vm_config)?;
+        let data_volumes = self.prepare_data_volumes(&vm_config.data_volumes)?;
         let Some(jails) = &self.jails else {
             let host_overlay = vm_config.rootfs_path.as_ref().map(|_| {
                 snapshot_path.map_or_else(
@@ -4402,13 +4411,12 @@ impl VmmSupervisor {
 
     fn prepare_data_volumes(
         &self,
-        vm_config: &VmSpawnConfig,
+        volumes: &[VmDataVolumeConfig],
     ) -> Result<Vec<PreparedBlockAttachment>, OrchError> {
-        if vm_config.data_volumes.is_empty() {
+        if volumes.is_empty() {
             return Ok(Vec::new());
         }
-        vm_config
-            .data_volumes
+        volumes
             .iter()
             .map(|volume| {
                 let provider = crate::volume_provider::open(&self.config, &volume.provider)?;
@@ -4669,15 +4677,6 @@ impl VmmSupervisor {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn cgroup_io_max_for_paths(
-        &self,
-        rootfs: Option<&Path>,
-        overlay: Option<&Path>,
-    ) -> Result<Option<String>, OrchError> {
-        self.cgroup_io_max_for_paths_and_files(rootfs, overlay, &[])
-    }
-
-    #[cfg(any(target_os = "linux", test))]
     fn cgroup_io_max_for_paths_and_files(
         &self,
         rootfs: Option<&Path>,
@@ -4757,7 +4756,11 @@ impl VmmSupervisor {
         Ok(None)
     }
 
-    fn readopted_cgroup_limit_plan(&self, record: &VmRecord) -> Result<CgroupLimitPlan, OrchError> {
+    fn readopted_cgroup_limit_plan(
+        &self,
+        record: &VmRecord,
+        volumes: &[VmDataVolumeConfig],
+    ) -> Result<CgroupLimitPlan, OrchError> {
         let cpu_quota = u64::from(record.vcpus)
             .checked_mul(100_000)
             .ok_or_else(|| OrchError::BadRequest("vCPU cgroup limit overflow".into()))?;
@@ -4769,7 +4772,7 @@ impl VmmSupervisor {
         let memory_max = max_mib
             .checked_mul(1024 * 1024)
             .ok_or_else(|| OrchError::BadRequest("memory cgroup byte limit overflow".into()))?;
-        let io_max = self.readopted_cgroup_io_max(record)?;
+        let io_max = self.readopted_cgroup_io_max(record, volumes)?;
         Ok(CgroupLimitPlan {
             cpu_max: Some(format!("{cpu_quota} 100000")),
             cpu_weight: Some(NORMAL_CGROUP_CPU_WEIGHT),
@@ -4782,7 +4785,11 @@ impl VmmSupervisor {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn readopted_cgroup_io_max(&self, record: &VmRecord) -> Result<Option<String>, OrchError> {
+    fn readopted_cgroup_io_max(
+        &self,
+        record: &VmRecord,
+        volumes: &[VmDataVolumeConfig],
+    ) -> Result<Option<String>, OrchError> {
         let layout = record.runtime_layout.as_ref().ok_or_else(|| {
             OrchError::Internal(format!(
                 "VM {} has no runtime layout for cgroup recovery",
@@ -4797,15 +4804,42 @@ impl VmmSupervisor {
                 .unwrap_or_else(|| PathBuf::from(rootfs))
         });
         let overlay = layout.overlay_path.as_deref().map(PathBuf::from);
-        self.cgroup_io_max_for_paths(rootfs.as_deref(), overlay.as_deref())
+        // The VMM already holds these volumes open. If one cannot be opened
+        // again here, keep the VM and limit only the rootfs and overlay.
+        let prepared = if self.config.vm_io_quota.is_configured() {
+            self.prepare_data_volumes(volumes).unwrap_or_else(|error| {
+                tracing::warn!(vm = %record.id, %error,
+                    "re-adopting VM without attached-volume I/O limits");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        self.cgroup_io_max_for_paths_and_files(
+            rootfs.as_deref(),
+            overlay.as_deref(),
+            &prepared
+                .iter()
+                .map(|volume| &volume.file)
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[cfg(all(not(target_os = "linux"), not(test)))]
-    fn readopted_cgroup_io_max(&self, _record: &VmRecord) -> Result<Option<String>, OrchError> {
+    fn readopted_cgroup_io_max(
+        &self,
+        _record: &VmRecord,
+        _volumes: &[VmDataVolumeConfig],
+    ) -> Result<Option<String>, OrchError> {
         Ok(None)
     }
 
-    fn reconcile_readopted_cgroup(&self, record: &VmRecord, pid: u32) -> Result<(), OrchError> {
+    fn reconcile_readopted_cgroup(
+        &self,
+        record: &VmRecord,
+        pid: u32,
+        volumes: &[VmDataVolumeConfig],
+    ) -> Result<(), OrchError> {
         let Some(path) = self.exact_vm_cgroup_path(record.id) else {
             return Ok(());
         };
@@ -4821,14 +4855,26 @@ impl VmmSupervisor {
                 record.id
             ))
         })?;
-        let plan = self.readopted_cgroup_limit_plan(record)?;
-        apply_and_verify_cgroup_limits(&path, &plan).map_err(|error| {
-            OrchError::Internal(format!(
-                "reapply cgroup limits for adopted VM {} in {}: {error}",
-                record.id,
-                path.display()
-            ))
-        })
+        let apply = |volumes: &[VmDataVolumeConfig]| {
+            let plan = self.readopted_cgroup_limit_plan(record, volumes)?;
+            apply_and_verify_cgroup_limits(&path, &plan).map_err(|error| {
+                OrchError::Internal(format!(
+                    "reapply cgroup limits for adopted VM {} in {}: {error}",
+                    record.id,
+                    path.display()
+                ))
+            })
+        };
+        match apply(volumes) {
+            // Limiting the attached volumes is an addition: when it cannot be
+            // done, keep the VM with the rootfs and overlay limits alone.
+            Err(error) if !volumes.is_empty() => {
+                tracing::warn!(vm = %record.id, %error,
+                    "re-adopting VM without attached-volume I/O limits");
+                apply(&[])
+            }
+            result => result,
+        }
     }
 
     /// The VMM creates this child and applies the VM's exact CPU, memory and PID
@@ -5362,14 +5408,18 @@ impl VmmSupervisor {
         Ok(control.terminal_converged())
     }
 
-    fn signal_owned_tasks(&self) -> Result<Vec<(Uuid, Arc<OwnedTaskControl>)>, OrchError> {
-        let tasks = self
+    fn registered_owned_tasks(&self) -> Result<Vec<(Uuid, Arc<OwnedTaskControl>)>, OrchError> {
+        Ok(self
             .owned_tasks
             .lock()
             .map_err(|_| OrchError::Internal("owned task lock poisoned".into()))?
             .iter()
             .map(|(id, control)| (*id, Arc::clone(control)))
-            .collect::<Vec<_>>();
+            .collect())
+    }
+
+    fn signal_owned_tasks(&self) -> Result<Vec<(Uuid, Arc<OwnedTaskControl>)>, OrchError> {
+        let tasks = self.registered_owned_tasks()?;
         for (id, control) in &tasks {
             control.request_cancellation();
             self.request_boot_cancellation(*id);
@@ -5378,7 +5428,6 @@ impl VmmSupervisor {
     }
 
     fn wait_for_owned_tasks(
-        &self,
         tasks: Vec<(Uuid, Arc<OwnedTaskControl>)>,
     ) -> Vec<Result<(), OrchError>> {
         tasks
@@ -5387,8 +5436,19 @@ impl VmmSupervisor {
             .collect()
     }
 
+    /// Admission is closed. Let workers finish their publication or rollback
+    /// before the daemon runtime exits, including when VM reaping is disabled.
+    pub(crate) async fn wait_all_owned_tasks(&self) -> Result<(), OrchError> {
+        let tasks = self.registered_owned_tasks()?;
+        tokio::task::spawn_blocking(move || Self::wait_for_owned_tasks(tasks))
+            .await
+            .map_err(|error| OrchError::Internal(format!("owned task wait join: {error}")))?
+            .into_iter()
+            .collect()
+    }
+
     pub(crate) fn cancel_and_wait_all_owned_tasks(&self) -> Result<(), OrchError> {
-        let outcomes = self.wait_for_owned_tasks(self.signal_owned_tasks()?);
+        let outcomes = Self::wait_for_owned_tasks(self.signal_owned_tasks()?);
         let failures = outcomes
             .into_iter()
             .filter_map(Result::err)
@@ -7966,6 +8026,7 @@ impl VmmSupervisor {
     pub async fn readopt_running_vms(
         self: &Arc<Self>,
         records: &mut [VmRecord],
+        volumes: &HashMap<Uuid, Vec<VmDataVolumeConfig>>,
     ) -> Result<Vec<ReadoptWarning>, OrchError> {
         let durable_active_ids = records
             .iter()
@@ -7983,7 +8044,16 @@ impl VmmSupervisor {
             .collect::<HashSet<_>>();
         let mut failed = Vec::new();
         for record in records.iter_mut() {
-            match self.readopt_one(record).await {
+            match self
+                .readopt_one(
+                    record,
+                    volumes
+                        .get(&record.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                )
+                .await
+            {
                 Ok(true) => {
                     tracing::info!(vm = %record.id, pid = record.pid.unwrap_or(0),
                         "re-adopted running VM after restart");
@@ -8014,7 +8084,11 @@ impl VmmSupervisor {
     /// and `Err` when the VM existed here but can no longer be controlled. When a
     /// VMM is positively identified as ours but cannot be managed, it is
     /// terminated through its pinned pidfd so no unmanaged VMM is left running.
-    async fn readopt_one(self: &Arc<Self>, record: &mut VmRecord) -> Result<bool, ReadoptFailure> {
+    async fn readopt_one(
+        self: &Arc<Self>,
+        record: &mut VmRecord,
+        volumes: &[VmDataVolumeConfig],
+    ) -> Result<bool, ReadoptFailure> {
         if record.host_id != self.config.host_id {
             return Ok(false);
         }
@@ -8156,7 +8230,7 @@ impl VmmSupervisor {
         // VMM that the control plane cannot manage, so terminate it through the
         // pinned pidfd before marking the VM terminal.
         let recovered: Result<Option<NetAlloc>, String> = 'recover: {
-            if let Err(error) = self.reconcile_readopted_cgroup(record, pid) {
+            if let Err(error) = self.reconcile_readopted_cgroup(record, pid, volumes) {
                 break 'recover Err(error.to_string());
             }
             if !socket_path.exists() {
@@ -9223,7 +9297,7 @@ impl VmmSupervisor {
         // A caller may have been dropped, but its worker remains in
         // `owned_tasks`. Wait until it has finished publication or compensation
         // before draining `running`/`booting` below.
-        let owned_outcomes = self.wait_for_owned_tasks(owned_tasks);
+        let owned_outcomes = Self::wait_for_owned_tasks(owned_tasks);
         let booting = self.complete_cancelled_booting_tasks(booting);
         let (running, warm, golden_artifacts) = {
             let mut running = self.running.lock().map_err(|_| {
@@ -11661,7 +11735,7 @@ mod tests {
         ));
 
         let warnings = test_runtime()
-            .block_on(supervisor.readopt_running_vms(&mut []))
+            .block_on(supervisor.readopt_running_vms(&mut [], &HashMap::new()))
             .unwrap();
         assert!(warnings.is_empty());
         child.wait().expect("reap terminated stand-in");
@@ -11698,7 +11772,9 @@ mod tests {
         record.socket_path = None;
 
         let warnings = test_runtime()
-            .block_on(supervisor.readopt_running_vms(std::slice::from_mut(&mut record)))
+            .block_on(
+                supervisor.readopt_running_vms(std::slice::from_mut(&mut record), &HashMap::new()),
+            )
             .unwrap();
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].id, id);
@@ -11756,7 +11832,9 @@ mod tests {
         });
 
         let warnings = test_runtime()
-            .block_on(supervisor.readopt_running_vms(std::slice::from_mut(&mut record)))
+            .block_on(
+                supervisor.readopt_running_vms(std::slice::from_mut(&mut record), &HashMap::new()),
+            )
             .unwrap();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].reason.contains("runtime layout conflicts"));
@@ -11773,7 +11851,9 @@ mod tests {
         let mut record = restart_record(&supervisor, id, &socket);
         record.runtime_layout = None;
         let error = test_runtime()
-            .block_on(supervisor.readopt_running_vms(std::slice::from_mut(&mut record)))
+            .block_on(
+                supervisor.readopt_running_vms(std::slice::from_mut(&mut record), &HashMap::new()),
+            )
             .expect_err("missing active runtime layout must block startup");
         assert!(error.to_string().contains("drain required"));
         std::fs::remove_dir_all(root).unwrap();
@@ -12222,7 +12302,7 @@ mod tests {
 
         let mut records = vec![good_record, bad_record];
         let failures = test_runtime()
-            .block_on(supervisor.readopt_running_vms(&mut records))
+            .block_on(supervisor.readopt_running_vms(&mut records, &HashMap::new()))
             .unwrap();
 
         server.join().unwrap();
@@ -12804,6 +12884,58 @@ mod tests {
     }
 
     #[test]
+    fn readoption_limits_data_only_volume_devices_and_keeps_vm_on_missing_backing() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/readopt-volume-{}", Uuid::new_v4()));
+        let mut config = supervisor_config(&root);
+        config.vm_io_quota.read_bps_max = Some(1048576);
+        let provider = tarit_volume::LocalBlockProvider::open(
+            config.images_dir.join("volumes"),
+            config.host_id.clone(),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let volume_id = Uuid::new_v4();
+        provider.create(volume_id, 4 * 1024 * 1024).unwrap();
+        let supervisor = VmmSupervisor::new(config);
+        let id = Uuid::new_v4();
+        let mut record = restart_record(&supervisor, id, &supervisor.socket_path_for(id));
+        record.rootfs_path = None;
+        record.runtime_layout =
+            Some(supervisor.runtime_layout_for_config(id, &spawn_config(false, None)));
+        let volume = VmDataVolumeConfig {
+            id: volume_id,
+            provider: "local_block".into(),
+            size_bytes: 4 * 1024 * 1024,
+            read_only: false,
+            generation: 1,
+        };
+        assert_eq!(
+            supervisor.readopted_cgroup_io_max(&record, &[]).unwrap(),
+            None
+        );
+        let prepared = supervisor
+            .prepare_data_volumes(std::slice::from_ref(&volume))
+            .unwrap();
+        let device = cgroup_device_number(&prepared[0].file.metadata().unwrap()).unwrap();
+        let limits = supervisor
+            .readopted_cgroup_io_max(&record, std::slice::from_ref(&volume))
+            .unwrap()
+            .unwrap();
+        assert_eq!(limits, format!("{device} rbps=1048576"));
+        let mut missing = volume;
+        missing.id = Uuid::new_v4();
+        assert_eq!(
+            supervisor
+                .readopted_cgroup_io_max(&record, &[missing])
+                .unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn restart_reapplies_new_and_reduced_cgroup_quotas() {
         let root = PathBuf::from(format!("target/cgroup-readopt-limits-{}", Uuid::new_v4()));
         let cgroup_parent = root.join("cgroups");
@@ -12846,7 +12978,7 @@ mod tests {
         );
 
         supervisor
-            .reconcile_readopted_cgroup(&record, 4242)
+            .reconcile_readopted_cgroup(&record, 4242, &[])
             .unwrap();
 
         assert_eq!(
@@ -12898,7 +13030,7 @@ mod tests {
         std::fs::write(child.join("cgroup.procs"), "4242").unwrap();
         let record = restart_record(&supervisor, id, &supervisor.socket_path_for(id));
         let missing_error = supervisor
-            .reconcile_readopted_cgroup(&record, 4242)
+            .reconcile_readopted_cgroup(&record, 4242, &[])
             .unwrap_err();
         assert!(missing_error.to_string().contains("cpu.max"));
         std::fs::remove_dir_all(root).unwrap();
