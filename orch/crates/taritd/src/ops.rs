@@ -2635,15 +2635,17 @@ pub async fn exec_local(
     .await
 }
 
-/// A peer-forwarded exec: the caller waits only `exec_rpc_timeout`, so a
-/// command must not start once the admission budget has elapsed.
+/// A peer-forwarded exec: the caller waits only `exec_rpc_timeout`, so the
+/// command waits for the gate until `gate_deadline` and must not start after
+/// `start_deadline`.
 pub(crate) async fn exec_local_with_admission_deadline(
     state: &AppState,
     tenant: &str,
     expected_vm: &VmRecord,
     command: String,
     timeout_ms: u64,
-    admission_deadline: tokio::time::Instant,
+    gate_deadline: tokio::time::Instant,
+    start_deadline: tokio::time::Instant,
 ) -> Result<(i32, String, String, u64), OrchError> {
     exec_local_impl(
         state,
@@ -2651,8 +2653,8 @@ pub(crate) async fn exec_local_with_admission_deadline(
         expected_vm,
         command,
         timeout_ms,
-        Some(admission_deadline),
-        Some(admission_deadline),
+        Some(gate_deadline),
+        Some(start_deadline),
     )
     .await
 }
@@ -2676,7 +2678,6 @@ async fn exec_local_impl(
     admission_deadline: Option<tokio::time::Instant>,
 ) -> Result<(i32, String, String, u64), OrchError> {
     let vm_id = expected_vm.id;
-    check_exec_admission(admission_deadline)?;
     // In use from before the wake until the command ends, so an idle
     // timeout cannot hibernate the VM under a queued or running command.
     let _in_use = state.activity.begin(vm_id);
@@ -6440,6 +6441,7 @@ mod tests {
                 &expected,
                 "must not run".into(),
                 1000,
+                deadline,
                 deadline,
             );
             let (_, result) = tokio::join!(release, execute);

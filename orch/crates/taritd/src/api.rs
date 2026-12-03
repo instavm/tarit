@@ -3707,8 +3707,11 @@ async fn execute_async_impl(
                 let peer = Arc::clone(&state2.peer);
                 let cmd = command.clone();
                 let identity = identity.clone();
+                // The owner queues the command no longer than this node would.
+                let admission =
+                    gate_deadline.saturating_duration_since(tokio::time::Instant::now());
                 match tokio::task::spawn_blocking(move || {
-                    peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, &identity)
+                    peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, admission, &identity)
                 })
                 .await
                 {
@@ -3831,8 +3834,11 @@ async fn execute_impl(
             let peer = Arc::clone(&state.peer);
             let cmd = command.clone();
             let identity = identity.clone();
+            // The owner must not start the command after this request's
+            // deadline leaves too little room for it.
+            let admission = gate_deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::task::spawn_blocking(move || {
-                peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, &identity)
+                peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, admission, &identity)
             })
             .await
             {
@@ -5329,9 +5335,10 @@ pub(crate) mod tests {
     fn extended_exec_deadline_shares_global_admission_limits() {
         let state = test_state();
         let ordinary = ApiTrafficLimits::new_peer(&state.config);
-        let exec = ordinary
-            .clone()
-            .with_timeout(crate::peer::exec_rpc_timeout(MAX_EXEC_TIMEOUT_MS));
+        let exec = ordinary.clone().with_timeout(crate::peer::exec_rpc_timeout(
+            MAX_EXEC_TIMEOUT_MS,
+            crate::peer::EXEC_ADMISSION_TIMEOUT,
+        ));
         let ordinary_budget = ordinary.budget(None).unwrap();
         let exec_budget = exec.budget(None).unwrap();
         assert!(Arc::ptr_eq(

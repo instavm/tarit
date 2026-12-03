@@ -110,6 +110,9 @@ impl From<VmRecord> for InternalVmRecord {
 pub struct InternalExecBody {
     pub command: String,
     pub timeout_ms: u64,
+    /// The forwarding node's queueing budget; older peers omit it.
+    #[serde(default)]
+    pub admission_timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +149,7 @@ pub fn internal_router(state: AppState) -> Router {
                 .clone()
                 .with_timeout(crate::peer::exec_rpc_timeout(
                     tarit_types::MAX_EXEC_TIMEOUT_MS,
+                    crate::peer::EXEC_ADMISSION_TIMEOUT,
                 )),
             enforce_api_traffic,
         ));
@@ -1030,18 +1034,24 @@ async fn internal_exec(
     state.config.api_keys.ensure_native_shell(identity)?;
     let vm = enforce_peer_vm_access(&state, id, Some(identity))?;
     crate::api::validate_exec_timeout(body.timeout_ms, None)?;
-    // The peer waits timeout_ms plus the admission budget (exec_rpc_timeout),
-    // so a command must not start once that admission budget has elapsed.
-    let admission_deadline = tokio::time::Instant::now()
-        + crate::peer::EXEC_ADMISSION_TIMEOUT
-            .min(Duration::from_millis(state.config.api_request_timeout_ms));
+    // The peer waits only exec_rpc_timeout: queue for at most the budget it
+    // sent, and never start the command after that budget (plus a short
+    // grace for a gate that was free at its deadline) has elapsed.
+    let admission = body
+        .admission_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(crate::peer::EXEC_ADMISSION_TIMEOUT)
+        .min(crate::peer::EXEC_ADMISSION_TIMEOUT)
+        .min(Duration::from_millis(state.config.api_request_timeout_ms));
+    let gate_deadline = tokio::time::Instant::now() + admission;
     let (code, stdout, stderr, duration_ms) = ops::exec_local_with_admission_deadline(
         &state,
         &identity.tenant,
         &vm,
         body.command,
         body.timeout_ms,
-        admission_deadline,
+        gate_deadline,
+        gate_deadline + crate::peer::EXEC_START_GRACE,
     )
     .await?;
     Ok(Json(serde_json::json!({
@@ -1241,6 +1251,18 @@ async fn internal_put_egress_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_body_admission_budget_is_optional_for_older_peers() {
+        let legacy: InternalExecBody =
+            serde_json::from_str(r#"{"command":"true","timeout_ms":1000}"#).unwrap();
+        assert_eq!(legacy.admission_timeout_ms, None);
+        let current: InternalExecBody = serde_json::from_str(
+            r#"{"command":"true","timeout_ms":1000,"admission_timeout_ms":2500}"#,
+        )
+        .unwrap();
+        assert_eq!(current.admission_timeout_ms, Some(2500));
+    }
     use tarit_types::Timestamp;
     use tarit_types::VmStatus;
 

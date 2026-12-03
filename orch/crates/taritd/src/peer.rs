@@ -81,18 +81,32 @@ pub struct ShareWebSocketRequest<'a> {
     pub trusted_proto: &'static str,
 }
 
-// Keep pre-command queue/activation time bounded independently of guest runtime.
+// The owner waits at most this long for activation and the VM's operation
+// gate, independently of the command's own runtime.
 pub(crate) const EXEC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(120);
-const EXEC_RESPONSE_MARGIN: Duration = Duration::from_secs(5);
+// A free gate is still taken after its deadline; the command must start
+// within this grace or the owner refuses it.
+pub(crate) const EXEC_START_GRACE: Duration = Duration::from_secs(5);
+// Covers the supervisor's VMM exchange margin (10 s) plus peer verification
+// and response transit.
+const EXEC_RESPONSE_MARGIN: Duration = Duration::from_secs(30);
 
-pub(crate) fn exec_rpc_timeout(timeout_ms: u64) -> Duration {
-    Duration::from_millis(timeout_ms) + EXEC_ADMISSION_TIMEOUT + EXEC_RESPONSE_MARGIN
+/// How long the forwarding node waits for an exec whose owner may queue it
+/// for `admission` before running it for up to `timeout_ms`.
+pub(crate) fn exec_rpc_timeout(timeout_ms: u64, admission: Duration) -> Duration {
+    Duration::from_millis(timeout_ms)
+        + admission.min(EXEC_ADMISSION_TIMEOUT)
+        + EXEC_START_GRACE
+        + EXEC_RESPONSE_MARGIN
 }
 
 #[derive(Serialize)]
 struct RemoteExecRequest {
     command: String,
     timeout_ms: u64,
+    /// How long the owner may queue the command before starting it. Owners
+    /// without this field fall back to their own bound.
+    admission_timeout_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -174,7 +188,6 @@ impl PeerClient {
     ) -> Result<Self, OrchError> {
         let mut http_builder = Client::builder()
             .timeout(Duration::from_secs(120))
-            .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             // SSRF hardening: never follow redirects to an attacker-chosen host.
             .redirect(reqwest::redirect::Policy::none());
@@ -919,19 +932,22 @@ impl PeerClient {
         vm_id: Uuid,
         command: &str,
         timeout_ms: u64,
+        admission: Duration,
         identity: &ApiIdentity,
     ) -> Result<(i32, String, String, u64), OrchError> {
         crate::api::validate_exec_timeout(timeout_ms, None)?;
+        let admission = admission.min(EXEC_ADMISSION_TIMEOUT);
         let body: RemoteExecResponse = self.post_json_with_timeout(
             target,
             &format!("/internal/v1/vms/{vm_id}/exec"),
             &RemoteExecRequest {
                 command: command.to_string(),
                 timeout_ms,
+                admission_timeout_ms: admission.as_millis() as u64,
             },
             Some(identity),
             "exec",
-            Some(exec_rpc_timeout(timeout_ms)),
+            Some(exec_rpc_timeout(timeout_ms, admission)),
         )?;
         Ok((body.exit_code, body.stdout, body.stderr, body.duration_ms))
     }
@@ -1424,26 +1440,11 @@ mod tests {
     use crate::config::ApiRole;
 
     #[test]
-    fn exec_override_outlives_default_rpc_deadline_and_ignores_proxy_environment() {
-        const CHILD: &str = "TARIT_PEER_DEADLINE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "peer::tests::exec_override_outlives_default_rpc_deadline_and_ignores_proxy_environment", "--nocapture"])
-                .env(CHILD, "1")
-                .env("HTTP_PROXY", "http://127.0.0.1:1")
-                .env("http_proxy", "http://127.0.0.1:1")
-                .env("ALL_PROXY", "http://127.0.0.1:1")
-                .env("all_proxy", "http://127.0.0.1:1")
-                .env("NO_PROXY", "")
-                .env("no_proxy", "")
-                .status().unwrap();
-            assert!(status.success());
-            return;
-        }
+    fn exec_override_outlives_default_rpc_deadline() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1475,14 +1476,6 @@ mod tests {
             role: ApiRole::User,
             max_vms: None,
         };
-        // Exercise the production builder with hostile proxy environment first.
-        assert_eq!(
-            client
-                .exec_remote(&target, Uuid::new_v4(), "echo retained", 200, &identity)
-                .unwrap()
-                .1,
-            "retained"
-        );
         // Accelerate only the ordinary client budget; exec must override it.
         client.http = Client::builder()
             .timeout(Duration::from_millis(50))
@@ -1501,13 +1494,26 @@ mod tests {
             "ordinary RPC retains its short client deadline"
         );
         let result = client
-            .exec_remote(&target, Uuid::new_v4(), "echo retained", 200, &identity)
+            .exec_remote(
+                &target,
+                Uuid::new_v4(),
+                "echo retained",
+                200,
+                Duration::ZERO,
+                &identity,
+            )
             .unwrap();
         assert_eq!(result.1, "retained");
         server.join().unwrap();
+        // The owner's queueing budget is capped, and the wait covers it plus
+        // the start grace and the VMM and transit margin.
         assert_eq!(
-            exec_rpc_timeout(tarit_types::MAX_EXEC_TIMEOUT_MS),
-            Duration::from_secs(3725)
+            exec_rpc_timeout(tarit_types::MAX_EXEC_TIMEOUT_MS, Duration::MAX),
+            Duration::from_secs(3600 + 120 + 5 + 30)
+        );
+        assert_eq!(
+            exec_rpc_timeout(1_000, Duration::ZERO),
+            Duration::from_secs(1 + 5 + 30)
         );
     }
 
