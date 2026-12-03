@@ -21,6 +21,27 @@ const EXEC_OUTPUT_PAYLOAD_CAP: usize = EXEC_OUTPUT_CAP - EXEC_OUTPUT_TRUNCATED.l
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 const EXEC_ACC_TAIL_CAP: usize = 64 * 1024;
 
+/// A nonce binds transport compatibility to the currently executing agent,
+/// including after a RAM snapshot restore. Serial is a trusted control channel;
+/// this gate diagnoses version mismatches, not guest-root impersonation.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn privileged_agent_probe_reply(line: &[u8], token: &str) -> Result<bool> {
+    let legacy = format!("VMM_PROBE_OK:{token}");
+    let current = format!("{legacy}:TRANSPORT=2");
+    if line == current.as_bytes() {
+        return Ok(true);
+    }
+    if line == legacy.as_bytes() || line.starts_with(format!("{legacy}:TRANSPORT=").as_bytes()) {
+        return Err(VmmError::Device(
+            "AGENT_TRANSPORT_INCOMPATIBLE: privileged transport v2 required; rebuild the guest agent/rootfs and recapture golden, warm, and hibernation snapshots (updating the disk does not update an agent restored from RAM)".into(),
+        ));
+    }
+    Ok(false)
+}
+
 /// State backing a VM whose vCPU is actively executing in a background thread.
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 pub struct RunningVm {
@@ -54,7 +75,7 @@ pub struct RunningVm {
     pub vsock_pump: Option<vmm_devices::virtio::vsock_io_loop::VsockPump>,
     /// Host side of the vsock exec channel (accepts the guest agent's dial).
     pub vsock_exec: Option<std::sync::Arc<crate::vsock_exec::VsockExecChannel>>,
-    /// Host side of the interactive PTY channel (connects to guest port 1025).
+    /// Host side of the interactive PTY channel (connects to guest port 1022).
     pub vsock_pty: Option<std::sync::Arc<crate::vsock_pty::VsockPtyChannel>>,
     /// irqfd EventFds that must stay open for the VM's lifetime. Owned here so
     /// they are closed when the VM stops — create/stop cycles must not leak fds
@@ -481,6 +502,23 @@ impl VmmController {
         Ok(device.test_delayed_services())
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        feature = "boot",
+        feature = "test-failpoints"
+    ))]
+    pub fn test_block_device(&self, index: usize) -> Arc<vmm_devices::virtio::VirtioBlkMmio> {
+        self.lock()
+            .as_ref()
+            .unwrap()
+            .running
+            .as_ref()
+            .unwrap()
+            .blk_devices[index]
+            .clone()
+    }
+
     /// Pause and immediately resume only the vCPUs. Used to prove that a slow
     /// storage backend cannot occupy the KVM execution/control thread.
     #[cfg(all(
@@ -693,6 +731,13 @@ impl VmmController {
         let vm = slot
             .as_mut()
             .ok_or_else(|| VmmError::InvalidConfig("no VM (boot first)".into()))?;
+        settle_guest_stop(vm);
+
+        if vm.state == VmState::Stopped {
+            return Err(VmmError::InvalidConfig(
+                "cannot snapshot a stopped VM".into(),
+            ));
+        }
 
         let path_buf = unique_scratch_snapshot_path("vmm-snap")?;
         let path = path_buf.to_string_lossy().into_owned();
@@ -728,7 +773,7 @@ impl VmmController {
                 Ok(paused) => paused,
                 Err(error) => {
                     let resume_error = if paused_here && error.vcpus_may_resume_after_io_error() {
-                        resume_running_vcpus(vm).err()
+                        resume_running_vcpus_or_stop(vm).err()
                     } else {
                         None
                     };
@@ -1021,18 +1066,24 @@ impl VmmController {
         };
         #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
         let resume_result = match io_resume_result {
-            Ok(()) if paused_here && state_before == VmState::Running => resume_running_vcpus(vm),
+            Ok(()) if paused_here && state_before == VmState::Running => {
+                resume_running_vcpus_or_stop(vm)
+            }
             Ok(()) => Ok(()),
             Err(error) => Err(error),
         };
 
         #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
         {
-            vm.state = if resume_result.is_ok() {
-                state_before
-            } else {
-                VmState::Paused
-            };
+            // An unconfirmed vCPU resume has already stopped the VM. An I/O
+            // release failure leaves every vCPU held at this snapshot's pause.
+            if vm.state != VmState::Stopped {
+                vm.state = if resume_result.is_ok() {
+                    state_before
+                } else {
+                    VmState::Paused
+                };
+            }
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")))]
         {
@@ -1317,9 +1368,7 @@ impl VmmController {
 
         let serial_evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK)
             .map_err(|e| VmmError::Kvm(format!("EventFd: {e}")))?;
-        if let Err(e) = kvm_vm.register_irqfd(&serial_evt, 4) {
-            log::warn!("serial irqfd (gsi=4): {e}");
-        }
+        kvm_vm.register_irqfd(&serial_evt, 4)?;
         let serial = Arc::new(vmm_devices::serial::Serial::new(
             serial_evt
                 .try_clone()
@@ -1561,6 +1610,7 @@ impl VmmController {
             let vm = slot
                 .as_mut()
                 .ok_or_else(|| VmmError::InvalidConfig("no VM".into()))?;
+            settle_guest_stop(vm);
             if vm.state != VmState::Running {
                 return Err(VmmError::InvalidConfig(
                     "live snapshot requires a running VM".into(),
@@ -1665,14 +1715,17 @@ impl VmmController {
                 capture_live_state_blob(&running, &base_blob)
             },
         );
-        let source_vcpus_paused = running
-            .vcpu_thread
-            .paused
-            .load(std::sync::atomic::Ordering::Acquire)
-            || running
-                .ap_threads
-                .iter()
-                .any(|thread| thread.paused.load(std::sync::atomic::Ordering::Acquire));
+        let source_vcpus = live_source_vcpus(
+            std::iter::once(&running.vcpu_thread)
+                .chain(running.ap_threads.iter())
+                .map(|thread| {
+                    (
+                        thread.control.load(std::sync::atomic::Ordering::Acquire),
+                        thread.paused.load(std::sync::atomic::Ordering::Acquire),
+                        thread.is_exited(),
+                    )
+                }),
+        );
 
         // Put the VM back only if the slot still holds the same instance. A
         // concurrent stop + create would otherwise get this VM's threads and
@@ -1682,10 +1735,8 @@ impl VmmController {
             let mut slot = self.lock();
             match slot.as_mut() {
                 Some(vm) if vm.generation == generation && vm.running.is_none() => {
-                    if source_vcpus_paused {
-                        vm.state = VmState::Paused;
-                    }
                     vm.running = reclaimed.take();
+                    settle_live_snapshot_source(vm, source_vcpus);
                 }
                 _ => {
                     log::warn!("live_snapshot: VM replaced during the snapshot; discarding it");
@@ -2005,7 +2056,6 @@ impl VmmController {
         )
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
     #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
     pub fn restore_with_memory_target(
         &self,
@@ -2016,6 +2066,31 @@ impl VmmController {
         memory_policy: tarit_proto::RestoreMemoryPolicy,
         memory_integrity: Option<tarit_proto::MemoryIntegrity>,
         target_memory_mib: Option<u64>,
+    ) -> Result<()> {
+        self.restore_with_repair_policy(
+            snapshot_path,
+            overlay,
+            net_override,
+            volume_override,
+            memory_policy,
+            memory_integrity,
+            target_memory_mib,
+            None,
+        )
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
+    pub fn restore_with_repair_policy(
+        &self,
+        snapshot_path: &str,
+        overlay: Option<String>,
+        net_override: Option<Vec<crate::config::NetConfig>>,
+        volume_override: Option<Vec<crate::config::VolumeConfig>>,
+        memory_policy: tarit_proto::RestoreMemoryPolicy,
+        memory_integrity: Option<tarit_proto::MemoryIntegrity>,
+        target_memory_mib: Option<u64>,
+        repair: Option<tarit_proto::CloneRepairPolicy>,
     ) -> Result<()> {
         use std::time::Instant;
 
@@ -2165,6 +2240,11 @@ impl VmmController {
                 let running = build_running_vm(mem.clone(), &config, restored, entry)?;
                 (Some(running), VmState::Running)
             }
+            None if repair.is_some() => {
+                return Err(VmmError::Snapshot(
+                    "managed restore requires a live guest for identity repair".into(),
+                ));
+            }
             None if target_memory_mib.is_some() => {
                 return Err(VmmError::InvalidConfig(
                     "memory growth requires a live hotplug-ready snapshot".into(),
@@ -2198,8 +2278,11 @@ impl VmmController {
             restore_base.is_some()
         );
 
-        let mut slot = self.lock();
-        *slot = Some(VmInstance {
+        // The RPC server handles exec and PTY concurrently with restore. Keep
+        // the resumed instance private until every guest readiness check passes.
+        drop(self.lock().take());
+        let staging = VmmController::new();
+        *staging.lock() = Some(VmInstance {
             generation: next_vm_generation(),
             state,
             created_at: std::time::Instant::now(),
@@ -2216,20 +2299,15 @@ impl VmmController {
             running,
             runtime_dir,
         });
-        drop(slot);
         if resumed {
-            if let Err(error) = await_clone_repair_barrier(self)
-                .and_then(|()| self.finish_irq_registration())
-                .and_then(|()| await_memory_online(self))
-            {
-                // A clone whose kernel/userspace state was not repaired must
-                // never become externally usable. Taking the instance drops
-                // its vCPUs, devices, lazy handler, and private overlays.
-                let failed = self.lock().take();
-                drop(failed);
-                return Err(error);
-            }
+            await_clone_repair_barrier(
+                &staging,
+                repair == Some(tarit_proto::CloneRepairPolicy::RequireHook),
+            )?;
+            staging.finish_irq_registration()?;
+            await_memory_online(&staging)?;
         }
+        *self.lock() = staging.lock().take();
         log::info!(
             "VM restored in {:?} ({})",
             start.elapsed(),
@@ -2263,7 +2341,7 @@ impl VmmController {
 
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")))]
     #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
-    pub fn restore_with_memory_target(
+    pub fn restore_with_repair_policy(
         &self,
         _snapshot_path: &str,
         _overlay: Option<String>,
@@ -2272,6 +2350,7 @@ impl VmmController {
         _memory_policy: tarit_proto::RestoreMemoryPolicy,
         _memory_integrity: Option<tarit_proto::MemoryIntegrity>,
         _target_memory_mib: Option<u64>,
+        _repair: Option<tarit_proto::CloneRepairPolicy>,
     ) -> Result<()> {
         Err(VmmError::Snapshot("restore needs Linux+KVM+boot".into()))
     }
@@ -2305,6 +2384,12 @@ impl VmmController {
         let vm = slot
             .as_mut()
             .ok_or_else(|| VmmError::InvalidConfig("no VM".into()))?;
+        settle_guest_stop(vm);
+        if vm.state == VmState::Stopped {
+            return Err(VmmError::InvalidConfig(
+                "cannot suspend a stopped VM".into(),
+            ));
+        }
         vm.base_identity = None;
         vm.restore_base = None;
 
@@ -2328,6 +2413,7 @@ impl VmmController {
         let vm = slot
             .as_mut()
             .ok_or_else(|| VmmError::InvalidConfig("no VM".into()))?;
+        settle_guest_stop(vm);
         if vm.state == VmState::Paused {
             return Ok(());
         }
@@ -2348,7 +2434,7 @@ impl VmmController {
                 vm.state = VmState::Paused;
                 return Err(error);
             }
-            return match resume_running_vcpus(vm) {
+            return match resume_running_vcpus_or_stop(vm) {
                 Ok(()) => Err(error),
                 Err(resume) => Err(VmmError::Device(format!(
                     "{error}; failed to resume vCPUs after I/O quiescence failure: {resume}"
@@ -2366,6 +2452,7 @@ impl VmmController {
         let vm = slot
             .as_mut()
             .ok_or_else(|| VmmError::InvalidConfig("no VM".into()))?;
+        settle_guest_stop(vm);
         if vm.state == VmState::Running {
             return Ok(());
         }
@@ -2388,12 +2475,15 @@ impl VmmController {
 
     /// Return a cheap health/info snapshot of the VM (no guest interaction).
     /// Errors if no VM exists — that error is itself a valid response proving
-    /// the serve process is alive to the orchestrator's health check.
+    /// the serve process is alive to the orchestrator's health check. A VM
+    /// whose guest has stopped itself is recorded as stopped first (see
+    /// [`settle_guest_stop`]), so the status reports it.
     pub fn status(&self) -> Result<crate::state::VmStatus> {
-        let slot = self.lock();
+        let mut slot = self.lock();
         let vm = slot
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| VmmError::InvalidConfig("no VM (boot first)".into()))?;
+        settle_guest_stop(vm);
 
         #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
         let vcpu_alive = vm
@@ -2536,6 +2626,9 @@ impl VmmController {
         rows: u16,
         shell: Option<String>,
     ) -> Result<()> {
+        // Direct VMM users may bypass orchestrator boot readiness. Check the
+        // live agent before connecting to its privileged PTY listener too.
+        self.exec("", 5_000)?;
         let pty = {
             let slot = self.lock();
             slot.as_ref()
@@ -2557,6 +2650,36 @@ impl VmmController {
         _shell: Option<String>,
     ) -> Result<()> {
         Err(VmmError::Kvm("AttachPty needs Linux+KVM+boot".into()))
+    }
+
+    /// Relay one guest agent session between `host_stream` and the agent's
+    /// session listener. Unlike [`Self::attach_pty`] this does not probe the
+    /// agent through the serialized exec channel first: a session must be
+    /// able to start while a command occupies that channel. A guest without
+    /// the listener refuses the connection and the caller reads end of file.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    pub fn attach_agent(&self, host_stream: std::os::unix::net::UnixStream) -> Result<()> {
+        let channel = {
+            let slot = self.lock();
+            let vm = slot
+                .as_ref()
+                .ok_or_else(|| VmmError::InvalidConfig("no VM (boot first)".into()))?;
+            if vm.state != VmState::Running {
+                return Err(VmmError::InvalidConfig(format!(
+                    "agent sessions need a running VM (state: {:?})",
+                    vm.state
+                )));
+            }
+            vm.running.as_ref().and_then(|r| r.vsock_pty.clone())
+        }
+        .ok_or_else(|| VmmError::Device("vsock agent channel unavailable".into()))?;
+
+        channel.attach_agent(host_stream).map_err(VmmError::Device)
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")))]
+    pub fn attach_agent(&self, _host_stream: std::os::unix::net::UnixStream) -> Result<()> {
+        Err(VmmError::Kvm("AttachAgent needs Linux+KVM+boot".into()))
     }
 
     /// Packet counters of each virtio-net device, in configuration order.
@@ -2710,7 +2833,7 @@ impl VmmController {
         // being re-sent on serial where it could run twice. Opt out with
         // VMM_VSOCK_EXEC=0. Clone the Arc and drop the controller lock before
         // the (blocking) exec so other API calls aren't stalled.
-        if std::env::var("VMM_VSOCK_EXEC").as_deref() != Ok("0") {
+        if !command.is_empty() && std::env::var("VMM_VSOCK_EXEC").as_deref() != Ok("0") {
             let vsock_channel = {
                 let slot = self.lock();
                 slot.as_ref()
@@ -2723,26 +2846,28 @@ impl VmmController {
                 // channel. For the first real command only, allow that channel
                 // a short bounded grace period. Empty commands are readiness
                 // probes and deliberately keep using the short UART protocol.
-                if !command.is_empty() {
-                    let remaining = timeout.saturating_sub(start.elapsed());
-                    let _ = vx.wait_for_initial_connection(remaining.min(Duration::from_secs(2)));
-                }
+                let remaining = timeout.saturating_sub(start.elapsed());
+                let _ = vx.wait_for_initial_connection(remaining.min(Duration::from_secs(2)));
                 let remaining = timeout.saturating_sub(start.elapsed());
                 match vx.exec(command, remaining) {
                     Some(Ok(r)) => {
-                        log::info!("exec '{command}' via vsock → exit={}", r.0);
+                        log::info!("exec via vsock → exit={}", r.0);
                         return Ok(r);
                     }
                     Some(Err(crate::vsock_exec::VsockExecError::NotDelivered(e))) => {
                         log::warn!("vsock exec not delivered ({e}); falling back to serial");
                     }
                     Some(Err(e @ crate::vsock_exec::VsockExecError::Ambiguous(_))) => {
-                        log::warn!("vsock exec '{command}' failed: {e}");
+                        log::warn!("vsock exec failed: {e}");
                         return Err(VmmError::Device(format!("vsock exec failed: {e}")));
                     }
-                    None => {} // no guest connection / disabled → serial
+                    None => log::info!("exec falling back to serial: no vsock guest connection"),
                 }
+            } else {
+                log::info!("exec falling back to serial: no vsock exec channel");
             }
+        } else if !command.is_empty() {
+            log::info!("exec using serial: vsock disabled by VMM_VSOCK_EXEC");
         }
 
         // Check if we have a running VM with a serial channel.
@@ -2775,7 +2900,6 @@ impl VmmController {
                     std::process::id(),
                     PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u32
                 );
-                let expected = format!("VMM_PROBE_OK:{token}");
                 let probe = format!("\n\n\n\nVMM_PROBE:{token}\n");
                 if !serial.send_within(probe.as_bytes(), start + timeout) {
                     return Err(VmmError::Kvm(
@@ -2792,7 +2916,7 @@ impl VmmController {
                         if line.last() == Some(&b'\r') {
                             line.pop();
                         }
-                        if line == expected.as_bytes() {
+                        if privileged_agent_probe_reply(&line, &token)? {
                             return Ok((
                                 0,
                                 String::new(),
@@ -2895,7 +3019,7 @@ impl VmmController {
                         let exit_code: i32 = code.trim().parse().unwrap_or(0);
                         let duration_ms = start.elapsed().as_millis() as u64;
                         let output_str = finish_exec_output(output, truncated);
-                        log::info!("exec: '{command}' → exit={exit_code} {duration_ms}ms");
+                        log::info!("exec → exit={exit_code} {duration_ms}ms");
                         return Ok((exit_code, output_str, String::new(), duration_ms));
                     }
                     if confirmed {
@@ -2912,7 +3036,7 @@ impl VmmController {
                 log::warn!("exec: timed out after {duration_ms}ms");
                 return Ok((-1, output_str, String::new(), duration_ms));
             }
-            log::warn!("exec: '{command}' got no response from guest agent after {duration_ms}ms");
+            log::warn!("exec got no response from guest agent after {duration_ms}ms");
             return Err(VmmError::Kvm(format!(
                 "exec timed out after {timeout:?} — no response from guest agent"
             )));
@@ -2997,7 +3121,7 @@ impl VmmController {
         vm.run_vcpu(&mut vcpu)?;
 
         let duration_ms = start.elapsed().as_millis() as u64;
-        log::info!("exec (fresh boot): '{command}' → {duration_ms}ms");
+        log::info!("exec (fresh boot) → {duration_ms}ms");
         Ok((0, String::new(), String::new(), duration_ms))
     }
 
@@ -3116,12 +3240,41 @@ impl VmmController {
     }
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn last_clone_repair_stage(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .rev()
+        .filter_map(|line| line.strip_prefix("stage="))
+        .find(|stage| {
+            matches!(
+                *stage,
+                "decode" | "clock" | "entropy" | "identity" | "boot-id" | "userspace" | "complete"
+            )
+        })
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn clone_repair_acknowledged(stdout: &str, clone_id: &str, require_hook: bool) -> bool {
+    let response = if require_hook {
+        "TARIT_CLONE_REPAIR_V3_HOOK_OK"
+    } else {
+        "TARIT_CLONE_REPAIR_V3_OK"
+    };
+    stdout.split_whitespace().eq([response, clone_id])
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-fn await_clone_repair_barrier(controller: &VmmController) -> Result<()> {
+fn await_clone_repair_barrier(controller: &VmmController, require_hook: bool) -> Result<()> {
     use std::fmt::Write as _;
     use std::time::{Duration, Instant};
 
-    const RESPONSE: &str = "TARIT_CLONE_REPAIR_V3_OK";
     const TIMEOUT: Duration = Duration::from_secs(30);
 
     // Generate this after restore on the host. Guest hwrng buffers and the
@@ -3158,20 +3311,13 @@ fn await_clone_repair_barrier(controller: &VmmController) -> Result<()> {
             let host_realtime = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| VmmError::Device("host realtime is before the Unix epoch".into()))?;
-            let command = build_clone_repair_v3_command(&encoded_nonce, host_realtime);
+            let mut command = build_clone_repair_v3_command(&encoded_nonce, host_realtime);
+            if require_hook {
+                command.push_str(":hook");
+            }
             match channel.exec(&command, remaining) {
                 Some(Ok((0, stdout, _, _))) => {
-                    let mut fields = stdout.split_whitespace();
-                    let marker = fields.next();
-                    let clone_id = fields.next();
-                    let valid_id = clone_id.is_some_and(|id| {
-                        id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    });
-                    if marker == Some(RESPONSE)
-                        && valid_id
-                        && clone_id == Some(expected_clone_id.as_str())
-                        && fields.next().is_none()
-                    {
+                    if clone_repair_acknowledged(&stdout, &expected_clone_id, require_hook) {
                         log::info!("clone entropy repair barrier completed");
                         return Ok(());
                     }
@@ -3180,7 +3326,10 @@ fn await_clone_repair_barrier(controller: &VmmController) -> Result<()> {
                     ));
                 }
                 Some(Ok((exit_code, _, stderr, _))) => {
-                    let stage = if exit_code == -1 {
+                    let stage = if let Some(stage) = last_clone_repair_stage(&stderr) {
+                        stage.to_owned()
+                    } else if exit_code == -1 {
+                        // Older agents only record progress inside the guest.
                         let diagnostic = controller
                             .exec(
                                 "pid=$(cat /run/tarit/clone-workload.pid 2>/dev/null || true); \
@@ -3305,58 +3454,209 @@ fn stop_running_vm(vm: &mut VmInstance) {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-fn pause_running_vcpus(vm: &mut VmInstance) -> Result<bool> {
-    if let Some(r) = vm.running.as_ref() {
-        let vcpu_threads = std::iter::once(&r.vcpu_thread)
-            .chain(r.ap_threads.iter())
-            .collect::<Vec<_>>();
-        if vcpu_threads.is_empty() {
-            return Ok(false);
-        }
-        for vcpu_thread in &vcpu_threads {
-            if let Err(error) = vcpu_thread.request_snapshot_pause() {
-                let (error, rollback_confirmed) = rollback_failed_vcpu_pause(vcpu_threads, error);
-                if !rollback_confirmed {
-                    vm.state = VmState::Paused;
-                }
-                return Err(error);
-            }
-        }
-        for vcpu_thread in &vcpu_threads {
-            if let Err(error) = vcpu_thread.wait_snapshot_paused() {
-                let (error, rollback_confirmed) = rollback_failed_vcpu_pause(vcpu_threads, error);
-                if !rollback_confirmed {
-                    vm.state = VmState::Paused;
-                }
-                return Err(error);
-            }
-        }
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+trait SnapshotPauseTarget {
+    fn request_pause(&self) -> Result<()>;
+    fn wait_paused(&self) -> Result<()>;
+    fn resume_target(&self);
+    fn wait_resumed(&self) -> Result<()>;
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-fn rollback_failed_vcpu_pause(
-    vcpu_threads: Vec<&crate::vcpu_thread::VcpuThread>,
-    primary: VmmError,
-) -> (VmmError, bool) {
-    for vcpu_thread in &vcpu_threads {
-        vcpu_thread.resume();
+impl SnapshotPauseTarget for crate::vcpu_thread::VcpuThread {
+    fn request_pause(&self) -> Result<()> {
+        self.request_snapshot_pause()
     }
-    let rollback = vcpu_threads
-        .iter()
-        .try_for_each(|vcpu_thread| vcpu_thread.wait_snapshot_resumed());
-    match rollback {
-        Ok(()) => (primary, true),
-        Err(resume_error) => (
-            VmmError::Snapshot(format!(
-                "{primary}; failed to confirm vCPU rollback: {resume_error}"
+    fn wait_paused(&self) -> Result<()> {
+        self.wait_snapshot_paused()
+    }
+    fn resume_target(&self) {
+        self.resume();
+    }
+    fn wait_resumed(&self) -> Result<()> {
+        self.wait_snapshot_resumed()
+    }
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn pause_vcpu_group<T: SnapshotPauseTarget>(
+    targets: &[&T],
+) -> std::result::Result<(), (VmmError, bool)> {
+    let result = (|| {
+        for target in targets {
+            target.request_pause()?;
+        }
+        for target in targets {
+            target.wait_paused()?;
+        }
+        Ok(())
+    })();
+    if let Err(primary) = result {
+        // Some requests may have succeeded even when another
+        // request/acknowledgement failed, so roll back every target.
+        return match resume_vcpu_group(targets) {
+            Ok(()) => Err((primary, true)),
+            Err(resume_error) => Err((
+                VmmError::Snapshot(format!(
+                    "{primary}; failed to confirm vCPU rollback: {resume_error}"
+                )),
+                false,
             )),
-            false,
-        ),
+        };
+    }
+    Ok(())
+}
+
+/// Release every target before waiting on any one, so one slow
+/// acknowledgement does not keep the others paused.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn resume_vcpu_group<T: SnapshotPauseTarget>(targets: &[&T]) -> Result<()> {
+    for target in targets {
+        target.resume_target();
+    }
+    targets.iter().try_for_each(|target| target.wait_resumed())
+}
+
+/// Once vCPU resume has been requested, an unconfirmed acknowledgement leaves
+/// no coherent state: some vCPUs may be running guest code while another is
+/// still parked or gone. Recording Paused would let a later pause() succeed
+/// without pausing and a later snapshot publish vCPU captures older than
+/// memory, so stop the VM, as for an unconfirmed pause rollback.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn resolve_vcpu_resume(vm: &mut VmInstance, result: Result<()>) -> Result<()> {
+    if result.is_err() {
+        stop_after_uncertain_pause(vm);
+    }
+    result
+}
+
+/// Where a live snapshot left the source VM's vCPUs.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveSourceVcpus {
+    /// Every vCPU left its pause: the VM keeps its state.
+    Released,
+    /// Every vCPU still holds the requested pause with this attempt's
+    /// capture, because an I/O worker could not be released: the VM is
+    /// fenced Paused for explicit recovery, as before.
+    Held,
+    /// Some vCPU was released but did not confirm, or its thread exited.
+    Uncertain,
+}
+
+/// Classify a live snapshot's source from each vCPU's (pause still
+/// requested, parked, thread exited).
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn live_source_vcpus(vcpus: impl IntoIterator<Item = (bool, bool, bool)>) -> LiveSourceVcpus {
+    let (mut any_parked, mut all_held) = (false, true);
+    for (pause_requested, parked, exited) in vcpus {
+        any_parked |= parked || exited;
+        all_held &= pause_requested && parked && !exited;
+    }
+    if !any_parked {
+        LiveSourceVcpus::Released
+    } else if all_held {
+        LiveSourceVcpus::Held
+    } else {
+        LiveSourceVcpus::Uncertain
+    }
+}
+
+/// Record the source's state after a live snapshot. Main recorded Paused
+/// whenever any vCPU was still parked, including after a rollback that
+/// could not be confirmed; that is the uncertain pause #154 stops.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn settle_live_snapshot_source(vm: &mut VmInstance, vcpus: LiveSourceVcpus) {
+    match vcpus {
+        LiveSourceVcpus::Released => {}
+        LiveSourceVcpus::Held => vm.state = VmState::Paused,
+        LiveSourceVcpus::Uncertain => stop_after_uncertain_pause(vm),
+    }
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn stop_after_uncertain_pause(vm: &mut VmInstance) {
+    // No coherent Paused/Running state was established. Stop every producer
+    // before publishing a terminal state; stale captures must never be reused.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    stop_running_vm(vm);
+    vm.state = VmState::Stopped;
+}
+
+/// A vCPU thread ends on its own only when the guest can never run again: it
+/// reset or shut itself down (an i8042 reset, a triple fault, a KVM system
+/// event) or KVM_RUN failed. Record that VM as stopped through the same
+/// stop-in-place as an unconfirmed pause, so the status reports it and pause,
+/// snapshot and suspend refuse it rather than act on a dead guest. A live
+/// snapshot holds the vCPU threads outside the slot while it runs; this
+/// checks only a VM that holds its own.
+fn settle_guest_stop(vm: &mut VmInstance) {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    if vm.state != VmState::Stopped
+        && vm.running.as_ref().is_some_and(|running| {
+            running.vcpu_thread.is_exited() || running.ap_threads.iter().any(|ap| ap.is_exited())
+        })
+    {
+        log::warn!("a vCPU stopped on its own (guest reset, shutdown or fault); stopping the VM");
+        stop_after_uncertain_pause(vm);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")))]
+    let _ = vm;
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+fn pause_running_vcpus(vm: &mut VmInstance) -> Result<bool> {
+    let result = if let Some(running) = vm.running.as_ref() {
+        let targets = std::iter::once(&running.vcpu_thread)
+            .chain(running.ap_threads.iter())
+            .collect::<Vec<_>>();
+        pause_vcpu_group(&targets)
+    } else {
+        return Ok(false);
+    };
+    resolve_vcpu_pause(vm, result)
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn resolve_vcpu_pause(
+    vm: &mut VmInstance,
+    result: std::result::Result<(), (VmmError, bool)>,
+) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err((error, rollback_confirmed)) => {
+            if !rollback_confirmed {
+                stop_after_uncertain_pause(vm);
+            }
+            Err(error)
+        }
     }
 }
 
@@ -3467,20 +3767,14 @@ fn resume_running_io(vm: &VmInstance) -> Result<()> {
     Ok(())
 }
 
-/// Resume a Paused or Suspended VM: I/O workers first, then vCPUs. On
-/// failure the I/O workers are parked again and the VM stays paused.
+/// Resume a Paused or Suspended VM: I/O workers first, then vCPUs. If the
+/// I/O workers cannot be released, the vCPUs stay paused and so does the VM.
+/// If the vCPUs were released but not all confirmed, the VM is stopped (see
+/// [`resolve_vcpu_resume`]).
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 fn resume_paused_vm(vm: &mut VmInstance) -> Result<()> {
     resume_running_io(vm)?;
-    if let Err(error) = resume_running_vcpus(vm) {
-        let rollback = pause_running_io(vm).err();
-        return Err(match rollback {
-            Some(rollback) => VmmError::Device(format!(
-                "resume vCPUs: {error}; failed to re-quiesce I/O workers: {rollback}"
-            )),
-            None => error,
-        });
-    }
+    resume_running_vcpus_or_stop(vm)?;
     vm.state = VmState::Running;
     Ok(())
 }
@@ -3491,14 +3785,15 @@ fn resume_running_vcpus(vm: &VmInstance) -> Result<()> {
         let vcpu_threads = std::iter::once(&r.vcpu_thread)
             .chain(r.ap_threads.iter())
             .collect::<Vec<_>>();
-        for vcpu_thread in &vcpu_threads {
-            vcpu_thread.resume();
-        }
-        for vcpu_thread in &vcpu_threads {
-            vcpu_thread.wait_snapshot_resumed()?;
-        }
+        resume_vcpu_group(&vcpu_threads)?;
     }
     Ok(())
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+fn resume_running_vcpus_or_stop(vm: &mut VmInstance) -> Result<()> {
+    let result = resume_running_vcpus(vm);
+    resolve_vcpu_resume(vm, result)
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
@@ -3614,13 +3909,21 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
         match pause_running_io(vm) {
             Ok(paused) => paused,
             Err(error) => {
-                if paused_here && error.vcpus_may_resume_after_io_error() {
-                    resume_running_vcpus(vm)?;
-                }
                 if !error.vcpus_may_resume_after_io_error() {
                     vm.state = VmState::Paused;
+                    return Err(error);
                 }
-                return Err(error);
+                let resume = if paused_here {
+                    resume_running_vcpus_or_stop(vm)
+                } else {
+                    Ok(())
+                };
+                return Err(match resume {
+                    Ok(()) => error,
+                    Err(resume) => VmmError::Device(format!(
+                        "{error}; failed to resume vCPUs after I/O quiescence failure: {resume}"
+                    )),
+                });
             }
         }
     } else {
@@ -3749,7 +4052,9 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
             Ok(())
         };
         let resume_result = match io_resume_result {
-            Ok(()) if paused_here && state_before == VmState::Running => resume_running_vcpus(vm),
+            Ok(()) if paused_here && state_before == VmState::Running => {
+                resume_running_vcpus_or_stop(vm)
+            }
             Ok(()) => Ok(()),
             Err(error) => Err(error),
         };
@@ -3759,7 +4064,11 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
                 Err(error)
             }
             Err(resume) => {
-                vm.state = VmState::Paused;
+                // An unconfirmed vCPU resume has already stopped the VM. An
+                // I/O release failure leaves every vCPU held at this pause.
+                if vm.state != VmState::Stopped {
+                    vm.state = VmState::Paused;
+                }
                 Err(VmmError::Snapshot(format!(
                     "{error}; failed to restore running state after suspend failure: {resume}"
                 )))
@@ -3769,31 +4078,185 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn private_runtime_dir() -> Result<PathBuf> {
-    // Use the system temp dir (disk-backed, large enough for multi-hundred-MB
-    // snapshots), under a private per-process 0700 subdir. Never the CWD/source
-    // tree, and never a small runtime tmpfs like XDG_RUNTIME_DIR (/run/user),
-    // which fills up when large snapshots are written to it.
-    let dir = std::env::temp_dir()
-        .join(".vmm-runtime")
-        .join(format!("vmm-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| VmmError::Snapshot(format!("create runtime dir {}: {e}", dir.display())))?;
+fn runtime_namespace_name() -> String {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::symlink_metadata(&dir)
-            .map_err(|e| VmmError::Snapshot(format!("stat runtime dir {}: {e}", dir.display())))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(VmmError::Snapshot(format!(
-                "runtime path is not a directory: {}",
-                dir.display()
-            )));
+        // SAFETY: geteuid has no preconditions.
+        format!(".vmm-runtime-{}", unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        ".vmm-runtime".into()
+    }
+}
+
+/// Ownership and type of one runtime path component, as `lstat` reports it.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct RuntimePathMeta {
+    uid: u32,
+    mode: u32,
+    is_dir: bool,
+    is_symlink: bool,
+}
+
+#[cfg(unix)]
+fn runtime_path_meta(path: &Path, what: &str) -> Result<RuntimePathMeta> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| VmmError::Snapshot(format!("stat {what} {}: {error}", path.display())))?;
+    Ok(RuntimePathMeta {
+        uid: meta.uid(),
+        mode: meta.mode(),
+        is_dir: meta.is_dir(),
+        is_symlink: meta.file_type().is_symlink(),
+    })
+}
+
+/// The namespace and per-process directories must be real directories owned
+/// by `euid` with mode exactly 0700.
+#[cfg(unix)]
+fn runtime_directory_is_private(meta: RuntimePathMeta, euid: u32) -> bool {
+    meta.is_dir && !meta.is_symlink && meta.uid == euid && meta.mode & 0o777 == 0o700
+}
+
+/// Whether an ancestor of the runtime base may hold our private directories:
+/// owned by root or `euid`, and not group/world writable unless root-owned
+/// sticky. See `first_untrusted_runtime_ancestor` for the one exception,
+/// the root of a jail this process entered.
+#[cfg(unix)]
+fn runtime_ancestor_is_trusted(meta: RuntimePathMeta, euid: u32, allow_symlinks: bool) -> bool {
+    let trusted_owner = meta.uid == 0 || meta.uid == euid;
+    // Symlink permissions have no meaning. Trusted selectors such as macOS
+    // /var are allowed, but their containing directories are checked too.
+    let trusted_symlink = allow_symlinks && meta.is_symlink && trusted_owner;
+    // Root-owned sticky directories protect our user-owned child against
+    // other users' rename/removal, including after these checks.
+    let root_sticky = meta.uid == 0 && meta.mode & 0o1000 != 0;
+    trusted_symlink || (meta.is_dir && trusted_owner && (meta.mode & 0o022 == 0 || root_sticky))
+}
+
+#[cfg(unix)]
+fn verify_private_runtime_directory(path: &Path) -> Result<()> {
+    let meta = runtime_path_meta(path, "runtime directory")?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !runtime_directory_is_private(meta, uid) {
+        return Err(VmmError::Snapshot(format!(
+            "runtime directory is not private and owned by this user: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The root of a jail this process entered (`vmm serve --jail`): a real
+/// directory that is not group/world writable, whoever owns it.
+///
+/// The privileged launcher chose and prepared that directory before starting
+/// us, so its owner is already trusted with everything in the jail (it made
+/// `/dev/kvm`, `/tmp` and the disks there). InstaVM leaves it owned by its
+/// service user (uid 800), which is neither root nor the jail uid. Requiring
+/// it not to be group/world writable still keeps the jail uid and everyone
+/// else from replacing `/tmp` under us.
+#[cfg(unix)]
+fn jail_root_is_trusted(meta: RuntimePathMeta) -> bool {
+    meta.is_dir && !meta.is_symlink && meta.mode & 0o022 == 0
+}
+
+/// Checks `base` and each of its ancestors with `meta_of`; returns the first
+/// one that is not trusted. With `in_jail`, `/` is the jail root and may be
+/// owned by anyone (`jail_root_is_trusted`); every other component keeps the
+/// strict `runtime_ancestor_is_trusted` rule.
+#[cfg(unix)]
+fn first_untrusted_runtime_ancestor(
+    base: &Path,
+    euid: u32,
+    allow_symlinks: bool,
+    in_jail: bool,
+    mut meta_of: impl FnMut(&Path) -> Result<RuntimePathMeta>,
+) -> Result<Option<&Path>> {
+    for ancestor in base.ancestors() {
+        let meta = meta_of(ancestor)?;
+        let jail_root = in_jail && ancestor == Path::new("/") && jail_root_is_trusted(meta);
+        if !jail_root && !runtime_ancestor_is_trusted(meta, euid, allow_symlinks) {
+            return Ok(Some(ancestor));
         }
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| VmmError::Snapshot(format!("chmod runtime dir {}: {e}", dir.display())))?;
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn verify_runtime_ancestors(base: &Path, allow_symlinks: bool) -> Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let untrusted = first_untrusted_runtime_ancestor(
+        base,
+        uid,
+        allow_symlinks,
+        vmm_jailer::entered_jail(),
+        |ancestor| runtime_path_meta(ancestor, "runtime ancestor"),
+    )?;
+    if let Some(ancestor) = untrusted {
+        return Err(VmmError::Snapshot(format!(
+            "untrusted runtime ancestor: {} (expected root or effective uid {uid} as owner; group- or world-writable directories require root ownership and the sticky bit)",
+            ancestor.display()
+        )));
+    }
+    Ok(())
+}
+
+fn private_runtime_dir_in(base: &Path, pid: u32) -> Result<PathBuf> {
+    let base = if base.is_absolute() {
+        base.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(base)
+    };
+    // Validate selectors before canonicalization: resolving first could bless
+    // an attacker-controlled symlink through an otherwise unsafe directory.
+    #[cfg(unix)]
+    verify_runtime_ancestors(&base, true)?;
+    // Return a canonical path so TMPDIR symlinks cannot redirect later uses.
+    let base = std::fs::canonicalize(&base).map_err(|error| {
+        VmmError::Snapshot(format!("resolve runtime base {}: {error}", base.display()))
+    })?;
+    #[cfg(unix)]
+    verify_runtime_ancestors(&base, false)?;
+    let namespace = base.join(runtime_namespace_name());
+    let dir = namespace.join(format!("vmm-{pid}"));
+    for path in [&namespace, &dir] {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(VmmError::Snapshot(format!(
+                    "create runtime directory {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+        #[cfg(unix)]
+        verify_private_runtime_directory(path)?;
     }
     Ok(dir)
+}
+
+/// This process's private runtime directory,
+/// `<temp dir>/.vmm-runtime-<euid>/vmm-<pid>` (mode 0700).
+///
+/// The temp dir (`TMPDIR`, else `/tmp`, as seen after any chroot) must already
+/// exist: it is never created, and it and each of its ancestors must be owned
+/// by root or this user and not group/world writable unless root-owned sticky.
+/// In a jail this process entered, the jail's `/` may have any owner but must
+/// still not be group/world writable (InstaVM's is its service user's, 0755).
+pub(crate) fn private_runtime_dir() -> Result<PathBuf> {
+    private_runtime_dir_in(&std::env::temp_dir(), std::process::id())
 }
 
 #[cfg(test)]
@@ -3809,8 +4272,14 @@ fn cleanup_private_runtime_dir() {
     use std::io::ErrorKind;
 
     let dir = std::env::temp_dir()
-        .join(".vmm-runtime")
+        .join(runtime_namespace_name())
         .join(format!("vmm-{}", std::process::id()));
+    #[cfg(unix)]
+    if verify_private_runtime_directory(dir.parent().expect("runtime namespace")).is_err()
+        || verify_private_runtime_directory(&dir).is_err()
+    {
+        return;
+    }
     let metadata = match std::fs::symlink_metadata(&dir) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return,
@@ -6559,7 +7028,7 @@ fn try_lazy_restore_full_snapshot(
         chunk_integrity,
     )
     .map_err(|e| VmmError::Snapshot(format!("UFFD lazy restore: {e}")))?;
-    mem.set_lazy_page_discard(lazy_restore.page_discard());
+    mem.set_lazy_page_discard(lazy_restore.page_discard_for_fresh_mapping());
 
     log::info!(
         "restore: UFFD lazy full snapshot armed (mem_offset={}, mem_len={})",
@@ -8155,9 +8624,7 @@ fn build_running_vm(
 
     let serial_evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK)
         .map_err(|e| VmmError::Kvm(format!("EventFd: {e}")))?;
-    if let Err(e) = kvm_vm.register_irqfd(&serial_evt, 4) {
-        log::warn!("serial irqfd (gsi=4): {e}");
-    }
+    kvm_vm.register_irqfd(&serial_evt, 4)?;
     let mut serial_dev = vmm_devices::serial::Serial::new(
         serial_evt
             .try_clone()
@@ -8172,7 +8639,7 @@ fn build_running_vm(
     let serial = Arc::new(serial_dev);
     irq_evts.push(serial_evt);
 
-    // virtio-net: mirror create_live — irqfd + TX ioeventfd + host<->tap loop
+    // virtio-net: mirror create_live — irqfd + RX/TX ioeventfd + host<->tap loop
     // per device, kept alive (loop before fds) in the returned RunningVm.
     let mut net_io_loops = Vec::new();
     let mut taps = Vec::new();
@@ -8340,18 +8807,16 @@ fn build_running_vm(
         // safety hint, not a reason to discard an otherwise valid restore.
         log::warn!("restored BSP clock notification unavailable: {error}");
     }
-    let vcpu_thread = VcpuThread::spawn(
-        crate::vcpu::VcpuId(0),
-        vcpu,
-        kvm_vm.mmio_bus.clone(),
-        serial.clone(),
-    )?;
+    // Install every saved BSP/AP state before constructing any runnable
+    // thread. BSP execution can otherwise send IPIs to an absent AP or race
+    // the later LAPIC restore, overwriting guest-visible state.
+    let mut restored_vcpus = Vec::with_capacity(restored.aps.len() + 1);
+    restored_vcpus.push((crate::vcpu::VcpuId(0), vcpu));
 
     // SMP restore (phase B): recreate each AP (id 1..N) and re-apply its captured
     // state (which includes its RUNNABLE MP_STATE + LAPIC), so the restored VM
     // comes back with all vCPUs online. Per-AP CPUID (with its APIC id) is set
     // before the saved state, matching create_live.
-    let mut ap_threads = Vec::with_capacity(restored.aps.len());
     for (i, ap_state) in restored.aps.iter().enumerate() {
         let id = (i + 1) as u8;
         let ap = kvm_vm.create_vcpu(id)?;
@@ -8361,19 +8826,43 @@ fn build_running_vm(
         if let Err(error) = kvm_vm.notify_restored_clock(&ap) {
             log::warn!("restored AP {id} clock notification unavailable: {error}");
         }
-        ap_threads.push(VcpuThread::spawn(
-            crate::vcpu::VcpuId(id),
+        restored_vcpus.push((crate::vcpu::VcpuId(id), ap));
+    }
+
+    // A failed thread spawn or sandbox install cancels the unreleased gate;
+    // no CPU can reach KVM_RUN until every worker is ready. Parked-thread Drop
+    // also observes stop without relying on the controller releasing the gate.
+    let start = crate::vcpu_start::VcpuStartGate::new(restored_vcpus.len());
+    let mut restored_vcpus = restored_vcpus.into_iter();
+    let (bsp_id, bsp) = restored_vcpus.next().expect("restored BSP was staged");
+    let vcpu_thread = VcpuThread::spawn_parked(
+        bsp_id,
+        bsp,
+        kvm_vm.mmio_bus.clone(),
+        serial.clone(),
+        start.participant(),
+    )?;
+    let mut ap_threads = Vec::with_capacity(restored.aps.len());
+    for (id, ap) in restored_vcpus {
+        ap_threads.push(VcpuThread::spawn_parked(
+            id,
             ap,
             kvm_vm.mmio_bus.clone(),
             serial.clone(),
+            start.participant(),
         )?);
     }
+    start
+        .release_when_ready(std::time::Duration::from_secs(5))
+        .map_err(VmmError::Kvm)?;
 
     // The target was staged before vCPUs started. Signal only after every saved
     // LAPIC is installed, so restore cannot overwrite an injected config IRQ.
     // Replay saved pending causes even when there was no target override.
     if let Some(device) = memory_device.as_ref() {
-        device.reassert_pending_interrupt();
+        device
+            .reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert virtio-mem interrupt: {error}")))?;
     }
 
     // Notify only after the restored vCPUs are live. Injecting a GED edge into
@@ -8404,18 +8893,24 @@ fn build_running_vm(
     // without a new one the guest waits on that I/O forever. Raise every
     // still-pending device interrupt again now that the vCPUs run.
     for blk in &blks {
-        blk.reassert_pending_interrupt();
+        blk.reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert block interrupt: {error}")))?;
     }
     for net in &net_devices {
-        net.reassert_pending_interrupt();
+        net.reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert network interrupt: {error}")))?;
     }
     if let Some((dev, _)) = &vsock_reset {
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert vsock interrupt: {error}")))?;
     }
     if let Some(balloon) = &balloon_device {
-        balloon.reassert_pending_interrupt();
+        balloon
+            .reassert_pending_interrupt()
+            .map_err(|error| VmmError::Device(format!("reassert balloon interrupt: {error}")))?;
     }
-    rng.reassert_pending_interrupt();
+    rng.reassert_pending_interrupt()
+        .map_err(|error| VmmError::Device(format!("reassert RNG interrupt: {error}")))?;
     serial.reassert_pending_interrupt();
 
     Ok(RunningVm {
@@ -8609,6 +9104,7 @@ impl LevelIrqResample {
         let handle = std::thread::Builder::new()
             .name("virtio-level-irq-resample".into())
             .spawn(move || {
+                vmm_jailer::seccomp::SeccompProfile::helper().install_or_exit();
                 while !stop_thread.load(Ordering::Acquire) {
                     let mut pollfds = [
                         libc::pollfd {
@@ -8630,7 +9126,10 @@ impl LevelIrqResample {
                     }
                     let _ = resample_evt.read();
                     if pending() {
-                        let _ = irq_evt.write(1);
+                        if let Err(error) = vmm_devices::virtio::signal_irq(&irq_evt) {
+                            log::error!("virtio IRQ resample failed: {error}");
+                            break;
+                        }
                     }
                 }
             })
@@ -8994,6 +9493,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn readiness_requires_current_nonce_and_privileged_transport() {
+        let token = "0123456789abcdef";
+        assert!(
+            privileged_agent_probe_reply(b"VMM_PROBE_OK:0123456789abcdef:TRANSPORT=2", token)
+                .unwrap()
+        );
+        for reply in [
+            b"VMM_PROBE_OK:0123456789abcdef".as_slice(),
+            b"VMM_PROBE_OK:0123456789abcdef:TRANSPORT=1".as_slice(),
+        ] {
+            assert!(privileged_agent_probe_reply(reply, token)
+                .unwrap_err()
+                .to_string()
+                .contains("AGENT_TRANSPORT_INCOMPATIBLE"));
+        }
+        for reply in [
+            b"VMM_PROBE_OK:fedcba9876543210:TRANSPORT=2".as_slice(),
+            b"VMM_PROBE_OK:fedcba9876543210".as_slice(),
+            b"VMM_AGENT_READY".as_slice(),
+        ] {
+            assert!(!privileged_agent_probe_reply(reply, token).unwrap());
+        }
+    }
+
+    #[test]
     fn free_huge_page_blocks_counts_order_nine_and_up() {
         let info = "Node 0, zone      DMA      2      1      0      0      0      0      0      0      1      2      2\n\
                     Node 0, zone    DMA32   8196   4538   3208   2649   1798   1230    537    168     17      2      0\n\
@@ -9001,6 +9525,16 @@ mod tests {
         // order 9 + 2 x order 10: DMA 2 + 4, DMA32 2 + 0, Normal 16 + 6.
         assert_eq!(free_huge_page_blocks(info), 30);
         assert_eq!(free_huge_page_blocks(""), 0);
+    }
+
+    #[test]
+    fn clone_repair_reports_only_a_recognized_stage_from_the_failed_request() {
+        assert_eq!(last_clone_repair_stage(""), None);
+        assert_eq!(last_clone_repair_stage("stage=unrecognized\n"), None);
+        assert_eq!(
+            last_clone_repair_stage("stage=clock\nstage=entropy\nother stderr\n"),
+            Some("entropy")
+        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
@@ -9031,6 +9565,22 @@ mod tests {
         let mut truncated = encoded.clone();
         truncated.truncate(truncated.len() - 4);
         assert!(decode_state_blob(&truncated).is_none());
+    }
+
+    #[test]
+    fn repair_ack_requires_the_current_incarnation_and_requested_hook() {
+        let id = "ab".repeat(16);
+        let plain = format!("TARIT_CLONE_REPAIR_V3_OK {id}");
+        let hooked = format!("TARIT_CLONE_REPAIR_V3_HOOK_OK {id}");
+        assert!(clone_repair_acknowledged(&plain, &id, false));
+        assert!(clone_repair_acknowledged(&hooked, &id, true));
+        assert!(!clone_repair_acknowledged(&plain, &id, true));
+        assert!(!clone_repair_acknowledged(&hooked, &"cd".repeat(16), true));
+        assert!(!clone_repair_acknowledged(
+            &format!("{hooked} extra"),
+            &id,
+            true
+        ));
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
@@ -9120,6 +9670,232 @@ mod tests {
             runtime_dir: RuntimeDirUse::acquire(),
         });
         controller
+    }
+
+    #[test]
+    fn pause_group_rolls_back_every_target_and_reports_uncertainty() {
+        struct Target {
+            id: usize,
+            fail_request: bool,
+            fail_pause: bool,
+            fail_resume: bool,
+            log: Arc<Mutex<Vec<(usize, &'static str)>>>,
+        }
+        impl Target {
+            fn step(&self, name: &'static str, fail: bool) -> Result<()> {
+                self.log.lock().unwrap().push((self.id, name));
+                if fail {
+                    Err(VmmError::Snapshot(format!("injected {name}")))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl SnapshotPauseTarget for Target {
+            fn request_pause(&self) -> Result<()> {
+                self.step("request", self.fail_request)
+            }
+            fn wait_paused(&self) -> Result<()> {
+                self.step("pause", self.fail_pause)
+            }
+            fn resume_target(&self) {
+                self.step("resume", false).unwrap();
+            }
+            fn wait_resumed(&self) -> Result<()> {
+                self.step("rollback", self.fail_resume)
+            }
+        }
+        for request_failure in [true, false] {
+            for rollback_failure in [true, false] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let targets = (0..3)
+                    .map(|id| Target {
+                        id,
+                        fail_request: request_failure && id == 1,
+                        fail_pause: !request_failure && id == 1,
+                        fail_resume: rollback_failure && id == 2,
+                        log: log.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let refs = targets.iter().collect::<Vec<_>>();
+                let (error, confirmed) = pause_vcpu_group(&refs).unwrap_err();
+                assert_eq!(confirmed, !rollback_failure);
+                let controller = controller_in_state(VmState::Running);
+                let mut slot = controller.lock();
+                let vm = slot.as_mut().unwrap();
+                let error = resolve_vcpu_pause(vm, Err((error, confirmed))).unwrap_err();
+                assert_eq!(
+                    vm.state,
+                    if confirmed {
+                        VmState::Running
+                    } else {
+                        VmState::Stopped
+                    }
+                );
+                drop(slot);
+                assert!(error.to_string().contains(if request_failure {
+                    "injected request"
+                } else {
+                    "injected pause"
+                }));
+                assert_eq!(
+                    error.to_string().contains("failed to confirm"),
+                    rollback_failure
+                );
+                let log = log.lock().unwrap();
+                let resume_start = log.iter().position(|(_, step)| *step == "resume").unwrap();
+                assert_eq!(
+                    &log[resume_start..],
+                    &[
+                        (0, "resume"),
+                        (1, "resume"),
+                        (2, "resume"),
+                        (0, "rollback"),
+                        (1, "rollback"),
+                        (2, "rollback")
+                    ]
+                );
+                if !request_failure {
+                    assert_eq!(&log[..3], &[(0, "request"), (1, "request"), (2, "request")]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_vcpu_resume_stops_instead_of_recording_paused() {
+        struct Target {
+            id: usize,
+            fail_resume: bool,
+            log: Arc<Mutex<Vec<(usize, &'static str)>>>,
+        }
+        impl SnapshotPauseTarget for Target {
+            fn request_pause(&self) -> Result<()> {
+                unreachable!("resume only")
+            }
+            fn wait_paused(&self) -> Result<()> {
+                unreachable!("resume only")
+            }
+            fn resume_target(&self) {
+                self.log.lock().unwrap().push((self.id, "resume"));
+            }
+            fn wait_resumed(&self) -> Result<()> {
+                self.log.lock().unwrap().push((self.id, "confirm"));
+                if self.fail_resume {
+                    Err(VmmError::Snapshot("injected resume timeout".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for (initial_state, unconfirmed) in [
+            (VmState::Paused, false),
+            (VmState::Paused, true),
+            (VmState::Running, false),
+            (VmState::Running, true),
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let targets = (0..3)
+                .map(|id| Target {
+                    id,
+                    fail_resume: unconfirmed && id == 1,
+                    log: log.clone(),
+                })
+                .collect::<Vec<_>>();
+            let refs = targets.iter().collect::<Vec<_>>();
+            let controller = controller_in_state(initial_state);
+            let mut slot = controller.lock();
+            let vm = slot.as_mut().unwrap();
+            let result = resolve_vcpu_resume(vm, resume_vcpu_group(&refs));
+            assert_eq!(result.is_err(), unconfirmed);
+            // Success leaves the state to the caller; failure is terminal.
+            assert_eq!(
+                vm.state,
+                if unconfirmed {
+                    VmState::Stopped
+                } else {
+                    initial_state
+                }
+            );
+            drop(slot);
+            assert_eq!(
+                &log.lock().unwrap()[..3],
+                &[(0, "resume"), (1, "resume"), (2, "resume")],
+                "every vCPU is released before any acknowledgement is awaited"
+            );
+            if unconfirmed {
+                assert!(controller.pause().is_err());
+                assert!(controller
+                    .snapshot(false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("stopped"));
+                assert!(controller
+                    .suspend()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("stopped"));
+            }
+        }
+    }
+
+    #[test]
+    fn live_snapshot_source_is_paused_only_while_every_vcpu_holds_its_pause() {
+        // (pause still requested, parked, thread exited)
+        let running = (false, false, false);
+        let held = (true, true, false);
+        let unconfirmed = (false, true, false);
+        let exited = (false, true, true);
+        assert_eq!(
+            live_source_vcpus([running, running]),
+            LiveSourceVcpus::Released
+        );
+        assert_eq!(live_source_vcpus([held, held]), LiveSourceVcpus::Held);
+        // Main recorded Paused for each of these.
+        let uncertain: [&[(bool, bool, bool)]; 4] = [
+            &[running, unconfirmed],
+            &[unconfirmed, unconfirmed],
+            &[held, exited],
+            &[exited],
+        ];
+        for vcpus in uncertain {
+            assert_eq!(
+                live_source_vcpus(vcpus.iter().copied()),
+                LiveSourceVcpus::Uncertain
+            );
+        }
+
+        for (vcpus, expected) in [
+            (LiveSourceVcpus::Released, VmState::Running),
+            (LiveSourceVcpus::Held, VmState::Paused),
+            (LiveSourceVcpus::Uncertain, VmState::Stopped),
+        ] {
+            let controller = controller_in_state(VmState::Running);
+            settle_live_snapshot_source(controller.lock().as_mut().unwrap(), vcpus);
+            assert_eq!(controller.lock().as_ref().unwrap().state, expected);
+        }
+    }
+
+    #[test]
+    fn uncertain_pause_is_terminal_and_rejects_state_capture() {
+        let controller = controller_in_state(VmState::Running);
+        stop_after_uncertain_pause(controller.lock().as_mut().unwrap());
+        assert_eq!(controller.lock().as_ref().unwrap().state, VmState::Stopped);
+        assert!(controller.pause().is_err());
+        assert!(controller.resume().is_err());
+        assert!(controller
+            .snapshot(false)
+            .unwrap_err()
+            .to_string()
+            .contains("stopped"));
+        assert!(controller
+            .suspend()
+            .unwrap_err()
+            .to_string()
+            .contains("stopped"));
+        assert_eq!(controller.lock().as_ref().unwrap().state, VmState::Stopped);
+        controller.stop().unwrap();
+        assert!(controller.lock().is_none());
     }
 
     fn net(tap: &str, mac: &str, ip: &str) -> NetConfig {
@@ -10618,6 +11394,245 @@ mod tests {
         remove_owned_scratch_file(&output);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn runtime_namespace_rejects_symlink_and_writable_ancestors_without_chmod() {
+        use std::os::unix::{
+            fs::MetadataExt,
+            fs::{symlink, PermissionsExt},
+        };
+        let base = tempfile::tempdir().unwrap();
+        let victim = tempfile::tempdir().unwrap();
+        let selector_parent = tempfile::tempdir().unwrap();
+        let selector = selector_parent.path().join("selected-temp");
+        symlink(base.path(), &selector).unwrap();
+        let selected = private_runtime_dir_in(&selector, 122).unwrap();
+        assert_eq!(
+            selected,
+            std::fs::canonicalize(base.path())
+                .unwrap()
+                .join(runtime_namespace_name())
+                .join("vmm-122")
+        );
+        std::fs::set_permissions(
+            selector_parent.path(),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(private_runtime_dir_in(&selector, 121).is_err());
+        assert!(!base
+            .path()
+            .join(runtime_namespace_name())
+            .join("vmm-121")
+            .exists());
+        std::fs::set_permissions(
+            selector_parent.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::remove_dir(&selected).unwrap();
+        std::fs::remove_dir(selected.parent().unwrap()).unwrap();
+        let namespace = base.path().join(runtime_namespace_name());
+        symlink(victim.path(), &namespace).unwrap();
+        let before = std::fs::metadata(victim.path()).unwrap().mode();
+        assert!(private_runtime_dir_in(base.path(), 123).is_err());
+        assert_eq!(std::fs::metadata(victim.path()).unwrap().mode(), before);
+        assert!(!victim.path().join("vmm-123").exists());
+        std::fs::remove_file(&namespace).unwrap();
+        std::fs::create_dir(&namespace).unwrap();
+        std::fs::set_permissions(&namespace, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_runtime_dir_in(base.path(), 123).is_err());
+        assert_eq!(std::fs::metadata(&namespace).unwrap().mode() & 0o777, 0o777);
+        std::fs::set_permissions(&namespace, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = private_runtime_dir_in(base.path(), 123).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(private_runtime_dir_in(base.path(), 123).unwrap(), dir);
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_runtime_dir_in(base.path(), 124).is_err());
+        assert!(!namespace.join("vmm-124").exists());
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        symlink(victim.path(), &dir).unwrap();
+        assert!(private_runtime_dir_in(base.path(), 123).is_err());
+        assert_eq!(std::fs::metadata(victim.path()).unwrap().mode(), before);
+    }
+
+    /// InstaVM's `vmm serve --jail <root> --uid <jail uid>`: after chroot and
+    /// the uid drop, the runtime base is `/tmp` (jail uid, 0700) and its only
+    /// ancestor is the jail's `/`, which InstaVM's `prepare_jail` chmods to
+    /// 0755 but does not chown: on a worker it belongs to InstaVM's service
+    /// user (uid 800), neither root nor the jail uid. A rule that refuses
+    /// this fails every InstaVM create.
+    #[cfg(unix)]
+    #[test]
+    fn instavm_jail_layout_is_accepted() {
+        const JAIL_UID: u32 = 10_123;
+        const SERVICE_UID: u32 = 800;
+        let dir = |uid: u32, mode: u32| RuntimePathMeta {
+            uid,
+            mode: 0o40000 | mode, // S_IFDIR | permission bits
+            is_dir: true,
+            is_symlink: false,
+        };
+        // First untrusted component of `base` for a filesystem given as
+        // (path, meta) pairs.
+        let check = |base: &str, layout: &[(&str, RuntimePathMeta)], in_jail: bool| {
+            let found = [true, false].map(|allow_symlinks| {
+                first_untrusted_runtime_ancestor(
+                    Path::new(base),
+                    JAIL_UID,
+                    allow_symlinks,
+                    in_jail,
+                    |path| {
+                        Ok(layout
+                            .iter()
+                            .find(|(p, _)| Path::new(p) == path)
+                            .unwrap_or_else(|| panic!("no fake meta for {}", path.display()))
+                            .1)
+                    },
+                )
+                .unwrap()
+                .map(|path| path.display().to_string())
+            });
+            let [with_symlinks, without_symlinks] = found;
+            assert_eq!(with_symlinks, without_symlinks, "symlink pass differs");
+            with_symlinks
+        };
+        let jail_tmp = dir(JAIL_UID, 0o700);
+        let with_root = |root: RuntimePathMeta| [("/", root), ("/tmp", jail_tmp)];
+        let refused_at = |path: &str| Some(path.to_string());
+
+        // Root-owned or jail-uid-owned roots: accepted, in a jail or not.
+        for root in [dir(0, 0o755), dir(JAIL_UID, 0o755)] {
+            for in_jail in [true, false] {
+                assert_eq!(check("/tmp", &with_root(root), in_jail), None);
+            }
+        }
+        // InstaVM's real root (service user, 0755): accepted only as the
+        // root of a jail this process entered.
+        let service_root = dir(SERVICE_UID, 0o755);
+        assert_eq!(check("/tmp", &with_root(service_root), true), None);
+        assert_eq!(
+            check("/tmp", &with_root(service_root), false),
+            refused_at("/")
+        );
+        // A group- or world-writable root is refused whoever owns it, in a
+        // jail too (only a root-owned sticky root stays allowed, as before).
+        for owner in [0, JAIL_UID, SERVICE_UID] {
+            for mode in [0o775, 0o757, 0o777, 0o770] {
+                for in_jail in [true, false] {
+                    assert_eq!(
+                        check("/tmp", &with_root(dir(owner, mode)), in_jail),
+                        refused_at("/"),
+                        "owner {owner} mode {mode:o} in_jail {in_jail}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            check("/tmp", &with_root(dir(SERVICE_UID, 0o1777)), true),
+            refused_at("/")
+        );
+        assert_eq!(check("/tmp", &with_root(dir(0, 0o1777)), true), None);
+        // Only `/` is relaxed: a third-party-owned directory below it is
+        // refused even in a jail, and so is a third-party-owned temp dir.
+        let deep = [
+            ("/", service_root),
+            ("/var", dir(SERVICE_UID, 0o755)),
+            ("/var/tmp", jail_tmp),
+        ];
+        assert_eq!(check("/var/tmp", &deep, true), refused_at("/var"));
+        let deep_root_owned = [
+            ("/", service_root),
+            ("/var", dir(0, 0o755)),
+            ("/var/tmp", jail_tmp),
+        ];
+        assert_eq!(check("/var/tmp", &deep_root_owned, true), None);
+        let foreign_tmp = [("/", service_root), ("/tmp", dir(SERVICE_UID, 0o755))];
+        assert_eq!(check("/tmp", &foreign_tmp, true), refused_at("/tmp"));
+        let shared_tmp = [("/", service_root), ("/tmp", dir(JAIL_UID, 0o1777))];
+        assert_eq!(check("/tmp", &shared_tmp, true), refused_at("/tmp"));
+
+        // The namespace and per-process directories it then creates keep the
+        // strict rule: the jail uid's, mode exactly 0700.
+        assert!(runtime_directory_is_private(dir(JAIL_UID, 0o700), JAIL_UID));
+        assert!(!runtime_directory_is_private(
+            dir(JAIL_UID, 0o755),
+            JAIL_UID
+        ));
+        assert!(!runtime_directory_is_private(
+            dir(SERVICE_UID, 0o700),
+            JAIL_UID
+        ));
+    }
+
+    /// The real InstaVM sequence on a real filesystem. InstaVM's
+    /// `prepare_jail` (sandbox `app/domain/firecracker/tarit_driver.py`)
+    /// chmods the jail's `/` to 0755 but does not chown it: on a worker it is
+    /// owned by InstaVM's service user (uid 800), neither root nor the jail
+    /// uid, with group = the jail gid. `/tmp` is the jail uid's, 0700. The
+    /// child enters it through `vmm_jailer::jail`, as `vmm serve --jail` does
+    /// (chroot, then drop to the jail uid), and resolves the runtime
+    /// directory. Needs root (chroot, chown, setuid).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root: chroot + setuid into an InstaVM-shaped jail"]
+    fn instavm_jail_layout_is_accepted_after_chroot_and_uid_drop() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        const CHILD_ENV: &str = "VMM_RUNTIME_JAIL_CHILD";
+        const JAIL_UID: u32 = 10_123;
+        const JAIL_GID: u32 = 10_123;
+        // The service user that prepares the jail: neither root nor the jail uid.
+        const LAUNCHER_UID: u32 = 10_800;
+        if let Some(jail) = std::env::var_os(CHILD_ENV) {
+            vmm_jailer::jail(&vmm_jailer::jailer::JailerConfig {
+                chroot_dir: jail.into_string().unwrap(),
+                uid: JAIL_UID,
+                gid: JAIL_GID,
+                cgroup: String::new(),
+                cgroup_limits: None,
+                rlimit_nofile: 4096,
+                rlimit_as: 0,
+                netns: String::new(),
+                isolate_network: true,
+            })
+            .expect("enter the jail as vmm serve --jail does");
+            std::env::remove_var("TMPDIR");
+            let dir = private_runtime_dir().expect("InstaVM jail layout refused");
+            assert_eq!(
+                dir,
+                PathBuf::from(format!("/tmp/.vmm-runtime-{JAIL_UID}"))
+                    .join(format!("vmm-{}", std::process::id()))
+            );
+            for path in [dir.parent().unwrap(), dir.as_path()] {
+                let meta = std::fs::symlink_metadata(path).unwrap();
+                assert_eq!(meta.uid(), JAIL_UID, "{}", path.display());
+                assert_eq!(meta.mode() & 0o777, 0o700, "{}", path.display());
+            }
+            return;
+        }
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run this test as root");
+        let jail = tempfile::tempdir().unwrap();
+        let tmp = jail.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::os::unix::fs::chown(jail.path(), Some(LAUNCHER_UID), Some(JAIL_GID)).unwrap();
+        std::fs::set_permissions(jail.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::chown(&tmp, Some(JAIL_UID), Some(JAIL_GID)).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller::tests::instavm_jail_layout_is_accepted_after_chroot_and_uid_drop",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, jail.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "jailed child failed: {status}");
+    }
+
     #[test]
     fn suspend_image_path_is_process_local_and_private() {
         let path = PathBuf::from(unique_suspend_snapshot_path().unwrap());
@@ -10626,7 +11641,9 @@ mod tests {
         assert!(name.starts_with(".vmm-suspend-"));
         assert!(name.ends_with(".snap"));
         assert!(path.is_absolute());
-        assert!(path.components().any(|c| c.as_os_str() == ".vmm-runtime"));
+        assert!(path
+            .components()
+            .any(|c| c.as_os_str() == runtime_namespace_name().as_str()));
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]

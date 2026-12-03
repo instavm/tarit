@@ -12,8 +12,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use vmm_core::controller::VmmController;
+use vmm_jailer::seccomp::SeccompProfile;
 
 /// Maximum accepted length-prefixed JSON frame size.
 ///
@@ -35,7 +37,13 @@ pub fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
 /// timeout, so the CLI blocks until its own VMM answers. The frame size cap
 /// still applies.
 pub fn read_frame_unbounded(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
-    stream.set_read_timeout(None)?;
+    match stream.set_read_timeout(None) {
+        // macOS rejects socket options once the peer has closed its end, which
+        // a VMM does right after writing a fast reply. The reply is still
+        // buffered, and the reads below return it or report EOF.
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) => {}
+        result => result?,
+    }
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
     let len = validated_frame_len(len_buf)?;
@@ -44,7 +52,11 @@ pub fn read_frame_unbounded(stream: &mut UnixStream) -> std::io::Result<Vec<u8>>
     Ok(body)
 }
 
-fn read_frame_with_timeout(stream: &mut UnixStream, timeout: Duration) -> std::io::Result<Vec<u8>> {
+/// Read a size-limited frame before the given deadline.
+pub fn read_frame_with_timeout(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> std::io::Result<Vec<u8>> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "timeout overflow"))?;
@@ -283,6 +295,7 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             }
         }
         ApiRequest::Restore {
+            repair,
             target_memory_mib,
             snapshot_path,
             memory_integrity,
@@ -290,7 +303,7 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             net,
             volumes,
             memory_policy,
-        } => match controller.restore_with_memory_target(
+        } => match controller.restore_with_repair_policy(
             &snapshot_path,
             overlay,
             net,
@@ -298,8 +311,12 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             memory_policy,
             memory_integrity,
             target_memory_mib,
+            repair,
         ) {
-            Ok(()) => ApiResponse::Restored,
+            Ok(()) => match repair {
+                Some(policy) => ApiResponse::CloneRepaired { policy },
+                None => ApiResponse::Restored,
+            },
             Err(e) => error_response(e),
         },
         ApiRequest::RepairGuestNetwork { network } => {
@@ -328,6 +345,10 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             msg: "AttachPty is a streaming request".into(),
             code: None,
         },
+        ApiRequest::AttachAgent => ApiResponse::Err {
+            msg: "AttachAgent is a streaming request".into(),
+            code: None,
+        },
         ApiRequest::UpdateEgress {
             allowlist,
             allow_existing,
@@ -345,28 +366,16 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
                 policy: EgressPolicy { rules },
                 allow_existing,
             };
-            // Only program real netfilter rules when we're isolated in a per-VM
-            // network namespace (set by `serve --netns`); otherwise the output
-            // hook's default-drop would take out the host's own egress. Without
-            // enforcement we stay compile-only (validate + report) so the
-            // orchestrator still gets a rule count and the call is a safe no-op.
+            // Compile-only clients use the rule count. An enforcement request
+            // must report an error if the VMM cannot apply it.
             let enforce = std::env::var("VMM_EGRESS_ENFORCE").as_deref() == Ok("1");
             if enforce {
-                match vmm_net::live_egress::apply_egress_update(&update) {
-                    Ok(result) => {
-                        log::info!("egress: applied {} rules via nft", result.rules_applied);
-                        ApiResponse::EgressUpdated {
-                            rules_applied: result.rules_applied,
-                            enforced: true,
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("egress apply failed: {e}");
-                        ApiResponse::Err {
-                            msg: format!("egress apply failed: {e}"),
-                            code: None,
-                        }
-                    }
+                // The jailed VMM has dropped CAP_NET_ADMIN. taritd applies
+                // policy on the host; attempting to spawn nft here is fatal.
+                ApiResponse::Err {
+                    msg: "apply egress through the orchestrator; the jailed VMM cannot run nft"
+                        .into(),
+                    code: None,
                 }
             } else {
                 let result = compile_egress_update(&update);
@@ -440,16 +449,54 @@ pub fn serve(socket_path: &str) -> std::io::Result<()> {
 
 /// Run the API server with a pre-existing controller.
 pub fn serve_with_controller(socket_path: &str, controller: VmmController) -> std::io::Result<()> {
-    let controller = std::sync::Arc::new(controller);
+    serve_shared(socket_path, std::sync::Arc::new(controller), None)
+}
+
+/// Run the API server for a VM restored while `waiter` was already watching
+/// for shutdown signals.
+pub fn serve_restored(
+    socket_path: &str,
+    controller: std::sync::Arc<VmmController>,
+    waiter: ShutdownWaiter,
+) -> std::io::Result<()> {
+    serve_shared(socket_path, controller, Some(waiter))
+}
+
+fn serve_shared(
+    socket_path: &str,
+    controller: std::sync::Arc<VmmController>,
+    waiter: Option<ShutdownWaiter>,
+) -> std::io::Result<()> {
     remove_stale_socket(socket_path)?;
     ensure_socket_parent(socket_path)?;
+    if let Some(waiter) = &waiter {
+        // From here on a signal stops the VM and unlinks the socket.
+        waiter.serving.store(true, Ordering::Release);
+    }
     let listener = UnixListener::bind(socket_path)?;
     harden_socket_permissions(socket_path)?;
     // Handle SIGTERM/SIGINT: on shutdown, stop the VM cleanly (vCPU threads,
     // net loops, fds) and unlink the socket, so the orchestrator never leaves
     // an orphaned guest or a stale socket behind.
-    install_shutdown_handler(controller.clone(), socket_path.to_string());
+    if waiter.is_none() {
+        install_shutdown_handler(controller.clone(), socket_path.to_string())?;
+    }
+    // Keep mutations ordered, with at most one complete frame waiting in memory.
+    // Guest exec can block this worker for the full guest command timeout.
+    let (control_tx, control_rx) = std::sync::mpsc::sync_channel(1);
+    let control_controller = controller.clone();
+    std::thread::Builder::new()
+        .name("api-control".into())
+        .spawn(move || {
+            SeccompProfile::coordinator().install_or_exit();
+            for (stream, request) in control_rx {
+                serve_request(stream, request, &control_controller);
+            }
+        })?;
     log::info!("api listening on {socket_path}");
+    SeccompProfile::rpc()
+        .install()
+        .map_err(std::io::Error::other)?;
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
@@ -490,34 +537,77 @@ pub fn serve_with_controller(socket_path: &str, controller: VmmController) -> st
             let controller = controller.clone();
             if let Err(e) = std::thread::Builder::new()
                 .name("api-attach-pty".into())
-                .spawn(move || serve_attach_pty(stream, controller, cols, rows, shell))
+                .spawn(move || {
+                    SeccompProfile::pty().install_or_exit();
+                    serve_attach_pty(stream, controller, cols, rows, shell)
+                })
             {
                 log::warn!("attach_pty thread spawn: {e}");
             }
             continue;
         }
-        // Isolate handler panics: a panic in dispatch must not crash the whole
-        // `vmm serve` process (which would orphan the VM before the orchestrator
-        // can stop it cleanly). Catch it and return a framed error instead.
-        let resp =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(req, &controller)))
-                .unwrap_or_else(|payload| {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| payload.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "unknown panic".to_string());
-                    log::error!("request handler panicked: {msg}");
-                    ApiResponse::Err {
-                        msg: format!("internal error: {msg}"),
-                        code: None,
-                    }
+        if matches!(req, ApiRequest::AttachAgent) {
+            // A session lasts as long as its command or transfer. The
+            // absolute framing deadline covers only the request above.
+            if let Err(e) = clear_control_timeouts(&stream) {
+                log::warn!("clear AttachAgent control timeout: {e}");
+                continue;
+            }
+            let controller = controller.clone();
+            if let Err(e) = std::thread::Builder::new()
+                .name("api-attach-agent".into())
+                .spawn(move || {
+                    SeccompProfile::pty().install_or_exit();
+                    serve_attach_agent(stream, controller)
+                })
+            {
+                log::warn!("attach_agent thread spawn: {e}");
+            }
+            continue;
+        }
+        if matches!(req, ApiRequest::Status) {
+            serve_request(stream, req, &controller);
+            continue;
+        }
+        match control_tx.try_send((stream, req)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full((mut stream, _))) => {
+                let response = ApiResponse::Err {
+                    msg: "VMM control queue is full".into(),
+                    code: None,
+                };
+                write_frame(&mut stream, &encode_response(&response)).unwrap_or_else(|error| {
+                    log::warn!("write busy response: {error}");
                 });
-        if let Err(e) = write_frame(&mut stream, &encode_response_for_frame(&resp)) {
-            log::warn!("write_frame: {e}");
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                return Err(std::io::Error::other("VMM control worker stopped"));
+            }
         }
     }
     Ok(())
+}
+
+fn serve_request(mut stream: UnixStream, req: ApiRequest, controller: &VmmController) {
+    // Isolate handler panics: a panic in dispatch must not crash the whole
+    // `vmm serve` process (which would orphan the VM before the orchestrator
+    // can stop it cleanly). Catch it and return a framed error instead.
+    let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(req, controller)))
+        .unwrap_or_else(|payload| {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            log::error!("request handler panicked: {msg}");
+            ApiResponse::Err {
+                msg: format!("internal error: {msg}"),
+                code: None,
+            }
+        });
+    if let Err(e) = write_frame(&mut stream, &encode_response_for_frame(&resp)) {
+        log::warn!("write_frame: {e}");
+    }
 }
 
 fn serve_attach_pty(
@@ -546,6 +636,33 @@ fn serve_attach_pty(
     if let Err(e) = result {
         if let Some(stream) = error_stream.as_mut() {
             let _ = vmm_core::pty_stream::write_error_frame(stream, &format!("{e}"));
+            let _ = stream.flush();
+        }
+    }
+}
+
+fn serve_attach_agent(stream: UnixStream, controller: std::sync::Arc<VmmController>) {
+    let mut error_stream = stream.try_clone().ok();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        controller.attach_agent(stream)
+    }))
+    .unwrap_or_else(|payload| {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        log::error!("attach_agent handler panicked: {msg}");
+        Err(vmm_core::error::VmmError::Device(format!(
+            "internal error: {msg}"
+        )))
+    });
+
+    if let Err(e) = result {
+        if let Some(stream) = error_stream.as_mut() {
+            use tarit_proto::agent::{write_session_frame, SessionError, FRAME_ERROR};
+            let payload = SessionError::encode(0, &e.to_string());
+            let _ = write_session_frame(stream, FRAME_ERROR, &payload);
             let _ = stream.flush();
         }
     }
@@ -719,51 +836,76 @@ fn peer_credentials(stream: &UnixStream) -> std::io::Result<libc::ucred> {
     Ok(credentials)
 }
 
-/// Install a SIGTERM/SIGINT handler that tears the VM down cleanly.
-///
-/// The signals are blocked process-wide (so they never interrupt the accept
-/// loop or a vCPU thread's KVM_RUN) and handled on a dedicated thread that
-/// `sigwait`s for them. Threads spawned later (the vCPU + net-io threads)
-/// inherit the block mask, so only this thread reacts to the signal.
-fn install_shutdown_handler(controller: std::sync::Arc<VmmController>, socket_path: String) {
-    let set = match shutdown_signal_set() {
-        Ok(set) => set,
-        Err(e) => {
-            log::warn!("shutdown signal set: {e}");
-            return;
-        }
-    };
-    // SAFETY: `set` was initialized by `sigemptyset`/`sigaddset`, and the
-    // third argument is null because the previous mask is intentionally ignored.
+/// Block shutdown signals before starting any VM threads. The signal waiter
+/// consumes them with sigwait, including during standalone restore.
+fn block_shutdown_signals() -> std::io::Result<()> {
+    let set = shutdown_signal_set()?;
+    // SAFETY: set is initialized and the previous mask is not needed.
     let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
     if rc != 0 {
-        log::warn!("pthread_sigmask: {}", std::io::Error::from_raw_os_error(rc));
-        return;
+        return Err(std::io::Error::from_raw_os_error(rc));
     }
+    Ok(())
+}
 
+/// The shutdown signal waiter of a standalone restore, started before the
+/// restore so that SIGTERM/SIGINT still end the process while it runs.
+pub struct ShutdownWaiter {
+    serving: std::sync::Arc<AtomicBool>,
+}
+
+/// Block SIGTERM/SIGINT and start the waiter before a standalone restore
+/// spawns VM threads. Until [`serve_restored`] takes over, a signal exits the
+/// process at once with status 128 + signal, as the default action did: the
+/// restore cannot be interrupted and there is no socket to remove yet.
+pub fn start_shutdown_waiter(
+    controller: std::sync::Arc<VmmController>,
+    socket_path: String,
+) -> std::io::Result<ShutdownWaiter> {
+    let serving = std::sync::Arc::new(AtomicBool::new(false));
+    spawn_shutdown_waiter(controller, socket_path, serving.clone())?;
+    Ok(ShutdownWaiter { serving })
+}
+
+fn install_shutdown_handler(
+    controller: std::sync::Arc<VmmController>,
+    socket_path: String,
+) -> std::io::Result<()> {
+    spawn_shutdown_waiter(
+        controller,
+        socket_path,
+        std::sync::Arc::new(AtomicBool::new(true)),
+    )
+}
+
+fn spawn_shutdown_waiter(
+    controller: std::sync::Arc<VmmController>,
+    socket_path: String,
+    serving: std::sync::Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    block_shutdown_signals()?;
+    let wait_set = shutdown_signal_set()?;
     std::thread::Builder::new()
         .name("vmm-shutdown".into())
         .spawn(move || {
-            let wait_set = match shutdown_signal_set() {
-                Ok(set) => set,
-                Err(e) => {
-                    log::warn!("shutdown signal set: {e}");
-                    return;
-                }
-            };
+            SeccompProfile::signal().install_or_exit();
             let mut sig: libc::c_int = 0;
             // SAFETY: `wait_set` is a valid initialized signal set, and `sig`
             // is a valid out-pointer for the signal number returned by sigwait.
             let rc = unsafe { libc::sigwait(&wait_set, &mut sig) };
             if rc == 0 {
+                if !serving.load(Ordering::Acquire) {
+                    log::info!("received signal {sig} during restore; exiting");
+                    std::process::exit(128 + sig);
+                }
                 log::info!("received signal {sig}; shutting down VM cleanly");
             } else {
                 log::warn!("sigwait: {}", std::io::Error::from_raw_os_error(rc));
             }
             graceful_teardown(&controller, &socket_path);
             std::process::exit(0);
-        })
-        .ok();
+        })?;
+    Ok(())
 }
 
 fn shutdown_signal_set() -> std::io::Result<libc::sigset_t> {
@@ -1099,6 +1241,53 @@ mod tests {
         std::fs::remove_file(path).expect("clean up released snapshot");
     }
 
+    /// SIGTERM during a standalone restore ends the process promptly with
+    /// 128 + signal instead of waiting for the restore to finish.
+    #[test]
+    fn signal_during_restore_exits_promptly() {
+        use std::os::unix::process::CommandExt as _;
+        const CHILD: &str = "VMM_TEST_SIGNAL_DURING_RESTORE";
+        if std::env::var_os(CHILD).is_some() {
+            let _waiter = start_shutdown_waiter(
+                std::sync::Arc::new(VmmController::new()),
+                "unused-restore.sock".into(),
+            )
+            .unwrap();
+            // Stand in for a restore that does not finish.
+            std::thread::sleep(Duration::from_secs(120));
+            return;
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "rpc::tests::signal_during_restore_exits_promptly",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null());
+        // The test harness's own threads must not take the signal with its
+        // default action, so the child starts with it blocked, as the VMM's
+        // threads have it blocked once the waiter starts.
+        // SAFETY: the closure only calls async-signal-safe signal-mask functions.
+        unsafe { command.pre_exec(block_shutdown_signals) };
+        let mut child = command.spawn().unwrap();
+        // SAFETY: `child` is a live process spawned above.
+        assert_eq!(unsafe { libc::kill(child.id() as _, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("SIGTERM did not end the restore");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?}");
+    }
+
     #[test]
     fn graceful_teardown_stops_vm_and_removes_socket() {
         let controller = VmmController::new();
@@ -1210,6 +1399,14 @@ mod tests {
         });
         assert_eq!(read_frame_unbounded(&mut reader).unwrap(), b"slow");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_frame_unbounded_reads_a_reply_from_a_closed_peer() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        write_frame(&mut writer, b"done").unwrap();
+        drop(writer);
+        assert_eq!(read_frame_unbounded(&mut reader).unwrap(), b"done");
     }
 
     #[test]

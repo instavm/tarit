@@ -12,7 +12,7 @@ ROOTFS=/tmp/taritd-pty-rootfs.ext4
 BASE=http://127.0.0.1:8080
 
 export TARIT_API_KEY="admin-key"                      # legacy => default/admin/unlimited
-export TARIT_API_KEYS="key-a:tenantA:user:1,key-b:tenantB:user:5"
+export TARIT_API_KEYS="key-a:tenantA:user:1,key-b:tenantB:user:5,key-service:svc:service:1"
 export TARIT_LISTEN="127.0.0.1:8080"
 export TARIT_VMM_BIN="$VMM_ROOT/target/debug/vmm"
 export TARIT_KERNEL="${TARIT_KERNEL:-/tmp/vmlinux.microvm}"
@@ -20,6 +20,9 @@ export TARIT_ROOTFS="$ROOTFS"
 export TARIT_ROOTFS_READONLY="0"
 export TARIT_ENABLE_NET="0"
 export TARIT_MAX_VMS="8"
+# No warm pool: its spares would fill the 8-VM cap and turn the cross-tenant
+# refusals this suite checks into capacity answers (429).
+export TARIT_WARM_POOL="0"
 export TARIT_SOCKET_DIR="${TARIT_SOCKET_DIR:-$TARITD_HOME/sockets}"
 export TARIT_DB="${TARIT_DB:-$TARITD_HOME/fleet.db}"
 export RUST_LOG="info"
@@ -90,6 +93,48 @@ echo "    $C"; [ "$C" = 200 ] || [ "$C" = 201 ] || { echo "FAIL: tenantB within 
 if [ "$C" = 200 ] || [ "$C" = 201 ]; then
   B2_VM=$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))' <"$B2_BODY")
   exec_ok key-b "$B2_VM" tenant-b-second-runtime-ok || { echo "FAIL: tenant B second guest exec"; PASS=0; }
+fi
+
+echo "=== 6) one service credential, two independently owned VMs ==="
+service() {
+  local tenant=$1
+  shift
+  curl -sS -H 'X-API-Key: key-service' -H "X-Tarit-On-Behalf-Of: $tenant" -H 'Content-Type: application/json' "$@"
+}
+for tenant in svc.a svc.b; do
+  vm=$(service "$tenant" -f -d '{}' "$BASE/v1/vms" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])') || exit 1
+  C=$(service "$tenant" -o /dev/null -w '%{http_code}' -d '{}' "$BASE/v1/vms")
+  [ "$C" = 403 ] || { echo "FAIL: service tenant quota ($C)"; PASS=0; }
+  C=$(service "$tenant" -o /dev/null -w '%{http_code}' -d "{\"vm_id\":\"$vm\",\"command\":\"true\"}" "$BASE/v1/execute")
+  [ "$C" = 403 ] || { echo "FAIL: service native exec ($C)"; PASS=0; }
+  listed=$(service "$tenant" -f "$BASE/v1/vms" | ids)
+  [ "$listed" = "$vm" ] || { echo "FAIL: service tenant VM list"; PASS=0; }
+done
+C=$(service svc.a -o /dev/null -w '%{http_code}' "$BASE/v1/vms/$vm")
+[ "$C" = 403 ] || { echo "FAIL: service cross-tenant VM access ($C)"; PASS=0; }
+
+volume=$(service svc.b -f -d '{"name":"service-b-data","size_bytes":4194304}' "$BASE/v1/volumes" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])') || exit 1
+payload="{\"volumes\":[{\"volume_id\":\"$volume\",\"mode\":\"read_write\"}]}"
+C=$(service svc.unused -o /dev/null -w '%{http_code}' -d "$payload" "$BASE/v1/vms")
+[ "$C" = 404 ] || { echo "FAIL: service cross-tenant volume attach ($C)"; PASS=0; }
+
+snapshot=$(service svc.b -f -d '{"diff":false}' "$BASE/v1/vms/$vm/snapshot" | python3 -c 'import sys,json;print(json.load(sys.stdin)["snapshot_id"])') || exit 1
+payload="{\"snapshot_id\":\"$snapshot\"}"
+C=$(service svc.unused -o /dev/null -w '%{http_code}' -d "$payload" "$BASE/v1/restore")
+[ "$C" = 404 ] || { echo "FAIL: service cross-tenant snapshot restore ($C)"; PASS=0; }
+# Customer snapshots restore only into their own tenant, admin included.
+C=$(code -H "X-API-Key: $TARIT_API_KEY" -H 'Content-Type: application/json' -d "$payload" "$BASE/v1/restore")
+[ "$C" = 404 ] || { echo "FAIL: admin cross-tenant snapshot restore ($C)"; PASS=0; }
+# The owner can restore it, so the refusals above are isolation, not a bad
+# snapshot. Free svc.b's one-VM quota first; the snapshot outlives its VM.
+C=$(service svc.b -o /dev/null -w '%{http_code}' -X DELETE "$BASE/v1/vms/$vm")
+[ "$C" = 204 ] || { echo "FAIL: service tenant VM delete ($C)"; PASS=0; }
+restored=$(service svc.b -f -d "$payload" "$BASE/v1/restore" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])') || { echo "FAIL: owner snapshot restore"; PASS=0; }
+if [ -n "${restored:-}" ]; then
+  service svc.b -f "$BASE/v1/vms" | ids | grep -qw "$restored" || { echo "FAIL: restored VM not listed for its owner"; PASS=0; }
+  service svc.a -f "$BASE/v1/vms" | ids | grep -qw "$restored" && { echo "FAIL: restored VM visible to another service tenant"; PASS=0; }
+  C=$(service svc.a -o /dev/null -w '%{http_code}' "$BASE/v1/vms/$restored")
+  [ "$C" = 403 ] || { echo "FAIL: service cross-tenant access to restored VM ($C)"; PASS=0; }
 fi
 
 echo ""

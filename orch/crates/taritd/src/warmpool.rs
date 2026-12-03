@@ -175,6 +175,7 @@ pub(crate) fn spawn_image_seeder(
             };
             let mut fresh = images
                 .into_iter()
+                .filter(|image| image.operator_base)
                 .filter(|image| {
                     seen.insert((
                         image.name.clone(),
@@ -249,6 +250,9 @@ pub(crate) fn spawn_replenisher(
     Some(Replenisher {
         handle: tokio::spawn(async move {
             let mut filling = HashMap::<VmSpawnConfig, bool>::new();
+            // Why replenishment is paused. A pause that lasts is logged once,
+            // and again when it ends, so an empty pool is never silent.
+            let mut paused: Option<Pause> = None;
             'replenish: loop {
                 worker_children.reap_finished().await;
                 if worker_cancelled.load(Ordering::Acquire) || shutdown_pending(&shutdown_rx) {
@@ -257,6 +261,14 @@ pub(crate) fn spawn_replenisher(
                 }
                 match sup.refresh_disk_pressure() {
                     Ok(state) if state.pressured => {
+                        let roots = state
+                            .roots
+                            .iter()
+                            .filter(|root| root.pressured)
+                            .map(|root| root.path.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        note_pause(&mut paused, format!("node disk pressure on {roots}"));
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                             _ = wait_for_shutdown(&mut shutdown_rx) => {
@@ -282,6 +294,10 @@ pub(crate) fn spawn_replenisher(
                 // Creates waiting for capacity come first; refilling now would
                 // take the slots they wait for.
                 if sup.creates_waiting_for_capacity() {
+                    note_pause(
+                        &mut paused,
+                        "creates are waiting for host capacity".to_string(),
+                    );
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(150)) => {}
                         _ = wait_for_shutdown(&mut shutdown_rx) => {
@@ -290,6 +306,13 @@ pub(crate) fn spawn_replenisher(
                         }
                     }
                     continue;
+                }
+                if let Some(pause) = paused.take().filter(|pause| pause.logged) {
+                    tracing::info!(
+                        reason = %pause.reason,
+                        paused_secs = pause.since.elapsed().as_secs(),
+                        "warm-pool replenishment resumed"
+                    );
                 }
                 let mut classes = configured.clone();
                 classes.extend(sup.learned_warm_classes(config.warm_pool.learn.idle));
@@ -431,7 +454,6 @@ pub(crate) fn spawn_replenisher(
                             continue;
                         }
                         let to_spawn = need.min(conc);
-                        let mut spawned = 0usize;
                         let mut set = Vec::with_capacity(to_spawn);
                         for _ in 0..to_spawn {
                             if worker_cancelled.load(Ordering::Acquire)
@@ -440,7 +462,6 @@ pub(crate) fn spawn_replenisher(
                                 worker_cancelled.store(true, Ordering::Release);
                                 break;
                             }
-                            spawned += 1;
                             let sup = Arc::clone(&sup);
                             let class = class.clone();
                             let golden_bundle = golden_bundle.clone();
@@ -449,19 +470,26 @@ pub(crate) fn spawn_replenisher(
                                 worker_children
                                     .spawn(move || {
                                         if cancelled.load(Ordering::Acquire) {
-                                        } else if let Err(e) = tokio::runtime::Handle::current()
+                                            return false;
+                                        }
+                                        match tokio::runtime::Handle::current()
                                             .block_on(sup.spawn_warm_restore(class, golden_bundle))
                                         {
-                                            tracing::warn!("warm restore spawn failed: {e}");
+                                            Ok(()) => true,
+                                            Err(e) => {
+                                                tracing::warn!("warm restore spawn failed: {e}");
+                                                false
+                                            }
                                         }
                                     })
                                     .await,
                             );
                         }
-                        if !await_blocking_set(&mut set, &worker_cancelled, &mut shutdown_rx).await
-                        {
+                        let Some(spawned) =
+                            await_blocking_set(&mut set, &worker_cancelled, &mut shutdown_rx).await
+                        else {
                             break 'replenish;
-                        }
+                        };
                         did_work |= spawned > 0;
                         continue;
                     }
@@ -478,7 +506,6 @@ pub(crate) fn spawn_replenisher(
                                 break;
                             }
                             remaining -= 1;
-                            did_work = true;
                             let sup = Arc::clone(&sup);
                             let class = class.clone();
                             let cancelled = Arc::clone(&worker_cancelled);
@@ -486,22 +513,33 @@ pub(crate) fn spawn_replenisher(
                                 worker_children
                                     .spawn(move || {
                                         if cancelled.load(Ordering::Acquire) {
-                                        } else if let Err(e) = tokio::runtime::Handle::current()
+                                            return false;
+                                        }
+                                        match tokio::runtime::Handle::current()
                                             .block_on(sup.spawn_warm(class))
                                         {
-                                            tracing::warn!("warm spawn failed: {e}");
+                                            Ok(()) => true,
+                                            Err(e) => {
+                                                tracing::warn!("warm spawn failed: {e}");
+                                                false
+                                            }
                                         }
                                     })
                                     .await,
                             );
                         }
-                        if !await_blocking_set(&mut set, &worker_cancelled, &mut shutdown_rx).await
-                        {
+                        let Some(spawned) =
+                            await_blocking_set(&mut set, &worker_cancelled, &mut shutdown_rx).await
+                        else {
                             break 'replenish;
+                        };
+                        did_work |= spawned > 0;
+                        if spawned == 0 {
+                            break;
                         }
                     }
                 }
-                // Idle only when the pool is full; under drain, loop immediately so
+                // Idle when full or a round made no progress; under drain, loop immediately so
                 // refill tracks the take rate instead of pausing 150ms every cycle.
                 if !did_work {
                     tokio::select! {
@@ -517,6 +555,42 @@ pub(crate) fn spawn_replenisher(
         children,
         cancelled,
     })
+}
+
+/// How long replenishment must stay paused for one reason before it is
+/// logged. Creates waiting for capacity pause it briefly all the time under
+/// load; only a pause that lasts explains an empty pool.
+const PAUSE_LOG_AFTER: Duration = Duration::from_secs(5);
+
+struct Pause {
+    reason: String,
+    since: std::time::Instant,
+    logged: bool,
+}
+
+/// Record that replenishment is paused for `reason`; log it once it has
+/// lasted `PAUSE_LOG_AFTER`. Returns whether this call logged it.
+fn note_pause(paused: &mut Option<Pause>, reason: String) -> bool {
+    if paused.as_ref().is_none_or(|pause| pause.reason != reason) {
+        *paused = Some(Pause {
+            reason,
+            since: std::time::Instant::now(),
+            logged: false,
+        });
+    }
+    let Some(pause) = paused.as_mut() else {
+        return false;
+    };
+    if pause.logged || pause.since.elapsed() < PAUSE_LOG_AFTER {
+        return false;
+    }
+    pause.logged = true;
+    tracing::warn!(
+        reason = %pause.reason,
+        paused_secs = pause.since.elapsed().as_secs(),
+        "warm-pool replenishment paused"
+    );
+    true
 }
 
 const GOLDEN_RETRY_FIRST: Duration = Duration::from_secs(1);
@@ -567,28 +641,29 @@ where
 }
 
 async fn await_blocking_set(
-    set: &mut Vec<oneshot::Receiver<()>>,
+    set: &mut Vec<oneshot::Receiver<bool>>,
     cancelled: &AtomicBool,
     shutdown_rx: &mut watch::Receiver<Option<&'static str>>,
-) -> bool {
+) -> Option<usize> {
+    let mut spawned = 0;
     while let Some(mut result) = set.pop() {
         if cancelled.load(Ordering::Acquire) {
             let _ = result.await;
             continue;
         }
         tokio::select! {
-            _ = &mut result => {}
+            result = &mut result => { spawned += usize::from(result.unwrap_or(false)); }
             _ = wait_for_shutdown(shutdown_rx) => {
                 cancelled.store(true, Ordering::Release);
                 let _ = result.await;
                 while let Some(result) = set.pop() {
                     let _ = result.await;
                 }
-                return false;
+                return None;
             }
         }
     }
-    true
+    Some(spawned)
 }
 
 fn shutdown_pending(shutdown_rx: &watch::Receiver<Option<&'static str>>) -> bool {
@@ -614,6 +689,28 @@ mod tests {
     };
     use std::time::Duration;
     use tokio::sync::{oneshot, watch};
+
+    #[test]
+    fn a_lasting_replenishment_pause_is_logged_once() {
+        use super::{note_pause, PAUSE_LOG_AFTER};
+
+        let mut paused = None;
+        assert!(!note_pause(&mut paused, "disk".into()), "too early to log");
+        let pause = paused.as_mut().expect("pause recorded");
+        pause.since = pause
+            .since
+            .checked_sub(PAUSE_LOG_AFTER)
+            .expect("monotonic clock");
+        assert!(
+            note_pause(&mut paused, "disk".into()),
+            "lasting pause is logged"
+        );
+        assert!(!note_pause(&mut paused, "disk".into()), "logged only once");
+        assert!(paused.as_ref().is_some_and(|pause| pause.logged));
+        // A new reason starts a new pause.
+        assert!(!note_pause(&mut paused, "capacity".into()));
+        assert!(paused.as_ref().is_some_and(|pause| !pause.logged));
+    }
 
     #[test]
     fn a_failing_golden_backs_off_up_to_a_minute() {

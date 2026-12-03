@@ -152,6 +152,15 @@ assert r["exit_code"] == 0, r
 assert expected in r.get("stdout", ""), r
 ' "$expected"
 }
+expect_restore_refusal() {
+  python3 -c '
+import json,sys
+result=json.load(sys.stdin)
+assert result["status"] == "failed", result
+assert result["exit_code"] is None, result
+assert result.get("error") == "VM operation failed", result
+'
+}
 vmm_pids_for_id() {
   local id=$1
   pgrep -f -- "${VMM} serve .*--socket ${DIR}/sockets/${id}\.sock" || true
@@ -506,8 +515,62 @@ with sqlite3.connect(sys.argv[1]) as db:
 assert row and row[0] and row[1] == 3, row
 assert json.loads(row[2]) == ["1.1.1.1:443/tcp"] and row[3] == 1, row
 PY
+
+  echo "== a waking guest reaches nothing until its repair is acknowledged =="
+  # The hook runs inside repair, before the acknowledgement. It records
+  # whether the allowlisted destination was reachable and the guest address
+  # it had then. The address must match the one after wake, or the host's
+  # address guard, not the deferred allowlist, would explain the block.
+  REACH_FN='reach() {
+  if command -v busybox >/dev/null 2>&1; then busybox nc -w 3 1.1.1.1 443 </dev/null
+  elif command -v python3 >/dev/null 2>&1; then python3 -c "import socket; socket.create_connection((\"1.1.1.1\", 443), 3).close()"
+  else timeout 3 bash -c "exec 3<>/dev/tcp/1.1.1.1/443"; fi
+}
+guest_addr() {
+  { busybox ip -4 -o addr show 2>/dev/null || ip -4 -o addr show; } | awk '"'"'$2 != "lo" { print $4 }'"'"'
+}'
+  expect_exec "$PARENT_ID" "set -eu
+mkdir -p /usr/libexec/tarit /run/tarit
+rm -f /run/tarit/wake-egress /run/tarit/wake-addr /usr/libexec/tarit/post-fork-chained
+[ ! -e /usr/libexec/tarit/post-fork ] || mv /usr/libexec/tarit/post-fork /usr/libexec/tarit/post-fork-chained
+cat >/usr/libexec/tarit/post-fork <<'TARIT_WAKE_HOOK'
+#!/bin/sh
+set -u
+$REACH_FN
+guest_addr >/run/tarit/wake-addr 2>/dev/null || true
+if reach >/dev/null 2>&1; then echo reached; else echo blocked; fi >/run/tarit/wake-egress
+[ ! -x /usr/libexec/tarit/post-fork-chained ] || exec /usr/libexec/tarit/post-fork-chained
+TARIT_WAKE_HOOK
+chmod 0755 /usr/libexec/tarit/post-fork
+echo hook-installed" 'hook-installed'
+  api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$PARENT_ID/hibernate" | grep -q '"status":"hibernated"'
+  # This exec wakes the VM; it runs only after admission, so egress is back.
+  expect_exec "$PARENT_ID" "$REACH_FN
+reach >/dev/null 2>&1 && echo EGRESS_REACHED" 'EGRESS_REACHED'
+  WAKE_EGRESS=$(exec_request "$PARENT_ID" 'cat /run/tarit/wake-egress' | json_field stdout | tr -d '\r\n')
+  [ "$WAKE_EGRESS" = blocked ] || {
+    echo "FAIL: a waking guest reached its allowlisted destination before repair was acknowledged ($WAKE_EGRESS)" >&2
+    exit 1
+  }
+  WAKE_ADDR=$(exec_request "$PARENT_ID" 'cat /run/tarit/wake-addr' | json_field stdout | tr -d '\r\n')
+  NOW_ADDR=$(exec_request "$PARENT_ID" "$REACH_FN
+guest_addr" | json_field stdout | tr -d '\r\n')
+  [ -n "$WAKE_ADDR" ] && [ "$WAKE_ADDR" = "$NOW_ADDR" ] || {
+    echo "FAIL: guest address during repair ($WAKE_ADDR) differs from after wake ($NOW_ADDR); the egress check proved nothing" >&2
+    exit 1
+  }
+  expect_exec "$PARENT_ID" "set -eu
+if [ -e /usr/libexec/tarit/post-fork-chained ]; then mv /usr/libexec/tarit/post-fork-chained /usr/libexec/tarit/post-fork; else rm -f /usr/libexec/tarit/post-fork; fi
+echo hook-restored" 'hook-restored'
 fi
 echo "hibernate_http_resume_ms=$((RESUME_END-RESUME_START))"
+
+echo "== fork a resumed guest and verify its post-resume RAM =="
+expect_exec "$PARENT_ID" "sh -c 'echo after-resume > /tmp/tarit-resume-proof'" ""
+RESUMED_FORK=$(api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$PARENT_ID/fork")
+RESUMED_CHILD_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["vm"]["id"])' <<<"$RESUMED_FORK")
+expect_exec "$RESUMED_CHILD_ID" 'cat /tmp/tarit-resume-proof' 'after-resume'
+api -X DELETE "$BASE_URL/v1/vms/$RESUMED_CHILD_ID" >/dev/null
 
 echo "== PTY API is also an activation source =="
 api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$CHILD_ID/hibernate" | grep -q '"status":"hibernated"'
@@ -550,14 +613,7 @@ ERROR_BODY="$DIR/corrupt-error.json"
 STATUS=$(curl -sS --max-time 90 -o "$ERROR_BODY" -w '%{http_code}' -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
   -d "{\"vm_id\":\"$CORRUPT_ID\",\"command\":\"true\",\"timeout_ms\":30000}" "$BASE_URL/v1/execute")
 [ "$STATUS" = 200 ] || { echo "FAIL: corrupt resume returned HTTP $STATUS"; cat "$ERROR_BODY"; exit 1; }
-python3 - "$ERROR_BODY" <<'PY'
-import json,sys
-with open(sys.argv[1]) as body:
-    result=json.load(body)
-assert result["status"] == "failed", result
-assert result["exit_code"] is None, result
-assert result.get("error") == "VM operation failed", result
-PY
+expect_restore_refusal <"$ERROR_BODY"
 [ -z "$(vmm_pids_for_id "$CORRUPT_ID")" ] || { echo "FAIL: corrupt snapshot booted a VMM"; exit 1; }
 grep -q 'snapshot integrity failure at chunk ' "$DIR/taritd.log" || {
   echo "FAIL: corrupted RAM was not rejected by the authenticated UFFD handler" >&2
@@ -637,12 +693,21 @@ if [ "${TARIT_TEST_SHARE:-0}" = 1 ]; then
     "command -v busybox >/dev/null; mkdir -p /usr/libexec/tarit /run/tarit /tmp/tarit-share; printf '%s\\n' '#!/bin/sh' 'set -eu' 'test \"\$TARIT_POST_FORK\" = 1' 'test -f /run/tarit/cached-token' 'printf started > /run/tarit/mixed-hook-started' 'sleep 2' 'rm -f /run/tarit/cached-token' 'printf \"repaired:%s\\n\" \"\$TARIT_CLONE_ID\" > /run/tarit/mixed-userspace-token' 'printf REPAIRED_SHARE > /tmp/tarit-share/index.html' > /usr/libexec/tarit/post-fork; chmod 0755 /usr/libexec/tarit/post-fork; printf inherited-token > /run/tarit/cached-token; printf UNREPAIRED_SHARE > /tmp/tarit-share/index.html; busybox httpd -f -p 18080 -h /tmp/tarit-share >/tmp/tarit-share.log 2>&1 & echo mixed-ingress-ready" \
     'mixed-ingress-ready'
   SHARE_JSON=$(api -H 'Content-Type: application/json' \
-    -d "{\"vm_id\":\"$RECOVERY_ID\",\"guest_port\":18080,\"visibility\":\"public\"}" \
+    -d "{\"vm_id\":\"$RECOVERY_ID\",\"guest_port\":18080,\"visibility\":\"private\"}" \
     "$BASE_URL/v1/shares")
+  SHARE_ID=$(printf '%s' "$SHARE_JSON" | json_field id)
+  share_request() {
+    curl -fsS --max-time 90 -H "X-Tarit-Share-Token: $share_token" -H "Host: $SHARE_SLUG.shares.e2e.test" "http://127.0.0.1:$SHARE_PORT/"
+  }
   SHARE_SLUG=$(printf '%s' "$SHARE_JSON" | json_field slug)
   api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate" | grep -q '"status":"hibernated"'
   [ -z "$(vmm_pids_for_id "$RECOVERY_ID")" ] || { echo "FAIL: mixed-ingress fixture VMM survived hibernate"; exit 1; }
 
+  stop_taritd
+  export TARIT_REQUIRE_POST_FORK_HOOK=1
+  start_taritd
+  share_token=$(api -X POST "$BASE_URL/v1/shares/$SHARE_ID/tokens" | json_field token)
+  mixed_start=$(now_ms)
   MIXED_PIDS=()
   for index in $(seq 1 4); do
     (expect_exec "$RECOVERY_ID" \
@@ -651,15 +716,15 @@ if [ "${TARIT_TEST_SHARE:-0}" = 1 ]; then
     MIXED_PIDS+=("$!")
   done
   (api -H 'Content-Type: application/json' -d '{"cols":80,"rows":24}' \
-    "$BASE_URL/v1/vms/$RECOVERY_ID/pty/sessions" >"$DIR/mixed-pty.json") &
+    "$BASE_URL/v1/vms/$RECOVERY_ID/pty/sessions" >"$DIR/mixed-pty.json" &&
+    [ "$(( $(now_ms) - mixed_start ))" -ge 2000 ]) &
   MIXED_PIDS+=("$!")
   (python3 "$ROOT/orch/tests/ssh_pty_test.py" \
     "$DIR/ssh-client-ed25519" "$SSH_PORT" "$RECOVERY_ID" 127.0.0.1 \
     'if [ -e /run/tarit/cached-token ]; then echo UNREPAIRED_SSH; exit 97; fi; echo REPAIRED_SSH' \
     REPAIRED_SSH >"$DIR/mixed-ssh.log" 2>&1) &
   MIXED_PIDS+=("$!")
-  (curl -fsS --max-time 90 -H "Host: $SHARE_SLUG.shares.e2e.test" \
-    "http://127.0.0.1:$SHARE_PORT/" >"$DIR/mixed-share.out") &
+  (share_request >"$DIR/mixed-share.out") &
   MIXED_PIDS+=("$!")
 
   MIXED_FAILED=0
@@ -683,6 +748,38 @@ if [ "${TARIT_TEST_SHARE:-0}" = 1 ]; then
   expect_exec "$RECOVERY_ID" \
     'test ! -e /run/tarit/cached-token && grep -q "^repaired:" /run/tarit/mixed-userspace-token && test -e /run/tarit/mixed-hook-started' \
     ''
+  # An ACK from an image without the required hook must never admit a
+  # child. Hibernating it would discard the only copy no wake can admit.
+  expect_exec "$RECOVERY_ID" 'rm -f /usr/libexec/tarit/post-fork' ''
+  fork_status=$(curl -sS --max-time 90 -o "$DIR/missing-hook-fork.json" -w '%{http_code}' \
+    -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/fork")
+  [[ "$fork_status" =~ ^[45][0-9][0-9]$ ]]
+  expect_exec "$RECOVERY_ID" 'echo parent-alive' parent-alive
+  hibernate_status=$(curl -sS --max-time 90 -o "$DIR/missing-hook-hibernate.json" -w '%{http_code}' \
+    -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate")
+  [ "$hibernate_status" = 409 ] || { echo "FAIL: hook-less hibernate returned HTTP $hibernate_status" >&2; exit 1; }
+  expect_exec "$RECOVERY_ID" 'echo still-running' still-running
+  # A hook that is installed but fails passes that check. Its wakes must still
+  # refuse every ingress, including the already-authorized share.
+  expect_exec "$RECOVERY_ID" \
+    "printf '%s\\n' '#!/bin/sh' 'exit 1' > /usr/libexec/tarit/post-fork; chmod 0755 /usr/libexec/tarit/post-fork" \
+    ''
+  api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate" | grep -q '"status":"hibernated"'
+  share_token=$(api -X POST "$BASE_URL/v1/shares/$SHARE_ID/tokens" | json_field token)
+  if exec_request "$RECOVERY_ID" 'echo premature' >"$DIR/missing-hook-exec.json"; then
+    expect_restore_refusal <"$DIR/missing-hook-exec.json"
+  else
+    # curl -f reports an HTTP refusal with 22. Surface transport failures.
+    [ "$?" -eq 22 ]
+  fi
+  if api -H 'Content-Type: application/json' -d '{"cols":80,"rows":24}' "$BASE_URL/v1/vms/$RECOVERY_ID/pty/sessions" >/dev/null ||
+    python3 "$ROOT/orch/tests/ssh_pty_test.py" "$DIR/ssh-client-ed25519" "$SSH_PORT" "$RECOVERY_ID" 127.0.0.1 ||
+    share_request >/dev/null; then
+    echo 'FAIL: guest without required hook admitted ingress' >&2
+    exit 1
+  fi
+  api "$BASE_URL/v1/vms/$RECOVERY_ID" | grep -q '"status":"hibernated"'
+  [ -z "$(vmm_pids_for_id "$RECOVERY_ID")" ]
 else
   echo "== SSH gateway is an authenticated activation source =="
   api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$RECOVERY_ID/hibernate" | grep -q '"status":"hibernated"'

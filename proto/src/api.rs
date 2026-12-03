@@ -124,6 +124,9 @@ pub enum ApiRequest {
         identity: ScratchIdentity,
     },
     Restore {
+        /// Managed restores require an explicit, live guest repair acknowledgement.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<CloneRepairPolicy>,
         /// Grow guest-visible RAM to this total MiB within its reserved maximum.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_memory_mib: Option<u64>,
@@ -167,6 +170,11 @@ pub enum ApiRequest {
         rows: u16,
         shell: Option<String>,
     },
+    /// Open a guest agent session (see [`crate::agent`]). This switches the
+    /// UDS connection to a byte relay to the agent's session listener and
+    /// does not produce an ApiResponse. A failure of the VMM itself arrives
+    /// as one session `ERROR` frame.
+    AttachAgent,
     /// Update egress policy on a running VM (live, no restart).
     UpdateEgress {
         allowlist: Vec<String>,
@@ -202,6 +210,13 @@ pub enum ApiRequest {
 
 fn is_default_restore_memory_policy(policy: &RestoreMemoryPolicy) -> bool {
     *policy == RestoreMemoryPolicy::Auto
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloneRepairPolicy {
+    Identity,
+    RequireHook,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +261,9 @@ pub enum ApiResponse {
         live_stats: Option<LiveSnapshotStats>,
     },
     Restored,
+    CloneRepaired {
+        policy: CloneRepairPolicy,
+    },
     GuestNetworkRepaired,
     Exec {
         exit_code: i32,
@@ -711,6 +729,7 @@ mod tests {
         let back: ApiRequest = serde_json::from_str(json).unwrap();
         match back {
             ApiRequest::Restore {
+                repair: None,
                 target_memory_mib: None,
                 snapshot_path,
                 memory_integrity,
@@ -733,6 +752,7 @@ mod tests {
     #[test]
     fn request_restore_round_trips_with_overlay() {
         let r = ApiRequest::Restore {
+            repair: None,
             target_memory_mib: None,
             snapshot_path: "/golden.snap".into(),
             memory_integrity: None,
@@ -750,7 +770,8 @@ mod tests {
         assert!(matches!(
             back,
             ApiRequest::Restore {
-            target_memory_mib: None,
+                repair: None,
+                target_memory_mib: None,
                 snapshot_path,
                 memory_integrity: None,
                 overlay: Some(overlay),
@@ -764,6 +785,7 @@ mod tests {
     #[test]
     fn request_restore_round_trips_with_explicit_network_rebind() {
         let r = ApiRequest::Restore {
+            repair: None,
             target_memory_mib: None,
             snapshot_path: "/golden.snap".into(),
             memory_integrity: None,
@@ -782,6 +804,7 @@ mod tests {
         assert!(matches!(
             back,
             ApiRequest::Restore {
+                repair: None,
                 net: Some(net),
                 memory_policy: RestoreMemoryPolicy::Auto,
                 ..
@@ -793,6 +816,7 @@ mod tests {
     #[test]
     fn request_restore_round_trips_non_default_memory_policy() {
         let r = ApiRequest::Restore {
+            repair: None,
             target_memory_mib: None,
             snapshot_path: "/golden.snap".into(),
             memory_integrity: None,
@@ -807,6 +831,7 @@ mod tests {
         assert!(matches!(
             back,
             ApiRequest::Restore {
+                repair: None,
                 memory_policy: RestoreMemoryPolicy::Lazy,
                 ..
             }

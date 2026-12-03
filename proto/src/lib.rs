@@ -1,5 +1,6 @@
 //! Shared Tarit VMM wire protocol types.
 
+pub mod agent;
 pub mod api;
 pub mod config;
 pub mod integrity;
@@ -7,9 +8,10 @@ pub mod pty;
 pub mod state;
 
 pub use api::{
-    ApiErrorCode, ApiRequest, ApiResponse, GuestNetworkRepair, LiveSnapshotStats,
-    LiveSnapshotTermination, MemoryHotplugStatus, MemoryIntegrity, RestoreMemoryPolicy,
-    ScratchIdentity, VmSpec, MAX_API_FRAME_LEN, MAX_MEMORY_HOTPLUG_WAIT_MS, RETRYABLE_ERROR_PREFIX,
+    ApiErrorCode, ApiRequest, ApiResponse, CloneRepairPolicy, GuestNetworkRepair,
+    LiveSnapshotStats, LiveSnapshotTermination, MemoryHotplugStatus, MemoryIntegrity,
+    RestoreMemoryPolicy, ScratchIdentity, VmSpec, MAX_API_FRAME_LEN, MAX_MEMORY_HOTPLUG_WAIT_MS,
+    RETRYABLE_ERROR_PREFIX,
 };
 pub use config::{
     KernelConfig, MemoryConfig, NetConfig, PortForwardConfig, VcpuConfig, VmConfig, VolumeConfig,

@@ -6,10 +6,11 @@
 //! logic (DRY). Placement/routing decisions live in `cluster`; the public
 //! handlers combine the two.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::Utc;
+use tarit_types::Timestamp;
 use tarit_types::{
     ArtifactBootMetadata, ArtifactKind, ArtifactRecord, ArtifactReplicationState, ArtifactStatus,
     CreateVmRequest, EgressPolicyRecord, OrchError, VmRecord, VmStartupPath, VmStatus,
@@ -61,7 +62,7 @@ async fn vm_set_status(
             .revision
             .checked_add(1)
             .ok_or_else(|| OrchError::Internal(format!("VM {id} revision exhausted")))?;
-        r.updated_at = Utc::now();
+        r.updated_at = Timestamp::now();
         r
     };
     // Match boot publication ordering: global ownership first, then durable
@@ -114,7 +115,7 @@ async fn compensate_vm_status(
         .revision
         .checked_add(2)
         .ok_or_else(|| OrchError::Internal(format!("VM {} revision exhausted", prior.id)))?;
-    compensation.updated_at = Utc::now();
+    compensation.updated_at = Timestamp::now();
     claim_lifecycle_ownership(state, &compensation).await?;
     state
         .store
@@ -140,16 +141,61 @@ fn control_status(status: tarit_vmm_client::VmState) -> Result<VmStatus, OrchErr
     }
 }
 
+async fn observe_vm_control_state(
+    state: &AppState,
+    id: Uuid,
+) -> Result<tarit_vmm_client::VmState, OrchError> {
+    Ok(read_live_status(state, id).await?.state)
+}
+
+async fn read_live_status(
+    state: &AppState,
+    id: Uuid,
+) -> Result<tarit_vmm_client::VmStatus, OrchError> {
+    let supervisor = Arc::clone(&state.supervisor);
+    tokio::task::spawn_blocking(move || supervisor.status_vm(id))
+        .await
+        .map_err(|error| OrchError::Internal(format!("status reconciliation join: {error}")))?
+}
+
+fn retain_confirmed_guest_stop(
+    state: &AppState,
+    record: VmRecord,
+    stopped_at: Timestamp,
+) -> Result<(), OrchError> {
+    let id = record.id;
+    // Serialize the observation with periodic metering. Keep the in-memory
+    // fence even if persisting it fails so reconciliation can retry.
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+    set_lifecycle_state(
+        state,
+        id,
+        LifecycleState::Reconciling {
+            record,
+            stopped_at: Some(stopped_at),
+        },
+    )?;
+    store
+        .freeze_billing_end(id, stopped_at)
+        .map_err(crate::api::store_err)?;
+    Ok(())
+}
+
 async fn observe_and_compensate_vm_status(
     state: &AppState,
     prior: &VmRecord,
-) -> Result<VmRecord, OrchError> {
-    let supervisor = Arc::clone(&state.supervisor);
-    let id = prior.id;
-    let observed = tokio::task::spawn_blocking(move || supervisor.status_vm(id))
+) -> Result<Option<VmRecord>, OrchError> {
+    let observed = observe_vm_control_state(state, prior.id).await?;
+    if observed == tarit_vmm_client::VmState::Stopped {
+        retain_confirmed_guest_stop(state, prior.clone(), Timestamp::now())?;
+        return Ok(None);
+    }
+    compensate_vm_status(state, prior, control_status(observed)?)
         .await
-        .map_err(|error| OrchError::Internal(format!("status reconciliation join: {error}")))??;
-    compensate_vm_status(state, prior, control_status(observed.state)?).await
+        .map(Some)
 }
 
 async fn reconcile_failed_live_operation(
@@ -157,14 +203,24 @@ async fn reconcile_failed_live_operation(
     prior: &VmRecord,
     primary: OrchError,
 ) -> OrchError {
-    if prior.status != VmStatus::Running {
+    if !matches!(
+        prior.status,
+        VmStatus::Running | VmStatus::Paused | VmStatus::Suspended
+    ) {
         return primary;
     }
-    let supervisor = Arc::clone(&state.supervisor);
-    let id = prior.id;
-    let observed = tokio::task::spawn_blocking(move || supervisor.status_vm(id)).await;
-    let observed = match observed {
-        Ok(Ok(status)) => match control_status(status.state) {
+    let observed = match observe_vm_control_state(state, prior.id).await {
+        Ok(tarit_vmm_client::VmState::Stopped) => {
+            return match retain_confirmed_guest_stop(state, prior.clone(), Timestamp::now()) {
+                Ok(()) => {
+                    OrchError::Internal(format!("{primary}; VMM stopped and teardown is pending"))
+                }
+                Err(error) => OrchError::Internal(format!(
+                    "{primary}; retaining stopped VMM for teardown failed: {error}"
+                )),
+            };
+        }
+        Ok(status) => match control_status(status) {
             Ok(status) => status,
             Err(error) => {
                 return retain_live_operation_reconciliation(
@@ -175,7 +231,7 @@ async fn reconcile_failed_live_operation(
                 );
             }
         },
-        Ok(Err(error)) => {
+        Err(error) => {
             return retain_live_operation_reconciliation(
                 state,
                 prior,
@@ -183,16 +239,8 @@ async fn reconcile_failed_live_operation(
                 format!("VMM state could not be observed: {error}"),
             );
         }
-        Err(error) => {
-            return retain_live_operation_reconciliation(
-                state,
-                prior,
-                primary,
-                format!("VMM status task failed: {error}"),
-            );
-        }
     };
-    if observed == VmStatus::Running {
+    if observed == prior.status {
         return primary;
     }
     match compensate_vm_status(state, prior, observed).await {
@@ -238,6 +286,7 @@ fn retain_live_operation_reconciliation(
         prior.id,
         LifecycleState::Reconciling {
             record: prior.clone(),
+            stopped_at: None,
         },
     )
     .err()
@@ -353,7 +402,7 @@ async fn rollback_shutdown_rejected_lifecycle(
         )));
     }
 
-    if let Err(cleanup) = finish_failed_boot(state, id).await {
+    if let Err(cleanup) = finish_failed_boot(state, id, None).await {
         return Err(OrchError::Internal(format!(
             "{cause}; shutdown rollback retained lifecycle for terminal retry: {cleanup}"
         )));
@@ -405,7 +454,14 @@ fn terminal_record(state: &AppState, id: Uuid, status: VmStatus) -> Result<VmRec
     let lifecycle = lifecycle_state(state, id)?.map(|lifecycle| lifecycle.record().clone());
     let cached = state.vm_cache.read().ok().and_then(|c| c.get(&id).cloned());
     let mut record = match (lifecycle, cached) {
-        (Some(lifecycle), Some(cached)) if cached.revision > lifecycle.revision => cached,
+        // Only a newer record of the same incarnation; a cached record of
+        // another VM that took the id must never be terminated in its place.
+        (Some(lifecycle), Some(cached))
+            if cached.revision > lifecycle.revision
+                && cached.created_at == lifecycle.created_at =>
+        {
+            cached
+        }
         (Some(lifecycle), _) => lifecycle,
         (None, Some(cached)) => cached,
         (None, None) => return Err(OrchError::NotFound(format!("vm {id} not found"))),
@@ -422,20 +478,61 @@ fn terminal_record(state: &AppState, id: Uuid, status: VmStatus) -> Result<VmRec
     record.runtime_layout = None;
     record.socket_path = None;
     record.pid = None;
-    record.updated_at = Utc::now();
+    record.updated_at = Timestamp::now();
     Ok(record)
 }
 
-async fn register_creating_record(state: &AppState, record: VmRecord) -> Result<(), OrchError> {
-    let id = record.id;
-    set_lifecycle_state(
-        state,
-        id,
+/// Claim the id of a VM being created or restored. Insert-only: an id that
+/// already has a record or a lifecycle (another VM's, possibly another
+/// tenant's) is refused before anything is written, so the failed attempt's
+/// cleanup finds nothing of that VM to undo.
+fn claim_new_vm_id(state: &AppState, record: &VmRecord) -> Result<(), OrchError> {
+    let cached = state
+        .vm_cache
+        .read()
+        .map_err(|_| OrchError::Internal("vm cache".into()))?
+        .contains_key(&record.id);
+    // A deleted VM leaves the cache before its durable record is pruned.
+    let stored = match state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_vm(record.id)
+    {
+        Ok(_) => true,
+        Err(tarit_store::StoreError::NotFound) => false,
+        Err(error) => return Err(crate::api::store_err(error)),
+    };
+    let mut lifecycle = state
+        .lifecycle
+        .lock()
+        .map_err(|_| OrchError::Internal("lifecycle state lock poisoned".into()))?;
+    if cached || stored || lifecycle.contains_key(&record.id) {
+        return Err(OrchError::Conflict(format!(
+            "VM {} already exists",
+            record.id
+        )));
+    }
+    lifecycle.insert(
+        record.id,
         LifecycleState::Creating {
             record: record.clone(),
             phase: CreatingPhase::CacheVisible,
         },
-    )?;
+    );
+    Ok(())
+}
+
+async fn register_creating_record(state: &AppState, record: VmRecord) -> Result<(), OrchError> {
+    claim_new_vm_id(state, &record)?;
+    register_claimed_creating_record(state, record).await
+}
+
+async fn register_claimed_creating_record(
+    state: &AppState,
+    record: VmRecord,
+) -> Result<(), OrchError> {
+    let id = record.id;
     commit_vm_record(state, record.clone())?;
     persist_vm_record(state, record.clone()).await?;
     set_lifecycle_state(
@@ -462,7 +559,9 @@ async fn register_warm_creating_record(
     record: VmRecord,
 ) -> Result<(), OrchError> {
     let id = record.id;
-    let Err(error) = register_creating_record(state, record).await else {
+    // A refused claim wrote nothing, so there is nothing to roll back.
+    claim_new_vm_id(state, &record)?;
+    let Err(error) = register_claimed_creating_record(state, record).await else {
         return Ok(());
     };
 
@@ -687,6 +786,9 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
         };
         match phase {
             TerminalPhase::PersistRecordAndRelease | TerminalPhase::PersistRecordOnly => {
+                // The terminal lifecycle remains retryable if the outbox write
+                // fails; never publish inactive state before closing its usage.
+                crate::usage::meter_vm_final_at(state, id, record.updated_at)?;
                 persist_vm_record(state, record.clone()).await?;
                 set_lifecycle_state(
                     state,
@@ -749,6 +851,15 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                         .store
                         .lock()
                         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+                    store
+                        .delete_egress_policy(owner_key, id)
+                        .map_err(crate::api::store_err)?;
+                    store
+                        .set_idle_timeout(owner_key, id, None, Timestamp::now())
+                        .map_err(crate::api::store_err)?;
+                    store
+                        .set_snapshot_head(owner_key, id, None, Timestamp::now())
+                        .map_err(crate::api::store_err)?;
                     // A scale-to-zero VM has no supervisor runtime to clean,
                     // but its durable hibernation relation still owns the
                     // snapshot binding. Remove it as part of the retryable
@@ -762,6 +873,7 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                         .map_err(crate::api::store_err)?;
                 }
                 cleanup_ephemeral_snapshots_for_vm(state, id).await?;
+                state.supervisor.clear_runtime_stopped(id)?;
                 state
                     .lifecycle
                     .lock()
@@ -802,20 +914,9 @@ async fn cleanup_hibernation_snapshots_for_vm(
             .store
             .lock()
             .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
-        let bindings = store.list_hibernations().map_err(crate::api::store_err)?;
         store
-            .list_ephemeral_snapshots_for_vm(vm_id)
+            .list_unbound_hibernation_snapshots_for_vm(vm_id)
             .map_err(crate::api::store_err)?
-            .into_iter()
-            .filter(|snapshot| snapshot.vm_id == vm_id)
-            // A failed publication may retain its wake image while the cache
-            // still says Running. Only retire snapshots no binding needs.
-            .filter(|snapshot| {
-                !bindings
-                    .iter()
-                    .any(|binding| binding.snapshot_path == snapshot.path)
-            })
-            .collect()
     };
     cleanup_ephemeral_snapshots(state, snapshots).await
 }
@@ -970,9 +1071,165 @@ pub async fn delete_snapshot_local(
             }
             Err(error) => return Err(crate::api::store_err(error)),
         }
+        // The snapshot is gone; close the tree over it. Left behind, the node
+        // is skipped by every reader, so a failure here costs nothing durable.
+        if let Err(error) = store.delete_snapshot_lineage(snapshot_id) {
+            tracing::warn!(%snapshot_id, %error, "deleted snapshot kept its lineage node");
+        }
     }
     crate::disk::delete_owned_snapshot_components(&state.config.socket_dir, &snapshot)?;
     Ok(())
+}
+
+/// A user snapshot with its place in the tenant's snapshot tree.
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotNode {
+    pub(crate) snapshot: tarit_store::SnapshotRecord,
+    /// Nearest ancestor that still exists.
+    pub(crate) parent_snapshot_id: Option<Uuid>,
+    pub(crate) name: Option<String>,
+}
+
+/// A snapshot name as stored: non-empty, bounded, and printable.
+pub(crate) fn validate_snapshot_name(name: Option<String>) -> Result<Option<String>, OrchError> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    if name.is_empty() || name.len() > tarit_types::MAX_SNAPSHOT_NAME_BYTES {
+        return Err(OrchError::BadRequest(format!(
+            "snapshot name must be 1 to {} bytes",
+            tarit_types::MAX_SNAPSHOT_NAME_BYTES
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(OrchError::BadRequest(
+            "snapshot name must not contain control characters".into(),
+        ));
+    }
+    Ok(Some(name))
+}
+
+/// User snapshots on this node visible to `tenant`, each with its parent.
+/// A parent that has since been deleted, or lives on another node, is
+/// replaced by the nearest ancestor that is listed.
+pub(crate) fn snapshot_tree_local(
+    state: &AppState,
+    tenant: Option<&str>,
+) -> Result<Vec<SnapshotNode>, OrchError> {
+    let snapshots = list_snapshots_local(state, tenant)?;
+    let lineage = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .list_snapshot_lineage(tenant)
+        .map_err(crate::api::store_err)?
+        .into_iter()
+        .map(|node| (node.snapshot_id, node))
+        .collect::<HashMap<_, _>>();
+    let listed = snapshots
+        .iter()
+        .map(|snapshot| snapshot.snapshot_id)
+        .collect::<HashSet<_>>();
+    Ok(snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let node = lineage.get(&snapshot.snapshot_id);
+            let mut parent = node.and_then(|node| node.parent_snapshot_id);
+            // Bounded by the tree's size, so a corrupt cycle cannot spin.
+            for _ in 0..lineage.len() {
+                match parent {
+                    Some(id) if !listed.contains(&id) => {
+                        parent = lineage.get(&id).and_then(|node| node.parent_snapshot_id);
+                    }
+                    _ => break,
+                }
+            }
+            SnapshotNode {
+                parent_snapshot_id: parent.filter(|id| listed.contains(id)),
+                name: node.and_then(|node| node.name.clone()),
+                snapshot,
+            }
+        })
+        .collect())
+}
+
+/// The snapshot a VM currently descends from, if it still exists here.
+pub(crate) fn snapshot_head_local(
+    state: &AppState,
+    vm: &VmRecord,
+) -> Result<Option<Uuid>, OrchError> {
+    let Some(owner_key) = vm.owner_key.as_deref() else {
+        return Ok(None);
+    };
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_snapshot_head(owner_key, vm.id)
+        .map_err(crate::api::store_err)
+}
+
+/// Record which snapshot a VM now descends from. The tree is bookkeeping
+/// beside the VM, so failing to write it never fails the operation that
+/// produced the VM.
+pub(crate) fn set_snapshot_head_local(
+    state: &AppState,
+    vm_id: Uuid,
+    owner_key: &str,
+    snapshot_id: Option<Uuid>,
+) {
+    let result = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))
+        .and_then(|store| {
+            store
+                .set_snapshot_head(owner_key, vm_id, snapshot_id, Timestamp::now())
+                .map_err(crate::api::store_err)
+        });
+    if let Err(error) = result {
+        tracing::warn!(vm = %vm_id, %error, "snapshot head was not recorded");
+    }
+}
+
+/// The snapshots a VM can be rolled back to, newest first, and its head:
+/// every snapshot taken of this VM, plus the chain of snapshots it descends
+/// from (the one it was restored or forked from, and that one's ancestors).
+pub(crate) fn vm_snapshots_local(
+    state: &AppState,
+    vm: &VmRecord,
+) -> Result<(Option<Uuid>, Vec<SnapshotNode>), OrchError> {
+    let Some(owner_key) = vm.owner_key.as_deref() else {
+        return Ok((None, Vec::new()));
+    };
+    let tree = snapshot_tree_local(state, Some(owner_key))?;
+    let head = snapshot_head_local(state, vm)?
+        .filter(|head| tree.iter().any(|node| node.snapshot.snapshot_id == *head));
+    let parents = tree
+        .iter()
+        .map(|node| (node.snapshot.snapshot_id, node.parent_snapshot_id))
+        .collect::<HashMap<_, _>>();
+    let mut ancestors = HashSet::new();
+    let mut cursor = head;
+    while let Some(id) = cursor {
+        if !ancestors.insert(id) {
+            break;
+        }
+        cursor = parents.get(&id).copied().flatten();
+    }
+    let mut snapshots = tree
+        .into_iter()
+        .filter(|node| {
+            node.snapshot.vm_id == vm.id || ancestors.contains(&node.snapshot.snapshot_id)
+        })
+        .collect::<Vec<_>>();
+    snapshots.sort_by(|a, b| {
+        b.snapshot
+            .created_at
+            .cmp(&a.snapshot.created_at)
+            .then_with(|| b.snapshot.snapshot_id.cmp(&a.snapshot.snapshot_id))
+    });
+    Ok((head, snapshots))
 }
 
 async fn cleanup_ephemeral_snapshots(
@@ -1044,8 +1301,47 @@ async fn cleanup_ephemeral_snapshots(
     Ok(removed_files)
 }
 
-async fn finish_failed_boot(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+/// `attempt` is the failed attempt's `created_at`, when the caller has one.
+/// It is checked again under the terminal gate: if another VM has taken the
+/// id meanwhile (recovery), or already holds its durable record, this attempt
+/// never became durable and removes only what it published.
+async fn finish_failed_boot(
+    state: &AppState,
+    id: Uuid,
+    attempt: Option<Timestamp>,
+) -> Result<(), OrchError> {
     let _terminal_gate = state.terminal_transition_gate.lock().await;
+    if let Some(attempt) = attempt {
+        let durable_elsewhere = match state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .get_vm(id)
+        {
+            Ok(durable) => durable.created_at != attempt,
+            Err(tarit_store::StoreError::NotFound) => false,
+            Err(error) => return Err(crate::api::store_err(error)),
+        };
+        let mut lifecycle = state
+            .lifecycle
+            .lock()
+            .map_err(|_| OrchError::Internal("lifecycle state lock poisoned".into()))?;
+        if lifecycle.get(&id).map(|l| l.record().created_at) != Some(attempt) {
+            return Ok(());
+        }
+        if durable_elsewhere {
+            lifecycle.remove(&id);
+            drop(lifecycle);
+            let mut cache = state
+                .vm_cache
+                .write()
+                .map_err(|_| OrchError::Internal("vm cache".into()))?;
+            if cache.get(&id).is_some_and(|vm| vm.created_at == attempt) {
+                cache.remove(&id);
+            }
+            return Ok(());
+        }
+    }
     if let Some(LifecycleState::Creating { phase, .. }) = lifecycle_state(state, id)? {
         tracing::debug!(?phase, %id, "finishing failed Creating lifecycle");
     }
@@ -1103,40 +1399,17 @@ async fn retry_pending_lifecycle(state: &AppState, terminal_gate_held: bool) -> 
                     Err(error) => Err(error),
                 }
             }
-            LifecycleState::Reconciling { .. } => {
-                let gate = match state.supervisor.operation_gate(id) {
-                    Ok(gate) => gate,
-                    Err(OrchError::NotFound(_))
-                        if !matches!(
-                            lifecycle_state(state, id),
-                            Ok(Some(LifecycleState::Reconciling { .. }))
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => {
-                        failures.push(format!(
-                            "VM {id} retained lifecycle state for retry: {error}"
-                        ));
-                        continue;
-                    }
+            // The shutdown sweep already holds the terminal gate and will
+            // contain every runtime. Freeze an observed stop first, without
+            // taking the operation gate in reverse order.
+            LifecycleState::Reconciling { stopped_at, .. } if terminal_gate_held => {
+                let Some(stopped_at) = stopped_at else {
+                    continue;
                 };
-                let _operation = gate.lock_owned().await;
-                let record = match lifecycle_state(state, id) {
-                    Ok(Some(LifecycleState::Reconciling { record })) => record,
-                    Ok(_) => continue,
-                    Err(error) => {
-                        failures.push(format!(
-                            "VM {id} retained lifecycle state for retry: {error}"
-                        ));
-                        continue;
-                    }
-                };
-                observe_and_compensate_vm_status(state, &record)
-                    .await
-                    .and_then(|record| {
-                        set_lifecycle_state(state, id, LifecycleState::Running { record })
-                    })
+                crate::usage::meter_vm_final_at(state, id, stopped_at)
+            }
+            LifecycleState::Reconciling { record, .. } => {
+                retry_live_reconciliation(state, &record).await
             }
             LifecycleState::Creating { .. }
             | LifecycleState::Running { .. }
@@ -1151,13 +1424,67 @@ async fn retry_pending_lifecycle(state: &AppState, terminal_gate_held: bool) -> 
     failures
 }
 
+async fn retry_live_reconciliation(state: &AppState, expected: &VmRecord) -> Result<(), OrchError> {
+    let id = expected.id;
+    // DELETE keeps this lease even after the supervisor withdraws the runtime.
+    // A busy VM will be revisited on the next sweep.
+    let Some(activation) = activation_gate(state, id)?.try_lock_owned() else {
+        return Ok(());
+    };
+    let operation = match state.supervisor.operation_gate(id) {
+        Ok(gate) => Some(gate.lock_owned().await),
+        Err(OrchError::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let Some(LifecycleState::Reconciling { record, stopped_at }) = lifecycle_state(state, id)?
+    else {
+        return Ok(());
+    };
+    if record.created_at != expected.created_at || record.pid != expected.pid {
+        return Ok(());
+    }
+    let stopped_at = match (stopped_at, &operation) {
+        (Some(stopped_at), _) => stopped_at,
+        (None, Some(_)) => {
+            if let Some(record) = observe_and_compensate_vm_status(state, &record).await? {
+                return set_lifecycle_state(state, id, LifecycleState::Running { record });
+            }
+            let Some(LifecycleState::Reconciling {
+                stopped_at: Some(stopped_at),
+                ..
+            }) = lifecycle_state(state, id)?
+            else {
+                return Err(OrchError::Internal(format!(
+                    "VM {id} lost its stop observation"
+                )));
+            };
+            stopped_at
+        }
+        (None, None) => {
+            return Err(OrchError::NotFound(format!(
+                "VM {id} has no runtime to observe"
+            )))
+        }
+    };
+
+    // Freeze the usage cutoff before the VMM process is killed. If the store
+    // is unavailable the confirmed-stop fence remains and the next sweep
+    // retries; it cannot fall back to "running" because the UDS vanished.
+    crate::usage::meter_vm_final_at(state, id, stopped_at)?;
+    let (_activation, _operation) = stop_under_vm_gates(state, id, activation, operation).await?;
+    state.pty_registry.close_vm_sessions(id);
+    let _terminal_gate = state.terminal_transition_gate.lock().await;
+    start_terminal_transition(state, id, VmStatus::Stopped, true)?;
+    finish_terminal_transition(state, id).await
+}
+
 fn creating_record(
     state: &AppState,
     spawn_cfg: &VmSpawnConfig,
     id: Uuid,
     owner_key: Option<String>,
     api_key_id: Option<String>,
-    now: chrono::DateTime<Utc>,
+    now: tarit_types::Timestamp,
 ) -> VmRecord {
     VmRecord {
         id,
@@ -1184,18 +1511,22 @@ fn creating_record(
     }
 }
 
+/// `created_at` is the attempt's own incarnation. Only a lifecycle this
+/// attempt registered is failed; a VM that already held the id is left alone.
 async fn fail_create_or_restore(
     state: &AppState,
     id: Uuid,
+    created_at: Timestamp,
     cause: OrchError,
 ) -> Result<(), OrchError> {
-    if lifecycle_state(state, id)?.is_none() {
-        return Err(cause);
+    match lifecycle_state(state, id)? {
+        Some(lifecycle) if lifecycle.record().created_at == created_at => {}
+        _ => return Err(cause),
     }
     if is_shutdown_rejection(&cause) {
         return rollback_shutdown_rejected_lifecycle(state, id, None, cause).await;
     }
-    match finish_failed_boot(state, id).await {
+    match finish_failed_boot(state, id, Some(created_at)).await {
         Ok(()) => Err(cause),
         Err(cleanup) => Err(OrchError::Internal(format!(
             "{cause}; retained Creating lifecycle for terminal retry: {cleanup}"
@@ -1319,10 +1650,59 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     let state = state.clone();
     let req = req.clone();
     let worker_state = state.clone();
-    run_supervised_lifecycle(&state, id, move |task| async move {
+    let idle_timeout_secs = req.idle_timeout_secs;
+    if let Some(secs) = idle_timeout_secs {
+        crate::idle::validate_idle_timeout(secs)?;
+    }
+    let record = run_supervised_lifecycle(&state, id, move |task| async move {
         create_local_owned(&worker_state, &req, id, &task).await
     })
-    .await
+    .await?;
+    // The policy lives on the node that runs the VM, which is this one
+    // whether the request arrived here or was placed here by a peer.
+    if let (Some(secs), Some(owner)) = (idle_timeout_secs, record.owner_key.as_deref()) {
+        if let Err(error) = set_idle_timeout_local(&state, record.id, owner, Some(secs)) {
+            // All or nothing, like a create-time egress policy.
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose idle timeout could not be stored");
+            }
+            return Err(error);
+        }
+    }
+    Ok(record)
+}
+
+/// The VM's idle timeout in seconds, if it has one.
+pub(crate) fn idle_timeout_local(
+    state: &AppState,
+    id: Uuid,
+    owner_key: &str,
+) -> Result<Option<u64>, OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_idle_timeout(owner_key, id)
+        .map_err(crate::api::store_err)
+}
+
+/// Set or clear the VM's idle timeout. Setting it counts as use, so the VM
+/// gets a full timeout from now.
+pub(crate) fn set_idle_timeout_local(
+    state: &AppState,
+    id: Uuid,
+    owner_key: &str,
+    idle_timeout_secs: Option<u64>,
+) -> Result<(), OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .set_idle_timeout(owner_key, id, idle_timeout_secs, Timestamp::now())
+        .map_err(crate::api::store_err)?;
+    state.activity.touch(id);
+    Ok(())
 }
 
 /// The spawn configuration a warm VM must have to serve `req`, or `None` when
@@ -1331,7 +1711,7 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
 /// start makes, so a pool class built from the image serves it. A request
 /// that fails to resolve skips the pool; the cold path resolves it again and
 /// rejects the create with the error.
-fn warm_pool_spawn_config(
+async fn warm_pool_spawn_config(
     state: &AppState,
     req: &CreateVmRequest,
 ) -> Result<Option<VmSpawnConfig>, OrchError> {
@@ -1339,14 +1719,23 @@ fn warm_pool_spawn_config(
         return Ok(None);
     }
     if req.image.is_none() {
-        return Ok(Some(VmSpawnConfig::from_defaults(&state.config, req)));
+        let spec = VmSpawnConfig::from_defaults(&state.config, req);
+        // A raw path in a create request cannot introduce a shared base.
+        // Only the node default and explicit operator classes can supply one.
+        let configured = spec.rootfs_path.as_ref().is_some_and(|path| {
+            path == &state.config.rootfs
+                || state
+                    .config
+                    .warm_pool
+                    .classes
+                    .iter()
+                    .any(|class| class.rootfs.as_ref() == Some(path))
+        });
+        return Ok(configured.then_some(spec));
     }
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| OrchError::Internal("store lock".into()))?;
     Ok(
-        image::resolve_request_image(&store, req, &state.config.image_admission_policy)
+        image::resolve_request_image(&state.store, req, &state.config.image_admission_policy)
+            .await
             .ok()
             .map(|resolved| VmSpawnConfig::from_defaults(&state.config, &resolved)),
     )
@@ -1358,13 +1747,15 @@ fn learn_warm_class(state: &AppState, spec: &VmSpawnConfig) {
     if state.supervisor.note_learned_demand(spec) {
         return;
     }
-    // A registered image's own prewarm command, if it has one.
     let prewarm = spec.rootfs_path.as_ref().and_then(|path| {
-        let store = state.store.lock().ok()?;
-        store
+        state
+            .store
+            .lock()
+            .ok()?
             .get_image_by_rootfs_path(&path.display().to_string())
             .ok()
             .flatten()
+            .filter(|image| image.operator_base)
             .and_then(|image| image.prewarm)
     });
     if let Some(class) = crate::warmpool::learnable_class(&state.config, spec, prewarm) {
@@ -1434,7 +1825,7 @@ async fn create_local_owned(
     id: Uuid,
     task: &OwnedTaskControl,
 ) -> Result<VmRecord, OrchError> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     tarit_proto::MemoryConfig {
         size_mib: req.memory_mib,
         boot_size_mib: req.boot_memory_mib,
@@ -1443,7 +1834,7 @@ async fn create_local_owned(
     .map_err(|e| OrchError::BadRequest(e.to_string()))?;
     let unverified_cfg = VmSpawnConfig::from_defaults(&state.config, req);
 
-    if let Some(warm_cfg) = warm_pool_spawn_config(state, req)? {
+    if let Some(warm_cfg) = warm_pool_spawn_config(state, req).await? {
         learn_warm_class(state, &warm_cfg);
         // A create that finds the pool empty restores a clone of the class's
         // golden into it and claims again, so a burst larger than the pool
@@ -1582,21 +1973,18 @@ async fn create_local_owned(
     let ticket = match ticket {
         Ok(ticket) => ticket,
         Err(error) => {
-            fail_create_or_restore(state, id, error).await?;
+            fail_create_or_restore(state, id, now, error).await?;
             unreachable!("failed lifecycle helper always returns an error")
         }
     };
+    let boot = ticket.identity();
+    task.attach_boot(boot.clone());
     if task.is_cancelled() {
         return cancel_unstarted_lifecycle(state, id, &ticket, task, lifecycle_cancelled_error())
             .await;
     }
-    let resolved_request = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| OrchError::Internal("store lock".into()))?;
-        image::resolve_request_image(&store, req, &state.config.image_admission_policy)
-    };
+    let resolved_request =
+        image::resolve_request_image(&state.store, req, &state.config.image_admission_policy).await;
     let req = match resolved_request {
         Ok(req) => req,
         Err(error) => {
@@ -1625,7 +2013,7 @@ async fn create_local_owned(
     record.startup_path = Some(VmStartupPath::Cold);
     if let Err(error) = update_creating_record(state, record.clone()).await {
         state.supervisor.abort_unstarted_boot(&ticket).await;
-        fail_create_or_restore(state, id, error).await?;
+        fail_create_or_restore(state, id, now, error).await?;
         unreachable!("failed lifecycle helper always returns an error")
     }
     if task.is_cancelled() {
@@ -1637,16 +2025,17 @@ async fn create_local_owned(
     let booted = tokio::task::spawn_blocking(move || sup.spawn_vm(ticket, cfg)).await;
     let booted = match booted {
         Err(error) => {
-            let error = state
-                .supervisor
-                .cleanup_boot_join_failure(id, "create boot task", error);
+            let error =
+                state
+                    .supervisor
+                    .cleanup_boot_join_failure(&boot, "create boot task", error);
             if task.is_cancelled() {
                 return finish_cancelled_lifecycle(state, id, task, error).await;
             }
             if state.supervisor.has_retained_boot(id) {
                 return Err(error);
             }
-            fail_create_or_restore(state, id, error).await?;
+            fail_create_or_restore(state, id, now, error).await?;
             unreachable!("failed lifecycle helper always returns an error")
         }
         Ok(Ok(booted)) => booted,
@@ -1657,7 +2046,7 @@ async fn create_local_owned(
             if state.supervisor.has_retained_boot(id) {
                 return Err(error);
             }
-            fail_create_or_restore(state, id, error).await?;
+            fail_create_or_restore(state, id, now, error).await?;
             unreachable!("failed lifecycle helper always returns an error")
         }
     };
@@ -1675,7 +2064,7 @@ async fn create_local_owned(
             record.startup_path = Some(VmStartupPath::Cold);
             record.pid = Some(pid);
             record.socket_path = Some(socket_path.display().to_string());
-            record.updated_at = Utc::now();
+            record.updated_at = Timestamp::now();
             async move {
                 publish_running_record(&publication_state, record.clone()).await?;
                 Ok(record)
@@ -1767,7 +2156,7 @@ async fn bind_requested_vm_volumes(
             owner_key: owner_key.to_string(),
             mode: requested.mode,
             volume_generation: volume.generation,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         bindings.push(record);
         spawn.push(VmDataVolumeConfig {
@@ -1876,24 +2265,18 @@ async fn attached_volume_spawn_config(
 
 /// Restore a VM from a node-local snapshot file on THIS node. Reserves a slot,
 /// spawns `vmm serve`, and resumes. `Conflict` if the host is at capacity.
+///
+/// `owner_key` becomes the restored VM's owner and must equal the snapshot's
+/// owner. There is deliberately no admin parameter: a snapshot carries its
+/// source VM's RAM and disk, so no role may restore it into another tenant.
 pub async fn restore_local(
     state: &AppState,
     snapshot_path: &str,
     id: Option<Uuid>,
     owner_key: Option<String>,
     api_key_id: Option<String>,
-    caller_is_admin: bool,
 ) -> Result<VmRecord, OrchError> {
-    restore_local_with_target(
-        state,
-        snapshot_path,
-        id,
-        owner_key,
-        api_key_id,
-        caller_is_admin,
-        None,
-    )
-    .await
+    restore_local_with_target(state, snapshot_path, id, owner_key, api_key_id, None).await
 }
 
 pub async fn restore_local_with_target(
@@ -1902,7 +2285,6 @@ pub async fn restore_local_with_target(
     id: Option<Uuid>,
     owner_key: Option<String>,
     api_key_id: Option<String>,
-    caller_is_admin: bool,
     target_memory_mib: Option<u64>,
 ) -> Result<VmRecord, OrchError> {
     restore_local_with_policy(
@@ -1911,7 +2293,6 @@ pub async fn restore_local_with_target(
         id,
         owner_key,
         api_key_id,
-        caller_is_admin,
         false,
         target_memory_mib,
     )
@@ -1924,29 +2305,16 @@ pub async fn restore_local_from_surviving_artifact(
     id: Option<Uuid>,
     owner_key: Option<String>,
     api_key_id: Option<String>,
-    caller_is_admin: bool,
 ) -> Result<VmRecord, OrchError> {
-    restore_local_with_policy(
-        state,
-        snapshot_path,
-        id,
-        owner_key,
-        api_key_id,
-        caller_is_admin,
-        true,
-        None,
-    )
-    .await
+    restore_local_with_policy(state, snapshot_path, id, owner_key, api_key_id, true, None).await
 }
 
-#[allow(clippy::too_many_arguments)] // Existing lifecycle context plus an optional growth target.
 async fn restore_local_with_policy(
     state: &AppState,
     snapshot_path: &str,
     id: Option<Uuid>,
     owner_key: Option<String>,
     api_key_id: Option<String>,
-    caller_is_admin: bool,
     allow_degraded_fleet: bool,
     target_memory_mib: Option<u64>,
 ) -> Result<VmRecord, OrchError> {
@@ -1957,20 +2325,38 @@ async fn restore_local_with_policy(
     let access = RestoreAccess {
         owner_key,
         api_key_id,
-        caller_is_admin,
         allow_degraded_fleet,
         target_memory_mib,
     };
-    run_supervised_lifecycle(&state, id, move |task| async move {
+    let head_path = snapshot_path.clone();
+    let record = run_supervised_lifecycle(&state, id, move |task| async move {
         restore_local_owned(&worker_state, &snapshot_path, id, access, &task).await
     })
-    .await
+    .await?;
+    adopt_restored_snapshot_head(&state, &record, &head_path);
+    Ok(record)
+}
+
+/// A VM restored from a user snapshot descends from it. A fork's private
+/// capture is not part of the tree; the fork handler gives the child its
+/// source's head instead.
+fn adopt_restored_snapshot_head(state: &AppState, record: &VmRecord, snapshot_path: &str) {
+    let Some(owner_key) = record.owner_key.as_deref() else {
+        return;
+    };
+    let snapshot = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.get_snapshot(snapshot_path).ok().flatten());
+    if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.ephemeral_owner_vm_id.is_none()) {
+        set_snapshot_head_local(state, record.id, owner_key, Some(snapshot.snapshot_id));
+    }
 }
 
 struct RestoreAccess {
     owner_key: Option<String>,
     api_key_id: Option<String>,
-    caller_is_admin: bool,
     allow_degraded_fleet: bool,
     target_memory_mib: Option<u64>,
 }
@@ -1982,12 +2368,7 @@ async fn restore_local_owned(
     access: RestoreAccess,
     task: &OwnedTaskControl,
 ) -> Result<VmRecord, OrchError> {
-    let snapshot = verify_snapshot_access(
-        state,
-        snapshot_path,
-        access.owner_key.as_deref(),
-        access.caller_is_admin,
-    )?;
+    let snapshot = verify_snapshot_access(state, snapshot_path, access.owner_key.as_deref())?;
     let backing_artifact = verify_snapshot_artifact_ready(
         state,
         &snapshot,
@@ -2038,7 +2419,7 @@ async fn restore_local_owned(
         egress_allow_existing: false,
         data_volumes: Vec::new(),
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     let record = VmRecord {
         id,
         host_id: state.config.host_id.clone(),
@@ -2090,10 +2471,12 @@ async fn restore_local_owned(
         let ticket = match ticket {
             Ok(ticket) => ticket,
             Err(error) => {
-                fail_create_or_restore(state, id, error).await?;
+                fail_create_or_restore(state, id, now, error).await?;
                 unreachable!("failed lifecycle helper always returns an error")
             }
         };
+        let boot = ticket.identity();
+        task.attach_boot(boot.clone());
         if task.is_cancelled() {
             return cancel_unstarted_lifecycle(
                 state,
@@ -2135,14 +2518,14 @@ async fn restore_local_owned(
                 let error =
                     state
                         .supervisor
-                        .cleanup_boot_join_failure(id, "restore boot task", error);
+                        .cleanup_boot_join_failure(&boot, "restore boot task", error);
                 if task.is_cancelled() {
                     return finish_cancelled_lifecycle(state, id, task, error).await;
                 }
                 if state.supervisor.has_retained_boot(id) {
                     return Err(error);
                 }
-                fail_create_or_restore(state, id, error).await?;
+                fail_create_or_restore(state, id, now, error).await?;
                 unreachable!("failed lifecycle helper always returns an error")
             }
             Ok(Ok(booted)) => booted,
@@ -2153,7 +2536,7 @@ async fn restore_local_owned(
                 if state.supervisor.has_retained_boot(id) {
                     return Err(error);
                 }
-                fail_create_or_restore(state, id, error).await?;
+                fail_create_or_restore(state, id, now, error).await?;
                 unreachable!("failed lifecycle helper always returns an error")
             }
         };
@@ -2168,7 +2551,7 @@ async fn restore_local_owned(
                 record.status = VmStatus::Running;
                 record.pid = Some(pid);
                 record.socket_path = Some(socket_path.display().to_string());
-                record.updated_at = Utc::now();
+                record.updated_at = Timestamp::now();
                 async move {
                     publish_running_record(&publication_state, record.clone()).await?;
                     Ok(record)
@@ -2226,31 +2609,96 @@ pub(crate) fn exec_gate_deadline(
 /// The deadline bounds queueing independently of the guest runtime timeout.
 pub async fn exec_local(
     state: &AppState,
+    tenant: &str,
     expected_vm: &VmRecord,
     command: String,
     timeout_ms: u64,
     gate_deadline: Option<tokio::time::Instant>,
 ) -> Result<(i32, String, String, u64), OrchError> {
     let vm_id = expected_vm.id;
-    ensure_active_local_owned(state, vm_id, None, Some(expected_vm)).await?;
+    // In use from before the wake until the command ends, so an idle
+    // timeout cannot hibernate the VM under a queued or running command.
+    let _in_use = state.activity.begin(vm_id);
+    ensure_active_local_checked(state, vm_id, tenant, |current| {
+        ensure_vm_incarnation(expected_vm, current)
+    })
+    .await?;
     let gate = state.supervisor.operation_gate(vm_id)?;
-    let _operation = lock_operation_gate(gate, vm_id, gate_deadline).await?;
+    let operation = lock_operation_gate(gate, vm_id, gate_deadline).await?;
     let current = ensure_vm_status(state, vm_id, "exec", &[VmStatus::Running])?;
-    ensure_execution_incarnation(expected_vm, &current)?;
+    ensure_vm_incarnation(expected_vm, &current)?;
     let sup = Arc::clone(&state.supervisor);
-    tokio::task::spawn_blocking(move || sup.exec_vm(vm_id, &command, timeout_ms))
+    let execution = sup.begin_execution(vm_id, operation)?;
+    tokio::task::spawn_blocking(move || sup.exec_vm(vm_id, &command, timeout_ms, &execution))
         .await
         .map_err(|e| OrchError::Internal(format!("join: {e}")))?
 }
 
-fn ensure_execution_incarnation(expected: &VmRecord, current: &VmRecord) -> Result<(), OrchError> {
+/// Confirm, after taking a VM's live runtime handle, that its record is
+/// still the owner and incarnation the caller authorised. A mismatch answers
+/// like a VM the caller does not own.
+pub(crate) fn ensure_authorised_incarnation(
+    state: &AppState,
+    authorised: &VmRecord,
+) -> Result<(), OrchError> {
+    match get_local(state, authorised.id) {
+        Ok(current)
+            if current.owner_key == authorised.owner_key
+                && current.created_at == authorised.created_at =>
+        {
+            Ok(())
+        }
+        _ => Err(OrchError::NotFound(format!(
+            "vm {} not found",
+            authorised.id
+        ))),
+    }
+}
+
+fn ensure_vm_incarnation(expected: &VmRecord, current: &VmRecord) -> Result<(), OrchError> {
     if expected.id != current.id
         || expected.owner_key != current.owner_key
         || expected.created_at != current.created_at
     {
         return Err(OrchError::Conflict(
-            "VM incarnation changed before execution".into(),
+            "VM incarnation changed during operation".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Let short operations finish without tying up HTTP admission behind a guest
+/// command. Once acquired, keep the gate through publication and rollback.
+async fn lock_live_operation_gate(
+    state: &AppState,
+    vm_id: Uuid,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, OrchError> {
+    let gate = state.supervisor.operation_gate(vm_id)?;
+    lock_live_runtime(state, vm_id, &gate).await
+}
+
+async fn lock_live_runtime(
+    state: &AppState,
+    vm_id: Uuid,
+    gate: &Arc<tokio::sync::Mutex<()>>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, OrchError> {
+    let wait_ms = (state.config.api_request_timeout_ms / 4).min(100);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    let guard = lock_operation_gate(Arc::clone(gate), vm_id, Some(deadline)).await?;
+    // A deletion or wake can replace the runtime while this request is queued.
+    ensure_live_runtime(state, vm_id, gate)?;
+    Ok(guard)
+}
+
+fn ensure_live_runtime(
+    state: &AppState,
+    vm_id: Uuid,
+    gate: &Arc<tokio::sync::Mutex<()>>,
+) -> Result<(), OrchError> {
+    if !Arc::ptr_eq(gate, &state.supervisor.operation_gate(vm_id)?) {
+        return Err(OrchError::Conflict(format!(
+            "VM {vm_id} runtime changed during operation"
+        )));
     }
     Ok(())
 }
@@ -2265,7 +2713,7 @@ async fn lock_operation_gate(
     };
     tokio::time::timeout_at(deadline, gate.lock_owned())
         .await
-        .map_err(|_| OrchError::Conflict(format!("VM {vm_id} is busy with another operation")))
+        .map_err(|_| OrchError::vm_busy(vm_id))
 }
 
 pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
@@ -2282,24 +2730,44 @@ pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
         })??;
     if worker_converged {
         if let Some(owner) = policy_owner.as_deref() {
-            state
+            let store = state
                 .store
                 .lock()
-                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+            store
                 .delete_egress_policy(owner, id)
+                .map_err(crate::api::store_err)?;
+            store
+                .set_idle_timeout(owner, id, None, Timestamp::now())
+                .map_err(crate::api::store_err)?;
+            store
+                .set_snapshot_head(owner, id, None, Timestamp::now())
                 .map_err(crate::api::store_err)?;
         }
         return Ok(());
     }
-    let activation = activation_gate(state, id)?;
-    let _activation = activation.lock().await;
+    let activation = activation_gate(state, id)?.lock_owned().await;
     let operation_gate = match state.supervisor.operation_gate(id) {
         Ok(gate) => Some(gate),
         Err(OrchError::NotFound(_)) => None,
         Err(error) => return Err(error),
     };
     let _operation = match operation_gate {
-        Some(gate) => Some(gate.lock_owned().await),
+        Some(gate) => Some(match Arc::clone(&gate).try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) if state.supervisor.cancel_execution_for_delete(id)? => {
+                // Shutdown wakes the active socket immediately. A connection
+                // not yet registered can spend at most the 5s connect budget;
+                // wait for the blocking worker itself before touching the VM.
+                lock_operation_gate(
+                    gate,
+                    id,
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_secs(6)),
+                )
+                .await?
+            }
+            Err(_) => return Err(OrchError::vm_busy(id)),
+        }),
         None => None,
     };
     {
@@ -2307,18 +2775,14 @@ pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
         match lifecycle_state(state, id)? {
             Some(LifecycleState::Terminal { .. }) => {
                 finish_terminal_transition(state, id).await?;
-                if let Some(owner) = policy_owner.as_deref() {
-                    state
-                        .store
-                        .lock()
-                        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-                        .delete_egress_policy(owner, id)
-                        .map_err(crate::api::store_err)?;
-                }
                 return Ok(());
             }
             Some(LifecycleState::Publishing { .. }) => finish_publication(state, id).await?,
             Some(LifecycleState::Hibernating { .. }) => finish_hibernation(state, id).await?,
+            Some(LifecycleState::Reconciling {
+                stopped_at: Some(stopped_at),
+                ..
+            }) => crate::usage::meter_vm_final_at(state, id, stopped_at)?,
             Some(
                 LifecycleState::Creating { .. }
                 | LifecycleState::Running { .. }
@@ -2343,26 +2807,32 @@ pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
     // withdraws the runtime before signalling the VMM, so its exit is not
     // reported as unexpected.
     //
-    // Bill the final runtime interval before teardown, while the VM record (and
-    // its owning key) is still in the cache, then drop its watermark.
-    crate::usage::meter_vm_final(state, id);
-    let sup = Arc::clone(&state.supervisor);
-    tokio::task::spawn_blocking(move || sup.stop_vm(id))
-        .await
-        .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+    let (_activation, _operation) = stop_under_vm_gates(state, id, activation, _operation).await?;
     state.pty_registry.close_vm_sessions(id);
     let _terminal_gate = state.terminal_transition_gate.lock().await;
     start_terminal_transition(state, id, VmStatus::Stopped, true)?;
     finish_terminal_transition(state, id).await?;
-    if let Some(owner) = policy_owner.as_deref() {
-        state
-            .store
-            .lock()
-            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-            .delete_egress_policy(owner, id)
-            .map_err(crate::api::store_err)?;
-    }
     Ok(())
+}
+
+// If the request is cancelled, the blocking worker must still own both
+// leases until stop_vm has confirmed death or restored the runtime for retry.
+async fn stop_under_vm_gates(
+    state: &AppState,
+    id: Uuid,
+    activation: OwnedActivationGuard,
+    operation: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> Result<
+    (
+        OwnedActivationGuard,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    ),
+    OrchError,
+> {
+    let supervisor = Arc::clone(&state.supervisor);
+    tokio::task::spawn_blocking(move || supervisor.stop_vm(id).map(|()| (activation, operation)))
+        .await
+        .map_err(|e| OrchError::Internal(format!("VMM teardown join: {e}")))?
 }
 
 /// Detect and persist unexpected VMM exits using one shared bounded scan.
@@ -2379,21 +2849,51 @@ pub(crate) async fn reconcile_unexpected_vmm_exits(state: &AppState) -> Vec<Stri
         failures.push(format!("VMM exit scan task failed: {error}"));
         return failures;
     }
-    let exits = state.supervisor.take_unexpected_exits();
+    // Inspect under the terminal gate: overlapping scans must not both consume
+    // an event after the first reconciler has transferred its retry ownership.
+    let _terminal_gate = state.terminal_transition_gate.lock().await;
+    let exits = state.supervisor.pending_unexpected_exits();
     if exits.is_empty() {
         return failures;
     }
-    let _terminal_gate = state.terminal_transition_gate.lock().await;
     for exit in exits {
         if let Some(cleanup_error) = &exit.cleanup_error {
             tracing::error!(vm = %exit.id, pid = exit.pid, %cleanup_error, "dead VMM left resources requiring operator reconciliation");
         }
         let result = async {
+            // A retained delivery must not terminate a replacement runtime.
+            // The watcher withdraws the exited runtime before enqueuing this
+            // event, so any currently registered runtime is a later owner.
+            // That includes a create or restore of the same id whose boot is
+            // still registered: it has no pid yet and is not in `running`
+            // (publication moves a boot from `booting` to `running`
+            // atomically, so the exited runtime itself is never in `booting`).
+            let current = lifecycle_state(state, exit.id)?
+                .map(|lifecycle| lifecycle.record().clone())
+                .or_else(|| vm_get(state, exit.id).ok());
+            if state.supervisor.is_running(exit.id)
+                || state.supervisor.has_retained_boot(exit.id)
+                || current.as_ref().is_none_or(|record| {
+                    record.pid.is_some_and(|pid| pid != exit.pid)
+                        || matches!(record.status, VmStatus::Stopped | VmStatus::Error)
+                })
+            {
+                state.supervisor.acknowledge_unexpected_exit(&exit);
+                return Ok(());
+            }
             if matches!(
                 lifecycle_state(state, exit.id)?,
                 Some(LifecycleState::Hibernating { .. })
             ) {
+                state.supervisor.acknowledge_unexpected_exit(&exit);
                 return finish_hibernation(state, exit.id).await;
+            }
+            if matches!(
+                lifecycle_state(state, exit.id)?,
+                Some(LifecycleState::Terminal { .. })
+            ) {
+                state.supervisor.acknowledge_unexpected_exit(&exit);
+                return finish_terminal_transition(state, exit.id).await;
             }
             state.pty_registry.close_vm_sessions(exit.id);
             if matches!(
@@ -2402,8 +2902,11 @@ pub(crate) async fn reconcile_unexpected_vmm_exits(state: &AppState) -> Vec<Stri
             ) {
                 finish_publication(state, exit.id).await?;
             }
-            crate::usage::meter_vm_final(state, exit.id);
             start_terminal_transition(state, exit.id, VmStatus::Error, false)?;
+            // No await between installing the retryable terminal intent and
+            // acknowledging the event. Cancellation before this point retains
+            // the exit; cancellation afterwards leaves the terminal retry.
+            state.supervisor.acknowledge_unexpected_exit(&exit);
             finish_terminal_transition(state, exit.id).await
         }
         .await;
@@ -2508,15 +3011,71 @@ pub async fn hibernate_local(
     id: Uuid,
     identity: &crate::config::ApiIdentity,
 ) -> Result<VmRecord, OrchError> {
-    ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
+    hibernate_local_if(state, id, identity, None).await
+}
+
+/// A check made once hibernation holds the VM's gates. Returning false
+/// abandons the hibernation before the guest is touched.
+pub(crate) type HibernateCondition = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Hibernate, but only if `condition` still holds once no request can be
+/// activating the VM. Refused with a conflict when it does not.
+///
+/// Every hibernation, idle ones included, acts only for the VM's own tenant
+/// and, with a required hook, only for a guest that could wake again.
+pub(crate) async fn hibernate_local_if(
+    state: &AppState,
+    id: Uuid,
+    identity: &crate::config::ApiIdentity,
+    condition: Option<HibernateCondition>,
+) -> Result<VmRecord, OrchError> {
+    let current = ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
+    crate::api::ensure_vm_ancestry_owner(&identity.tenant, &current)?;
+    ensure_hook_for_wake(state, &identity.tenant, &current).await?;
     let worker_state = state.clone();
     let identity = identity.clone();
     // An HTTP timeout must not abandon a paused guest or a durable wake path.
     // DELETE and shutdown already wait for supervisor-owned lifecycle workers.
     run_supervised_lifecycle(state, id, move |task| async move {
-        hibernate_local_owned(&worker_state, id, &identity, &task).await
+        hibernate_local_owned(&worker_state, id, &identity, &task, condition).await
     })
     .await
+}
+
+/// Hibernation tears down the only running copy, and with a required hook
+/// every wake of a guest without one fails. Refuse instead of stranding it.
+/// The probe checks only for a regular, executable, non-symlink file; an
+/// inconclusive probe (no shell, timeout) refuses too. Ownership and mode
+/// checks, an outdated agent and a hook that fails when run are not caught.
+async fn ensure_hook_for_wake(
+    state: &AppState,
+    tenant: &str,
+    vm: &VmRecord,
+) -> Result<(), OrchError> {
+    const PROBE: &str =
+        r#"p=/usr/libexec/tarit/post-fork; [ -f "$p" ] && [ ! -L "$p" ] && [ -x "$p" ]"#;
+    const PROBE_TIMEOUT_MS: u64 = 10_000;
+    if !state.config.require_post_fork_hook {
+        return Ok(());
+    }
+    let deadline = exec_gate_deadline(&state.config, PROBE_TIMEOUT_MS);
+    let (code, ..) = exec_local(
+        state,
+        tenant,
+        vm,
+        PROBE.into(),
+        PROBE_TIMEOUT_MS,
+        Some(deadline),
+    )
+    .await?;
+    if code != 0 {
+        return Err(OrchError::Conflict(format!(
+            "VM {} has no executable post-fork hook, which every wake requires; \
+             install it before hibernating",
+            vm.id
+        )));
+    }
+    Ok(())
 }
 
 async fn hibernate_local_owned(
@@ -2524,14 +3083,20 @@ async fn hibernate_local_owned(
     id: Uuid,
     identity: &crate::config::ApiIdentity,
     task: &OwnedTaskControl,
+    condition: Option<HibernateCondition>,
 ) -> Result<VmRecord, OrchError> {
     // Activation cleanup must not retire the newly captured wake image before
     // prepare_hibernation has installed its durable binding.
     let activation = activation_gate(state, id)?;
     let _activation = activation.lock().await;
-    let gate = state.supervisor.operation_gate(id)?;
-    let _operation = gate.lock_owned().await;
+    let _operation = lock_live_operation_gate(state, id).await?;
     let current = ensure_vm_status(state, id, "hibernate", &[VmStatus::Running])?;
+    crate::api::ensure_vm_ancestry_owner(&identity.tenant, &current)?;
+    if condition.is_some_and(|holds| !holds()) {
+        return Err(OrchError::Conflict(format!(
+            "VM {id} came into use before it could be hibernated"
+        )));
+    }
     // Check revision exhaustion before pausing or persisting a wake path.
     let record = terminal_record(state, id, VmStatus::Hibernated)?;
     if let Err(error) = prepare_hibernation(state, id, &current, identity).await {
@@ -2564,6 +3129,7 @@ async fn hibernate_local_owned(
         id,
         LifecycleState::Hibernating {
             record: record.clone(),
+            stopped_at: None,
         },
     )?;
     finish_hibernation(state, id).await?;
@@ -2579,8 +3145,7 @@ async fn prepare_hibernation(
     let snapshot_path = snapshot_local_locked(state, id, Some(id), None, SnapshotMode::LeavePaused)
         .await?
         .path;
-    let snapshot =
-        verify_snapshot_access(state, &snapshot_path, current.owner_key.as_deref(), false)?;
+    let snapshot = verify_snapshot_access(state, &snapshot_path, current.owner_key.as_deref())?;
     let owner_key = current.owner_key.as_ref().ok_or_else(|| {
         OrchError::Internal(format!("vm {id} has no tenant owner for hibernation"))
     })?;
@@ -2604,7 +3169,7 @@ async fn prepare_hibernation(
     )
     .await?;
     let owner_key = owner_key.clone();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let hibernation = tarit_store::HibernationRecord {
         vm_id: id,
         owner_key: owner_key.clone(),
@@ -2624,7 +3189,8 @@ async fn prepare_hibernation(
 /// Caller holds terminal_transition_gate (and the runtime gate if present).
 /// The durable hibernation row also lets startup recover after a daemon crash.
 async fn finish_hibernation(state: &AppState, id: Uuid) -> Result<(), OrchError> {
-    let Some(LifecycleState::Hibernating { record }) = lifecycle_state(state, id)? else {
+    let Some(LifecycleState::Hibernating { record, stopped_at }) = lifecycle_state(state, id)?
+    else {
         return Ok(());
     };
     if let Some(fleet) = state.fleet.as_ref() {
@@ -2656,6 +3222,7 @@ async fn finish_hibernation(state: &AppState, id: Uuid) -> Result<(), OrchError>
                 owner_key: owner_key.clone(),
                 artifact_id: snapshot.snapshot_id,
                 egress_policy: get_egress_policy_local(state, id, owner_key)?,
+                idle_timeout_secs: idle_timeout_local(state, id, owner_key)?,
                 created_at: hibernation.created_at,
                 updated_at: hibernation.updated_at,
             })
@@ -2664,21 +3231,42 @@ async fn finish_hibernation(state: &AppState, id: Uuid) -> Result<(), OrchError>
                 OrchError::Internal(format!("publish durable fleet hibernation: {error}"))
             })?;
     }
-    state.pty_registry.close_vm_sessions(id);
-    let supervisor = Arc::clone(&state.supervisor);
-    tokio::task::spawn_blocking(move || supervisor.stop_vm(id))
-        .await
-        .map_err(|join| OrchError::Internal(format!("hibernate teardown join: {join}")))??;
+    let stopped_at = match stopped_at {
+        Some(end) => end,
+        None => {
+            state.pty_registry.close_vm_sessions(id);
+            let supervisor = Arc::clone(&state.supervisor);
+            tokio::task::spawn_blocking(move || supervisor.stop_vm(id))
+                .await
+                .map_err(|join| {
+                    OrchError::Internal(format!("hibernate teardown join: {join}"))
+                })??;
+            let end = Timestamp::now();
+            // Keep the exact boundary even if persisting the freeze itself
+            // fails. Retries must not run teardown again and choose a later end.
+            set_lifecycle_state(
+                state,
+                id,
+                LifecycleState::Hibernating {
+                    record: record.clone(),
+                    stopped_at: Some(end),
+                },
+            )?;
+            end
+        }
+    };
+    crate::usage::meter_vm_final_at(state, id, stopped_at)?;
     claim_lifecycle_ownership(state, &record).await?;
     persist_vm_record(state, record.clone()).await?;
     commit_vm_record(state, record.clone())?;
     state.supervisor.release_reservation_after_terminal(id)?;
+    state.supervisor.clear_runtime_stopped(id)?;
     mark_running(state, record)
 }
 
-pub async fn resume_local(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
+pub async fn resume_local(state: &AppState, id: Uuid, tenant: &str) -> Result<VmRecord, OrchError> {
     if vm_get(state, id)?.status == VmStatus::Hibernated {
-        return resume_hibernated_local(state, id, false).await;
+        return resume_hibernated_local(state, id, tenant, false).await;
     }
     vm_op(state, id, |sup, id| sup.resume_vm(id), VmStatus::Running).await
 }
@@ -2700,7 +3288,7 @@ pub async fn recover_hibernated_on_stale_owner(
         tarit_fleet::FleetError::NotFound => OrchError::NotFound(format!("vm {id} not found")),
         other => OrchError::Internal(format!("read fleet VM for recovery: {other}")),
     })?;
-    if fleet_vm.owner_key.as_deref() != Some(identity.tenant.as_str()) && !identity.is_admin() {
+    if fleet_vm.owner_key.as_deref() != Some(identity.tenant.as_str()) {
         return Err(OrchError::Forbidden("VM belongs to another tenant".into()));
     }
     if fleet_vm.status != VmStatus::Hibernated {
@@ -2772,7 +3360,6 @@ pub async fn recover_hibernated_on_stale_owner(
             id,
             &state.config.host_id,
             state.config.host_session_id,
-            Utc::now() - chrono::Duration::seconds(15),
         )
         .await
         .map_err(|error| match error {
@@ -2802,7 +3389,7 @@ pub async fn recover_hibernated_on_stale_owner(
         owner_key: owner_key.clone(),
         snapshot_path: snapshot.path.clone(),
         created_at: durable.created_at,
-        updated_at: Utc::now(),
+        updated_at: Timestamp::now(),
     };
     {
         let store = state
@@ -2816,10 +3403,13 @@ pub async fn recover_hibernated_on_stale_owner(
         store
             .upsert_recovered_egress_policy(&durable.egress_policy)
             .map_err(crate::api::store_err)?;
+        store
+            .set_idle_timeout(&owner_key, id, durable.idle_timeout_secs, Timestamp::now())
+            .map_err(crate::api::store_err)?;
     }
     commit_vm_record(state, claimed.clone())?;
     refresh_running_lifecycle(state, &claimed)?;
-    resume_hibernated_local(state, id, true).await
+    resume_hibernated_local(state, id, &identity.tenant, true).await
 }
 
 /// Resolve an activation-capable ingress and transparently recover a durable
@@ -2846,23 +3436,112 @@ pub async fn resolve_owner_for_activation(
     }
 }
 
-fn activation_gate(state: &AppState, id: Uuid) -> Result<Arc<tokio::sync::Mutex<()>>, OrchError> {
+type ActivationGateMap =
+    std::sync::Mutex<std::collections::HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>;
+
+/// Owns one caller's place in activation serialization, including time spent
+/// waiting. The map entry survives until the final caller releases its lease.
+pub(crate) struct ActivationGate {
+    id: Uuid,
+    gates: Arc<ActivationGateMap>,
+    gate: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl ActivationGate {
+    fn try_lock_owned(self) -> Option<OwnedActivationGuard> {
+        let guard = Arc::clone(self.gate.as_ref().expect("live activation lease"))
+            .try_lock_owned()
+            .ok()?;
+        Some(OwnedActivationGuard {
+            _guard: guard,
+            _lease: self,
+        })
+    }
+
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.gate
+            .as_ref()
+            .expect("live activation lease")
+            .lock()
+            .await
+    }
+
+    /// Like [`Self::lock`], but the guard owns this lease, so it can be held
+    /// across `spawn_blocking` or moved into a task. Both variants wait in the
+    /// same FIFO queue of this id's single gate; other ids are never involved.
+    pub(crate) async fn lock_owned(self) -> OwnedActivationGuard {
+        // The temporary holding the extra gate reference is dropped before
+        // `self` if this wait is cancelled, so the lease still retires the
+        // map entry when it is the last one.
+        let guard = Arc::clone(self.gate.as_ref().expect("live activation lease"))
+            .lock_owned()
+            .await;
+        OwnedActivationGuard {
+            _guard: guard,
+            _lease: self,
+        }
+    }
+}
+
+/// An activation guard that owns its lease. Fields drop in declaration order:
+/// the gate is unlocked first, then the lease is released (and the map entry
+/// retired if this was the final lease).
+pub(crate) struct OwnedActivationGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _lease: ActivationGate,
+}
+
+impl Drop for ActivationGate {
+    fn drop(&mut self) {
+        // Acquisition and eviction share this mutex. A new caller therefore
+        // cannot create a second gate while an existing waiter still uses it.
+        let mut gates = self.gates.lock().unwrap_or_else(|error| error.into_inner());
+        let gate = self.gate.take().expect("live activation lease");
+        if Arc::strong_count(&gate) == 2
+            && gates
+                .get(&self.id)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &gate))
+        {
+            gates.remove(&self.id);
+        }
+        // Release this reference before unlocking: simultaneous final drops
+        // must observe one another's release, or the map could retain a gate.
+        drop(gate);
+    }
+}
+
+pub(crate) fn activation_gate(state: &AppState, id: Uuid) -> Result<ActivationGate, OrchError> {
     let mut gates = state
         .activation_gates
         .lock()
         .map_err(|_| OrchError::Internal("activation gate map poisoned".into()))?;
-    Ok(Arc::clone(
+    let gate = Arc::clone(
         gates
             .entry(id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    ))
+    );
+    Ok(ActivationGate {
+        id,
+        gates: Arc::clone(&state.activation_gates),
+        gate: Some(gate),
+    })
 }
 
-/// Make a logical VM runnable, coalescing every concurrent wake source into
-/// one restore. This is deliberately callable before a supervisor operation
-/// gate exists: hibernation removes the old runtime and its operation gate.
-pub(crate) async fn ensure_active_local(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
-    ensure_active_local_owned(state, id, None, None).await
+/// A waiter (PTY, exec or file request) must still see the same owner and
+/// incarnation it authorized before queueing. A wake runs as `tenant`, so
+/// only the VM's own tenant can wake it.
+pub(crate) async fn ensure_active_local_as(
+    state: &AppState,
+    vm: &VmRecord,
+    tenant: &str,
+) -> Result<VmRecord, OrchError> {
+    ensure_active_local_checked(state, vm.id, tenant, |current| {
+        if current.owner_key != vm.owner_key {
+            return Err(cluster::vm_not_found(state, vm.id));
+        }
+        ensure_vm_incarnation(vm, current)
+    })
+    .await
 }
 
 /// Share ownership must be checked under the activation gate, before waking
@@ -2872,48 +3551,59 @@ pub(crate) async fn ensure_active_local_for_owner(
     id: Uuid,
     owner_key: &str,
 ) -> Result<VmRecord, OrchError> {
-    ensure_active_local_owned(state, id, Some(owner_key), None).await
+    ensure_active_local_checked(state, id, owner_key, |current| {
+        if current.owner_key.as_deref() != Some(owner_key) {
+            return Err(OrchError::NotFound(format!("VM {id} not found")));
+        }
+        Ok(())
+    })
+    .await
 }
 
-async fn ensure_active_local_owned(
+/// Make a logical VM runnable, coalescing every concurrent wake source into
+/// one restore. This is deliberately callable before a supervisor operation
+/// gate exists: hibernation removes the old runtime and its operation gate.
+async fn ensure_active_local_checked(
     state: &AppState,
     id: Uuid,
-    owner_key: Option<&str>,
-    expected_vm: Option<&VmRecord>,
+    wake_tenant: &str,
+    check: impl FnOnce(&VmRecord) -> Result<(), OrchError>,
 ) -> Result<VmRecord, OrchError> {
     let gate = activation_gate(state, id)?;
     let _activation = gate.lock().await;
     let current = get_local(state, id)?;
-    if owner_key.is_some_and(|owner| current.owner_key.as_deref() != Some(owner)) {
-        return Err(OrchError::NotFound(format!("VM {id} not found")));
-    }
-    if let Some(expected) = expected_vm {
-        ensure_execution_incarnation(expected, &current)?;
-    }
-    if current.status == VmStatus::Hibernated {
-        resume_hibernated_local_locked(state, id, false).await
+    check(&current)?;
+    let active = if current.status == VmStatus::Hibernated {
+        resume_hibernated_local_locked(state, id, wake_tenant, false).await?
     } else {
         if current.status == VmStatus::Running {
             cleanup_hibernation_snapshots_for_vm(state, id).await?;
         }
-        Ok(current)
-    }
+        current
+    };
+    // Every way into a VM passes here. Stamping the use while the gate is
+    // held means an idle hibernation, which rechecks under the same gate,
+    // can never slip in between this caller's activation and its use.
+    state.activity.touch(id);
+    Ok(active)
 }
 
 async fn resume_hibernated_local(
     state: &AppState,
     id: Uuid,
+    tenant: &str,
     allow_degraded_artifact: bool,
 ) -> Result<VmRecord, OrchError> {
     let gate = activation_gate(state, id)?;
     let _activation = gate.lock().await;
-    resume_hibernated_local_locked(state, id, allow_degraded_artifact).await
+    resume_hibernated_local_locked(state, id, tenant, allow_degraded_artifact).await
 }
 
 /// Caller holds the activation gate.
 async fn resume_hibernated_local_locked(
     state: &AppState,
     id: Uuid,
+    tenant: &str,
     allow_degraded_artifact: bool,
 ) -> Result<VmRecord, OrchError> {
     // A waiter in the same ingress burst observes the first caller's durable
@@ -2929,9 +3619,8 @@ async fn resume_hibernated_local_locked(
             )))
         };
     }
-    let owner_key = current.owner_key.clone().ok_or_else(|| {
-        OrchError::Internal(format!("vm {id} has no tenant owner for activation"))
-    })?;
+    crate::api::ensure_vm_ancestry_owner(tenant, &current)?;
+    let owner_key = tenant.to_owned();
     let desired_egress = {
         let store = state
             .store
@@ -2947,8 +3636,7 @@ async fn resume_hibernated_local_locked(
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
         .get_hibernation(&owner_key, id)
         .map_err(crate::api::store_err)?;
-    let snapshot =
-        verify_snapshot_access(state, &hibernation.snapshot_path, Some(&owner_key), false)?;
+    let snapshot = verify_snapshot_access(state, &hibernation.snapshot_path, Some(&owner_key))?;
     verify_snapshot_artifact_ready(
         state,
         &snapshot,
@@ -2988,6 +3676,18 @@ async fn resume_hibernated_local_locked(
         }
     };
     let data_volumes = attached_volume_spawn_config(state, &owner_key, id).await?;
+    // The network is provisioned with the policy already in place, so host
+    // names are resolved to addresses before the VM is started.
+    let effective_egress = match desired_egress.as_ref() {
+        Some(policy) => {
+            let names = Arc::clone(&state.egress_names);
+            let declared = policy.allowlist.clone();
+            tokio::task::spawn_blocking(move || names.resolve(&declared))
+                .await
+                .map_err(|join| OrchError::Internal(format!("resolve egress names: {join}")))?
+        }
+        None => Vec::new(),
+    };
     let restore_config = VmSpawnConfig {
         boot_memory_mib: None,
         target_memory_mib: None,
@@ -2997,10 +3697,7 @@ async fn resume_hibernated_local_locked(
         rootfs_path: snapshot.rootfs_path.clone().map(Into::into),
         cmdline: cmdline.clone(),
         read_only: restored_rootfs_read_only(snapshot.rootfs_read_only),
-        egress_allowlist: desired_egress
-            .as_ref()
-            .map(|policy| policy.allowlist.clone())
-            .unwrap_or_default(),
+        egress_allowlist: effective_egress.clone(),
         egress_allow_existing: desired_egress
             .as_ref()
             .is_some_and(|policy| policy.allow_existing),
@@ -3036,6 +3733,7 @@ async fn resume_hibernated_local_locked(
         }
         Err(error) => return Err(error),
     };
+    let boot = ticket.identity();
     let path = hibernation.snapshot_path.clone();
     let shape = restore_config.resource_shape();
     let supervisor = Arc::clone(&state.supervisor);
@@ -3057,7 +3755,7 @@ async fn resume_hibernated_local_locked(
             let error =
                 state
                     .supervisor
-                    .cleanup_boot_join_failure(id, "hibernation restore task", join);
+                    .cleanup_boot_join_failure(&boot, "hibernation restore task", join);
             return Err(release_failed_activation_reservation(state, id, error));
         }
     };
@@ -3083,10 +3781,7 @@ async fn resume_hibernated_local_locked(
                 rootfs_path: publication_record.rootfs_path.clone().map(Into::into),
                 cmdline: publication_record.cmdline.clone(),
                 read_only: publication_record.rootfs_read_only,
-                egress_allowlist: desired_egress
-                    .as_ref()
-                    .map(|policy| policy.allowlist.clone())
-                    .unwrap_or_default(),
+                egress_allowlist: effective_egress,
                 egress_allow_existing: desired_egress
                     .as_ref()
                     .is_some_and(|policy| policy.allow_existing),
@@ -3102,7 +3797,7 @@ async fn resume_hibernated_local_locked(
             record.status = VmStatus::Running;
             record.pid = Some(pid);
             record.socket_path = Some(socket_path.display().to_string());
-            record.updated_at = Utc::now();
+            record.updated_at = Timestamp::now();
             async move {
                 publish_running_record(&publication_state, record.clone()).await?;
                 Ok(record)
@@ -3150,11 +3845,36 @@ fn release_failed_activation_reservation(
     }
 }
 
+/// Path of a new unnamed user snapshot.
+#[cfg(test)]
+async fn snapshot_local(
+    state: &AppState,
+    id: Uuid,
+    tenant: &str,
+    _diff: bool,
+) -> Result<String, OrchError> {
+    Ok(snapshot_local_named(state, id, tenant, None)
+        .await?
+        .snapshot
+        .path)
+}
+
+/// Take a user snapshot and add it to the snapshot tree under the snapshot
+/// the VM currently descends from. The new snapshot becomes the VM's head.
+///
 /// Every orchestrator snapshot is a standalone full snapshot, so it can be
 /// restored, moved or deleted on its own. Capture is incremental whenever the
-/// VMM can use the runtime's last checkpoint as its base, whether or not the
-/// caller asked for `diff`, which is accepted for compatibility.
-pub async fn snapshot_local(state: &AppState, id: Uuid, _diff: bool) -> Result<String, OrchError> {
+/// VMM can use the runtime's last checkpoint as its base; the API's `diff`
+/// flag is accepted for compatibility and changes nothing.
+///
+/// Only the VM's own tenant may capture it, admins included.
+pub(crate) async fn snapshot_local_named(
+    state: &AppState,
+    id: Uuid,
+    tenant: &str,
+    name: Option<String>,
+) -> Result<SnapshotNode, OrchError> {
+    let name = validate_snapshot_name(name)?;
     // Scale-to-zero removes the supervisor gate, but not the VM. Check the
     // durable status before looking up a live-runtime gate so callers receive
     // a lifecycle conflict for hibernated VMs rather than a false 404.
@@ -3164,14 +3884,201 @@ pub async fn snapshot_local(state: &AppState, id: Uuid, _diff: bool) -> Result<S
         "snapshot",
         &[VmStatus::Running, VmStatus::Paused],
     )?;
+    crate::api::ensure_vm_ancestry_owner(tenant, &vm)?;
     ensure_no_data_volumes(state, &vm, "snapshot").await?;
-    let gate = state.supervisor.operation_gate(id)?;
-    let _operation = gate.lock_owned().await;
-    Ok(
-        snapshot_local_locked(state, id, None, None, SnapshotMode::ResumeRunning)
-            .await?
-            .path,
-    )
+    let _operation = lock_live_operation_gate(state, id).await?;
+    ensure_vm_incarnation(&vm, &get_local(state, id)?)?;
+    let path = snapshot_local_locked(state, id, None, None, SnapshotMode::ResumeRunning)
+        .await?
+        .path;
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+    let snapshot = store
+        .get_snapshot(&path)
+        .map_err(crate::api::store_err)?
+        .ok_or_else(|| OrchError::Internal("snapshot publication missing".into()))?;
+    // Recorded under the operation gate, so two snapshots of one VM chain in
+    // the order they were taken. The snapshot itself is already published;
+    // a failure here only leaves it without a parent or a name.
+    let recorded = match snapshot.owner_key.as_deref() {
+        Some(owner_key) => store
+            .record_snapshot_lineage(
+                owner_key,
+                id,
+                snapshot.snapshot_id,
+                name.as_deref(),
+                Timestamp::now(),
+            )
+            .map(|parent| (parent, name)),
+        None => Ok((None, None)),
+    };
+    let (parent_snapshot_id, name) = recorded.unwrap_or_else(|error| {
+        tracing::warn!(vm = %id, snapshot_id = %snapshot.snapshot_id, %error,
+            "snapshot was published without its lineage");
+        (None, None)
+    });
+    Ok(SnapshotNode {
+        snapshot,
+        parent_snapshot_id,
+        name,
+    })
+}
+
+/// Return a running VM to one of its snapshots, in place: same id, network
+/// policy, shares and idle timeout, with memory and disk as they were when
+/// the snapshot was taken. Everything since is discarded, and commands and
+/// terminal sessions in progress end.
+///
+/// This is a hibernation onto an image that already exists followed by a
+/// wake. Binding the snapshot as the VM's wake image before the runtime is
+/// stopped makes the whole operation resumable: after a crash or a failed
+/// start the VM is hibernated on the snapshot and starts from it on its next
+/// use.
+///
+/// Only the VM's own tenant may roll it back, admins included: the wake
+/// restores customer state, so it is owner-bound like every other restore.
+pub(crate) async fn rollback_local(
+    state: &AppState,
+    id: Uuid,
+    tenant: &str,
+    snapshot_id: Uuid,
+) -> Result<VmRecord, OrchError> {
+    let vm = ensure_vm_status(state, id, "roll back", &[VmStatus::Running])?;
+    crate::api::ensure_vm_ancestry_owner(tenant, &vm)?;
+    if state.fleet.is_some() {
+        // A fleet wake image must be an artifact captured from this VM and
+        // published with it; rollback targets are not.
+        return Err(OrchError::Unprocessable(
+            "rollback is not available on a fleet node; restore the snapshot into a new VM".into(),
+        ));
+    }
+    ensure_no_data_volumes(state, &vm, "roll back").await?;
+    let worker_state = state.clone();
+    let tenant = tenant.to_owned();
+    run_supervised_lifecycle(state, id, move |task| async move {
+        rollback_local_owned(&worker_state, id, &tenant, snapshot_id, &task).await
+    })
+    .await
+}
+
+async fn rollback_local_owned(
+    state: &AppState,
+    id: Uuid,
+    tenant: &str,
+    snapshot_id: Uuid,
+    task: &OwnedTaskControl,
+) -> Result<VmRecord, OrchError> {
+    // Held across the stop and the start, so every request for the VM waits
+    // and then finds it running from the snapshot.
+    let activation = activation_gate(state, id)?;
+    let _activation = activation.lock().await;
+    hibernate_onto_snapshot(state, id, tenant, snapshot_id, task).await?;
+    resume_hibernated_local_locked(state, id, tenant, false)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(vm = %id, %snapshot_id, %error,
+                "rolled-back VM did not start; it is hibernated on the snapshot");
+        })
+}
+
+/// The first half of a rollback: stop the running VM and leave it hibernated
+/// with one of its snapshots as the wake image. Caller holds the activation
+/// gate.
+async fn hibernate_onto_snapshot(
+    state: &AppState,
+    id: Uuid,
+    tenant: &str,
+    snapshot_id: Uuid,
+    task: &OwnedTaskControl,
+) -> Result<(), OrchError> {
+    let owner_key = {
+        let _operation = lock_live_operation_gate(state, id).await?;
+        let current = ensure_vm_status(state, id, "roll back", &[VmStatus::Running])?;
+        // Checked again under the gate: the record may have changed hands.
+        crate::api::ensure_vm_ancestry_owner(tenant, &current)?;
+        let owner_key = tenant.to_owned();
+        let (_, candidates) = vm_snapshots_local(state, &current)?;
+        let target = candidates
+            .into_iter()
+            .find(|node| node.snapshot.snapshot_id == snapshot_id)
+            .ok_or_else(|| {
+                OrchError::NotFound(format!(
+                    "snapshot {snapshot_id} is not a snapshot of VM {id} or of a VM it descends from"
+                ))
+            })?
+            .snapshot;
+        // Everything the wake will check, checked while the VM still runs.
+        let snapshot = verify_snapshot_access(state, &target.path, Some(&owner_key))?;
+        verify_snapshot_artifact_ready(
+            state,
+            &snapshot,
+            state.config.image_admission_policy.require_signature,
+            false,
+        )
+        .await?;
+        crate::supervisor::verify_snapshot_integrity(&snapshot)?;
+        if snapshot.memory_mib.is_none()
+            || snapshot.vcpus.is_none()
+            || snapshot.kernel_path.is_none()
+            || snapshot.cmdline.is_none()
+            || snapshot.rootfs_path.is_some() != snapshot.overlay_path.is_some()
+        {
+            return Err(OrchError::BadRequest(
+                "snapshot predates restore metadata; create a new snapshot".into(),
+            ));
+        }
+        // Check revision exhaustion before anything is bound or stopped.
+        let record = terminal_record(state, id, VmStatus::Hibernated)?;
+        if task.is_cancelled() {
+            let _terminal_gate = state.terminal_transition_gate.lock().await;
+            return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error()).await;
+        }
+        let now = Timestamp::now();
+        {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+            // Deleting a snapshot re-checks wake bindings under this lock, so
+            // either the delete already won and the snapshot is gone here, or
+            // this binding wins and the delete is refused.
+            if store
+                .get_snapshot_by_id(snapshot_id)
+                .map_err(crate::api::store_err)?
+                .is_none()
+            {
+                return Err(OrchError::NotFound(format!(
+                    "snapshot {snapshot_id} not found"
+                )));
+            }
+            store
+                .upsert_hibernation(&tarit_store::HibernationRecord {
+                    vm_id: id,
+                    owner_key: owner_key.clone(),
+                    snapshot_path: snapshot.path.clone(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .map_err(crate::api::store_err)?;
+        }
+        // From here the snapshot is the VM's durable wake image. Stopping the
+        // runtime and publishing the hibernated record are retried as a unit.
+        let _terminal_gate = state.terminal_transition_gate.lock().await;
+        set_lifecycle_state(
+            state,
+            id,
+            LifecycleState::Hibernating {
+                record,
+                stopped_at: None,
+            },
+        )?;
+        finish_hibernation(state, id).await?;
+        owner_key
+    };
+    set_snapshot_head_local(state, id, &owner_key, Some(snapshot_id));
+    Ok(())
 }
 
 pub(crate) struct ForkSnapshotOutcome {
@@ -3185,18 +4092,25 @@ pub(crate) struct ForkSnapshotOutcome {
 pub async fn snapshot_local_for_fork(
     state: &AppState,
     source_id: Uuid,
+    tenant: &str,
     child_id: Uuid,
 ) -> Result<ForkSnapshotOutcome, OrchError> {
-    if let Some(existing) = state
+    crate::api::ensure_vm_ancestry_owner(tenant, &get_local(state, source_id)?)?;
+    // The caller chose `child_id`, so it is never used as the snapshot's id:
+    // a retry finds its snapshot by the child binding, and every snapshot
+    // bound to another source or owner gets the same answer.
+    let bound = state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .get_snapshot_by_id(child_id)
+        .list_ephemeral_snapshots_for_vm(child_id)
         .map_err(crate::api::store_err)?
-    {
-        if existing.vm_id != source_id || existing.ephemeral_owner_vm_id != Some(child_id) {
+        .into_iter()
+        .find(|snapshot| snapshot.vm_id != child_id);
+    if let Some(existing) = bound {
+        if existing.owner_key.as_deref() != Some(tenant) || existing.vm_id != source_id {
             return Err(OrchError::Conflict(format!(
-                "fork artifact {child_id} is already bound to another operation"
+                "fork child {child_id} is already bound to another operation"
             )));
         }
         return Ok(ForkSnapshotOutcome {
@@ -3205,14 +4119,18 @@ pub async fn snapshot_local_for_fork(
         });
     }
     let source = ensure_vm_status(state, source_id, "fork", &[VmStatus::Running])?;
+    crate::api::ensure_vm_ancestry_owner(tenant, &source)?;
     ensure_no_data_volumes(state, &source, "fork").await?;
-    let gate = state.supervisor.operation_gate(source_id)?;
-    let _operation = gate.lock_owned().await;
+    let _operation = lock_live_operation_gate(state, source_id).await?;
+    ensure_vm_incarnation(
+        &source,
+        &ensure_vm_status(state, source_id, "fork", &[VmStatus::Running])?,
+    )?;
     snapshot_local_locked(
         state,
         source_id,
         Some(child_id),
-        Some(child_id),
+        None,
         SnapshotMode::ResumeRunning,
     )
     .await
@@ -3291,7 +4209,7 @@ async fn snapshot_local_locked(
         if reflink == Some(false) {
             return sup.snapshot_bundle_vm(id, true, overlay_path, memory_mib);
         }
-        match sup.live_snapshot_bundle_vm(id, memory_mib, overlay_path.is_some()) {
+        match sup.live_snapshot_bundle_vm(id, memory_mib, overlay_path.as_deref()) {
             Err(OrchError::ReflinkRequired(_)) => {
                 tracing::warn!(
                     %id,
@@ -3379,8 +4297,7 @@ async fn snapshot_local_locked(
         .transpose()?;
     // R-006: record who owns this snapshot file so a later restore can verify
     // tenant access before the path is handed to the VMM. Fail closed if the
-    // record cannot be written, so we never create a snapshot that only an
-    // admin could restore.
+    // record cannot be written, so an unregistered snapshot cannot be restored.
     let record = tarit_store::SnapshotRecord {
         snapshot_id: snapshot_id.unwrap_or_else(Uuid::new_v4),
         path: bundle.snapshot_path().to_string(),
@@ -3398,7 +4315,7 @@ async fn snapshot_local_locked(
         cmdline: Some(vm.cmdline.clone()),
         content_digest: Some(integrity.content_digest.clone()),
         size_bytes: Some(integrity.size_bytes),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let artifact = artifact_identity.zip(record.owner_key.clone()).map(
         |((immutable_image_digest, agent_digest, boot_manifest_digest), owner_key)| {
@@ -3525,19 +4442,12 @@ async fn snapshot_local_locked(
     Ok(ForkSnapshotOutcome { path, live_stats })
 }
 
-/// R-006: confirm the caller may restore the snapshot at `snapshot_path`.
-///
-/// A snapshot is a first-class owned record. A non-admin caller may only
-/// restore a snapshot their own tenant created; an unknown path (no ownership
-/// record) is refused so a tenant cannot point restore at an arbitrary host
-/// file or another tenant's snapshot. Admins bypass tenant ownership but still
-/// require a registered manifest: resource admission and cgroups must be sized
-/// before any untrusted snapshot state is restored.
+/// Customer snapshots carry the source VM's RAM and disk. Only a known,
+/// matching owner can restore them. Operator goldens use a separate type.
 fn verify_snapshot_access(
     state: &AppState,
     snapshot_path: &str,
-    caller_owner: Option<&str>,
-    caller_is_admin: bool,
+    restored_owner: Option<&str>,
 ) -> Result<tarit_store::SnapshotRecord, OrchError> {
     let snapshot = state
         .store
@@ -3546,8 +4456,9 @@ fn verify_snapshot_access(
         .get_snapshot(snapshot_path)
         .map_err(crate::api::store_err)?;
     match snapshot {
-        Some(rec) if caller_is_admin => Ok(rec),
-        Some(rec) if caller_owner.is_some() && rec.owner_key.as_deref() == caller_owner => Ok(rec),
+        Some(rec) if restored_owner.is_some() && rec.owner_key.as_deref() == restored_owner => {
+            Ok(rec)
+        }
         Some(_) => Err(OrchError::Forbidden(
             "snapshot belongs to another tenant".into(),
         )),
@@ -3707,6 +4618,11 @@ pub async fn localize_branch_artifact(
     identity: &crate::config::ApiIdentity,
     require_replication_ready: bool,
 ) -> Result<String, OrchError> {
+    if artifact.owner_key != identity.tenant {
+        return Err(OrchError::Forbidden(
+            "artifact belongs to another tenant".into(),
+        ));
+    }
     if state.supervisor.disk_pressure_snapshot().pressured {
         return Err(OrchError::Overloaded {
             message: "artifact localization is blocked by filesystem pressure".into(),
@@ -3714,7 +4630,7 @@ pub async fn localize_branch_artifact(
         });
     }
     let gate = activation_gate(state, artifact.artifact_id)?;
-    let _localization = gate.lock_owned().await;
+    let _localization = gate.lock().await;
     let existing_local = {
         let store = state
             .store
@@ -3747,9 +4663,9 @@ pub async fn localize_branch_artifact(
                     content_digest: local.content_digest.clone(),
                     size_bytes: local.size_bytes,
                     integrity_manifest_digest: local.integrity_manifest_digest.clone(),
-                    verified_at: Some(Utc::now()),
+                    verified_at: Some(Timestamp::now()),
                     created_at: snapshot.created_at,
-                    updated_at: Utc::now(),
+                    updated_at: Timestamp::now(),
                 };
                 let replication_state =
                     fleet
@@ -3973,7 +4889,7 @@ pub async fn localize_branch_artifact(
                 name: format!("peer-{}", artifact.artifact_id),
                 tag: "immutable".into(),
                 rootfs_path: final_rootfs.display().to_string(),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 size_bytes: descriptor.rootfs_bytes,
                 source_ref: descriptor.image_source_ref.clone(),
                 source_digest: Some(descriptor.immutable_image_digest.clone()),
@@ -3981,6 +4897,7 @@ pub async fn localize_branch_artifact(
                 agent_digest: Some(descriptor.agent_digest.clone()),
                 provenance_key_digest: descriptor.provenance_key_digest.clone(),
                 provenance_verified_at: descriptor.provenance_verified_at,
+                operator_base: false,
                 golden_snapshot_path: None,
                 prewarm: None,
             };
@@ -4136,7 +5053,7 @@ pub async fn localize_branch_artifact(
         cmdline: Some(descriptor.cmdline.clone()),
         content_digest: Some(descriptor.content_digest.clone()),
         size_bytes: Some(descriptor.size_bytes),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     if let Err(error) = crate::supervisor::verify_snapshot_integrity(&staging_snapshot) {
         cleanup_replica_paths([&staging_ram, &staging_overlay, &staging_integrity]);
@@ -4206,9 +5123,9 @@ pub async fn localize_branch_artifact(
         content_digest: artifact.content_digest.clone(),
         size_bytes: artifact.size_bytes,
         integrity_manifest_digest: artifact.integrity_manifest_digest.clone(),
-        verified_at: Some(Utc::now()),
+        verified_at: Some(Timestamp::now()),
         created_at: final_snapshot.created_at,
-        updated_at: Utc::now(),
+        updated_at: Timestamp::now(),
     };
     let state_value = fleet
         .upsert_artifact_replica(&replica)
@@ -4306,6 +5223,47 @@ pub async fn egress_local(
     Ok(policy.allowlist.len())
 }
 
+/// Bring the host's rules for a running VM in line with what its policy's
+/// host names resolve to now. The stored policy and its revision do not
+/// change. Returns whether the rules were replaced.
+///
+/// Replacing rules briefly holds the VM's traffic (see
+/// `NetProvisioner::apply_egress`), so this does nothing when the addresses
+/// are the ones already applied.
+pub(crate) async fn refresh_egress_names_local(
+    state: &AppState,
+    id: Uuid,
+    owner_key: &str,
+) -> Result<bool, OrchError> {
+    // Same gates, in the same order, as a policy update.
+    let activation = activation_gate(state, id)?;
+    let activation_guard = activation.lock_owned().await;
+    let vm = vm_get(state, id)?;
+    if vm.status != VmStatus::Running || vm.owner_key.as_deref() != Some(owner_key) {
+        return Ok(false);
+    }
+    let operation = lock_live_operation_gate(state, id).await?;
+    let policy = get_egress_policy_local(state, id, owner_key)?;
+    let effective = state.egress_names.expand(&policy.allowlist);
+    // Without a provisioned network there are no rules to follow the names.
+    let Some(applied) = state.supervisor.applied_egress(id) else {
+        return Ok(false);
+    };
+    if applied == effective {
+        return Ok(false);
+    }
+    let supervisor = Arc::clone(&state.supervisor);
+    let allow_existing = policy.allow_existing;
+    tokio::task::spawn_blocking(move || {
+        let _activation = activation_guard;
+        let _operation = operation;
+        supervisor.update_egress(id, effective, allow_existing)
+    })
+    .await
+    .map_err(|join| OrchError::Internal(format!("egress refresh join: {join}")))??;
+    Ok(true)
+}
+
 pub fn get_egress_policy_local(
     state: &AppState,
     id: Uuid,
@@ -4343,7 +5301,7 @@ pub async fn put_egress_policy_local(
     // Serialize with HTTP/PTY/SSH activation so a policy update cannot race a
     // hibernated VM's transition back to a newly provisioned TAP.
     let activation = activation_gate(state, id)?;
-    let _activation = activation.lock().await;
+    let activation_guard = activation.lock_owned().await;
     let vm = vm_get(state, id)?;
     if vm.owner_key.as_deref() != Some(owner_key) {
         return Err(OrchError::Forbidden("VM belongs to another tenant".into()));
@@ -4357,10 +5315,59 @@ pub async fn put_egress_policy_local(
     let _operation = if vm.status == VmStatus::Hibernated {
         None
     } else {
-        Some(state.supervisor.operation_gate(id)?.lock_owned().await)
+        Some(lock_live_operation_gate(state, id).await?)
     };
-    let allowlist = crate::net::normalize_tenant_egress_allowlist(&allowlist)?;
-    let now = Utc::now();
+    let allowlist = crate::egress_names::normalize_declared(&allowlist)?;
+    let now = Timestamp::now();
+    if vm.status != VmStatus::Hibernated {
+        let current = get_egress_policy_local(state, id, owner_key)?;
+        if current.revision != expected_revision {
+            return Err(OrchError::Conflict(format!(
+                "egress policy revision is {}, expected {expected_revision}",
+                current.revision
+            )));
+        }
+        expected_revision
+            .checked_add(1)
+            .ok_or_else(|| OrchError::Conflict("egress policy revision overflow".into()))?;
+        // The owned blocking operation survives request cancellation with both
+        // lifecycle gates held until host application and persistence settle.
+        let state = state.clone();
+        let owner_key = owner_key.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            let _activation = activation_guard;
+            let _operation = _operation;
+            apply_and_commit_egress(
+                &current,
+                &allowlist,
+                allow_existing,
+                // The stored policy keeps host names; the host is given the
+                // addresses they resolve to (this thread may block on DNS).
+                |rules, existing| {
+                    state
+                        .supervisor
+                        .update_egress(id, state.egress_names.resolve(rules), existing)
+                },
+                || {
+                    state
+                        .store
+                        .lock()
+                        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+                        .update_egress_policy(
+                            &owner_key,
+                            id,
+                            expected_revision,
+                            &allowlist,
+                            allow_existing,
+                            now,
+                        )
+                        .map_err(crate::api::store_err)
+                },
+            )
+        })
+        .await
+        .map_err(|error| OrchError::Internal(format!("egress update join: {error}")))?;
+    }
     if vm.status == VmStatus::Hibernated {
         if let Some(fleet) = state.fleet.as_ref() {
             let current = get_egress_policy_local(state, id, owner_key)?;
@@ -4410,14 +5417,41 @@ pub async fn put_egress_policy_local(
                 "local hibernation egress persistence failed after fleet CAS");
             crate::api::store_err(error)
         })?;
-    if vm.status != VmStatus::Hibernated {
-        let sup = Arc::clone(&state.supervisor);
-        let applied = allowlist.clone();
-        tokio::task::spawn_blocking(move || sup.update_egress(id, applied, allow_existing))
-            .await
-            .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
-    }
     Ok(policy)
+}
+
+// Host application may have partially changed rules even on error. Restore the
+// last committed policy on either failure; never publish the requested revision
+// before successful host application. NetProvisioner contains failed updates.
+//
+// BadRequest/NotFound from the apply step are refusals, not host failures
+// (see Supervisor::update_egress and NetProvisioner::apply_egress). BadRequest
+// (no host networking, no allocation, invalid rule) is always raised before
+// any host rule is touched. NotFound means this VM's allocation is not, or no
+// longer, active; if it is raised after rules were touched, apply_egress has
+// already taken the TAP down. In both cases a restore would be refused the
+// same way and turn a clean 4xx into a 500, so return the refusal as is.
+fn apply_and_commit_egress(
+    current: &EgressPolicyRecord,
+    allowlist: &[String],
+    allow_existing: bool,
+    mut apply: impl FnMut(&[String], bool) -> Result<usize, OrchError>,
+    persist: impl FnOnce() -> Result<EgressPolicyRecord, OrchError>,
+) -> Result<EgressPolicyRecord, OrchError> {
+    let result = match apply(allowlist, allow_existing) {
+        Err(refused @ (OrchError::BadRequest(_) | OrchError::NotFound(_))) => return Err(refused),
+        applied => applied.and_then(|_| persist()),
+    };
+    match result {
+        Ok(policy) => Ok(policy),
+        Err(error) => match apply(&current.allowlist, current.allow_existing) {
+            Ok(_) => Err(error),
+            Err(rollback) => Err(OrchError::Internal(format!(
+                "egress update failed: {error}; restoring committed revision {} also failed: {rollback}; host containment remains required; policy update was not committed",
+                current.revision
+            ))),
+        },
+    }
 }
 
 /// DELETE must still authorize the tenant while a retryable transition is
@@ -4440,15 +5474,35 @@ pub fn get_local(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
 
 /// Live VMM status for a locally-owned VM (state/uptime/vcpus/mem/vcpu_alive),
 /// queried from the `vmm serve` process over its UDS.
-pub async fn status_local(state: &AppState, id: Uuid) -> Result<serde_json::Value, OrchError> {
-    ensure_vm_status(state, id, "query live status for", LIVE_CONTROL_STATUSES)?;
-    let gate = state.supervisor.operation_gate(id)?;
-    let _operation = gate.lock_owned().await;
-    ensure_vm_status(state, id, "query live status for", LIVE_CONTROL_STATUSES)?;
-    let sup = Arc::clone(&state.supervisor);
-    let status = tokio::task::spawn_blocking(move || sup.status_vm(id))
-        .await
-        .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+pub async fn status_local(
+    state: &AppState,
+    expected: &VmRecord,
+) -> Result<serde_json::Value, OrchError> {
+    let id = expected.id;
+    let live_record = || {
+        let record = ensure_vm_status(state, id, "query live status for", LIVE_CONTROL_STATUSES)?;
+        ensure_vm_incarnation(expected, &record)?;
+        Ok::<_, OrchError>(record)
+    };
+    live_record()?;
+    let runtime = state.supervisor.operation_gate(id)?;
+    // Confirm the record again now that the runtime is pinned, before asking it.
+    live_record()?;
+    let mut status = read_live_status(state, id).await?;
+    ensure_live_runtime(state, id, &runtime)?;
+    if status.state == tarit_vmm_client::VmState::Stopped {
+        // Recording shutdown changes lifecycle and billing. Confirm it on the
+        // same runtime under its operation gate before publishing either change.
+        let _operation = lock_live_runtime(state, id, &runtime).await?;
+        status = read_live_status(state, id).await?;
+        ensure_live_runtime(state, id, &runtime)?;
+        let record = live_record()?;
+        if status.state == tarit_vmm_client::VmState::Stopped {
+            retain_confirmed_guest_stop(state, record, Timestamp::now())?;
+        }
+    } else {
+        live_record()?;
+    }
     serde_json::to_value(status).map_err(|e| OrchError::Internal(format!("status encode: {e}")))
 }
 
@@ -4469,8 +5523,7 @@ pub async fn set_balloon_local(
             vm.memory_mib
         )));
     }
-    let gate = state.supervisor.operation_gate(id)?;
-    let _operation = gate.lock_owned().await;
+    let _operation = lock_live_operation_gate(state, id).await?;
     let vm = ensure_vm_status(
         state,
         id,
@@ -4496,8 +5549,7 @@ pub async fn balloon_local(state: &AppState, id: Uuid) -> Result<(u64, u64, u32,
         "get balloon for",
         &[VmStatus::Running, VmStatus::Paused],
     )?;
-    let gate = state.supervisor.operation_gate(id)?;
-    let _operation = gate.lock_owned().await;
+    let _operation = lock_live_operation_gate(state, id).await?;
     ensure_vm_status(
         state,
         id,
@@ -4524,8 +5576,7 @@ where
     // to preserve serialization with concurrent live transitions.
     let observed = get_local(state, id)?;
     validate_live_transition(id, observed.status, new_status)?;
-    let gate = state.supervisor.operation_gate(id)?;
-    let _operation = gate.lock_owned().await;
+    let _operation = lock_live_operation_gate(state, id).await?;
     let current = get_local(state, id)?;
     match validate_live_transition(id, current.status, new_status)? {
         TransitionDecision::Noop => return Ok(current),
@@ -4579,7 +5630,10 @@ where
                 }
                 Err(rollback_error) => {
                     match observe_and_compensate_vm_status(state, &current).await {
-                        Ok(observed) => {
+                        Ok(None) => Err(OrchError::Internal(format!(
+                            "persist VM {id} transition failed: {persist_error}; VMM rollback failed: {rollback_error}; VMM stopped and teardown is pending"
+                        ))),
+                        Ok(Some(observed)) => {
                             let _ = set_lifecycle_state(
                                 state,
                                 id,
@@ -4602,6 +5656,7 @@ where
                                 id,
                                 LifecycleState::Reconciling {
                                     record: current.clone(),
+                                    stopped_at: None,
                                 },
                             )
                             .err()
@@ -4812,6 +5867,232 @@ mod tests {
     use tarit_store::Store;
 
     #[test]
+    fn activation_gates_retire_after_missing_vm_requests() {
+        let (state, _writes) = test_state_with_durable_writer();
+        test_runtime().block_on(async {
+            for _ in 0..1000 {
+                assert!(matches!(
+                    ensure_active_local_for_owner(&state, Uuid::new_v4(), "test").await,
+                    Err(OrchError::NotFound(_))
+                ));
+                assert!(state.activation_gates.lock().unwrap().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn activation_gates_preserve_waiters_and_cross_vm_concurrency() {
+        let (state, _writes) = test_state_with_durable_writer();
+        test_runtime().block_on(async {
+            let id = Uuid::new_v4();
+            let first = activation_gate(&state, id).unwrap();
+            let held = first.lock().await;
+            let waiter = activation_gate(&state, id).unwrap();
+            {
+                let mut waiting = std::pin::pin!(waiter.lock());
+                assert!(tokio::time::timeout(Duration::ZERO, &mut waiting)
+                    .await
+                    .is_err());
+                let other = activation_gate(&state, Uuid::new_v4()).unwrap();
+                let independent = other
+                    .gate
+                    .as_ref()
+                    .unwrap()
+                    .try_lock()
+                    .expect("different VMs do not serialize");
+                drop(independent);
+                drop(other);
+                drop(held);
+                drop(first);
+                let next = activation_gate(&state, id).unwrap();
+                assert!(Arc::ptr_eq(
+                    waiter.gate.as_ref().unwrap(),
+                    next.gate.as_ref().unwrap()
+                ));
+                let acquired = waiting.await;
+                assert!(next.gate.as_ref().unwrap().try_lock().is_err());
+                drop(acquired);
+                drop(next);
+            }
+            drop(waiter);
+            assert!(state.activation_gates.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn simultaneous_final_activation_leases_do_not_leave_entries() {
+        let (state, _writes) = test_state_with_durable_writer();
+        for _ in 0..50 {
+            let id = Uuid::new_v4();
+            let leases: Vec<_> = (0..8)
+                .map(|_| activation_gate(&state, id).unwrap())
+                .collect();
+            let barrier = Arc::new(std::sync::Barrier::new(leases.len()));
+            std::thread::scope(|scope| {
+                for lease in leases {
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        drop(lease);
+                    });
+                }
+            });
+            assert!(state.activation_gates.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn cancelled_activation_waiter_releases_its_lease() {
+        let (state, _writes) = test_state_with_durable_writer();
+        test_runtime().block_on(async {
+            let id = Uuid::new_v4();
+            let first = activation_gate(&state, id).unwrap();
+            let held = first.lock().await;
+            let waiter = activation_gate(&state, id).unwrap();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                started.send(()).unwrap();
+                let _guard = waiter.lock().await;
+            });
+            ready.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(state.activation_gates.lock().unwrap().len(), 1);
+            drop(held);
+            drop(first);
+            assert!(state.activation_gates.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn owned_activation_guard_crosses_tasks_and_keeps_per_vm_serialization() {
+        let (state, _writes) = test_state_with_durable_writer();
+        test_runtime().block_on(async {
+            let id = Uuid::new_v4();
+            let held = activation_gate(&state, id).unwrap().lock_owned().await;
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            // The owned guard is held on a blocking worker, not by this task.
+            let holder = tokio::task::spawn_blocking(move || {
+                let _held = held;
+                released.recv().unwrap();
+            });
+            let waiter = activation_gate(&state, id).unwrap();
+            {
+                let mut waiting = std::pin::pin!(waiter.lock());
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+                let other = activation_gate(&state, Uuid::new_v4()).unwrap();
+                let _independent = tokio::time::timeout(Duration::ZERO, other.lock_owned())
+                    .await
+                    .expect("a held gate never blocks another VM's gate");
+                release.send(()).unwrap();
+                holder.await.unwrap();
+                drop(waiting.await);
+            }
+            drop(waiter);
+            assert!(state.activation_gates.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn owned_and_borrowed_activation_waiters_share_one_fifo_queue() {
+        let (state, _writes) = test_state_with_durable_writer();
+        test_runtime().block_on(async {
+            let id = Uuid::new_v4();
+            let first = activation_gate(&state, id).unwrap();
+            let held = first.lock().await;
+            let borrowed_lease = activation_gate(&state, id).unwrap();
+            {
+                let mut owned = Box::pin(activation_gate(&state, id).unwrap().lock_owned());
+                assert!(futures_util::poll!(&mut owned).is_pending());
+                let mut borrowed = std::pin::pin!(borrowed_lease.lock());
+                assert!(futures_util::poll!(&mut borrowed).is_pending());
+                drop(held);
+                drop(first);
+                // The earlier owned waiter is served first; the borrowed one waits.
+                assert!(futures_util::poll!(&mut borrowed).is_pending());
+                let owned_guard = match futures_util::poll!(&mut owned) {
+                    std::task::Poll::Ready(guard) => guard,
+                    std::task::Poll::Pending => panic!("first queued waiter must be served"),
+                };
+                drop(owned);
+                assert!(futures_util::poll!(&mut borrowed).is_pending());
+                drop(owned_guard);
+                drop(borrowed.await);
+            }
+            drop(borrowed_lease);
+            assert!(state.activation_gates.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn cancelled_owned_activation_waiter_retires_the_final_lease() {
+        let (state, _writes) = test_state_with_durable_writer();
+        test_runtime().block_on(async {
+            let id = Uuid::new_v4();
+            let first = activation_gate(&state, id).unwrap();
+            let held = first.lock().await;
+            let mut waiting = Box::pin(activation_gate(&state, id).unwrap().lock_owned());
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            drop(held);
+            drop(first);
+            // The cancelled waiter is now the final lease; dropping it must
+            // not leave the entry behind because of its own extra reference.
+            drop(waiting);
+            assert!(state.activation_gates.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn held_activation_guard_never_blocks_another_tenants_vm() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let tenant_a = insert_running_vm(&state);
+        let tenant_b = insert_running_vm(&state);
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .get_mut(&tenant_b)
+            .unwrap()
+            .owner_key = Some("tenant-b".into());
+        test_runtime().block_on(async {
+            // Tenant A's activation and egress gates are held indefinitely.
+            let held = activation_gate(&state, tenant_a)
+                .unwrap()
+                .lock_owned()
+                .await;
+            let blocked = tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            });
+            let deadline = Duration::from_secs(5);
+            tokio::time::timeout(
+                deadline,
+                ensure_active_local_for_owner(&state, tenant_b, "tenant-b"),
+            )
+            .await
+            .expect("tenant B activation is not blocked by tenant A")
+            .unwrap();
+            let egress = tokio::time::timeout(
+                deadline,
+                put_egress_policy_local(&state, tenant_b, "tenant-b", 1, Vec::new(), true),
+            )
+            .await
+            .expect("tenant B egress update is not blocked by tenant A");
+            // Tests have no host networking, so the update itself is refused;
+            // only that it was never queued behind tenant A matters here.
+            assert!(egress.is_err());
+            {
+                let gates = state.activation_gates.lock().unwrap();
+                assert_eq!(gates.len(), 1);
+                assert!(gates.contains_key(&tenant_a));
+            }
+            blocked.abort();
+            let _ = blocked.await;
+            assert!(state.activation_gates.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
     fn live_transition_validation_is_idempotent_and_rejects_wrong_states() {
         let id = Uuid::new_v4();
         for status in [VmStatus::Running, VmStatus::Paused, VmStatus::Suspended] {
@@ -4854,7 +6135,7 @@ mod tests {
         // a full snapshot, so an unknown VM is a plain 404.
         let (state, _) = test_state_with_durable_writer();
         let error = test_runtime()
-            .block_on(snapshot_local(&state, Uuid::new_v4(), true))
+            .block_on(snapshot_local(&state, Uuid::new_v4(), "test", true))
             .expect_err("unknown VM");
         assert_eq!(error.http_status(), 404, "{error}");
     }
@@ -4862,7 +6143,7 @@ mod tests {
     #[test]
     fn artifact_backed_restore_requires_exact_ready_metadata() {
         let (state, _) = test_state_with_durable_writer();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let boot_dir = PathBuf::from(format!("target/artifact-boot-metadata-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&boot_dir).unwrap();
         let kernel_path = boot_dir.join("vmlinux");
@@ -4889,6 +6170,7 @@ mod tests {
                 agent_digest: Some(agent_digest.clone()),
                 provenance_key_digest: None,
                 provenance_verified_at: None,
+                operator_base: true,
                 golden_snapshot_path: None,
                 prewarm: None,
             })
@@ -5000,7 +6282,7 @@ mod tests {
             integrity_manifest_digest: artifact.integrity_manifest_digest.clone(),
             verified_at: None,
             created_at: now,
-            updated_at: Utc::now(),
+            updated_at: Timestamp::now(),
         };
         state
             .store
@@ -5071,6 +6353,118 @@ mod tests {
     }
 
     #[test]
+    fn live_status_rechecks_the_runtime_before_recording_shutdown() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        use tarit_vmm_client::{ApiRequest, ApiResponse, VmState};
+
+        // A replacement between request and response must never inherit the
+        // old runtime's billing end. A stopped reply on the same runtime must
+        // also survive a second observation under the operation gate.
+        for (replace, confirmed_state) in [
+            (true, VmState::Stopped),
+            (false, VmState::Running),
+            (false, VmState::Stopped),
+        ] {
+            let (state, _rx) = test_state_with_durable_writer();
+            let id = insert_running_vm(&state);
+            let record = vm_get(&state, id).unwrap();
+            state.store.lock().unwrap().insert_vm(&record).unwrap();
+            let socket = PathBuf::from(format!("/tmp/tarit-status-{id}.sock"));
+            let listener = UnixListener::bind(&socket).unwrap();
+            state
+                .supervisor
+                .install_test_control_runtime(id, socket.clone());
+            let supervisor = state.supervisor.clone();
+            let server = std::thread::spawn(move || {
+                for observed in [VmState::Stopped, confirmed_state] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut length = [0; 4];
+                    stream.read_exact(&mut length).unwrap();
+                    let mut body = vec![0; u32::from_be_bytes(length) as usize];
+                    stream.read_exact(&mut body).unwrap();
+                    assert!(matches!(
+                        serde_json::from_slice(&body),
+                        Ok(ApiRequest::Status)
+                    ));
+                    if replace {
+                        supervisor.install_test_control_runtime(id, "replacement.sock".into());
+                    }
+                    let response = ApiResponse::Status(tarit_vmm_client::VmStatus {
+                        state: observed,
+                        uptime_ms: 42,
+                        vcpus: 1,
+                        mem_mib: 256,
+                        volumes: 0,
+                        nets: 0,
+                        kernel: "kernel".into(),
+                        vcpu_alive: observed == VmState::Running,
+                    });
+                    let data = serde_json::to_vec(&response).unwrap();
+                    stream
+                        .write_all(&(data.len() as u32).to_be_bytes())
+                        .unwrap();
+                    stream.write_all(&data).unwrap();
+                    if replace {
+                        break;
+                    }
+                }
+            });
+            let reply = test_runtime().block_on(status_local(&state, &record));
+            if replace {
+                assert!(matches!(reply, Err(OrchError::Conflict(_))), "{reply:?}");
+            } else {
+                assert_eq!(reply.unwrap()["state"], serde_json::json!(confirmed_state));
+            }
+            let stopped = !replace && confirmed_state == VmState::Stopped;
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get_billing_end(id)
+                    .unwrap()
+                    .is_some(),
+                stopped
+            );
+            assert_eq!(
+                matches!(
+                    lifecycle_state(&state, id).unwrap(),
+                    Some(LifecycleState::Reconciling {
+                        stopped_at: Some(_),
+                        ..
+                    })
+                ),
+                stopped
+            );
+            server.join().unwrap();
+            std::fs::remove_file(socket).unwrap();
+        }
+    }
+
+    #[test]
+    fn live_control_waits_for_a_short_operation() {
+        let (state, _rx) = test_state_with_durable_writer();
+        let id = Uuid::new_v4();
+        state
+            .supervisor
+            .install_test_control_runtime(id, "unused.sock".into());
+        test_runtime().block_on(async {
+            let gate = state.supervisor.operation_gate(id).unwrap();
+            let held = gate.lock_owned().await;
+            let waiter = lock_live_operation_gate(&state, id);
+            tokio::pin!(waiter);
+            tokio::select! {
+                biased;
+                _ = &mut waiter => panic!("control did not wait for the current operation"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(held);
+            drop(waiter.await.unwrap());
+        });
+    }
+
+    #[test]
     fn request_bound_exec_stops_waiting_for_a_busy_vm_at_its_deadline() {
         let id = Uuid::new_v4();
         let gate = Arc::new(tokio::sync::Mutex::new(()));
@@ -5082,6 +6476,7 @@ mod tests {
                 .expect_err("a busy gate must not be awaited past the deadline");
             assert!(matches!(error, OrchError::Conflict(_)));
             assert!(error.to_string().contains("busy"));
+            assert_eq!(error.code(), Some(tarit_types::ERROR_CODE_BUSY));
             drop(held);
             // A free gate is still taken once its deadline has passed.
             let expired = tokio::time::Instant::now();
@@ -5107,6 +6502,7 @@ mod tests {
         let error = test_runtime()
             .block_on(exec_local(
                 &state,
+                "test",
                 &vm_get(&state, id).unwrap(),
                 "true".into(),
                 100,
@@ -5352,7 +6748,7 @@ mod tests {
             .install_test_control_runtime(id, socket.clone());
 
         let error = test_runtime()
-            .block_on(snapshot_local(&state, id, false))
+            .block_on(snapshot_local(&state, id, "test", false))
             .expect_err("a failed live snapshot must not leave an assumed-running record");
         assert!(error.to_string().contains("fenced paused"));
 
@@ -5383,10 +6779,223 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn unobservable_snapshot_state_stays_reconciling_until_retry_converges() {
+        snapshot_reconciliation_after_status_outage(
+            tarit_vmm_client::VmState::Paused,
+            VmStatus::Paused,
+        );
+    }
+
+    #[test]
+    fn confirmed_guest_stop_retries_after_runtime_has_been_withdrawn() {
+        // Model the handoff left after containment removed the supervisor's
+        // runtime, but before the stop could be durably published.
         let (state, _) = test_state_with_durable_writer();
         let id = insert_running_vm(&state);
-        let initial = vm_get(&state, id).unwrap();
-        state.store.lock().unwrap().insert_vm(&initial).unwrap();
+        let mut record = vm_get(&state, id).unwrap();
+        record.api_key_id = Some("test-api-key".into());
+        commit_vm_record(&state, record.clone()).unwrap();
+        state.supervisor.reserve_existing_for_test(id);
+        let stopped_at = Timestamp::now() - time::SignedDuration::seconds(5);
+        let billing_start = stopped_at - time::SignedDuration::seconds(10);
+        {
+            let store = state.store.lock().unwrap();
+            store.insert_vm(&record).unwrap();
+            store.set_billing_watermark(id, billing_start).unwrap();
+        }
+        retain_confirmed_guest_stop(&state, record.clone(), stopped_at).unwrap();
+
+        // DELETE has withdrawn the runtime but is still waiting for process death.
+        test_runtime().block_on(async {
+            let held = activation_gate(&state, id).unwrap().lock_owned().await;
+            retry_live_reconciliation(&state, &record).await.unwrap();
+            assert!(state.scheduler.is_reserved(id));
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+            assert!(activation_gate(&state, Uuid::new_v4())
+                .unwrap()
+                .try_lock_owned()
+                .is_some());
+            drop(held);
+        });
+        let runtime = test_runtime();
+        for _ in 0..2 {
+            assert!(runtime
+                .block_on(reconcile_unexpected_vmm_exits(&state))
+                .is_empty());
+        }
+        assert!(lifecycle_state(&state, id).unwrap().is_none());
+        assert!(!state.scheduler.is_reserved(id));
+        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.get_vm(id).unwrap().status, VmStatus::Stopped);
+        assert_eq!(store.get_billing_watermark(id).unwrap(), None);
+        let usage = store.list_unsent_usage(10).unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].window_start, billing_start);
+        assert_eq!(usage[0].window_end, stopped_at);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retry_during_delete_keeps_withdrawn_runtime_reserved_through_failed_teardown() {
+        let (state, _) = test_state_with_durable_writer();
+        let id = insert_running_vm(&state);
+        let other = insert_running_vm(&state);
+        let record = vm_get(&state, id).unwrap();
+        state.store.lock().unwrap().insert_vm(&record).unwrap();
+        state.supervisor.reserve_existing_for_test(id);
+        retain_confirmed_guest_stop(&state, record.clone(), Timestamp::now()).unwrap();
+
+        test_runtime().block_on(async {
+            let socket = std::env::temp_dir().join(format!("delete-{id}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            state
+                .supervisor
+                .install_test_control_runtime(id, socket.clone());
+            let deleting = tokio::spawn({
+                let state = state.clone();
+                async move { stop_local(&state, id).await }
+            });
+            // stop_vm sends Stop on this socket only after withdrawing the runtime.
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                state.supervisor.operation_gate(id),
+                Err(OrchError::NotFound(_))
+            ));
+            retry_live_reconciliation(&state, &record).await.unwrap();
+            stop_local(&state, other).await.unwrap();
+            assert_eq!(vm_get(&state, other).unwrap().status, VmStatus::Stopped);
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+            assert!(state.scheduler.is_reserved(id));
+
+            // Force the real cleanup to fail after the stop response is released.
+            drop(listener);
+            std::fs::remove_file(&socket).unwrap();
+            std::fs::create_dir(&socket).unwrap();
+            drop(stream);
+            let err = deleting.await.unwrap().unwrap_err();
+            assert!(err.to_string().contains("remove VMM socket"));
+            assert!(state.supervisor.operation_gate(id).is_ok());
+            assert!(state.scheduler.is_reserved(id));
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+
+            std::fs::remove_dir(&socket).unwrap();
+            retry_live_reconciliation(&state, &record).await.unwrap();
+            assert!(!state.scheduler.is_reserved(id));
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopped_vmm_during_snapshot_retry_finalizes_runtime_and_usage() {
+        snapshot_reconciliation_after_status_outage(
+            tarit_vmm_client::VmState::Stopped,
+            VmStatus::Stopped,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_without_vcpu_handle_is_not_a_confirmed_stop() {
+        snapshot_reconciliation_after_status_outage(
+            tarit_vmm_client::VmState::Running,
+            VmStatus::Running,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resume_failure_from_paused_or_suspended_freezes_confirmed_stop() {
+        for prior in [VmStatus::Paused, VmStatus::Suspended] {
+            let (state, _) = test_state_with_durable_writer();
+            let id = insert_running_vm(&state);
+            let mut vm = vm_get(&state, id).unwrap();
+            vm.status = prior;
+            vm.api_key_id = Some("key".into());
+            commit_vm_record(&state, vm.clone()).unwrap();
+            state.store.lock().unwrap().insert_vm(&vm).unwrap();
+            let socket = std::env::temp_dir().join(format!("resume-{id}.sock"));
+            let listener = UnixListener::bind(&socket).unwrap();
+            state
+                .supervisor
+                .install_test_control_runtime(id, socket.clone());
+            let server = std::thread::spawn(move || {
+                for i in 0..3 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut length = [0; 4];
+                    stream.read_exact(&mut length).unwrap();
+                    let mut body = vec![0; u32::from_be_bytes(length) as usize];
+                    stream.read_exact(&mut body).unwrap();
+                    let req: tarit_vmm_client::ApiRequest = serde_json::from_slice(&body).unwrap();
+                    let response = if i == 1 {
+                        assert!(matches!(req, tarit_vmm_client::ApiRequest::Resume));
+                        tarit_vmm_client::ApiResponse::Err {
+                            msg: "resume failed".into(),
+                            code: None,
+                        }
+                    } else {
+                        assert!(matches!(req, tarit_vmm_client::ApiRequest::Status));
+                        tarit_vmm_client::ApiResponse::Status(tarit_vmm_client::VmStatus {
+                            state: match (i, prior) {
+                                (0, VmStatus::Paused) => tarit_vmm_client::VmState::Paused,
+                                (0, VmStatus::Suspended) => tarit_vmm_client::VmState::Suspended,
+                                _ => tarit_vmm_client::VmState::Stopped,
+                            },
+                            uptime_ms: 1,
+                            vcpus: 1,
+                            mem_mib: 256,
+                            volumes: 0,
+                            nets: 0,
+                            kernel: "kernel".into(),
+                            vcpu_alive: false,
+                        })
+                    };
+                    let bytes = serde_json::to_vec(&response).unwrap();
+                    stream
+                        .write_all(&(bytes.len() as u32).to_be_bytes())
+                        .unwrap();
+                    stream.write_all(&bytes).unwrap();
+                }
+            });
+            let err = test_runtime()
+                .block_on(resume_local(&state, id, "test"))
+                .unwrap_err();
+            assert!(err.to_string().contains("teardown is pending"));
+            server.join().unwrap();
+            assert!(state
+                .store
+                .lock()
+                .unwrap()
+                .get_billing_end(id)
+                .unwrap()
+                .is_some());
+            test_runtime()
+                .block_on(retry_live_reconciliation(&state, &vm))
+                .unwrap();
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
+            assert!(!socket.exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn snapshot_reconciliation_after_status_outage(
+        observed: tarit_vmm_client::VmState,
+        expected: VmStatus,
+    ) {
+        let (state, _) = test_state_with_durable_writer();
+        let id = insert_running_vm(&state);
+        let mut initial = vm_get(&state, id).unwrap();
+        initial.api_key_id = Some("test-api-key".into());
+        commit_vm_record(&state, initial.clone()).unwrap();
+        let billing_start = Timestamp::now() - time::SignedDuration::seconds(1);
+        {
+            let store = state.store.lock().unwrap();
+            store.insert_vm(&initial).unwrap();
+            store.set_billing_watermark(id, billing_start).unwrap();
+        }
 
         let socket = PathBuf::from(format!(
             "/tmp/taritd-snapshot-reconcile-{}-{id}.sock",
@@ -5420,14 +7029,14 @@ mod tests {
                             }
                         } else {
                             tarit_vmm_client::ApiResponse::Status(tarit_vmm_client::VmStatus {
-                                state: tarit_vmm_client::VmState::Paused,
+                                state: observed,
                                 uptime_ms: 1,
                                 vcpus: 1,
                                 mem_mib: 256,
                                 volumes: 0,
                                 nets: 0,
                                 kernel: "kernel".into(),
-                                vcpu_alive: true,
+                                vcpu_alive: observed == tarit_vmm_client::VmState::Paused,
                             })
                         }
                     }
@@ -5452,7 +7061,7 @@ mod tests {
 
         let runtime = test_runtime();
         let error = runtime
-            .block_on(snapshot_local(&state, id, false))
+            .block_on(snapshot_local(&state, id, "test", false))
             .expect_err("unobservable compensation must retain reconciliation");
         assert!(error.to_string().contains("remains unknown and retryable"));
         assert!(matches!(
@@ -5466,6 +7075,7 @@ mod tests {
         assert!(matches!(
             runtime.block_on(exec_local(
                 &state,
+                "test",
                 &vm_get(&state, id).unwrap(),
                 "true".into(),
                 100,
@@ -5512,16 +7122,40 @@ mod tests {
         });
         let cached = vm_get(&state, id).unwrap();
         let durable = state.store.lock().unwrap().get_vm(id).unwrap();
-        assert_eq!(cached.status, VmStatus::Paused);
-        assert_eq!(durable.status, VmStatus::Paused);
-        assert_eq!(cached.revision, initial.revision + 2);
-        assert_eq!(durable.revision, initial.revision + 2);
-        assert!(matches!(
-            lifecycle_state(&state, id).unwrap(),
-            Some(LifecycleState::Running { record }) if record.status == VmStatus::Paused
-        ));
-
-        state.supervisor.stop_vm(id).unwrap();
+        assert_eq!(cached.status, expected);
+        assert_eq!(durable.status, expected);
+        if expected == VmStatus::Stopped {
+            assert_eq!(cached.revision, initial.revision + 1);
+            assert_eq!(durable.revision, initial.revision + 1);
+            assert!(lifecycle_state(&state, id).unwrap().is_none());
+            assert!(!state.supervisor.is_running(id));
+            assert!(runtime
+                .block_on(reconcile_unexpected_vmm_exits(&state))
+                .is_empty());
+            let store = state.store.lock().unwrap();
+            assert_eq!(store.get_billing_watermark(id).unwrap(), None);
+            let usage = store.list_unsent_usage(10).unwrap();
+            assert_eq!(usage.len(), 1, "closed usage must be emitted exactly once");
+            assert_eq!(usage[0].window_start, billing_start);
+            assert!(usage[0].window_end <= durable.updated_at);
+        } else {
+            assert_eq!(cached.revision, initial.revision + 2);
+            assert_eq!(durable.revision, initial.revision + 2);
+            assert!(matches!(
+                lifecycle_state(&state, id).unwrap(),
+                Some(LifecycleState::Running { record }) if record.status == expected
+            ));
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get_billing_watermark(id)
+                    .unwrap(),
+                Some(billing_start)
+            );
+            state.supervisor.stop_vm(id).unwrap();
+        }
         server.join().unwrap();
         let requests = requests_rx.into_iter().collect::<Vec<_>>();
         assert!(
@@ -5653,7 +7287,7 @@ mod tests {
             .install_test_control_runtime(id, socket.clone());
 
         let durable = test_runtime()
-            .block_on(snapshot_local(&state, id, false))
+            .block_on(snapshot_local(&state, id, "test", false))
             .expect("full snapshot succeeds");
         assert_ne!(durable, scratch.display().to_string());
         assert!(durable.contains("/snapshots/bundle-"));
@@ -5686,10 +7320,140 @@ mod tests {
         assert!(!socket.exists());
     }
 
+    #[test]
+    fn delete_cancels_active_exec_and_fences_queued_exec_before_teardown() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+        use tower::ServiceExt;
+        let (mut state, writes) = test_state_with_durable_writer();
+        drop(writes); // Exercise direct durable fallback instead of an unconsumed queue.
+        state.config.api_keys = ApiKeyRegistry::from_plaintext_entries(vec![
+            ("test-key".into(), "test".into(), ApiRole::User, 0),
+            ("foreign-key".into(), "foreign".into(), ApiRole::User, 0),
+        ])
+        .unwrap();
+        let id = insert_running_vm(&state);
+        let initial = vm_get(&state, id).unwrap();
+        state.store.lock().unwrap().insert_vm(&initial).unwrap();
+        mark_running(&state, initial.clone()).unwrap();
+        state
+            .scheduler
+            .reserve_existing(id, crate::scheduler::ResourceShape::new(1, 256))
+            .unwrap();
+        let socket = PathBuf::from(format!("/tmp/tarit-exec-delete-{}.sock", Uuid::new_v4()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let server = std::thread::spawn(move || {
+            let read_request = |stream: &mut std::os::unix::net::UnixStream| {
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .unwrap();
+                let mut length = [0; 4];
+                stream.read_exact(&mut length).unwrap();
+                let mut body = vec![0; u32::from_be_bytes(length) as usize];
+                stream.read_exact(&mut body).unwrap();
+                serde_json::from_slice::<tarit_vmm_client::ApiRequest>(&body).unwrap()
+            };
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(matches!(
+                read_request(&mut stream),
+                tarit_vmm_client::ApiRequest::Exec {
+                    timeout_ms: 3_600_000,
+                    ..
+                }
+            ));
+            started_tx.send(()).unwrap();
+            // The cancelled blocking worker must close before DELETE tears down the VM.
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            // Real VMM dispatch remains inside guest exec after transport
+            // shutdown; DELETE must not wait for another RPC response.
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err());
+        });
+        state
+            .supervisor
+            .install_test_control_runtime(id, socket.clone());
+        test_runtime().block_on(async {
+            let exec_state = state.clone();
+            let expected = initial.clone();
+            let active = tokio::spawn(async move {
+                exec_local(
+                    &exec_state,
+                    "tenant-a",
+                    &expected,
+                    "sleep 3600".into(),
+                    3_600_000,
+                    None,
+                )
+                .await
+            });
+            started_rx.await.unwrap();
+            let app = crate::api::router(state.clone());
+            let delete = |key| {
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/vms/{id}"))
+                    .header("X-API-Key", key)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            };
+            let denied = app.clone().oneshot(delete("foreign-key")).await.unwrap();
+            assert_eq!(denied.status(), axum::http::StatusCode::FORBIDDEN);
+            assert!(
+                !active.is_finished(),
+                "unauthorized DELETE must not cancel exec"
+            );
+            let queued = exec_local(
+                &state,
+                "tenant-a",
+                &initial,
+                "must not execute".into(),
+                1000,
+                None,
+            );
+            tokio::pin!(queued);
+            assert!(futures_util::poll!(&mut queued).is_pending());
+            let (deleted, queued) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    tokio::join!(app.oneshot(delete("test-key")), queued)
+                })
+                .await
+                .expect("DELETE must not wait for the hour-long guest timeout");
+            assert_eq!(
+                deleted.unwrap().status(),
+                axum::http::StatusCode::NO_CONTENT
+            );
+            assert!(queued.is_err());
+            assert!(active.await.unwrap().is_err());
+            assert_eq!(
+                state.store.lock().unwrap().get_vm(id).unwrap().status,
+                VmStatus::Stopped
+            );
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
+            assert!(state.supervisor.operation_gate(id).is_err());
+        });
+        server.join().unwrap();
+        assert!(!socket.exists());
+    }
+
+    /// What asks for the hibernation under test.
+    #[derive(Clone, Copy, PartialEq)]
+    enum HibernateTrigger {
+        /// `POST /v1/vms/{id}/hibernate`.
+        Request,
+        /// The idle reaper, for a VM past its idle timeout.
+        IdleTimeout,
+        /// A conditional hibernation whose condition fails under the gates.
+        ConditionFails,
+        /// `POST /v1/vms/{id}/rollback` to a snapshot taken just before.
+        Rollback,
+    }
+
     fn check_hibernation_capture(
         fault: Option<LifecycleFault>,
         fail_snapshot: bool,
         delete_during_capture: bool,
+        trigger: HibernateTrigger,
     ) {
         use std::io::{Read, Write};
         use std::os::unix::fs::OpenOptionsExt;
@@ -5815,6 +7579,7 @@ mod tests {
             api_key_id: "test".into(),
         };
         let runtime = test_runtime();
+        let mut rollback_target = None;
         let result = runtime.block_on(async {
             if delete_during_capture {
                 let request_state = state.clone();
@@ -5822,7 +7587,7 @@ mod tests {
                     let worker_state = request_state.clone();
                     run_supervised_lifecycle(&request_state, id, move |task| async move {
                         task_tx.send(Arc::clone(&task)).unwrap();
-                        hibernate_local_owned(&worker_state, id, &identity, &task).await
+                        hibernate_local_owned(&worker_state, id, &identity, &task, None).await
                     })
                     .await
                 });
@@ -5833,9 +7598,159 @@ mod tests {
                     .expect("DELETE must converge despite the failed capture");
                 request.await.expect("hibernate waiter must complete")
             } else {
-                hibernate_local(&state, id, &identity).await
+                match trigger {
+                    HibernateTrigger::Request => hibernate_local(&state, id, &identity).await,
+                    HibernateTrigger::IdleTimeout => {
+                        set_idle_timeout_local(&state, id, "test", Some(5)).unwrap();
+                        let mut retry_after = Vec::new();
+                        // Setting the timeout counted as use: nothing is due.
+                        crate::idle::reap_idle(&state, &mut retry_after).await;
+                        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+                        state
+                            .activity
+                            .age_for_test(std::time::Duration::from_secs(6));
+                        crate::idle::reap_idle(&state, &mut retry_after).await;
+                        assert!(retry_after.is_empty());
+                        get_local(&state, id)
+                    }
+                    HibernateTrigger::ConditionFails => {
+                        hibernate_local_if(&state, id, &identity, Some(Arc::new(|| false))).await
+                    }
+                    HibernateTrigger::Rollback => {
+                        // A user snapshot of the VM, captured the way this
+                        // fake VMM supports and entered into the tree as
+                        // `snapshot_local_named` does.
+                        let path = {
+                            let _operation = lock_live_operation_gate(&state, id).await.unwrap();
+                            snapshot_local_locked(&state, id, None, None, SnapshotMode::LeavePaused)
+                                .await
+                                .unwrap()
+                                .path
+                        };
+                        let snapshot = verify_snapshot_access(&state, &path, Some("test")).unwrap();
+                        assert_eq!(snapshot.ephemeral_owner_vm_id, None);
+                        state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .record_snapshot_lineage(
+                                "test",
+                                id,
+                                snapshot.snapshot_id,
+                                Some("before"),
+                                Timestamp::now(),
+                            )
+                            .unwrap();
+                        let (head, listed) = vm_snapshots_local(&state, &initial).unwrap();
+                        assert_eq!(head, Some(snapshot.snapshot_id));
+                        assert_eq!(listed.len(), 1);
+                        assert_eq!(listed[0].name.as_deref(), Some("before"));
+                        let node = listed.into_iter().next().unwrap();
+                        // A snapshot that is not one of this VM's is refused
+                        // while the VM is still untouched.
+                        let unknown = rollback_local(&state, id, "test", Uuid::new_v4()).await;
+                        assert!(
+                            matches!(unknown, Err(OrchError::NotFound(_))),
+                            "{unknown:?}"
+                        );
+                        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+                        assert!(state.supervisor.is_running(id));
+                        let snapshot_id = node.snapshot.snapshot_id;
+                        rollback_target = Some(node.snapshot);
+                        // The stop half, exactly as `rollback_local` runs it.
+                        // The start half is the ordinary wake of a hibernated
+                        // VM, which needs a real VMM.
+                        let worker_state = state.clone();
+                        run_supervised_lifecycle(&state, id, move |task| async move {
+                            let activation = activation_gate(&worker_state, id)?;
+                            let _activation = activation.lock().await;
+                            hibernate_onto_snapshot(&worker_state, id, "test", snapshot_id, &task)
+                                .await
+                        })
+                        .await
+                        .and_then(|()| get_local(&state, id))
+                    }
+                }
             }
         });
+        if trigger == HibernateTrigger::Rollback {
+            // Between the two halves, and after a start that fails, nothing
+            // is lost: the VM is hibernated on the chosen snapshot and starts
+            // from it on its next use.
+            let snapshot = rollback_target.unwrap();
+            assert_eq!(result.unwrap().status, VmStatus::Hibernated);
+            assert_eq!(
+                state.store.lock().unwrap().get_vm(id).unwrap().status,
+                VmStatus::Hibernated
+            );
+            assert!(!state.supervisor.is_running(id));
+            assert!(!state.scheduler.is_reserved(id));
+            let wake_image = state
+                .store
+                .lock()
+                .unwrap()
+                .get_hibernation("test", id)
+                .unwrap()
+                .snapshot_path;
+            assert_eq!(wake_image, snapshot.path);
+            assert_eq!(std::fs::read(&wake_image).unwrap(), snapshot_bytes);
+            let vm = get_local(&state, id).unwrap();
+            assert_eq!(
+                snapshot_head_local(&state, &vm).unwrap(),
+                Some(snapshot.snapshot_id)
+            );
+            // The wake image cannot be deleted from under the VM.
+            let deleted = runtime.block_on(delete_snapshot_local(
+                &state,
+                Some("test"),
+                snapshot.snapshot_id,
+            ));
+            assert!(
+                matches!(deleted, Err(OrchError::Conflict(_))),
+                "{deleted:?}"
+            );
+            server.join().unwrap();
+            let requests = requests_rx.into_iter().collect::<Vec<_>>();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| matches!(
+                        request,
+                        tarit_vmm_client::ApiRequest::Snapshot { .. }
+                    ))
+                    .count(),
+                1,
+                "{requests:?}"
+            );
+            assert!(
+                matches!(requests.last(), Some(tarit_vmm_client::ApiRequest::Stop)),
+                "{requests:?}"
+            );
+            std::fs::remove_file(&wake_image).unwrap();
+            std::fs::remove_file(format!("{wake_image}.integrity")).unwrap();
+            return;
+        }
+        if trigger == HibernateTrigger::ConditionFails {
+            // Refused before the guest was touched: still running, never
+            // paused, and nothing captured.
+            assert!(matches!(result, Err(OrchError::Conflict(_))), "{result:?}");
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+            assert!(state
+                .store
+                .lock()
+                .unwrap()
+                .get_hibernation("test", id)
+                .is_err());
+            state.supervisor.stop_vm(id).unwrap();
+            server.join().unwrap();
+            let requests = requests_rx.into_iter().collect::<Vec<_>>();
+            assert!(
+                matches!(requests.as_slice(), [tarit_vmm_client::ApiRequest::Stop]),
+                "{requests:?}"
+            );
+            std::fs::remove_file(&scratch).unwrap();
+            return;
+        }
         if fail_snapshot {
             assert!(result
                 .unwrap_err()
@@ -5876,7 +7791,7 @@ mod tests {
                     Err(OrchError::Unavailable(_))
                 ));
                 assert!(matches!(
-                    runtime.block_on(ensure_active_local(&state, id)),
+                    runtime.block_on(ensure_active_local_for_owner(&state, id, "test")),
                     Err(OrchError::Unavailable(_))
                 ));
                 assert_eq!(
@@ -5970,7 +7885,22 @@ mod tests {
 
     #[test]
     fn hibernation_stays_paused_until_stop() {
-        check_hibernation_capture(None, false, false);
+        check_hibernation_capture(None, false, false, HibernateTrigger::Request);
+    }
+
+    #[test]
+    fn an_idle_vm_past_its_timeout_is_hibernated_by_the_reaper() {
+        check_hibernation_capture(None, false, false, HibernateTrigger::IdleTimeout);
+    }
+
+    #[test]
+    fn a_rollback_binds_the_snapshot_as_the_wake_image_before_stopping_the_vm() {
+        check_hibernation_capture(None, false, false, HibernateTrigger::Rollback);
+    }
+
+    #[test]
+    fn a_conditional_hibernation_is_refused_before_the_guest_is_paused() {
+        check_hibernation_capture(None, false, false, HibernateTrigger::ConditionFails);
     }
 
     #[test]
@@ -5980,18 +7910,18 @@ mod tests {
             LifecycleFault::SQLite,
             LifecycleFault::CacheCommit,
         ] {
-            check_hibernation_capture(Some(fault), false, false);
+            check_hibernation_capture(Some(fault), false, false, HibernateTrigger::Request);
         }
     }
 
     #[test]
     fn failed_hibernation_capture_resumes_the_source() {
-        check_hibernation_capture(None, true, false);
+        check_hibernation_capture(None, true, false, HibernateTrigger::Request);
     }
 
     #[test]
     fn delete_during_failed_hibernation_capture_converges_without_resume() {
-        check_hibernation_capture(None, true, true);
+        check_hibernation_capture(None, true, true, HibernateTrigger::Request);
     }
 
     #[test]
@@ -6007,6 +7937,38 @@ mod tests {
         assert!(!is_shutdown_rejection(&OrchError::Internal(
             "store unavailable".into()
         )));
+    }
+
+    #[test]
+    fn terminal_usage_survives_publication_retry_and_later_delete() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let id = insert_running_vm(&state);
+        let mut record = vm_get(&state, id).unwrap();
+        record.api_key_id = Some("key".into());
+        state.vm_cache.write().unwrap().insert(id, record.clone());
+        state.store.lock().unwrap().insert_vm(&record).unwrap();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_billing_watermark(id, Timestamp::now() - time::SignedDuration::seconds(10))
+            .unwrap();
+        // Unexpected exit enters retryable terminal convergence. Fail durable
+        // status publication after the usage interval has already committed.
+        start_terminal_transition(&state, id, VmStatus::Error, false).unwrap();
+        inject_lifecycle_fault(&state, LifecycleFault::SQLite);
+        test_runtime().block_on(async {
+            assert!(finish_terminal_transition(&state, id).await.is_err());
+            finish_terminal_transition(&state, id).await.unwrap();
+            // DELETE of the Error VM must not reconstruct lifetime usage.
+            start_terminal_transition(&state, id, VmStatus::Stopped, false).unwrap();
+            finish_terminal_transition(&state, id).await.unwrap();
+        });
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.list_unsent_usage(100).unwrap().len(), 1);
+        assert!(store.get_billing_watermark(id).unwrap().is_none());
+        assert_eq!(store.get_vm(id).unwrap().status, VmStatus::Stopped);
     }
 
     #[test]
@@ -6044,11 +8006,13 @@ mod tests {
         )
         .unwrap();
         state.supervisor.reserve_existing_for_test(id);
+        let created_at = vm_get(&state, id).unwrap().created_at;
 
         let error = test_runtime()
             .block_on(fail_create_or_restore(
                 &state,
                 id,
+                created_at,
                 OrchError::Overloaded {
                     message: "taritd is shutting down".into(),
                     retry_after_secs: 1,
@@ -6066,9 +8030,138 @@ mod tests {
         assert_eq!(state.scheduler.local_capacity(1, 1).sandbox_count, 0);
     }
 
+    /// A recovered VM (another tenant's, another incarnation) and a failing
+    /// restore under the same id, set up the way recovery leaves them.
+    fn failed_restore_racing_recovery(state: &AppState) -> (VmRecord, VmRecord) {
+        let id = insert_running_vm(state);
+        let mut recovered = vm_get(state, id).unwrap();
+        recovered.owner_key = Some("tenant-b".into());
+        recovered.status = VmStatus::Hibernated;
+        recovered.revision = 3;
+        recovered.created_at -= time::SignedDuration::minutes(5);
+        let mut attempt = recovered.clone();
+        attempt.owner_key = Some("tenant-a".into());
+        attempt.status = VmStatus::Creating;
+        attempt.revision = 1;
+        attempt.created_at = Timestamp::now();
+        set_lifecycle_state(
+            state,
+            id,
+            LifecycleState::Creating {
+                record: attempt.clone(),
+                phase: CreatingPhase::CacheVisible,
+            },
+        )
+        .unwrap();
+        state.vm_cache.write().unwrap().insert(id, attempt.clone());
+        (recovered, attempt)
+    }
+
+    /// Recovery publishes the VM while the failed restore's cleanup waits for
+    /// the terminal gate: the cleanup must find it no longer owns the id.
+    #[test]
+    fn a_failed_restore_waiting_for_the_terminal_gate_leaves_a_recovered_vm_alone() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let (recovered, attempt) = failed_restore_racing_recovery(&state);
+        let id = recovered.id;
+        state.store.lock().unwrap().insert_vm(&recovered).unwrap();
+        test_runtime().block_on(async {
+            let gate = Arc::clone(&state.terminal_transition_gate);
+            let held = gate.lock().await;
+            let cleanup = tokio::spawn({
+                let state = state.clone();
+                async move {
+                    fail_create_or_restore(
+                        &state,
+                        id,
+                        attempt.created_at,
+                        OrchError::Internal("boot failed".into()),
+                    )
+                    .await
+                }
+            });
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            commit_vm_record(&state, recovered.clone()).unwrap();
+            mark_running(&state, recovered.clone()).unwrap();
+            drop(held);
+            cleanup.await.unwrap().expect_err("the restore still fails");
+        });
+        assert_eq!(vm_get(&state, id).unwrap(), recovered);
+        assert_eq!(state.store.lock().unwrap().get_vm(id).unwrap(), recovered);
+        assert!(matches!(
+            lifecycle_state(&state, id).unwrap(),
+            Some(LifecycleState::Running { record }) if record == recovered
+        ));
+    }
+
+    /// Recovery won the durable insert, so the failed restore never became
+    /// durable. Its cleanup removes only what it published and finishes,
+    /// instead of retrying a terminal write that can never land and that
+    /// would block the recovered VM's own lifecycle (DELETE included).
+    #[test]
+    fn a_failed_restore_that_lost_the_durable_insert_finishes_cleanly() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let (recovered, attempt) = failed_restore_racing_recovery(&state);
+        let id = recovered.id;
+        state.store.lock().unwrap().insert_vm(&recovered).unwrap();
+        let error = test_runtime()
+            .block_on(fail_create_or_restore(
+                &state,
+                id,
+                attempt.created_at,
+                OrchError::Conflict("VM belongs to another resource incarnation".into()),
+            ))
+            .expect_err("the restore still fails");
+        assert!(matches!(error, OrchError::Conflict(_)), "{error}");
+        assert!(lifecycle_state(&state, id).unwrap().is_none());
+        assert!(vm_get(&state, id).is_err(), "the attempt's record is gone");
+        assert_eq!(state.store.lock().unwrap().get_vm(id).unwrap(), recovered);
+        assert!(test_runtime()
+            .block_on(retry_pending_lifecycle(&state, false))
+            .is_empty());
+    }
+
+    /// A failing create's terminal record is its own, even when the cache
+    /// holds a newer record of another VM (another incarnation) under its id.
+    #[test]
+    fn a_terminal_record_never_comes_from_another_incarnation() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let id = insert_running_vm(&state);
+        let mut other = vm_get(&state, id).unwrap();
+        other.owner_key = Some("tenant-b".into());
+        other.status = VmStatus::Hibernated;
+        other.revision = 5;
+        other.created_at -= time::SignedDuration::minutes(5);
+        commit_vm_record(&state, other).unwrap();
+        let mut attempt = vm_get(&state, id).unwrap();
+        attempt.owner_key = Some("tenant-a".into());
+        attempt.status = VmStatus::Creating;
+        attempt.revision = 1;
+        attempt.created_at = Timestamp::now();
+        set_lifecycle_state(
+            &state,
+            id,
+            LifecycleState::Creating {
+                record: attempt.clone(),
+                phase: CreatingPhase::SQLitePersisted,
+            },
+        )
+        .unwrap();
+
+        let terminal = terminal_record(&state, id, VmStatus::Error).unwrap();
+        assert_eq!(terminal.created_at, attempt.created_at);
+        assert_eq!(terminal.owner_key.as_deref(), Some("tenant-a"));
+        assert_eq!(terminal.revision, 2);
+    }
+
     #[test]
     fn the_warm_pool_serves_a_request_for_its_image() {
         let (mut state, _writes) = test_state_with_durable_writer();
+        let runtime = test_runtime();
         state.config.warm_pool.enabled = true;
         let dir = PathBuf::from(format!("target/warm-image-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6083,7 +8176,7 @@ mod tests {
                 name: "node".into(),
                 tag: "22".into(),
                 rootfs_path: rootfs.display().to_string(),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 size_bytes: std::fs::metadata(&rootfs).unwrap().len(),
                 source_ref: format!("docker://docker.io/library/node@{source_digest}"),
                 source_digest: Some(source_digest),
@@ -6091,6 +8184,7 @@ mod tests {
                 agent_digest: Some(format!("sha256:{}", "5".repeat(64))),
                 provenance_key_digest: None,
                 provenance_verified_at: None,
+                operator_base: true,
                 golden_snapshot_path: None,
                 prewarm: None,
             })
@@ -6108,9 +8202,11 @@ mod tests {
             cmdline: None,
             volumes: Vec::new(),
             egress: None,
+            idle_timeout_secs: None,
         };
 
-        let by_image = warm_pool_spawn_config(&state, &request(Some("node:22")))
+        let by_image = runtime
+            .block_on(warm_pool_spawn_config(&state, &request(Some("node:22"))))
             .unwrap()
             .expect("a registered image can be served warm");
         let by_path = VmSpawnConfig::from_defaults(
@@ -6121,26 +8217,64 @@ mod tests {
             },
         );
         assert!(by_image == by_path, "matches a class built from the image");
-        let default = warm_pool_spawn_config(&state, &request(None))
+        let default = runtime
+            .block_on(warm_pool_spawn_config(&state, &request(None)))
             .unwrap()
             .unwrap();
         assert_eq!(default.rootfs_path, Some(state.config.rootfs.clone()));
 
         assert!(
-            warm_pool_spawn_config(&state, &request(Some("node:20")))
+            runtime
+                .block_on(warm_pool_spawn_config(&state, &request(Some("node:20"))))
                 .unwrap()
                 .is_none(),
             "an unknown image is left to the cold path to reject"
         );
+        let raw = CreateVmRequest {
+            rootfs_path: Some(rootfs.display().to_string()),
+            ..request(None)
+        };
+        assert!(runtime
+            .block_on(warm_pool_spawn_config(&state, &raw))
+            .unwrap()
+            .is_none());
+        let mut localized = state.store.lock().unwrap().get_image("node", "22").unwrap();
+        localized.operator_base = false;
+        state
+            .store
+            .lock()
+            .unwrap()
+            .upsert_image(&localized)
+            .unwrap();
+        assert!(runtime
+            .block_on(warm_pool_spawn_config(&state, &request(Some("node:22"))))
+            .unwrap()
+            .is_none());
+        let mut pool = state.config.warm_pool.clone();
+        let mut class = crate::config::WarmClass::learned(1, 256, None, 1, None);
+        class.image = Some("node:22".into());
+        pool.classes = vec![class];
+        assert!(
+            image::resolve_warm_pool_image_refs(&mut pool, &state.store.lock().unwrap()).is_err()
+        );
+        localized.operator_base = true;
+        state
+            .store
+            .lock()
+            .unwrap()
+            .upsert_image(&localized)
+            .unwrap();
         std::fs::write(&rootfs, b"tampered rootfs").unwrap();
         assert!(
-            warm_pool_spawn_config(&state, &request(Some("node:22")))
+            runtime
+                .block_on(warm_pool_spawn_config(&state, &request(Some("node:22"))))
                 .unwrap()
                 .is_none(),
             "an image failing admission is never served warm"
         );
         state.config.warm_pool.enabled = false;
-        assert!(warm_pool_spawn_config(&state, &request(None))
+        assert!(runtime
+            .block_on(warm_pool_spawn_config(&state, &request(None)))
             .unwrap()
             .is_none());
         let _ = std::fs::remove_dir_all(dir);
@@ -6258,6 +8392,176 @@ mod tests {
         });
         drop(runtime);
         drop(state);
+    }
+
+    fn enqueue_test_exit(state: &AppState, id: Uuid, pid: u32) {
+        state
+            .supervisor
+            .enqueue_unexpected_exit_for_test(crate::supervisor::UnexpectedVmmExit {
+                id,
+                pid,
+                status: "exit 7".into(),
+                cleanup_error: None,
+            });
+    }
+
+    #[test]
+    fn exit_delivery_survives_publication_failure_until_terminal_handoff() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let id = insert_running_vm(&state);
+        let record = vm_get(&state, id).unwrap();
+        set_lifecycle_state(
+            &state,
+            id,
+            LifecycleState::Publishing {
+                record,
+                phase: PublicationPhase::FleetUpdated,
+            },
+        )
+        .unwrap();
+        enqueue_test_exit(&state, id, 42);
+        // Both the ordinary lifecycle retry and the event's publication retry
+        // fail before a terminal intent exists.
+        inject_lifecycle_fault(&state, LifecycleFault::SQLite);
+        inject_lifecycle_fault(&state, LifecycleFault::SQLite);
+        test_runtime().block_on(async {
+            assert_eq!(reconcile_unexpected_vmm_exits(&state).await.len(), 2);
+            assert_eq!(state.supervisor.pending_unexpected_exits().len(), 1);
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+            assert!(reconcile_unexpected_vmm_exits(&state).await.is_empty());
+            assert!(state.supervisor.pending_unexpected_exits().is_empty());
+            let terminal = vm_get(&state, id).unwrap();
+            assert_eq!(terminal.status, VmStatus::Error);
+            assert_eq!(state.store.lock().unwrap().get_vm(id).unwrap(), terminal);
+            assert!(reconcile_unexpected_vmm_exits(&state).await.is_empty());
+            assert_eq!(vm_get(&state, id).unwrap(), terminal);
+        });
+    }
+
+    #[test]
+    fn terminal_intent_owns_exit_retry_after_delivery_is_acknowledged() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let id = insert_running_vm(&state);
+        enqueue_test_exit(&state, id, 42);
+        inject_lifecycle_fault(&state, LifecycleFault::SQLite);
+        test_runtime().block_on(async {
+            assert_eq!(reconcile_unexpected_vmm_exits(&state).await.len(), 1);
+            assert!(state.supervisor.pending_unexpected_exits().is_empty());
+            let Some(LifecycleState::Terminal { record, .. }) =
+                lifecycle_state(&state, id).unwrap()
+            else {
+                panic!("terminal retry must own the acknowledged exit");
+            };
+            assert!(reconcile_unexpected_vmm_exits(&state).await.is_empty());
+            assert_eq!(vm_get(&state, id).unwrap(), record);
+        });
+    }
+
+    #[test]
+    fn cancelled_exit_reconciliation_preserves_delivery_and_replacement_owner() {
+        let (state, mut writes) = test_state_with_durable_writer();
+        let state = Arc::new(state);
+        let id = insert_running_vm(&state);
+        let record = vm_get(&state, id).unwrap();
+        set_lifecycle_state(
+            &state,
+            id,
+            LifecycleState::Publishing {
+                record,
+                phase: PublicationPhase::FleetUpdated,
+            },
+        )
+        .unwrap();
+        enqueue_test_exit(&state, id, 42);
+        inject_lifecycle_fault(&state, LifecycleFault::SQLite);
+        test_runtime().block_on(async {
+            let task_state = Arc::clone(&state);
+            let task =
+                tokio::spawn(async move { reconcile_unexpected_vmm_exits(&task_state).await });
+            let write = tokio::time::timeout(Duration::from_secs(2), writes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            drop(write);
+            drop(writes);
+            assert_eq!(state.supervisor.pending_unexpected_exits().len(), 1);
+            // A later incarnation acquired the UUID while delivery was pending.
+            let mut replacement = vm_get(&state, id).unwrap();
+            replacement.pid = Some(99);
+            replacement.created_at += time::SignedDuration::seconds(1);
+            set_lifecycle_state(
+                &state,
+                id,
+                LifecycleState::Running {
+                    record: replacement.clone(),
+                },
+            )
+            .unwrap();
+            state
+                .vm_cache
+                .write()
+                .unwrap()
+                .insert(id, replacement.clone());
+            assert!(reconcile_unexpected_vmm_exits(&state).await.is_empty());
+            assert!(state.supervisor.pending_unexpected_exits().is_empty());
+            assert_eq!(vm_get(&state, id).unwrap(), replacement);
+        });
+    }
+
+    #[test]
+    fn retained_exit_does_not_fail_a_replacement_that_is_still_booting() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let id = insert_running_vm(&state);
+        enqueue_test_exit(&state, id, 42);
+        // While the delivery was pending, a create or restore of the same id
+        // registered its boot. It has no pid yet and is not in `running`.
+        let mut replacement = vm_get(&state, id).unwrap();
+        replacement.status = VmStatus::Creating;
+        replacement.pid = None;
+        replacement.created_at += time::SignedDuration::seconds(1);
+        set_lifecycle_state(
+            &state,
+            id,
+            LifecycleState::Creating {
+                record: replacement.clone(),
+                phase: CreatingPhase::CacheVisible,
+            },
+        )
+        .unwrap();
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(id, replacement.clone());
+        test_runtime().block_on(async {
+            let ticket = state
+                .supervisor
+                .begin_boot_with_registration(
+                    id,
+                    SpawnPurpose::Live,
+                    crate::scheduler::ResourceShape::new(1, 256),
+                    || async { Ok(()) },
+                )
+                .await
+                .unwrap();
+            assert!(!state.supervisor.is_running(id));
+            assert!(state.supervisor.has_retained_boot(id));
+
+            assert!(reconcile_unexpected_vmm_exits(&state).await.is_empty());
+            assert!(state.supervisor.pending_unexpected_exits().is_empty());
+            assert_eq!(vm_get(&state, id).unwrap(), replacement);
+            assert!(matches!(
+                lifecycle_state(&state, id).unwrap(),
+                Some(LifecycleState::Creating { .. })
+            ));
+            assert!(state.supervisor.has_retained_boot(id));
+            state.supervisor.abort_unstarted_boot(&ticket).await;
+        });
     }
 
     #[test]
@@ -6455,7 +8759,7 @@ mod tests {
                     &PathBuf::from(format!("warm-publication-{id}.sock")),
                     None,
                     None,
-                    Utc::now(),
+                    Timestamp::now(),
                 );
                 set_lifecycle_state(
                     &state,
@@ -6539,6 +8843,7 @@ mod tests {
                 cmdline: None,
                 volumes: Vec::new(),
                 egress: None,
+                idle_timeout_secs: None,
             },
         );
         let id = Uuid::new_v4();
@@ -6574,6 +8879,7 @@ mod tests {
                         cmdline: None,
                         volumes: Vec::new(),
                         egress: None,
+                        idle_timeout_secs: None,
                     },
                 )
                 .await
@@ -6640,7 +8946,7 @@ mod tests {
             &PathBuf::from(format!("warm-stop-all-{id}.sock")),
             None,
             None,
-            Utc::now(),
+            Timestamp::now(),
         );
         set_lifecycle_state(&state, id, LifecycleState::Abandoned { record }).unwrap();
         state.supervisor.abandon_lifecycle(id);
@@ -6845,9 +9151,12 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
+            async_execution_limits: Default::default(),
             execution_retention_hours: 24,
             max_concurrent_snapshots: 2,
             api_requests_per_second: 10_000,
@@ -6875,6 +9184,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 1_000,
             share_idle_timeout_secs: 1,
+            share_private_forward_headers: None,
         };
         let (store_tx, store_rx) = tokio::sync::mpsc::channel(128);
         let scheduler = Arc::new(Scheduler::new(config.clone()));
@@ -6903,6 +9213,9 @@ mod tests {
                 lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
                 terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
                 pty_registry: Arc::new(PtyRegistry::default()),
+                activity: Default::default(),
+                agent_limits: Default::default(),
+                egress_names: Default::default(),
                 supervisor,
                 scheduler,
                 peer: Arc::new(PeerClient::new("peer-secret".into())),
@@ -6943,8 +9256,8 @@ mod tests {
     fn deleted_vms_leave_the_cache_after_the_grace_unless_still_in_a_lifecycle() {
         let (state, _) = test_state_with_durable_writer();
         let running = insert_running_vm(&state);
-        let old = Utc::now() - chrono::Duration::minutes(10);
-        let stop = |id: Uuid, updated_at: chrono::DateTime<Utc>| {
+        let old = Timestamp::now() - time::SignedDuration::minutes(10);
+        let stop = |id: Uuid, updated_at: tarit_types::Timestamp| {
             let mut cache = state.vm_cache.write().unwrap();
             let vm = cache.get_mut(&id).unwrap();
             vm.status = VmStatus::Stopped;
@@ -6953,7 +9266,7 @@ mod tests {
         let expired = insert_running_vm(&state);
         stop(expired, old);
         let recent = insert_running_vm(&state);
-        stop(recent, Utc::now());
+        stop(recent, Timestamp::now());
         let terminating = insert_running_vm(&state);
         stop(terminating, old);
         let record = vm_get(&state, terminating).unwrap();
@@ -6973,7 +9286,7 @@ mod tests {
 
     fn insert_running_vm(state: &AppState) -> Uuid {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = Timestamp::now();
         state.vm_cache.write().unwrap().insert(
             id,
             VmRecord {
@@ -7001,10 +9314,154 @@ mod tests {
     }
 
     #[test]
+    fn required_hook_refuses_to_hibernate_a_guest_that_could_not_wake() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let (mut state, _writes) = test_state_with_durable_writer();
+        state.config.require_post_fork_hook = true;
+        let id = insert_running_vm(&state);
+        let socket = PathBuf::from(format!(
+            "/tmp/taritd-hook-probe-{}-{id}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // Answer exactly one request: the probe, reporting a missing hook.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut length = [0_u8; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut body = vec![0; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut body).unwrap();
+            let request: tarit_vmm_client::ApiRequest = serde_json::from_slice(&body).unwrap();
+            let encoded = serde_json::to_vec(&tarit_vmm_client::ApiResponse::Exec {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+            })
+            .unwrap();
+            stream
+                .write_all(&(encoded.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&encoded).unwrap();
+            request
+        });
+        state
+            .supervisor
+            .install_test_control_runtime(id, socket.clone());
+        let identity = crate::config::ApiIdentity {
+            tenant: "test".into(),
+            role: ApiRole::User,
+            max_vms: None,
+            api_key_id: "test".into(),
+        };
+        let error = test_runtime()
+            .block_on(hibernate_local(&state, id, &identity))
+            .expect_err("a guest without the required hook must keep running");
+        assert!(matches!(error, OrchError::Conflict(_)), "{error}");
+        assert!(matches!(
+            server.join().unwrap(),
+            tarit_vmm_client::ApiRequest::Exec { .. }
+        ));
+        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+        assert!(state.supervisor.is_running(id));
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    #[test]
+    fn rollback_is_bound_to_the_vm_tenant_and_its_own_snapshots() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let id = insert_running_vm(&state);
+        // A runtime whose socket nothing serves: no check below may reach it.
+        state.supervisor.install_test_control_runtime(
+            id,
+            PathBuf::from(format!(
+                "/tmp/taritd-rollback-owner-{}-{id}.sock",
+                std::process::id()
+            )),
+        );
+        let own = crate::api::tests::snapshot_fixture(&state, "test", false);
+        let foreign = crate::api::tests::snapshot_fixture(&state, "other", false);
+        // Forge the tree so the VM claims to descend from the other tenant's
+        // snapshot.
+        {
+            let store = state.store.lock().unwrap();
+            let now = Timestamp::now();
+            store
+                .record_snapshot_lineage("test", id, own.snapshot_id, None, now)
+                .unwrap();
+            store
+                .record_snapshot_lineage("test", id, foreign.snapshot_id, None, now)
+                .unwrap();
+            store
+                .set_snapshot_head("test", id, Some(foreign.snapshot_id), now)
+                .unwrap();
+        }
+        let runtime = test_runtime();
+        // Another tenant, admin or not, is refused for either snapshot.
+        for snapshot_id in [own.snapshot_id, foreign.snapshot_id] {
+            let error = runtime
+                .block_on(rollback_local(&state, id, "other", snapshot_id))
+                .expect_err("another tenant must not roll the VM back");
+            assert!(matches!(error, OrchError::Forbidden(_)), "{error}");
+        }
+        // The owner cannot roll back onto another tenant's snapshot.
+        let error = runtime
+            .block_on(rollback_local(&state, id, "test", foreign.snapshot_id))
+            .expect_err("another tenant's snapshot is not a rollback target");
+        assert!(matches!(error, OrchError::NotFound(_)), "{error}");
+        let vm = vm_get(&state, id).unwrap();
+        assert_eq!(vm.status, VmStatus::Running);
+        assert!(state.supervisor.is_running(id));
+        assert!(state
+            .store
+            .lock()
+            .unwrap()
+            .get_hibernation("test", id)
+            .is_err());
+        let (_, candidates) = vm_snapshots_local(&state, &vm).unwrap();
+        assert!(candidates
+            .iter()
+            .all(|node| node.snapshot.snapshot_id != foreign.snapshot_id));
+    }
+
+    #[test]
+    fn restore_requires_a_registered_snapshot_and_two_matching_owners() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let mut snapshot = crate::api::tests::snapshot_fixture(&state, "tenant-a", false);
+        assert!(verify_snapshot_access(&state, &snapshot.path, Some("tenant-a")).is_ok());
+        for owner in [None, Some("other")] {
+            assert!(matches!(
+                verify_snapshot_access(&state, &snapshot.path, owner),
+                Err(OrchError::Forbidden(_))
+            ));
+        }
+        snapshot.owner_key = None;
+        state
+            .store
+            .lock()
+            .unwrap()
+            .insert_snapshot(&snapshot)
+            .unwrap();
+        for owner in [None, Some("tenant-a")] {
+            assert!(matches!(
+                verify_snapshot_access(&state, &snapshot.path, owner),
+                Err(OrchError::Forbidden(_))
+            ));
+            assert!(matches!(
+                verify_snapshot_access(&state, "missing", owner),
+                Err(OrchError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[test]
     fn snapshot_and_fork_refuse_vms_with_persistent_volumes() {
         let (state, _writes) = test_state_with_durable_writer();
         let id = insert_running_vm(&state);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let volume = tarit_types::VolumeRecord {
             id: Uuid::new_v4(),
             owner_key: "test".into(),
@@ -7049,10 +9506,10 @@ mod tests {
         let runtime = test_runtime();
         for result in [
             runtime
-                .block_on(snapshot_local(&state, id, false))
+                .block_on(snapshot_local(&state, id, "test", false))
                 .map(drop),
             runtime
-                .block_on(snapshot_local_for_fork(&state, id, Uuid::new_v4()))
+                .block_on(snapshot_local_for_fork(&state, id, "test", Uuid::new_v4()))
                 .map(drop),
         ] {
             match result {
@@ -7064,10 +9521,46 @@ mod tests {
         }
     }
 
+    /// A caller picks a fork's child id, so it must not double as the id of
+    /// the fork's snapshot: naming another tenant's snapshot id gets the same
+    /// answer as any unused id and leaves that snapshot alone, and a retried
+    /// fork still finds the snapshot bound to its child.
+    #[test]
+    fn a_fork_child_id_is_not_a_snapshot_id() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let source = insert_running_vm(&state);
+        let foreign = crate::api::tests::snapshot_fixture(&state, "tenant-b", false);
+        let runtime = test_runtime();
+        let fork = |child_id: Uuid| {
+            runtime
+                .block_on(snapshot_local_for_fork(&state, source, "test", child_id))
+                .map(|outcome| outcome.path)
+        };
+        let unused = fork(Uuid::new_v4()).expect_err("no runtime to capture");
+        let named_after_foreign = fork(foreign.snapshot_id).expect_err("no runtime to capture");
+        assert_eq!(format!("{named_after_foreign:?}"), format!("{unused:?}"));
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_snapshot_by_id(foreign.snapshot_id)
+                .unwrap(),
+            Some(foreign)
+        );
+
+        let child = Uuid::new_v4();
+        let mut bound = crate::api::tests::snapshot_fixture(&state, "test", true);
+        bound.vm_id = source;
+        bound.ephemeral_owner_vm_id = Some(child);
+        state.store.lock().unwrap().insert_snapshot(&bound).unwrap();
+        assert_eq!(fork(child).unwrap(), bound.path);
+    }
+
     #[test]
     fn snapshot_delete_refuses_snapshots_something_still_needs() {
         let (state, _writes) = test_state_with_durable_writer();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let snapshot = |path: &str, ephemeral: Option<Uuid>| tarit_store::SnapshotRecord {
             snapshot_id: Uuid::new_v4(),
             path: path.into(),
@@ -7159,6 +9652,142 @@ mod tests {
     }
 
     #[test]
+    fn live_egress_commits_only_after_apply_and_restores_on_apply_or_store_failure() {
+        for failure in ["none", "apply", "persist", "restore"] {
+            let (state, _) = test_state_with_durable_writer();
+            let id = insert_running_vm(&state);
+            let current = get_egress_policy_local(&state, id, "test").unwrap();
+            let requested = vec!["1.1.1.1:443/tcp".to_owned()];
+            let effective = std::cell::RefCell::new(current.allowlist.clone());
+            let calls = std::cell::Cell::new(0);
+            let result = apply_and_commit_egress(
+                &current,
+                &requested,
+                true,
+                |rules, _| {
+                    let call = calls.get() + 1;
+                    calls.set(call);
+                    *effective.borrow_mut() = rules.to_vec();
+                    if failure == "apply" && call == 1 || failure == "restore" && call == 2 {
+                        return Err(OrchError::Internal("injected host failure".into()));
+                    }
+                    Ok(rules.len())
+                },
+                || {
+                    // Real SQLite has not advanced while host application runs.
+                    assert_eq!(
+                        get_egress_policy_local(&state, id, "test")
+                            .unwrap()
+                            .revision,
+                        1
+                    );
+                    assert_eq!(*effective.borrow(), requested);
+                    if failure == "persist" || failure == "restore" {
+                        return state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .update_egress_policy("test", id, 0, &requested, true, Timestamp::now())
+                            .map_err(crate::api::store_err);
+                    }
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .update_egress_policy("test", id, 1, &requested, true, Timestamp::now())
+                        .map_err(crate::api::store_err)
+                },
+            );
+            let stored = get_egress_policy_local(&state, id, "test").unwrap();
+            if failure == "none" {
+                assert_eq!(result.unwrap().revision, 2);
+                assert_eq!(stored.allowlist, requested);
+                assert_eq!(calls.get(), 1);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(stored.revision, 1);
+                assert_eq!(stored.allowlist, current.allowlist);
+                assert_eq!(calls.get(), 2);
+                if failure == "restore" {
+                    assert!(error
+                        .to_string()
+                        .contains("restoring committed revision 1 also failed"));
+                } else {
+                    assert_eq!(*effective.borrow(), current.allowlist);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_egress_without_host_network_does_not_advance_persisted_policy() {
+        let (state, _) = test_state_with_durable_writer();
+        let id = insert_running_vm(&state);
+        // A live runtime without host networking, so the request reaches
+        // Supervisor::update_egress instead of stopping at the operation gate.
+        state
+            .supervisor
+            .install_test_control_runtime(id, PathBuf::from("unused.sock"));
+        let result = test_runtime().block_on(put_egress_policy_local(
+            &state,
+            id,
+            "test",
+            1,
+            vec!["1.1.1.1:443".into()],
+            true,
+        ));
+        // The host refused before touching any rule: a clean 400, not the
+        // 500 "restoring committed revision ... also failed" of a restore.
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, OrchError::BadRequest(message) if message.contains("TARIT_ENABLE_NET")),
+            "{error:?}"
+        );
+        assert_eq!(error.http_status(), 400);
+        let stored = get_egress_policy_local(&state, id, "test").unwrap();
+        assert_eq!(stored.revision, 1);
+        assert!(stored.allowlist.is_empty());
+    }
+
+    #[test]
+    fn live_egress_refused_before_host_apply_skips_restore() {
+        let (state, _) = test_state_with_durable_writer();
+        let id = insert_running_vm(&state);
+        let current = get_egress_policy_local(&state, id, "test").unwrap();
+        for refusal in [
+            OrchError::BadRequest("no host networking".into()),
+            OrchError::NotFound("allocation no longer active".into()),
+        ] {
+            let status = refusal.http_status();
+            let refusal = std::cell::RefCell::new(Some(refusal));
+            let calls = std::cell::Cell::new(0);
+            let error = apply_and_commit_egress(
+                &current,
+                &["1.1.1.1:443/tcp".to_owned()],
+                true,
+                |_, _| {
+                    calls.set(calls.get() + 1);
+                    Err(refusal
+                        .borrow_mut()
+                        .take()
+                        .unwrap_or_else(|| OrchError::BadRequest("refused again".into())))
+                },
+                || panic!("a refused policy must not be persisted"),
+            )
+            .unwrap_err();
+            assert_eq!(calls.get(), 1, "no restore after a refusal");
+            assert_eq!(error.http_status(), status);
+            assert_ne!(status, 500);
+        }
+        assert_eq!(
+            get_egress_policy_local(&state, id, "test")
+                .unwrap()
+                .revision,
+            1
+        );
+    }
+
+    #[test]
     fn hibernated_egress_policy_updates_without_a_live_network_and_uses_cas() {
         let (state, _) = test_state_with_durable_writer();
         let id = insert_running_vm(&state);
@@ -7224,7 +9853,7 @@ mod tests {
             record.status = VmStatus::Hibernated;
             record.clone()
         };
-        let now = Utc::now();
+        let now = Timestamp::now();
         let root = PathBuf::from(format!("target/hibernated-wake-failure-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let snapshot_path = root.join("vm.snap");
@@ -7325,7 +9954,7 @@ mod tests {
         let runtime = test_runtime();
         for attempt in 0..2 {
             let error = runtime
-                .block_on(resume_local(&state, id))
+                .block_on(resume_local(&state, id, "test"))
                 .expect_err("a wake with an unprepared volume must fail");
             assert!(
                 matches!(error, OrchError::Internal(_)),
@@ -7335,6 +9964,172 @@ mod tests {
             assert!(!state.supervisor.has_retained_boot(id));
         }
         assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Hibernated);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A peer restore names its destination id. When that id already belongs
+    /// to a VM (here another tenant's), the restore fails and its cleanup must
+    /// leave that VM exactly as it was: a hibernated VM keeps its record and
+    /// wake image, a running one its record, lifecycle and reservation.
+    #[test]
+    fn a_restore_onto_an_existing_vm_id_fails_without_touching_that_vm() {
+        use sha2::Digest as _;
+
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let root = PathBuf::from(format!("target/restore-id-collision-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot_path = root.join("tenant-a.snap");
+        let header = [0_u8; 32];
+        let memory = b"tenant-a RAM image";
+        std::fs::write(&snapshot_path, [&header[..], &memory[..]].concat()).unwrap();
+        let manifest = tarit_proto::IntegrityManifest {
+            chunk_size: tarit_proto::INTEGRITY_CHUNK_SIZE,
+            artifacts: vec![
+                tarit_proto::ArtifactIntegrity {
+                    kind: tarit_proto::ArtifactKind::SnapshotMetadata,
+                    len: header.len() as u64,
+                    chunk_hashes: vec![sha2::Sha256::digest(header).into()],
+                },
+                tarit_proto::ArtifactIntegrity {
+                    kind: tarit_proto::ArtifactKind::Ram,
+                    len: memory.len() as u64,
+                    chunk_hashes: vec![sha2::Sha256::digest(memory).into()],
+                },
+            ],
+            working_set: Vec::new(),
+        };
+        let manifest_path = PathBuf::from(format!("{}.integrity", snapshot_path.display()));
+        std::fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
+        let now = Timestamp::now();
+        let snapshot = |path: String, owner: &str, vm_id: Uuid| tarit_store::SnapshotRecord {
+            snapshot_id: Uuid::new_v4(),
+            path,
+            overlay_path: None,
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.into()),
+            api_key_id: None,
+            vm_id,
+            ephemeral_owner_vm_id: None,
+            memory_mib: Some(256),
+            vcpus: Some(1),
+            kernel_path: Some("kernel".into()),
+            rootfs_path: None,
+            rootfs_read_only: None,
+            cmdline: Some("console=ttyS0".into()),
+            content_digest: Some(image::sha256_regular_file(&manifest_path).unwrap()),
+            size_bytes: Some((header.len() + memory.len()) as u64),
+            created_at: now,
+        };
+        state
+            .store
+            .lock()
+            .unwrap()
+            .insert_snapshot(&snapshot(
+                snapshot_path.display().to_string(),
+                "tenant-a",
+                Uuid::new_v4(),
+            ))
+            .unwrap();
+
+        // Tenant B's VMs, one hibernated on a wake image and one running.
+        let victim = |status: VmStatus| {
+            let id = insert_running_vm(&state);
+            let mut cache = state.vm_cache.write().unwrap();
+            let record = cache.get_mut(&id).unwrap();
+            record.owner_key = Some("tenant-b".into());
+            record.status = status;
+            record.revision = 2;
+            record.created_at = now - time::SignedDuration::minutes(5);
+            let record = record.clone();
+            state.store.lock().unwrap().insert_vm(&record).unwrap();
+            record
+        };
+        let hibernated = victim(VmStatus::Hibernated);
+        let wake_path = root.join("tenant-b-wake.snap").display().to_string();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .insert_snapshot(&snapshot(wake_path.clone(), "tenant-b", hibernated.id))
+                .unwrap();
+            store
+                .upsert_hibernation(&tarit_store::HibernationRecord {
+                    vm_id: hibernated.id,
+                    owner_key: "tenant-b".into(),
+                    snapshot_path: wake_path.clone(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+        let running = victim(VmStatus::Running);
+        set_lifecycle_state(
+            &state,
+            running.id,
+            LifecycleState::Running {
+                record: running.clone(),
+            },
+        )
+        .unwrap();
+        state.supervisor.reserve_existing_for_test(running.id);
+
+        let runtime = test_runtime();
+        for victim in [&hibernated, &running] {
+            runtime
+                .block_on(restore_local_with_target(
+                    &state,
+                    &snapshot_path.display().to_string(),
+                    Some(victim.id),
+                    Some("tenant-a".into()),
+                    Some("key-a".into()),
+                    None,
+                ))
+                .expect_err("a restore onto a taken id must fail");
+            assert_eq!(&vm_get(&state, victim.id).unwrap(), victim);
+            assert_eq!(
+                &state.store.lock().unwrap().get_vm(victim.id).unwrap(),
+                victim
+            );
+        }
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_hibernation("tenant-b", hibernated.id)
+                .unwrap()
+                .snapshot_path,
+            wake_path,
+            "the hibernated VM keeps its wake image"
+        );
+        assert!(lifecycle_state(&state, hibernated.id).unwrap().is_none());
+        assert!(matches!(
+            lifecycle_state(&state, running.id).unwrap(),
+            Some(LifecycleState::Running { record }) if record == running
+        ));
+        assert!(state.scheduler.is_reserved(running.id));
+        assert!(!state.scheduler.is_reserved(hibernated.id));
+
+        // A deleted VM leaves the cache before its durable record is pruned;
+        // its id is still taken, and the refused restore leaves no record.
+        let deleted = victim(VmStatus::Stopped);
+        state.vm_cache.write().unwrap().remove(&deleted.id);
+        runtime
+            .block_on(restore_local_with_target(
+                &state,
+                &snapshot_path.display().to_string(),
+                Some(deleted.id),
+                Some("tenant-a".into()),
+                Some("key-a".into()),
+                None,
+            ))
+            .expect_err("a restore onto a retained id must fail");
+        assert!(vm_get(&state, deleted.id).is_err());
+        assert!(lifecycle_state(&state, deleted.id).unwrap().is_none());
+        assert_eq!(
+            state.store.lock().unwrap().get_vm(deleted.id).unwrap(),
+            deleted
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
