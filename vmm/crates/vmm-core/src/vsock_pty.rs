@@ -4,6 +4,9 @@
 //! agent's PTY listener (port 1022). After sending the START stream frame this
 //! module becomes a byte relay between the API UDS connection and the vsock
 //! stream, waking the virtio-vsock pump after every host→guest write.
+//!
+//! Guest agent sessions (port 1021) use the same relay. The VMM sends nothing
+//! of its own on them: the API client speaks the session protocol end to end.
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 
@@ -55,6 +58,20 @@ impl VsockPtyChannel {
 
         relay_bidirectional(host_stream, guest_stream, self.clone_wake())
             .map_err(|e| format!("vsock pty relay: {e}"))
+    }
+
+    /// Relay a guest agent session (`tarit_proto::agent`). The host connects
+    /// to the agent's session listener and copies bytes both ways; the caller
+    /// at the other end of `host_stream` speaks the session protocol.
+    pub fn attach_agent(&self, host_stream: UnixStream) -> Result<(), String> {
+        let guest_stream = self
+            .device
+            .connect_guest_stream(tarit_proto::agent::AGENT_SESSION_VSOCK_PORT)
+            .map_err(|e| format!("vsock agent session connect: {e}"))?;
+        self.wake_pump();
+
+        relay_bidirectional(host_stream, guest_stream, self.clone_wake())
+            .map_err(|e| format!("vsock agent session relay: {e}"))
     }
 
     fn wake_pump(&self) {

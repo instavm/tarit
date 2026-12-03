@@ -1,8 +1,8 @@
 # VMM guest agent
 
 `vmm-agent` is a tiny guest agent for the microVM. It serves exec over serial
-(`/dev/ttyS0`) and vsock port 1024, plus interactive PTY sessions over vsock
-port 1022.
+(`/dev/ttyS0`) and vsock port 1024, interactive PTY sessions over vsock
+port 1022, and command and file sessions over vsock port 1021.
 
 For serial exec, the host writes one line to the 8250 serial port (`/dev/ttyS0`):
 
@@ -31,13 +31,33 @@ frame (`{"cols":N,"rows":N,"shell":...}`), and the agent allocates a fresh PTY
 with `openpty(3)` for that session. DATA, RESIZE, EXIT, and ERROR frames use the
 same 1-byte type + 4-byte big-endian length framing as the VMM API stream.
 
+For sessions, the VMM connects to guest vsock port 1021 once per operation and
+the agent forks a handler for that connection, so sessions run side by side
+and independently of the exec connection. A session is one command (with
+arguments, environment, working directory, user, standard input, separate
+standard output and error, signals and an exit status) or one file operation
+(write, read, list, stat, mkdir, remove, rename). The frames are specified in
+`proto/src/agent.rs` and in "Agent sessions" in `vmm/docs/INTEGRATION.md`.
+
+A session command runs in its own session and process group. The agent kills
+that group when the host closes the connection, so a command cannot outlive
+the request that started it unless it was started detached. After the
+command's main process exits, the agent keeps collecting output from
+processes that inherited its pipes until they have been quiet for 250 ms, for
+at most 2 s, and then reports the exit status. A file write goes to a
+temporary file in the target's directory and is renamed over the target on
+`END`; a connection that closes first leaves the target untouched.
+
+`make test` builds `test-session`, which runs the session handler over a
+socket pair and needs Linux.
+
 ## Privilege boundary and compatibility
 
 The exec bridge accepts only guest source ports 1–1023 directed to host port
 1024. The agent binds a free privileged source port before connecting, skipping
-PTY port 1022; reconnect scans the remaining reserved ports and never falls back
+PTY port 1022 and session port 1021; reconnect scans the remaining reserved ports and never falls back
 to an ephemeral source. The PTY listener also uses privileged port 1022 and accepts only host CID 2,
-rejecting guest-local clients.
+rejecting guest-local clients. The session listener on port 1021 applies the same check.
 
 This protects against guest processes lacking `CAP_NET_BIND_SERVICE` in the
 initial user namespace. It does **not** authenticate against guest root, a
@@ -101,6 +121,18 @@ control sockets, accepted PTY sockets, listeners and serial descriptors are
 close-on-exec as an additional guard. Cleanup uses `close_range` on modern
 Linux and enumerates open descriptors on older kernels; it does not scan the
 potentially large descriptor limit.
+
+## Post-fork repair
+
+Before taritd admits work on a fork or wake, the agent sets realtime, reseeds
+the kernel RNG and installs a clone-specific view of the boot ID. An image
+with cached application secrets can install `/usr/libexec/tarit/post-fork`.
+The hook must be a root-owned executable regular file with group and other
+write permissions disabled. It receives `TARIT_POST_FORK=1` and
+`TARIT_CLONE_ID`. Return success only after the running application has
+rotated its cached keys, PRNG and nonce state and invalidated inherited sessions.
+A failed hook or missing repair acknowledgement blocks workload admission.
+[Failure audit](../../../docs/LIVE_FORK_KNOWN_FAILURE_AUDIT.md#wake-repair-timeout)
 
 ## Build
 

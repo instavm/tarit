@@ -170,6 +170,11 @@ pub enum ApiRequest {
         rows: u16,
         shell: Option<String>,
     },
+    /// Open a guest agent session (see [`crate::agent`]). This switches the
+    /// UDS connection to a byte relay to the agent's session listener and
+    /// does not produce an ApiResponse. A failure of the VMM itself arrives
+    /// as one session `ERROR` frame.
+    AttachAgent,
     /// Update egress policy on a running VM (live, no restart).
     UpdateEgress {
         allowlist: Vec<String>,

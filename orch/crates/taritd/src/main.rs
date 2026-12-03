@@ -1,11 +1,16 @@
+mod activity;
+mod agent_session;
 mod api;
 mod audit;
 mod autoscale;
+mod checkpoints;
 mod cli;
 mod cluster;
 mod config;
 mod disk;
+mod egress_names;
 mod gateway;
+mod idle;
 mod image;
 mod internal;
 mod metrics;
@@ -15,6 +20,7 @@ mod ops;
 mod peer;
 mod peer_tls;
 mod pty;
+mod sandbox_api;
 mod scheduler;
 mod share_gateway;
 mod shares;
@@ -27,7 +33,7 @@ mod warmpool;
 use anyhow::Context;
 use api::{router, AppState};
 use clap::Parser;
-use config::{Config, PtyConnectionLimits};
+use config::{AgentLimits, Config, PtyConnectionLimits};
 use peer::PeerClient;
 use scheduler::Scheduler;
 use std::collections::{HashMap, HashSet};
@@ -92,12 +98,15 @@ async fn main() -> anyhow::Result<()> {
     if cli.runs_server() {
         init_tracing();
         raise_open_file_limit();
-        let preflight_taps = net::startup_preflight().context(
-            "contain pre-existing Tarit TAPs before configuration, database, image, or VM discovery",
-        )?;
+        // Refuse an invalid configuration before touching any TAP: a refused
+        // start leaves running guests exactly as a stopped taritd does, with
+        // their installed rules, instead of taking every TAP down.
         let config = Config::from_env().context("load config")?;
         let pty_limits = PtyConnectionLimits::from_env().context("load PTY connection limits")?;
-        run_server(config, preflight_taps, pty_limits).await
+        let agent_limits = AgentLimits::from_env().context("load guest agent limits")?;
+        let preflight_taps = net::startup_preflight()
+            .context("contain pre-existing Tarit TAPs before database, image, or VM discovery")?;
+        run_server(config, preflight_taps, pty_limits, agent_limits).await
     } else {
         cli::run_client(cli).await
     }
@@ -234,6 +243,7 @@ async fn run_server(
     mut config: Config,
     preflight_taps: Vec<String>,
     pty_limits: PtyConnectionLimits,
+    agent_limits: AgentLimits,
 ) -> anyhow::Result<()> {
     tracing::info!(
         listen = %config.listen,
@@ -632,6 +642,12 @@ async fn run_server(
         lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
         terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
         pty_registry: Arc::new(pty::PtyRegistry::new(pty_limits)),
+        activity: Arc::new(activity::VmActivity::new(agent_limits.sessions_per_vm)),
+        agent_limits,
+        egress_names: Arc::new(egress_names::EgressNames::new(
+            Arc::new(egress_names::DnsLookup::new(&config.guest_dns)),
+            egress_names::EgressDnsLimits::from_env().context("load egress DNS settings")?,
+        )),
         supervisor: Arc::clone(&supervisor),
         scheduler: scheduler.clone(),
         peer: Arc::new(peer),
@@ -736,6 +752,8 @@ async fn run_server(
     );
     let vm_exit_reconciler = spawn_vm_exit_reconciler(state.clone(), shutdown_rx.clone());
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
+    let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
+    let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
@@ -749,6 +767,8 @@ async fn run_server(
             outbox_flusher,
             Some(vm_exit_reconciler),
             Some(artifact_gc),
+            Some(idle_reaper),
+            Some(egress_refresher),
             Some(artifact_repair),
             Some(shutdown_signal_task),
         ],
@@ -2263,9 +2283,14 @@ mod tests {
         config.net_state_path = root.join("net-state.json");
         config.ssh_gateway_host_key_path = root.join("ssh-host");
 
-        let error = run_server(config, Vec::new(), PtyConnectionLimits::default())
-            .await
-            .unwrap_err();
+        let error = run_server(
+            config,
+            Vec::new(),
+            PtyConnectionLimits::default(),
+            AgentLimits::default(),
+        )
+        .await
+        .unwrap_err();
 
         assert!(error
             .to_string()
@@ -2826,6 +2851,7 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -2880,6 +2906,9 @@ mod tests {
             lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
             terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
             pty_registry: Arc::new(pty::PtyRegistry::default()),
+            activity: Default::default(),
+            agent_limits: Default::default(),
+            egress_names: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

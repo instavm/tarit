@@ -244,7 +244,37 @@ python3 "$DRIVER" \
   --steps "$LIFECYCLE_STEPS" \
   "${DRIVER_ARGS[@]}"
 
-if pgrep -f -- "${VMM} serve .*${DIR}" >/dev/null; then
+# PIDs of `vmm serve` processes whose argv contains $1, running the configured
+# VMM or the private copy taritd stages in each jail (<jail>/vmm with the same
+# SHA-256 as the configured binary; the rule lifecycle_state_machine.py uses).
+vmm_serve_pids() {
+  python3 - "$VMM" "${1:-}" <<'PY'
+import hashlib
+import os
+import sys
+
+vmm, needle = os.path.realpath(sys.argv[1]), sys.argv[2].encode()
+with open(vmm, "rb") as f:
+    want = hashlib.sha256(f.read()).digest()
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+        exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        if len(argv) < 2 or argv[1] != b"serve" or needle not in b" ".join(argv):
+            continue
+        if exe != vmm:
+            if os.path.basename(exe) != "vmm" or "/tarit-" not in exe:
+                continue
+            # /proc/<pid>/exe still reads a copy whose jail was removed.
+            with open(f"/proc/{pid}/exe", "rb") as f:
+                if hashlib.sha256(f.read()).digest() != want:
+                    continue
+    except OSError:
+        continue
+    print(pid)
+PY
+}
+if [ -n "$(vmm_serve_pids "$DIR")" ]; then
   echo "FAIL: lifecycle state-machine left a VMM process" >&2
   exit 1
 fi
