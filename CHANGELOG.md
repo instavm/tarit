@@ -133,6 +133,12 @@ versions may contain breaking changes.
 
 ### Changed
 
+- The SSH gateway accepts at most 256 connections per node, at most 32 of them
+  unauthenticated and at most 64 authenticated for one tenant, and closes a
+  connection that has not authenticated within 15 seconds. Connections over any
+  of these limits are closed at once; for the tenant limit, when the login's key
+  is accepted.
+
 - `tarit_proto::ApiResponse::Err` gains an optional `code` field
   (`reflink_required` for now; unknown codes decode as `Unknown`). The JSON on
   the VMM control socket is unchanged for older peers, which ignore the field,
