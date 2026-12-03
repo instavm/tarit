@@ -455,6 +455,10 @@ fn drain_tap(
     // Interrupt the guest once per batch (at most RX_BATCH frames, so a
     // steady stream still interrupts promptly).
     const RX_BATCH: usize = 64;
+    // A steady stream into the tap must not keep the worker here, away from
+    // pause and stop requests (#207). The tap is watched level-triggered, so
+    // frames left in it bring the worker straight back once it has looked.
+    const RX_FRAMES_PER_DRAIN: usize = 4 * RX_BATCH;
     let signal = || match device.signal_rx() {
         Ok(()) => true,
         Err(error) => {
@@ -485,6 +489,7 @@ fn drain_tap(
     }
     // With a virtio-net header the kernel writes frames straight into the
     // guest's buffers, reading nothing when there is no buffer.
+    let mut frames = 0usize;
     loop {
         match device.rx_from_vnet_tap(tap_fd, RX_BATCH) {
             Ok(Some((delivered, tap_empty))) => {
@@ -492,7 +497,8 @@ fn drain_tap(
                     return Rx::Failed;
                 }
                 unsignalled = 0;
-                if tap_empty {
+                frames += delivered;
+                if tap_empty || frames >= RX_FRAMES_PER_DRAIN {
                     return Rx::Drained;
                 }
                 if delivered < RX_BATCH {
@@ -512,6 +518,10 @@ fn drain_tap(
         }
     }
     let state = loop {
+        if frames >= RX_FRAMES_PER_DRAIN {
+            break Rx::Drained;
+        }
+        frames += 1;
         // SAFETY: `buf` is a valid writable slice for `buf.len()` bytes; invalid
         // or non-ready fds are reported by read and handled below.
         let rc = unsafe { libc::read(tap_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
