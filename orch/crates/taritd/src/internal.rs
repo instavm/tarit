@@ -132,6 +132,31 @@ struct InternalRestoreRequest {
     api_key_id: String,
 }
 
+/// The exec route's admission: the ordinary peer limits, whose deadline only
+/// a forwarded async exec (marked by `peer::LONG_EXEC_WAIT_HEADER`) extends.
+/// Both share one set of concurrency and rate budgets.
+#[derive(Clone)]
+struct ExecTrafficLimits {
+    ordinary: ApiTrafficLimits,
+    long: ApiTrafficLimits,
+}
+
+async fn enforce_exec_traffic(
+    State(limits): State<ExecTrafficLimits>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let limits = if request
+        .headers()
+        .contains_key(crate::peer::LONG_EXEC_WAIT_HEADER)
+    {
+        limits.long
+    } else {
+        limits.ordinary
+    };
+    enforce_api_traffic(State(limits), request, next).await
+}
+
 pub fn internal_router(state: AppState) -> Router {
     let traffic_limits = ApiTrafficLimits::new_peer(&state.config);
     let max_body_bytes = state.config.api_max_body_bytes;
@@ -142,13 +167,16 @@ pub fn internal_router(state: AppState) -> Router {
             require_peer_signature,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            traffic_limits
-                .clone()
-                .with_timeout(crate::peer::exec_rpc_timeout(
-                    tarit_types::MAX_EXEC_TIMEOUT_MS,
-                    state.config.api_request_timeout_ms,
-                )),
-            enforce_api_traffic,
+            ExecTrafficLimits {
+                ordinary: traffic_limits.clone(),
+                long: traffic_limits
+                    .clone()
+                    .with_timeout(crate::peer::exec_rpc_timeout(
+                        tarit_types::MAX_EXEC_TIMEOUT_MS,
+                        state.config.api_request_timeout_ms,
+                    )),
+            },
+            enforce_exec_traffic,
         ));
     let mut router = Router::new();
     if state.config.require_post_fork_hook {
@@ -1602,6 +1630,52 @@ mod tests {
                     assert!(store.get_billing_watermark(id).unwrap().is_none());
                 }
             }
+        });
+    }
+
+    #[test]
+    fn only_a_marked_exec_gets_the_long_route_deadline() {
+        use tower::ServiceExt;
+        let state = crate::api::tests::test_state();
+        let ordinary = ApiTrafficLimits::new_peer(&state.config);
+        let limits = ExecTrafficLimits {
+            ordinary: ordinary
+                .clone()
+                .with_timeout(std::time::Duration::from_millis(50)),
+            long: ordinary.with_timeout(std::time::Duration::from_secs(5)),
+        };
+        let app = Router::new()
+            .route(
+                "/exec",
+                post(|| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    StatusCode::OK
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                limits,
+                enforce_exec_traffic,
+            ));
+        let request = |marked: bool| {
+            let mut request = Request::post("/exec");
+            if marked {
+                request = request.header(crate::peer::LONG_EXEC_WAIT_HEADER, "long");
+            }
+            request.body(Body::empty()).unwrap()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert_eq!(
+                app.clone().oneshot(request(false)).await.unwrap().status(),
+                StatusCode::GATEWAY_TIMEOUT
+            );
+            assert_eq!(
+                app.oneshot(request(true)).await.unwrap().status(),
+                StatusCode::OK
+            );
         });
     }
 

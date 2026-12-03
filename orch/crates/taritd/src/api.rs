@@ -3765,7 +3765,7 @@ async fn execute_async_impl(
                 let wait =
                     crate::peer::exec_rpc_timeout(timeout_ms, state2.config.api_request_timeout_ms);
                 match tokio::task::spawn_blocking(move || {
-                    peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, wait, &identity)
+                    peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, Some(wait), &identity)
                 })
                 .await
                 {
@@ -3888,15 +3888,9 @@ async fn execute_impl(
             let peer = Arc::clone(&state.peer);
             let cmd = command.clone();
             let identity = identity.clone();
-            // The caller's request deadline: the gate deadline plus the command time.
-            let caller_deadline = gate_deadline + std::time::Duration::from_millis(timeout_ms);
-            let wait = crate::peer::sync_exec_rpc_timeout(
-                timeout_ms,
-                state.config.api_request_timeout_ms,
-                caller_deadline.saturating_duration_since(tokio::time::Instant::now()),
-            );
+            // Synchronous exec keeps the ordinary RPC deadline.
             match tokio::task::spawn_blocking(move || {
-                peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, wait, &identity)
+                peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, None, &identity)
             })
             .await
             {

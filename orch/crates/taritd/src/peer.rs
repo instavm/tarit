@@ -99,24 +99,10 @@ pub(crate) fn exec_rpc_timeout(timeout_ms: u64, request_timeout_ms: u64) -> Dura
         .max(PEER_RPC_TIMEOUT)
 }
 
-/// Time a synchronous caller still needs after the forwarded wait ends, to
-/// record and return the execution.
-const SYNC_EXEC_REPLY_MARGIN: Duration = Duration::from_secs(5);
-
-/// The forwarded wait for synchronous `/v1/execute`: as for async exec, but it
-/// ends just before the caller's own deadline (`remaining` from now), so the
-/// caller still receives the execution record, marked `Failed` if no result
-/// arrived, rather than a timeout. Never shorter than the ordinary RPC
-/// deadline.
-pub(crate) fn sync_exec_rpc_timeout(
-    timeout_ms: u64,
-    request_timeout_ms: u64,
-    remaining: Duration,
-) -> Duration {
-    exec_rpc_timeout(timeout_ms, request_timeout_ms)
-        .min(remaining.saturating_sub(SYNC_EXEC_REPLY_MARGIN))
-        .max(PEER_RPC_TIMEOUT)
-}
+/// Sent with a forwarded async exec, asking the owner to keep its exec route
+/// open for the long wait instead of its ordinary API deadline. An owner that
+/// does not know it applies its ordinary deadline, as before.
+pub(crate) const LONG_EXEC_WAIT_HEADER: &str = "x-tarit-exec-wait";
 
 #[derive(Serialize)]
 struct RemoteExecRequest {
@@ -699,7 +685,7 @@ impl PeerClient {
         body: &B,
         identity: Option<&ApiIdentity>,
         what: &str,
-        timeout: Option<Duration>,
+        long_exec_wait: Option<Duration>,
     ) -> Result<R, OrchError> {
         self.validate_rpc_addr(&target.rpc_addr)?;
         let body = serde_json::to_vec(body)
@@ -710,8 +696,8 @@ impl PeerClient {
             .post(Self::peer_url(&target.rpc_addr, path))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
-        let req = if let Some(timeout) = timeout {
-            req.timeout(timeout)
+        let req = if let Some(wait) = long_exec_wait {
+            req.timeout(wait).header(LONG_EXEC_WAIT_HEADER, "long")
         } else {
             req
         };
@@ -954,15 +940,17 @@ impl PeerClient {
         )
     }
 
-    /// Forward an exec to its owner and wait `wait` for the result: longer
-    /// than ordinary RPCs, so a long command's output is not lost.
+    /// Forward an exec to its owner. With `long_wait` (async exec) the result
+    /// is awaited that long, and the owner is asked to keep its exec route open
+    /// as long, so a long command's output is not lost. Without it (synchronous
+    /// exec) the ordinary RPC deadline applies, as before.
     pub fn exec_remote(
         &self,
         target: &PeerTarget,
         vm_id: Uuid,
         command: &str,
         timeout_ms: u64,
-        wait: Duration,
+        long_wait: Option<Duration>,
         identity: &ApiIdentity,
     ) -> Result<(i32, String, String, u64), OrchError> {
         let body: RemoteExecResponse = self.post_json_with_timeout(
@@ -974,7 +962,7 @@ impl PeerClient {
             },
             Some(identity),
             "exec",
-            Some(wait),
+            long_wait,
         )?;
         Ok((body.exit_code, body.stdout, body.stderr, body.duration_ms))
     }
@@ -1471,15 +1459,19 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for marked in [false, true] {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
                 let mut request = [0; 8192];
                 let read = stream.read(&mut request).unwrap();
-                assert!(
-                    String::from_utf8_lossy(&request[..read]).starts_with("POST /internal/v1/vms/")
+                let request = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+                assert!(request.starts_with("post /internal/v1/vms/"));
+                // Only the long exec wait asks the owner for the long deadline.
+                assert_eq!(
+                    request.contains(&format!("{LONG_EXEC_WAIT_HEADER}: long")),
+                    marked
                 );
                 std::thread::sleep(Duration::from_millis(150));
                 let body = r#"{"exit_code":0,"stdout":"retained","stderr":"","duration_ms":150}"#;
@@ -1526,7 +1518,7 @@ mod tests {
                 Uuid::new_v4(),
                 "echo retained",
                 200,
-                exec_rpc_timeout(200, 1_000),
+                Some(exec_rpc_timeout(200, 1_000)),
                 &identity,
             )
             .unwrap();
@@ -1544,20 +1536,6 @@ mod tests {
         );
         // A short forwarder deadline never waits less than before.
         assert_eq!(exec_rpc_timeout(5_000, 30_000), PEER_RPC_TIMEOUT);
-        // Synchronous exec stops just before the caller's deadline...
-        assert_eq!(
-            sync_exec_rpc_timeout(30_000, 180_000, Duration::from_secs(170)),
-            Duration::from_secs(165)
-        );
-        // ...unless that is shorter than before, or longer than async would wait.
-        assert_eq!(
-            sync_exec_rpc_timeout(5_000, 30_000, Duration::from_secs(29)),
-            PEER_RPC_TIMEOUT
-        );
-        assert_eq!(
-            sync_exec_rpc_timeout(1_000, 180_000, Duration::from_secs(3600)),
-            exec_rpc_timeout(1_000, 180_000)
-        );
     }
 
     #[test]
