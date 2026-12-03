@@ -51,6 +51,9 @@ use uuid::Uuid;
 use tarit_fleet::PostgresFleet;
 
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a shutdown that leaves VMMs running spends finishing VM
+/// publications its workers left half-done.
+const PUBLICATION_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 const STORE_QUEUE_CAPACITY: usize = 8_192;
@@ -1830,7 +1833,26 @@ async fn shutdown_signal() -> &'static str {
 async fn shutdown_sweep(state: &AppState, reason: &'static str) -> anyhow::Result<()> {
     let started = Instant::now();
     if !state.config.reap_on_shutdown {
-        state.supervisor.wait_all_owned_tasks().await?;
+        let waited = state.supervisor.wait_all_owned_tasks().await;
+        // The VMMs outlive this process, so each must be durably recorded as
+        // running first; nothing here stops or rolls back a VM.
+        match tokio::time::timeout(
+            PUBLICATION_DRAIN_TIMEOUT,
+            ops::finish_pending_publications(state),
+        )
+        .await
+        {
+            Ok(failures) => {
+                for failure in failures {
+                    tracing::error!(%failure, "shutdown left a VM publication unfinished");
+                }
+            }
+            Err(_) => tracing::error!(
+                timeout_secs = PUBLICATION_DRAIN_TIMEOUT.as_secs(),
+                "shutdown stopped waiting for VM publications to finish"
+            ),
+        }
+        waited?;
         tracing::warn!(
             reason = reason,
             "shutdown drain summary: local VM reaping disabled by TARIT_REAP_ON_SHUTDOWN"
@@ -2589,6 +2611,40 @@ mod tests {
                     .contains("restore failed"));
                 assert!(!task.is_cancelled());
             });
+    }
+
+    #[test]
+    fn shutdown_without_reaping_finishes_a_pending_running_publication() {
+        let mut state = test_state();
+        state.config.reap_on_shutdown = false;
+        let id = Uuid::new_v4();
+        let mut record =
+            legacy_active_record(&state.config, id, PathBuf::from("/nonexistent"), None);
+        record.status = VmStatus::Hibernated;
+        state.store.lock().unwrap().insert_vm(&record).unwrap();
+        state.vm_cache.write().unwrap().insert(id, record.clone());
+        record.status = VmStatus::Running;
+        record.revision += 1;
+        state.lifecycle.lock().unwrap().insert(
+            id,
+            api::LifecycleState::Publishing {
+                record,
+                phase: api::PublicationPhase::FleetUpdated,
+            },
+        );
+        state.supervisor.begin_shutdown();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(shutdown_sweep(&state, "test"))
+            .unwrap();
+        let durable = state.store.lock().unwrap().get_vm(id).unwrap();
+        assert_eq!(durable.status, VmStatus::Running);
+        assert!(matches!(
+            state.lifecycle.lock().unwrap().get(&id),
+            Some(api::LifecycleState::Running { .. })
+        ));
     }
 
     #[tokio::test]

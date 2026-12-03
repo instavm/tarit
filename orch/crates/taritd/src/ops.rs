@@ -1349,6 +1349,30 @@ async fn finish_failed_boot(
     finish_terminal_transition(state, id).await
 }
 
+/// Finish VM publications that are still half-done, for a shutdown that
+/// leaves VMMs running. The periodic lifecycle retry has stopped by then, and
+/// a VMM still running while SQLite records the VM otherwise is treated as
+/// unpersisted on the next start. This only moves a publication forward to
+/// `Running`, through the same steps as that retry; one it cannot finish is
+/// reported and left exactly as it was.
+pub(crate) async fn finish_pending_publications(state: &AppState) -> Vec<String> {
+    let pending = match state.lifecycle.lock() {
+        Ok(lifecycle) => lifecycle
+            .iter()
+            .filter(|(_, lifecycle)| matches!(lifecycle, LifecycleState::Publishing { .. }))
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        Err(_) => return vec!["lifecycle state lock poisoned".into()],
+    };
+    let mut failures = Vec::new();
+    for id in pending {
+        if let Err(error) = finish_publication(state, id).await {
+            failures.push(format!("VM {id} publication not finished: {error}"));
+        }
+    }
+    failures
+}
+
 /// Drive lifecycles a failed operation left part-way. `terminal_gate_held`
 /// says the caller already holds `terminal_transition_gate` (shutdown does);
 /// otherwise each terminal transition takes the VM's operation gate and then
@@ -9374,6 +9398,86 @@ mod tests {
             },
         );
         id
+    }
+
+    /// A VM whose wake left its `Running` publication half-done, recorded
+    /// hibernated in SQLite, plus a second VM mid-hibernation.
+    fn pending_publication(state: &AppState) -> (Uuid, VmRecord, Uuid) {
+        let id = insert_running_vm(state);
+        let mut hibernated = vm_get(state, id).unwrap();
+        hibernated.status = VmStatus::Hibernated;
+        state.store.lock().unwrap().insert_vm(&hibernated).unwrap();
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(id, hibernated.clone());
+        let mut running = hibernated;
+        running.status = VmStatus::Running;
+        running.revision += 1;
+        set_lifecycle_state(
+            state,
+            id,
+            LifecycleState::Publishing {
+                record: running.clone(),
+                phase: PublicationPhase::FleetUpdated,
+            },
+        )
+        .unwrap();
+        let other = insert_running_vm(state);
+        set_lifecycle_state(
+            state,
+            other,
+            LifecycleState::Hibernating {
+                record: vm_get(state, other).unwrap(),
+                stopped_at: None,
+            },
+        )
+        .unwrap();
+        (id, running, other)
+    }
+
+    #[test]
+    fn pending_publications_finish_and_leave_other_transitions_alone() {
+        let (state, _) = test_state_with_durable_writer();
+        let (id, running, other) = pending_publication(&state);
+
+        let failures = test_runtime().block_on(finish_pending_publications(&state));
+
+        assert!(failures.is_empty(), "{failures:?}");
+        let durable = state.store.lock().unwrap().get_vm(id).unwrap();
+        assert_eq!(durable.status, VmStatus::Running);
+        assert_eq!(durable.revision, running.revision);
+        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+        assert!(matches!(
+            lifecycle_state(&state, id).unwrap(),
+            Some(LifecycleState::Running { .. })
+        ));
+        assert!(matches!(
+            lifecycle_state(&state, other).unwrap(),
+            Some(LifecycleState::Hibernating { .. })
+        ));
+    }
+
+    #[test]
+    fn an_unfinished_publication_is_reported_and_left_as_it_was() {
+        let (state, _) = test_state_with_durable_writer();
+        let (id, _, _) = pending_publication(&state);
+        inject_lifecycle_fault(&state, LifecycleFault::SQLite);
+
+        let failures = test_runtime().block_on(finish_pending_publications(&state));
+
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("injected SQLite failure"));
+        let durable = state.store.lock().unwrap().get_vm(id).unwrap();
+        assert_eq!(durable.status, VmStatus::Hibernated);
+        assert!(matches!(
+            lifecycle_state(&state, id).unwrap(),
+            Some(LifecycleState::Publishing {
+                phase: PublicationPhase::FleetUpdated,
+                ..
+            })
+        ));
     }
 
     #[test]
