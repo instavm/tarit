@@ -25,6 +25,9 @@
 #include <net/route.h>
 #include <linux/random.h>
 #include <linux/vm_sockets.h>
+#include <ftw.h>
+#include <grp.h>
+#include <limits.h>
 #include <pty.h>
 #include <sys/mount.h>
 #include <sys/random.h>
@@ -49,6 +52,7 @@
  * fallback for kernels/hosts without a virtio-vsock device. */
 #define VMM_EXEC_VSOCK_PORT 1024
 #define VMM_PTY_VSOCK_PORT 1022
+#define VMM_SESSION_VSOCK_PORT 1021
 #define LINE_MAX_LEN 4096
 #define VSOCK_RECONNECT_BACKOFF_INITIAL_US 10000U
 #define VSOCK_RECONNECT_BACKOFF_MAX_US 1000000U
@@ -59,6 +63,47 @@
 #define PTY_FRAME_ERROR 3
 #define PTY_FRAME_START 4
 #define PTY_MAX_FRAME_LEN (16U * 1024U * 1024U)
+/* Agent sessions (tarit-proto `agent` module). One host-initiated stream per
+ * operation, framed like PTY streams: [type][u32 BE length][payload]. */
+#define SESSION_MAX_FRAME_LEN (1024U * 1024U)
+#define SESSION_CHUNK_BYTES (64U * 1024U)
+#define SESSION_MAX_LIST_FIELDS 4096U
+#define SESSION_EXIT_DRAIN_MS 250
+#define SESSION_EXIT_DRAIN_MAX_MS 2000U
+#define SESSION_FRAME_OPEN 1
+#define SESSION_FRAME_DATA 2
+#define SESSION_FRAME_END 3
+#define SESSION_FRAME_SIGNAL 4
+#define SESSION_FRAME_STARTED 16
+#define SESSION_FRAME_OUT 17
+#define SESSION_FRAME_ERR 18
+#define SESSION_FRAME_EXIT 19
+#define SESSION_FRAME_OK 20
+#define SESSION_FRAME_ERROR 21
+#define SESSION_OP_EXEC 1
+#define SESSION_OP_WRITE_FILE 2
+#define SESSION_OP_READ_FILE 3
+#define SESSION_OP_LIST_DIR 4
+#define SESSION_OP_STAT 5
+#define SESSION_OP_MKDIR 6
+#define SESSION_OP_REMOVE 7
+#define SESSION_OP_RENAME 8
+#define SESSION_FIELD_COMMAND 1
+#define SESSION_FIELD_ARG 2
+#define SESSION_FIELD_ENV 3
+#define SESSION_FIELD_CWD 4
+#define SESSION_FIELD_FLAGS 5
+#define SESSION_FIELD_PATH 6
+#define SESSION_FIELD_PATH2 7
+#define SESSION_FIELD_MODE 8
+#define SESSION_FIELD_OFFSET 9
+#define SESSION_FIELD_LENGTH 10
+#define SESSION_FIELD_UID 11
+#define SESSION_FIELD_GID 12
+#define SESSION_FLAG_STDIN (1U << 0)
+#define SESSION_FLAG_DETACH (1U << 1)
+#define SESSION_FLAG_PARENTS (1U << 2)
+#define SESSION_FLAG_RECURSIVE (1U << 3)
 #define EXEC_FRAME_MAGIC "VEX2"
 #define EXEC_FRAME_MAGIC_LEN 4U
 #define EXEC_FRAME_VERSION 2U
@@ -80,6 +125,8 @@
 #define CLONE_REPAIR_NONCE_BYTES (CLONE_REPAIR_SEED_BYTES + CLONE_REPAIR_ID_BYTES)
 #define CLONE_REPAIR_OK_V2 "TARIT_CLONE_REPAIR_V2_OK"
 #define CLONE_REPAIR_OK_V3 "TARIT_CLONE_REPAIR_V3_OK"
+#define CLONE_REPAIR_HOOK_SUFFIX ":hook"
+#define CLONE_REPAIR_OK_HOOK "TARIT_CLONE_REPAIR_V3_HOOK_OK"
 #define POST_FORK_HOOK_PATH "/usr/libexec/tarit/post-fork"
 #define CLONE_REPAIR_STAGE_PATH "/run/tarit/clone-repair-stage"
 
@@ -138,7 +185,7 @@ static int decode_hex_bytes(const char *encoded, unsigned char *output, size_t o
 
 static int decode_clone_repair_request(const char *command,
                                        unsigned char nonce[CLONE_REPAIR_NONCE_BYTES],
-                                       struct timespec *host_realtime, int *protocol_version) {
+                                       struct timespec *host_realtime, int *protocol_version, bool *require_hook) {
     size_t prefix_len;
     size_t timestamp_bytes;
     if (strncmp(command, CLONE_REPAIR_PREFIX_V3, CLONE_REPAIR_PREFIX_V3_LEN) == 0) {
@@ -154,7 +201,10 @@ static int decode_clone_repair_request(const char *command,
         return -1;
     }
     size_t expected_len = prefix_len + (CLONE_REPAIR_NONCE_BYTES + timestamp_bytes) * 2U;
-    if (strlen(command) != expected_len ||
+    size_t len = strlen(command);
+    *require_hook = *protocol_version == 3 && len == expected_len + sizeof(CLONE_REPAIR_HOOK_SUFFIX) - 1 &&
+                    strcmp(command + expected_len, CLONE_REPAIR_HOOK_SUFFIX) == 0;
+    if ((len != expected_len && !*require_hook) ||
         decode_hex_bytes(command + prefix_len, nonce, CLONE_REPAIR_NONCE_BYTES) < 0) {
         errno = EINVAL;
         return -1;
@@ -181,7 +231,23 @@ static int decode_clone_repair_request(const char *command,
     return 0;
 }
 
-static void set_clone_repair_stage(const char *stage) {
+struct repair_progress {
+    int fd;
+    uint64_t request_id;
+};
+
+static int send_exec_chunk(int fd, uint8_t kind, uint64_t request_id, const void *bytes, uint32_t len);
+
+static void set_clone_repair_stage(const struct repair_progress *progress, const char *stage) {
+    /* The VMM retains complete stderr frames even when this request times out
+     * and its socket is closed. Report only the fixed stage name. */
+    if (progress != NULL) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "stage=%s\n", stage);
+        if (n > 0 && (size_t)n < sizeof(line)) {
+            (void)send_exec_chunk(progress->fd, EXEC_FRAME_STDERR, progress->request_id, line, (uint32_t)n);
+        }
+    }
     int fd = open(CLONE_REPAIR_STAGE_PATH,
                   O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
@@ -190,11 +256,11 @@ static void set_clone_repair_stage(const char *stage) {
     (void)close(fd);
 }
 
-static int run_post_fork_hook(const char *clone_id) {
+static int run_post_fork_hook(const char *clone_id, bool required) {
     struct stat st;
     int hook_fd = open(POST_FORK_HOOK_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (hook_fd < 0) {
-        return errno == ENOENT ? 0 : -1;
+        return errno == ENOENT && !required ? 0 : -1;
     }
     if (fstat(hook_fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
         (st.st_mode & 0022) != 0 || (st.st_mode & 0111) == 0) {
@@ -258,7 +324,8 @@ static int run_post_fork_hook(const char *clone_id) {
     return 0;
 }
 
-static int repair_clone_entropy(const char *command, char clone_id[33], int *protocol_version) {
+static int repair_clone_entropy(const char *command, char clone_id[33], const char **response,
+                                const struct repair_progress *progress) {
     unsigned char nonce[CLONE_REPAIR_NONCE_BYTES];
     struct {
         int entropy_count;
@@ -270,23 +337,25 @@ static int repair_clone_entropy(const char *command, char clone_id[33], int *pro
     int boot_id_file = -1;
     int rc = -1;
     struct timespec host_realtime = {0};
+    int protocol_version;
+    bool require_hook;
 
     if (mkdir("/run/tarit", 0700) < 0 && errno != EEXIST) {
         goto out;
     }
-    set_clone_repair_stage("decode");
-    if (decode_clone_repair_request(command, nonce, &host_realtime, protocol_version) < 0) {
+    set_clone_repair_stage(progress, "decode");
+    if (decode_clone_repair_request(command, nonce, &host_realtime, &protocol_version, &require_hook) < 0) {
         goto out;
     }
-    if (*protocol_version == 3) {
-        set_clone_repair_stage("clock");
+    if (protocol_version == 3) {
+        set_clone_repair_stage(progress, "clock");
         if (clock_settime(CLOCK_REALTIME, &host_realtime) < 0) goto out;
     }
 
     pool.entropy_count = (int)(CLONE_REPAIR_SEED_BYTES * 8U);
     pool.buf_size = (int)CLONE_REPAIR_SEED_BYTES;
     memcpy(pool.buf, nonce, CLONE_REPAIR_SEED_BYTES);
-    set_clone_repair_stage("entropy");
+    set_clone_repair_stage(progress, "entropy");
     random_fd = open("/dev/random", O_RDWR | O_CLOEXEC);
     if (random_fd < 0 || ioctl(random_fd, RNDADDENTROPY, &pool) < 0 ||
         ioctl(random_fd, RNDRESEEDCRNG, 0) < 0) {
@@ -294,7 +363,7 @@ static int repair_clone_entropy(const char *command, char clone_id[33], int *pro
     }
     close(random_fd);
     random_fd = -1;
-    set_clone_repair_stage("identity");
+    set_clone_repair_stage(progress, "identity");
 
     /* The clone ID is a separate, non-secret part of the host nonce. Echoing
      * it proves that the exact repair request was consumed before admission. */
@@ -329,7 +398,7 @@ static int repair_clone_entropy(const char *command, char clone_id[33], int *pro
     }
     close(boot_id_file);
     boot_id_file = -1;
-    set_clone_repair_stage("boot-id");
+    set_clone_repair_stage(progress, "boot-id");
 
     /* A kernel boot_id is immutable and remains captured in VM RAM. Overlay it
      * with this incarnation ID before admission. On descendants the existing
@@ -345,11 +414,13 @@ static int repair_clone_entropy(const char *command, char clone_id[33], int *pro
             goto out;
         }
     }
-    set_clone_repair_stage("userspace");
-    if (run_post_fork_hook(clone_id) < 0) {
+    set_clone_repair_stage(progress, "userspace");
+    if (run_post_fork_hook(clone_id, require_hook) < 0) {
         goto out;
     }
-    set_clone_repair_stage("complete");
+    *response = require_hook ? CLONE_REPAIR_OK_HOOK :
+                protocol_version == 3 ? CLONE_REPAIR_OK_V3 : CLONE_REPAIR_OK_V2;
+    set_clone_repair_stage(progress, "complete");
     rc = 0;
 
 out:
@@ -851,10 +922,9 @@ static void run_command(int serial_fd, const char *command) {
     if (strncmp(command, CLONE_REPAIR_PREFIX_V2, CLONE_REPAIR_PREFIX_V2_LEN) == 0 ||
         strncmp(command, CLONE_REPAIR_PREFIX_V3, CLONE_REPAIR_PREFIX_V3_LEN) == 0) {
         char clone_id[33];
-        int protocol_version = 0;
-        if (repair_clone_entropy(command, clone_id, &protocol_version) == 0) {
-            const char *response = protocol_version == 3 ? CLONE_REPAIR_OK_V3 : CLONE_REPAIR_OK_V2;
-            serial_printf(serial_fd, "%s %s\n", response, clone_id);
+        const char *marker;
+        if (repair_clone_entropy(command, clone_id, &marker, NULL) == 0) {
+            serial_printf(serial_fd, "%s %s\n", marker, clone_id);
             serial_printf(serial_fd, "VMM_EXEC_EXIT=%d\n", 0);
         } else {
             serial_printf(serial_fd, "vmm-agent: clone repair failed: %s\n", strerror(errno));
@@ -1068,10 +1138,10 @@ static void run_command_chunked(int fd, uint64_t request_id, const char *command
     if (strncmp(command, CLONE_REPAIR_PREFIX_V2, CLONE_REPAIR_PREFIX_V2_LEN) == 0 ||
         strncmp(command, CLONE_REPAIR_PREFIX_V3, CLONE_REPAIR_PREFIX_V3_LEN) == 0) {
         char clone_id[33];
-        int protocol_version = 0;
-        if (repair_clone_entropy(command, clone_id, &protocol_version) == 0) {
+        const char *marker;
+        const struct repair_progress progress = { .fd = fd, .request_id = request_id };
+        if (repair_clone_entropy(command, clone_id, &marker, &progress) == 0) {
             char response[96];
-            const char *marker = protocol_version == 3 ? CLONE_REPAIR_OK_V3 : CLONE_REPAIR_OK_V2;
             int len = snprintf(response, sizeof(response), "%s %s\n", marker, clone_id);
             if (len > 0 && (size_t)len < sizeof(response)) {
                 (void)send_exec_chunk(fd, EXEC_FRAME_STDOUT, request_id, response, (uint32_t)len);
@@ -1626,7 +1696,7 @@ static int vsock_connect_host(void) {
     /* Never fall back to an ephemeral port: the host admits only privileged
      * source ports. Scan on reconnect to avoid a still-closing old binding. */
     for (unsigned int port = 1023; port > 0; port--) {
-        if (port == VMM_PTY_VSOCK_PORT) continue;
+        if (port == VMM_PTY_VSOCK_PORT || port == VMM_SESSION_VSOCK_PORT) continue;
         local.svm_port = port;
         if (bind(fd, (struct sockaddr *)&local, sizeof(local)) == 0) {
             bound = true;
@@ -2135,6 +2205,1060 @@ static void serve_pty_forever(void) {
     }
 }
 
+/* ---- Agent sessions ------------------------------------------------------
+ *
+ * The host opens one stream per operation to VMM_SESSION_VSOCK_PORT and the
+ * listener forks a handler for it, so sessions run side by side and none of
+ * them waits behind the serialized exec connection. The first frame is OPEN:
+ * an operation byte followed by [tag][u32 BE length][value] fields. */
+
+struct session_request {
+    uint8_t op;
+    char *command;
+    char **argv;
+    size_t argc;
+    char **env;
+    size_t envc;
+    char *cwd;
+    char *path;
+    char *path2;
+    uint32_t flags;
+    uint32_t mode;
+    bool has_mode;
+    uint64_t offset;
+    uint64_t length;
+    uint32_t uid;
+    bool has_uid;
+    uint32_t gid;
+    bool has_gid;
+};
+
+static int read_session_frame(int fd, uint8_t *type, unsigned char **payload, uint32_t *len) {
+    unsigned char header[5];
+    int rc = read_exact_fd(fd, header, sizeof(header));
+    if (rc != 0) {
+        return rc;
+    }
+    *type = header[0];
+    *len = ((uint32_t)header[1] << 24) | ((uint32_t)header[2] << 16) |
+           ((uint32_t)header[3] << 8) | (uint32_t)header[4];
+    if (*len > SESSION_MAX_FRAME_LEN) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    *payload = (unsigned char *)malloc((size_t)*len + 1U);
+    if (*payload == NULL) {
+        return -1;
+    }
+    rc = read_exact_fd(fd, *payload, *len);
+    if (rc != 0) {
+        free(*payload);
+        *payload = NULL;
+        return rc;
+    }
+    (*payload)[*len] = '\0';
+    return 0;
+}
+
+static int send_session_frame(int fd, uint8_t type, const void *payload, uint32_t len) {
+    return write_pty_frame(fd, type, payload, len);
+}
+
+static void send_session_error(int fd, int error, const char *what) {
+    unsigned char payload[4 + 512];
+    uint32_t code = error > 0 ? (uint32_t)error : 0U;
+    payload[0] = (unsigned char)((code >> 24) & 0xffU);
+    payload[1] = (unsigned char)((code >> 16) & 0xffU);
+    payload[2] = (unsigned char)((code >> 8) & 0xffU);
+    payload[3] = (unsigned char)(code & 0xffU);
+    int n = error > 0 ? snprintf((char *)payload + 4, 512, "%s: %s", what, strerror(error))
+                      : snprintf((char *)payload + 4, 512, "%s", what);
+    if (n < 0) {
+        n = 0;
+    }
+    if (n > 511) {
+        n = 511;
+    }
+    (void)send_session_frame(fd, SESSION_FRAME_ERROR, payload, 4U + (uint32_t)n);
+}
+
+static void send_session_u32(int fd, uint8_t type, uint32_t value) {
+    unsigned char payload[4];
+    payload[0] = (unsigned char)((value >> 24) & 0xffU);
+    payload[1] = (unsigned char)((value >> 16) & 0xffU);
+    payload[2] = (unsigned char)((value >> 8) & 0xffU);
+    payload[3] = (unsigned char)(value & 0xffU);
+    (void)send_session_frame(fd, type, payload, sizeof(payload));
+}
+
+static void send_session_ok(int fd, uint64_t value) {
+    unsigned char payload[8];
+    write_be64(payload, value);
+    (void)send_session_frame(fd, SESSION_FRAME_OK, payload, sizeof(payload));
+}
+
+static uint32_t read_be32(const unsigned char *in) {
+    return ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) | ((uint32_t)in[2] << 8) |
+           (uint32_t)in[3];
+}
+
+/* Copy one text field. A NUL inside it would silently shorten a path or an
+ * argument, so it is rejected. */
+static char *session_text_field(const unsigned char *value, uint32_t len) {
+    if (len > 0 && memchr(value, '\0', len) != NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+    char *copy = (char *)malloc((size_t)len + 1U);
+    if (copy == NULL) {
+        return NULL;
+    }
+    if (len > 0) {
+        memcpy(copy, value, len);
+    }
+    copy[len] = '\0';
+    return copy;
+}
+
+static int session_append(char ***list, size_t *count, char *item) {
+    if (item == NULL) {
+        return -1;
+    }
+    if (*count >= SESSION_MAX_LIST_FIELDS) {
+        free(item);
+        errno = E2BIG;
+        return -1;
+    }
+    /* One spare slot keeps the vector NULL-terminated for execvp. */
+    char **grown = (char **)realloc(*list, (*count + 2U) * sizeof(char *));
+    if (grown == NULL) {
+        free(item);
+        return -1;
+    }
+    grown[*count] = item;
+    grown[*count + 1U] = NULL;
+    *list = grown;
+    *count += 1U;
+    return 0;
+}
+
+/* Parse an OPEN payload. Unknown tags are skipped so an older agent accepts
+ * a newer host's optional fields. Returns 0, or -1 with errno set. The
+ * request's strings live until the handler process exits. */
+static int parse_session_open(const unsigned char *payload, uint32_t len, struct session_request *req) {
+    memset(req, 0, sizeof(*req));
+    if (len < 1U) {
+        errno = EINVAL;
+        return -1;
+    }
+    req->op = payload[0];
+    uint32_t at = 1U;
+    while (at < len) {
+        if (len - at < 5U) {
+            errno = EINVAL;
+            return -1;
+        }
+        uint8_t tag = payload[at];
+        uint32_t field_len = read_be32(payload + at + 1U);
+        at += 5U;
+        if (field_len > len - at) {
+            errno = EINVAL;
+            return -1;
+        }
+        const unsigned char *value = payload + at;
+        at += field_len;
+        char **text = NULL;
+        uint32_t *word = NULL;
+        bool *seen = NULL;
+        switch (tag) {
+        case SESSION_FIELD_COMMAND: text = &req->command; break;
+        case SESSION_FIELD_CWD: text = &req->cwd; break;
+        case SESSION_FIELD_PATH: text = &req->path; break;
+        case SESSION_FIELD_PATH2: text = &req->path2; break;
+        case SESSION_FIELD_ARG:
+            if (session_append(&req->argv, &req->argc, session_text_field(value, field_len)) < 0) {
+                return -1;
+            }
+            continue;
+        case SESSION_FIELD_ENV: {
+            char *entry = session_text_field(value, field_len);
+            if (entry == NULL) {
+                return -1;
+            }
+            char *equals = strchr(entry, '=');
+            if (equals == NULL || equals == entry) {
+                free(entry);
+                errno = EINVAL;
+                return -1;
+            }
+            if (session_append(&req->env, &req->envc, entry) < 0) {
+                return -1;
+            }
+            continue;
+        }
+        case SESSION_FIELD_FLAGS: word = &req->flags; break;
+        case SESSION_FIELD_MODE: word = &req->mode; seen = &req->has_mode; break;
+        case SESSION_FIELD_UID: word = &req->uid; seen = &req->has_uid; break;
+        case SESSION_FIELD_GID: word = &req->gid; seen = &req->has_gid; break;
+        case SESSION_FIELD_OFFSET:
+        case SESSION_FIELD_LENGTH:
+            if (field_len != 8U) {
+                errno = EINVAL;
+                return -1;
+            }
+            if (tag == SESSION_FIELD_OFFSET) {
+                req->offset = read_be64(value);
+            } else {
+                req->length = read_be64(value);
+            }
+            continue;
+        default:
+            continue;
+        }
+        if (text != NULL) {
+            free(*text);
+            *text = session_text_field(value, field_len);
+            if (*text == NULL) {
+                return -1;
+            }
+        } else {
+            if (field_len != 4U) {
+                errno = EINVAL;
+                return -1;
+            }
+            *word = read_be32(value);
+            if (seen != NULL) {
+                *seen = true;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Create `path` and every missing directory above it. */
+static int make_directories(const char *path, mode_t mode) {
+    size_t len = strlen(path);
+    if (len == 0 || len >= PATH_MAX) {
+        errno = len == 0 ? EINVAL : ENAMETOOLONG;
+        return -1;
+    }
+    char buf[PATH_MAX];
+    memcpy(buf, path, len + 1U);
+    for (char *p = buf + 1; *p != '\0'; p++) {
+        if (*p != '/') {
+            continue;
+        }
+        *p = '\0';
+        if (mkdir(buf, 0755) < 0 && errno != EEXIST) {
+            return -1;
+        }
+        *p = '/';
+    }
+    if (mkdir(buf, mode) < 0) {
+        struct stat st;
+        if (errno != EEXIST || stat(buf, &st) < 0) {
+            return -1;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            errno = ENOTDIR;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Split `path` into the directory that holds it. `dir` has PATH_MAX bytes. */
+static int parent_directory(const char *path, char *dir) {
+    size_t len = strlen(path);
+    if (len == 0 || len >= PATH_MAX) {
+        errno = len == 0 ? EINVAL : ENAMETOOLONG;
+        return -1;
+    }
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL) {
+        memcpy(dir, ".", 2);
+    } else if (slash == path) {
+        memcpy(dir, "/", 2);
+    } else {
+        memcpy(dir, path, (size_t)(slash - path));
+        dir[slash - path] = '\0';
+    }
+    return 0;
+}
+
+/* Follows symbolic links in the last component of `path`. `out` gets a path
+ * whose last component is not a link, or does not exist. A write uses it to
+ * replace the file a link points at and keep the link. */
+static int resolve_final_links(const char *path, char out[PATH_MAX]) {
+    size_t len = strlen(path);
+    if (len == 0 || len >= PATH_MAX) {
+        errno = len == 0 ? EINVAL : ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(out, path, len + 1);
+    for (int followed = 0; ; followed++) {
+        char target[PATH_MAX];
+        ssize_t n = readlink(out, target, sizeof(target));
+        if (n < 0) {
+            /* Not a link, or nothing there: the caller's own open reports it. */
+            return errno == EINVAL || errno == ENOENT ? 0 : -1;
+        }
+        if (followed == 40) {
+            errno = ELOOP;
+            return -1;
+        }
+        if (n == 0 || (size_t)n >= sizeof(target)) {
+            errno = n == 0 ? ENOENT : ENAMETOOLONG;
+            return -1;
+        }
+        target[n] = '\0';
+        if (target[0] == '/') {
+            memcpy(out, target, (size_t)n + 1);
+            continue;
+        }
+        char dir[PATH_MAX];
+        char joined[PATH_MAX];
+        if (parent_directory(out, dir) < 0) {
+            return -1;
+        }
+        int written = snprintf(joined, sizeof(joined), "%s/%s", dir, target);
+        if (written < 0 || (size_t)written >= sizeof(joined)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(out, joined, (size_t)written + 1);
+    }
+}
+
+/* Tell the session parent why the command could not be started. */
+static void report_exec_setup_failure(int status_fd, int stage, int error) {
+    int report[2] = { stage, error };
+    (void)write_all(status_fd, report, sizeof(report));
+    _exit(126);
+}
+
+static uint64_t session_now_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+        return 0;
+    }
+    return (uint64_t)now.tv_sec * 1000U + (uint64_t)now.tv_nsec / 1000000U;
+}
+
+static int open_command_pipe(int ends[2]) {
+    return pipe2(ends, O_CLOEXEC);
+}
+
+static void close_if_open(int *fd) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+/* Runs in the forked command child. Never returns. */
+static void session_exec_child(const struct session_request *req, bool want_stdin, bool detach,
+                               int in_read, int out_write, int err_write, int status_fd) {
+    /* Its own session and process group: a signal or a host hangup reaches
+     * everything the command started in the foreground. */
+    (void)setsid();
+    if (want_stdin && dup2(in_read, STDIN_FILENO) < 0) {
+        report_exec_setup_failure(status_fd, 0, errno);
+    }
+    if (detach) {
+        const char *log = (req->path != NULL && req->path[0] != '\0') ? req->path : "/dev/null";
+        int log_fd = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (log_fd < 0) {
+            report_exec_setup_failure(status_fd, 3, errno);
+        }
+        if (dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0) {
+            report_exec_setup_failure(status_fd, 3, errno);
+        }
+    } else if (dup2(out_write, STDOUT_FILENO) < 0 || dup2(err_write, STDERR_FILENO) < 0) {
+        report_exec_setup_failure(status_fd, 0, errno);
+    }
+    if (req->cwd != NULL && req->cwd[0] != '\0' && chdir(req->cwd) < 0) {
+        report_exec_setup_failure(status_fd, 1, errno);
+    }
+    if (req->has_uid || req->has_gid) {
+        gid_t gid = req->has_gid ? (gid_t)req->gid : (gid_t)req->uid;
+        if (setgroups(0, NULL) < 0 || setgid(gid) < 0) {
+            report_exec_setup_failure(status_fd, 2, errno);
+        }
+        if (req->has_uid && setuid((uid_t)req->uid) < 0) {
+            report_exec_setup_failure(status_fd, 2, errno);
+        }
+    }
+    if (getenv("PATH") == NULL) {
+        (void)setenv("PATH", DEFAULT_PATH, 1);
+    }
+    for (size_t i = 0; i < req->envc; i++) {
+        if (putenv(req->env[i]) != 0) {
+            report_exec_setup_failure(status_fd, 0, errno);
+        }
+    }
+    /* Closes every descriptor above stderr, the status pipe included: the
+     * parent reads its end of file as "setup succeeded". */
+    prepare_command_child(want_stdin);
+    if (req->argc > 0) {
+        execvp(req->argv[0], req->argv);
+        int error = errno;
+        dprintf(STDERR_FILENO, "tarit: %s: %s\n", req->argv[0], strerror(error));
+        _exit(error == ENOENT ? 127 : 126);
+    }
+    exec_command(req->command);
+    _exit(127);
+}
+
+static void session_exec(int fd, const struct session_request *req) {
+    bool detach = (req->flags & SESSION_FLAG_DETACH) != 0;
+    bool want_stdin = (req->flags & SESSION_FLAG_STDIN) != 0 && !detach;
+    bool has_command = req->command != NULL && req->command[0] != '\0';
+    if (has_command == (req->argc > 0)) {
+        send_session_error(fd, 0, "exec needs exactly one of a command line and an argument vector");
+        return;
+    }
+
+    int in_pipe[2] = { -1, -1 };
+    int out_pipe[2] = { -1, -1 };
+    int err_pipe[2] = { -1, -1 };
+    int status_pipe[2] = { -1, -1 };
+    if (open_command_pipe(status_pipe) < 0 || (want_stdin && open_command_pipe(in_pipe) < 0) ||
+        (!detach && (open_command_pipe(out_pipe) < 0 || open_command_pipe(err_pipe) < 0))) {
+        send_session_error(fd, errno, "pipe");
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        send_session_error(fd, errno, "fork");
+        return;
+    }
+    if (pid == 0) {
+        session_exec_child(req, want_stdin, detach, in_pipe[0], out_pipe[1], err_pipe[1],
+                           status_pipe[1]);
+    }
+    close_if_open(&status_pipe[1]);
+    close_if_open(&in_pipe[0]);
+    close_if_open(&out_pipe[1]);
+    close_if_open(&err_pipe[1]);
+
+    int report[2] = { 0, 0 };
+    if (read_exact_fd(status_pipe[0], report, sizeof(report)) == 0) {
+        static const char *const stages[] = { "start command", "chdir", "set user", "open log" };
+        const char *stage = (report[0] >= 0 && report[0] <= 3) ? stages[report[0]] : stages[0];
+        (void)wait_for_child(pid);
+        send_session_error(fd, report[1], stage);
+        return;
+    }
+    close_if_open(&status_pipe[0]);
+    send_session_u32(fd, SESSION_FRAME_STARTED, (uint32_t)pid);
+    if (detach) {
+        /* The command keeps running after this handler exits and is reaped by
+         * whichever process adopts it (this agent, when it is PID 1). */
+        return;
+    }
+
+    int in_fd = in_pipe[1];
+    int out_fd = out_pipe[0];
+    int err_fd = err_pipe[0];
+    if (in_fd >= 0) {
+        int flags = fcntl(in_fd, F_GETFL);
+        if (flags >= 0) {
+            (void)fcntl(in_fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+    int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+    unsigned char *pending = NULL;
+    uint32_t pending_len = 0;
+    uint32_t pending_off = 0;
+    bool stdin_ended = false;
+    bool exited = false;
+    bool host_gone = false;
+    int exit_code = 0;
+    uint64_t exited_at_ms = 0;
+    char *buf = (char *)malloc(SESSION_CHUNK_BYTES);
+    if (buf == NULL) {
+        host_gone = true;
+    }
+
+    while (!host_gone) {
+        if (!exited) {
+            int status;
+            pid_t reaped = waitpid(pid, &status, WNOHANG);
+            if (reaped == pid) {
+                exited = true;
+                exit_code = status_to_exit_code(status);
+            } else if (reaped < 0 && errno != EINTR) {
+                exited = true;
+                exit_code = 127;
+            }
+            if (exited) {
+                exited_at_ms = session_now_ms();
+            }
+        }
+        if (exited && ((out_fd < 0 && err_fd < 0) ||
+                       session_now_ms() - exited_at_ms >= SESSION_EXIT_DRAIN_MAX_MS)) {
+            break;
+        }
+        struct pollfd pfds[5];
+        pfds[0].fd = out_fd;
+        pfds[0].events = POLLIN;
+        pfds[1].fd = err_fd;
+        pfds[1].events = POLLIN;
+        /* Stop reading host frames while one waits to be written to the
+         * command: its stdin pipe is the only buffer between them. */
+        pfds[2].fd = fd;
+        pfds[2].events = (short)(POLLRDHUP | (pending == NULL ? POLLIN : 0));
+        pfds[3].fd = pending != NULL ? in_fd : -1;
+        pfds[3].events = POLLOUT;
+        pfds[4].fd = exited ? -1 : pidfd;
+        pfds[4].events = POLLIN;
+        for (size_t i = 0; i < 5; i++) {
+            pfds[i].revents = 0;
+        }
+        /* A command that exits may leave a background process holding its
+         * output pipes. Report the exit once they have been quiet for a
+         * moment, or after a bounded drain, instead of waiting for that
+         * process. Without a pidfd (kernels before 5.3) poll for the exit. */
+        int timeout = exited ? SESSION_EXIT_DRAIN_MS : (pidfd >= 0 ? -1 : 20);
+        int prc = poll(pfds, 5, timeout);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            host_gone = true;
+            break;
+        }
+        if (prc == 0) {
+            if (exited) {
+                break;
+            }
+            continue;
+        }
+
+        for (size_t i = 0; i < 2 && !host_gone; i++) {
+            if (pfds[i].fd < 0 || (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                continue;
+            }
+            ssize_t n = read(pfds[i].fd, buf, SESSION_CHUNK_BYTES);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+                continue;
+            }
+            if (n <= 0) {
+                close_if_open(i == 0 ? &out_fd : &err_fd);
+                continue;
+            }
+            if (send_session_frame(fd, i == 0 ? SESSION_FRAME_OUT : SESSION_FRAME_ERR, buf,
+                                   (uint32_t)n) < 0) {
+                host_gone = true;
+            }
+        }
+        if (host_gone) {
+            break;
+        }
+
+        if (pending != NULL && (pfds[3].revents & (POLLOUT | POLLHUP | POLLERR)) != 0) {
+            ssize_t n = write(in_fd, pending + pending_off, pending_len - pending_off);
+            if (n > 0) {
+                pending_off += (uint32_t)n;
+            } else if (n < 0 && errno != EINTR && errno != EAGAIN) {
+                /* The command closed its standard input. Discard the rest. */
+                pending_off = pending_len;
+                close_if_open(&in_fd);
+            }
+            if (pending_off >= pending_len) {
+                free(pending);
+                pending = NULL;
+                if (stdin_ended) {
+                    close_if_open(&in_fd);
+                }
+            }
+        }
+
+        if ((pfds[2].revents & POLLIN) != 0) {
+            uint8_t type = 0;
+            uint32_t len = 0;
+            unsigned char *payload = NULL;
+            if (read_session_frame(fd, &type, &payload, &len) != 0) {
+                host_gone = true;
+                break;
+            }
+            if (type == SESSION_FRAME_DATA && len > 0 && in_fd >= 0 && !stdin_ended) {
+                pending = payload;
+                pending_len = len;
+                pending_off = 0;
+                payload = NULL;
+            } else if (type == SESSION_FRAME_END) {
+                stdin_ended = true;
+                close_if_open(&in_fd);
+            } else if (type == SESSION_FRAME_SIGNAL && len == 1U && !exited) {
+                int signo = (int)payload[0];
+                if (signo >= 1 && signo <= 64) {
+                    (void)kill(-pid, signo);
+                }
+            }
+            free(payload);
+        } else if ((pfds[2].revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0) {
+            host_gone = true;
+        }
+    }
+
+    free(pending);
+    free(buf);
+    close_if_open(&in_fd);
+    close_if_open(&out_fd);
+    close_if_open(&err_fd);
+    if (pidfd >= 0) {
+        close(pidfd);
+    }
+    if (host_gone) {
+        /* The host gave up (timeout, cancelled request, VM restore). Do not
+         * leave the command running with nowhere to send its output. */
+        if (!exited) {
+            (void)kill(-pid, SIGKILL);
+            (void)wait_for_child(pid);
+        }
+        return;
+    }
+    send_session_u32(fd, SESSION_FRAME_EXIT, (uint32_t)exit_code);
+}
+
+static void session_write_file(int fd, const struct session_request *req) {
+    char dir[PATH_MAX];
+    char tmp[PATH_MAX];
+    char path[PATH_MAX];
+    if (req->path == NULL || parent_directory(req->path, dir) < 0) {
+        send_session_error(fd, errno ? errno : EINVAL, "write");
+        return;
+    }
+    if ((req->flags & SESSION_FLAG_PARENTS) != 0 && make_directories(dir, 0755) < 0) {
+        send_session_error(fd, errno, "create parent directories");
+        return;
+    }
+    /* Write to what a symbolic link points at, beside that file, so the link
+     * stays a link and its target is replaced like any other file. Opening
+     * the link itself would truncate the target before the upload is in. */
+    if (resolve_final_links(req->path, path) < 0 || parent_directory(path, dir) < 0) {
+        send_session_error(fd, errno, "write");
+        return;
+    }
+    struct stat before;
+    bool existed = lstat(path, &before) == 0;
+    if (existed && S_ISDIR(before.st_mode)) {
+        send_session_error(fd, EISDIR, "write");
+        return;
+    }
+    /* Replace a regular file atomically, so an interrupted upload leaves the
+     * old contents. Write through a device or a FIFO instead of replacing it
+     * with a regular file. */
+    bool replace = !existed || S_ISREG(before.st_mode);
+    int out = -1;
+    tmp[0] = '\0';
+    if (replace) {
+        int n = snprintf(tmp, sizeof(tmp), "%s/.tarit-upload-%ld", dir, (long)getpid());
+        if (n < 0 || (size_t)n >= sizeof(tmp)) {
+            send_session_error(fd, ENAMETOOLONG, "write");
+            return;
+        }
+        (void)unlink(tmp);
+        out = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    } else {
+        out = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+    }
+    if (out < 0) {
+        send_session_error(fd, errno, "open for writing");
+        return;
+    }
+
+    uint64_t total = 0;
+    int failure = 0;
+    bool complete = false;
+    while (!complete) {
+        uint8_t type = 0;
+        uint32_t len = 0;
+        unsigned char *payload = NULL;
+        if (read_session_frame(fd, &type, &payload, &len) != 0) {
+            /* The host went away mid-transfer: keep nothing. */
+            close(out);
+            if (replace) {
+                (void)unlink(tmp);
+            }
+            return;
+        }
+        if (type == SESSION_FRAME_DATA) {
+            if (failure == 0 && len > 0 && write_all(out, payload, len) < 0) {
+                failure = errno;
+            }
+            total += len;
+        } else if (type == SESSION_FRAME_END) {
+            complete = true;
+        }
+        free(payload);
+        if (failure != 0) {
+            break;
+        }
+    }
+    if (failure == 0 && replace) {
+        mode_t mode = req->has_mode ? (mode_t)(req->mode & 07777U)
+                                    : (existed ? (before.st_mode & 07777U) : 0644);
+        uid_t uid = req->has_uid ? (uid_t)req->uid : (existed ? before.st_uid : (uid_t)-1);
+        gid_t gid = req->has_gid ? (gid_t)req->gid : (existed ? before.st_gid : (gid_t)-1);
+        if (fchown(out, uid, gid) < 0 || fchmod(out, mode) < 0) {
+            failure = errno;
+        }
+    } else if (failure == 0 && req->has_mode && fchmod(out, (mode_t)(req->mode & 07777U)) < 0) {
+        failure = errno;
+    }
+    if (close(out) < 0 && failure == 0) {
+        failure = errno;
+    }
+    if (failure == 0 && replace && rename(tmp, path) < 0) {
+        failure = errno;
+    }
+    if (failure != 0) {
+        if (replace) {
+            (void)unlink(tmp);
+        }
+        send_session_error(fd, failure, "write");
+        return;
+    }
+    send_session_ok(fd, total);
+}
+
+static void session_read_file(int fd, const struct session_request *req) {
+    if (req->path == NULL) {
+        send_session_error(fd, EINVAL, "read");
+        return;
+    }
+    int in = open(req->path, O_RDONLY | O_CLOEXEC);
+    if (in < 0) {
+        send_session_error(fd, errno, "open");
+        return;
+    }
+    struct stat st;
+    if (fstat(in, &st) < 0) {
+        send_session_error(fd, errno, "stat");
+        close(in);
+        return;
+    }
+    /* A device or FIFO may never reach end of file. */
+    if (!S_ISREG(st.st_mode)) {
+        send_session_error(fd, S_ISDIR(st.st_mode) ? EISDIR : EINVAL, "read");
+        close(in);
+        return;
+    }
+    if (req->offset > 0 && lseek(in, (off_t)req->offset, SEEK_SET) < 0) {
+        send_session_error(fd, errno, "seek");
+        close(in);
+        return;
+    }
+    char *buf = (char *)malloc(SESSION_CHUNK_BYTES);
+    if (buf == NULL) {
+        send_session_error(fd, ENOMEM, "read");
+        close(in);
+        return;
+    }
+    uint64_t total = 0;
+    for (;;) {
+        size_t want = SESSION_CHUNK_BYTES;
+        if (req->length > 0) {
+            if (total >= req->length) {
+                break;
+            }
+            if (req->length - total < want) {
+                want = (size_t)(req->length - total);
+            }
+        }
+        ssize_t n = read(in, buf, want);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            send_session_error(fd, errno, "read");
+            free(buf);
+            close(in);
+            return;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (send_session_frame(fd, SESSION_FRAME_OUT, buf, (uint32_t)n) < 0) {
+            free(buf);
+            close(in);
+            return;
+        }
+        total += (uint64_t)n;
+    }
+    free(buf);
+    close(in);
+    send_session_ok(fd, total);
+}
+
+/* Append one directory entry record: kind, mode, uid, gid, size, mtime and
+ * a length-prefixed name. Returns the bytes written. `out` holds at least
+ * 31 + name_len bytes. */
+static size_t encode_dir_entry(unsigned char *out, const struct stat *st, const char *name,
+                               size_t name_len) {
+    out[0] = S_ISREG(st->st_mode) ? 'f' : S_ISDIR(st->st_mode) ? 'd' : S_ISLNK(st->st_mode) ? 'l' : 'o';
+    uint32_t mode = (uint32_t)(st->st_mode & 07777U);
+    uint32_t uid = (uint32_t)st->st_uid;
+    uint32_t gid = (uint32_t)st->st_gid;
+    for (int i = 0; i < 4; i++) {
+        out[1 + i] = (unsigned char)((mode >> (24 - 8 * i)) & 0xffU);
+        out[5 + i] = (unsigned char)((uid >> (24 - 8 * i)) & 0xffU);
+        out[9 + i] = (unsigned char)((gid >> (24 - 8 * i)) & 0xffU);
+    }
+    write_be64(out + 13, (uint64_t)st->st_size);
+    write_be64(out + 21, (uint64_t)(int64_t)st->st_mtime);
+    out[29] = (unsigned char)((name_len >> 8) & 0xffU);
+    out[30] = (unsigned char)(name_len & 0xffU);
+    if (name_len > 0) {
+        memcpy(out + 31, name, name_len);
+    }
+    return 31U + name_len;
+}
+
+static void session_list_dir(int fd, const struct session_request *req) {
+    if (req->path == NULL) {
+        send_session_error(fd, EINVAL, "list");
+        return;
+    }
+    DIR *dir = opendir(req->path);
+    if (dir == NULL) {
+        send_session_error(fd, errno, "open directory");
+        return;
+    }
+    unsigned char *buf = (unsigned char *)malloc(SESSION_CHUNK_BYTES);
+    if (buf == NULL) {
+        send_session_error(fd, ENOMEM, "list");
+        closedir(dir);
+        return;
+    }
+    size_t used = 0;
+    uint64_t count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        struct stat st;
+        if (fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            continue; /* removed while listing */
+        }
+        size_t name_len = strlen(entry->d_name);
+        if (used + 31U + name_len > SESSION_CHUNK_BYTES) {
+            if (send_session_frame(fd, SESSION_FRAME_OUT, buf, (uint32_t)used) < 0) {
+                free(buf);
+                closedir(dir);
+                return;
+            }
+            used = 0;
+        }
+        used += encode_dir_entry(buf + used, &st, entry->d_name, name_len);
+        count++;
+    }
+    closedir(dir);
+    if (used > 0 && send_session_frame(fd, SESSION_FRAME_OUT, buf, (uint32_t)used) < 0) {
+        free(buf);
+        return;
+    }
+    free(buf);
+    send_session_ok(fd, count);
+}
+
+static void session_stat(int fd, const struct session_request *req) {
+    struct stat st;
+    if (req->path == NULL || lstat(req->path, &st) < 0) {
+        send_session_error(fd, req->path == NULL ? EINVAL : errno, "stat");
+        return;
+    }
+    unsigned char record[31];
+    size_t len = encode_dir_entry(record, &st, "", 0);
+    if (send_session_frame(fd, SESSION_FRAME_OUT, record, (uint32_t)len) == 0) {
+        send_session_ok(fd, 1);
+    }
+}
+
+static int remove_tree_entry(const char *path, const struct stat *st, int type, struct FTW *ftw) {
+    (void)st;
+    (void)type;
+    (void)ftw;
+    return remove(path);
+}
+
+static bool path_is_root(const char *path) {
+    while (*path == '/') {
+        path++;
+    }
+    return *path == '\0';
+}
+
+static void session_remove(int fd, const struct session_request *req) {
+    struct stat st;
+    if (req->path == NULL || req->path[0] == '\0' || path_is_root(req->path)) {
+        send_session_error(fd, EINVAL, "remove");
+        return;
+    }
+    if (lstat(req->path, &st) < 0) {
+        send_session_error(fd, errno, "remove");
+        return;
+    }
+    int rc;
+    if (!S_ISDIR(st.st_mode)) {
+        rc = unlink(req->path);
+    } else if ((req->flags & SESSION_FLAG_RECURSIVE) != 0) {
+        /* Depth first, without following links or crossing into another
+         * filesystem mounted below the directory. */
+        rc = nftw(req->path, remove_tree_entry, 32, FTW_DEPTH | FTW_PHYS | FTW_MOUNT);
+    } else {
+        rc = rmdir(req->path);
+    }
+    if (rc != 0) {
+        send_session_error(fd, errno, "remove");
+        return;
+    }
+    send_session_ok(fd, 0);
+}
+
+static void handle_session_client(int fd) {
+    uint8_t type = 0;
+    uint32_t len = 0;
+    unsigned char *payload = NULL;
+    if (read_session_frame(fd, &type, &payload, &len) != 0) {
+        return;
+    }
+    struct session_request req;
+    if (type != SESSION_FRAME_OPEN) {
+        free(payload);
+        send_session_error(fd, 0, "expected OPEN frame");
+        return;
+    }
+    if (parse_session_open(payload, len, &req) < 0) {
+        int error = errno;
+        free(payload);
+        send_session_error(fd, error, "bad session request");
+        return;
+    }
+    free(payload);
+    switch (req.op) {
+    case SESSION_OP_EXEC:
+        session_exec(fd, &req);
+        break;
+    case SESSION_OP_WRITE_FILE:
+        session_write_file(fd, &req);
+        break;
+    case SESSION_OP_READ_FILE:
+        session_read_file(fd, &req);
+        break;
+    case SESSION_OP_LIST_DIR:
+        session_list_dir(fd, &req);
+        break;
+    case SESSION_OP_STAT:
+        session_stat(fd, &req);
+        break;
+    case SESSION_OP_MKDIR:
+        if (req.path == NULL || req.path[0] == '\0') {
+            send_session_error(fd, EINVAL, "mkdir");
+        } else {
+            mode_t mode = req.has_mode ? (mode_t)(req.mode & 07777U) : 0755;
+            int rc = (req.flags & SESSION_FLAG_PARENTS) != 0 ? make_directories(req.path, mode)
+                                                            : mkdir(req.path, mode);
+            if (rc < 0) {
+                send_session_error(fd, errno, "mkdir");
+            } else {
+                send_session_ok(fd, 0);
+            }
+        }
+        break;
+    case SESSION_OP_REMOVE:
+        session_remove(fd, &req);
+        break;
+    case SESSION_OP_RENAME:
+        if (req.path == NULL || req.path2 == NULL) {
+            send_session_error(fd, EINVAL, "rename");
+        } else if (rename(req.path, req.path2) < 0) {
+            send_session_error(fd, errno, "rename");
+        } else {
+            send_session_ok(fd, 0);
+        }
+        break;
+    default:
+        send_session_error(fd, ENOSYS, "unknown session operation");
+        break;
+    }
+}
+
+static int listen_host_vsock(unsigned int port) {
+    int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    struct sockaddr_vm addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.svm_family = AF_VSOCK;
+    addr.svm_cid = VMADDR_CID_ANY;
+    addr.svm_port = port;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 64) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void serve_sessions_forever(void) {
+    for (;;) {
+        int listen_fd = listen_host_vsock(VMM_SESSION_VSOCK_PORT);
+        if (listen_fd < 0) {
+            sleep_us(VSOCK_RECONNECT_BACKOFF_MAX_US);
+            continue;
+        }
+        for (;;) {
+            reap_pty_clients();
+            struct pollfd pfd;
+            pfd.fd = listen_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, 1000);
+            if (prc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (prc == 0) {
+                continue;
+            }
+            struct sockaddr_vm peer;
+            socklen_t peer_len = sizeof(peer);
+            memset(&peer, 0, sizeof(peer));
+            int fd = accept4(listen_fd, (struct sockaddr *)&peer, &peer_len, SOCK_CLOEXEC);
+            if (fd < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    continue;
+                }
+                break;
+            }
+            /* Sessions run commands and write files as root. Only the host
+             * may open one; a guest-local vsock client must not. */
+            if (!pty_peer_is_host(&peer, peer_len)) {
+                close(fd);
+                continue;
+            }
+            pid_t pid = fork();
+            if (pid == 0) {
+                close(listen_fd);
+                handle_session_client(fd);
+                close(fd);
+                _exit(0);
+            }
+            close(fd);
+        }
+        close(listen_fd);
+        sleep_us(VSOCK_RECONNECT_BACKOFF_INITIAL_US);
+    }
+}
+
 /* Serve exec over vsock forever: (re)connect to the host, announce readiness,
  * then run VMM_EXEC: commands until the connection drops, and reconnect. Runs in
  * a forked child so the serial loop remains an independent fallback. If there is
@@ -2253,6 +3377,7 @@ static int supervise_workers(bool is_init) {
     struct agent_worker workers[] = {
         {.name = "vsock exec", .serve = serve_vsock_forever},
         {.name = "vsock PTY", .serve = serve_pty_forever},
+        {.name = "vsock sessions", .serve = serve_sessions_forever},
         {.name = "serial", .serve = serve_serial_forever},
     };
     const size_t count = sizeof(workers) / sizeof(workers[0]);

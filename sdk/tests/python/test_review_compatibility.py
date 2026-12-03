@@ -6,11 +6,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
 import httpx
-from tarit_sdk.api.default import create_volume, get_health, list_snapshots
+from tarit_sdk.api.default import create_volume, exec_vm, get_health, list_snapshots
 from tarit_sdk.client import Client
 from tarit_sdk.errors import UnexpectedStatus
 from tarit_sdk.high_level import TaritClient, TaritDeadlineExceeded
 from tarit_sdk.models import CreateVolumeRequest, Volume
+from tarit_sdk.models.exec_request import ExecRequest
+from tarit_sdk.models.exec_result import ExecResult
 
 
 class CompatibilityTests(unittest.TestCase):
@@ -57,6 +59,35 @@ class CompatibilityTests(unittest.TestCase):
             result = create_volume.sync(client=client, body=request)
             self.assertIsInstance(result, Volume)
             self.assertEqual(result.provider, "nfs_v4_1_block")
+
+    def test_generated_exec_reads_buffered_and_streamed_responses(self):
+        events = (
+            'event: start\ndata: {"pid":7}\n\nevent: exit\ndata: {"exit_code":0,"timed_out":false,"duration_ms":3}\n\n'
+        )
+        result = {
+            "exit_code": 0,
+            "stdout": "hi\n",
+            "stderr": "",
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+            "duration_ms": 3,
+            "pid": 7,
+            "timed_out": False,
+        }
+
+        def handler(request):
+            if json.loads(request.content).get("stream"):
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=events)
+            return httpx.Response(200, json=result)
+
+        with httpx.Client(base_url="http://tarit.test", transport=httpx.MockTransport(handler)) as http:
+            client = Client(base_url="http://tarit.test", raise_on_unexpected_status=True).set_httpx_client(http)
+            buffered = exec_vm.sync_detailed(uuid4(), client=client, body=ExecRequest(command="echo hi"))
+            self.assertIsInstance(buffered.parsed, ExecResult)
+            self.assertEqual((buffered.parsed.stdout, buffered.parsed.pid), ("hi\n", 7))
+            # The spec types the streamed body as a string; it used to be read as JSON and fail.
+            streamed = exec_vm.sync_detailed(uuid4(), client=client, body=ExecRequest(command="echo hi", stream=True))
+            self.assertEqual(streamed.parsed, events)
 
     def test_slow_response_body_cannot_extend_sync_cleanup_deadline(self):
         finished = threading.Event()

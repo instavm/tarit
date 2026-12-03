@@ -73,7 +73,13 @@ impl BlkIoLoop {
                 "block I/O worker exited before quiescence",
             ));
         }
+        #[cfg(feature = "test-failpoints")]
+        self.device
+            .test_point(super::blk_transport::BlockTestPoint::BeforeWorkerPause);
         self.pause_req.store(true, Ordering::SeqCst);
+        #[cfg(feature = "test-failpoints")]
+        self.device
+            .test_point(super::blk_transport::BlockTestPoint::WorkerPauseRequested);
         self.wake_evt.write(1)?;
         let deadline = std::time::Instant::now() + QUIESCE_TIMEOUT;
         // Both flags are SeqCst, as are the worker's clear of `in_host_flush`

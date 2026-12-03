@@ -345,6 +345,8 @@ impl VsockExecChannel {
         let handle = std::thread::Builder::new()
             .name("vsock-exec-accept".into())
             .spawn(move || {
+                // This thread reads the guest agent's handshake bytes.
+                vmm_jailer::seccomp::SeccompProfile::helper().install_or_exit();
                 while !stop_t.load(Ordering::Relaxed) {
                     let mut pfds = [
                         libc::pollfd {
@@ -1306,6 +1308,20 @@ mod tests {
             _ => panic!("unexpected outcome"),
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn chunked_exec_keeps_repair_progress_without_a_completion_frame() {
+        let (mut host, mut guest) = UnixStream::pair().unwrap();
+        write_start(&mut guest, 11);
+        write_chunk(&mut guest, ExecFrameKind::Stderr, 11, b"stage=complete\n");
+
+        let outcome = run_exec_chunked_v2(&mut host, 11, "repair", Duration::from_millis(80), None);
+        assert!(matches!(
+            outcome,
+            RunExecOutcome::TimedOut { started: true, stdout, stderr, .. }
+                if stdout.is_empty() && stderr == "stage=complete\n"
+        ));
     }
 
     #[test]

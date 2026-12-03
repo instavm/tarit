@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import random
 import re
 import sqlite3
+import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 
 
@@ -27,6 +30,26 @@ PRIVATE_VM_FIELDS = {
 }
 SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 RESIDENT = {"running", "paused", "suspended"}
+# Live VM controls wait at most 100 ms for the VM's operation gate and answer
+# 409 with this reason when another operation still holds it; the caller is
+# expected to retry once that operation finishes (orch/README.md, operation
+# gate). A fork or snapshot holds the gate for its whole capture, which takes
+# hundreds of milliseconds, so a concurrent control on the same VM gets it.
+BUSY_CODE = "busy"
+# Servers older than the error `code` field only carry this text.
+BUSY_CONFLICT = "is busy with another operation"
+# Bound for retrying that answer: far longer than any one capture holds the
+# gate, short enough that a gate that is never released still fails the gate.
+BUSY_RETRY_SECONDS = 30.0
+BUSY_RETRY_PAUSE_SECONDS = 0.05
+
+
+def is_busy_conflict(status: int, payload: object) -> bool:
+    if status != 409 or not isinstance(payload, dict):
+        return False
+    if "code" in payload:
+        return payload["code"] == BUSY_CODE
+    return BUSY_CONFLICT in str(payload.get("error", ""))
 
 
 @dataclass
@@ -39,9 +62,10 @@ class Vm:
 class Gate:
     def __init__(self, base_url: str, api_key: str, database: str, vmm: str,
                  jail_uid_base: int, jail_uid_count: int, max_vms: int,
-                 max_snapshots: int) -> None:
+                 max_snapshots: int, *, tenant_assertion: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
+        self.tenant_assertion = tenant_assertion
         self.database = database
         self.vmm = os.path.realpath(vmm)
         self.jail_uid_base = jail_uid_base
@@ -59,19 +83,23 @@ class Gate:
     def request(self, method: str, path: str, body: object | None = None,
                 expected: int | set[int] = 200, timeout: int = 180):
         data = None if body is None else json.dumps(body).encode()
+        headers = {"X-API-Key": self.api_key, "Content-Type": "application/json"}
+        if self.tenant_assertion is not None:
+            headers["X-Tarit-On-Behalf-Of"] = self.tenant_assertion
         request = urllib.request.Request(
             self.base_url + path,
             data=data,
             method=method,
-            headers={"X-API-Key": self.api_key, "Content-Type": "application/json"},
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 status = response.status
                 payload = response.read()
         except urllib.error.HTTPError as error:
-            status = error.code
-            payload = error.read()
+            with error:
+                status = error.code
+                payload = error.read()
         allowed = {expected} if isinstance(expected, int) else expected
         if status not in allowed:
             raise AssertionError(
@@ -85,6 +113,54 @@ class Gate:
             return status, json.loads(payload)
         except json.JSONDecodeError as error:
             raise AssertionError(f"{method} {path}: non-JSON response: {payload!r}") from error
+
+    def request_through_busy(self, method: str, path: str, body: object | None = None,
+                             expected: int | set[int] = 200, timeout: int = 180):
+        """Send a request that races another operation on the same VM.
+
+        Retry only the documented busy-gate 409, and only for
+        BUSY_RETRY_SECONDS; any other 409 still fails. Returns
+        (status, payload, busy_retries).
+        """
+        allowed = {expected} if isinstance(expected, int) else set(expected)
+        assert 409 not in allowed, "a caller that accepts 409 must not retry it"
+        started = time.monotonic()
+        retries = 0
+        while True:
+            status, payload = self.request(method, path, body, allowed | {409}, timeout)
+            if status != 409:
+                break
+            waited = time.monotonic() - started
+            if not is_busy_conflict(status, payload):
+                raise AssertionError(
+                    f"{method} {path}: expected HTTP {sorted(allowed)}, got 409: {payload}"
+                )
+            if waited >= BUSY_RETRY_SECONDS:
+                raise AssertionError(
+                    f"{method} {path}: VM stayed busy for {waited:.1f}s "
+                    f"after {retries} retries: {payload}"
+                )
+            retries += 1
+            time.sleep(BUSY_RETRY_PAUSE_SECONDS)
+        if retries:
+            print(
+                f"busy-retry: {method} {path} -> {status} after {retries} busy "
+                f"retries in {time.monotonic() - started:.3f}s",
+                flush=True,
+            )
+        return status, payload, retries
+
+    @staticmethod
+    def check_snapshot_response(row: dict) -> None:
+        """An unnamed snapshot answers its opaque id and, once the VM already
+        descends from a snapshot, that parent's id (orch/docs/API.md). Nothing
+        else: no name was sent, and no path or host detail may appear."""
+        assert isinstance(row, dict), row
+        assert set(row) in ({"snapshot_id"}, {"snapshot_id", "parent_snapshot_id"}), row
+        uuid.UUID(row["snapshot_id"])
+        if "parent_snapshot_id" in row:
+            parent = str(uuid.UUID(row["parent_snapshot_id"]))
+            assert parent != str(uuid.UUID(row["snapshot_id"])), row
 
     @staticmethod
     def check_public_vm(row: dict, expected_status: str | None = None) -> None:
@@ -165,7 +241,7 @@ class Gate:
         )
         if expected != 200:
             return None
-        assert set(row) == {"snapshot_id"}, row
+        self.check_snapshot_response(row)
         snapshot_id = str(uuid.UUID(row["snapshot_id"]))
         self.snapshots[snapshot_id] = self.vms[vm_id].proof
         self.snapshot_balloon_targets[snapshot_id] = self.vms[vm_id].balloon_target_mib
@@ -277,18 +353,26 @@ class Gate:
         self.assert_proof(vm_id, self.vms[vm_id].proof)
 
     def concurrent_fork_fanout(self, source_id: str) -> list[str]:
-        """Two live forks must have isolated children and preserve the source."""
+        """Two live forks must have isolated children and preserve the source.
+
+        Each fork holds the source's operation gate while it captures, so the
+        later caller may be told the source is busy and retry. One caller must
+        win on its first attempt: otherwise something else held the gate.
+        """
         assert self.vms[source_id].status == "running"
         source_proof = self.vms[source_id].proof
         balloon_target = self.vms[source_id].balloon_target_mib
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             futures = [
                 pool.submit(
-                    self.request, "POST", f"/v1/vms/{source_id}/fork", {}, 201, 300
+                    self.request_through_busy, "POST", f"/v1/vms/{source_id}/fork",
+                    {}, 201, 300,
                 )
                 for _ in range(2)
             ]
-            results = [future.result(timeout=360) for future in futures]
+            outcomes = [future.result(timeout=360) for future in futures]
+        assert min(retries for _, _, retries in outcomes) == 0, outcomes
+        results = [(status, row) for status, row, _ in outcomes]
         child_ids: list[str] = []
         for status, row in results:
             assert status == 201 and row["source_vm_id"] == source_id, row
@@ -326,7 +410,11 @@ class Gate:
         return vm_id
 
     def concurrent_snapshot_delete(self, vm_id: str) -> str | None:
-        """Delete must be terminal even when a snapshot races it."""
+        """Delete must be terminal even when a snapshot races it.
+
+        A snapshot that wins the VM's operation gate makes the racing DELETE
+        busy until the capture finishes; the DELETE retries and then wins.
+        """
         proof = self.vms[vm_id].proof
         balloon_target = self.vms[vm_id].balloon_target_mib
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -335,26 +423,42 @@ class Gate:
                 {"diff": False}, {200, 404, 409}, 240,
             )
             delete_future = pool.submit(
-                self.request, "DELETE", f"/v1/vms/{vm_id}", None, 204, 240,
+                self.request_through_busy, "DELETE", f"/v1/vms/{vm_id}", None, 204, 240,
             )
             snapshot_status, snapshot_row = snapshot_future.result(timeout=300)
-            delete_status, _ = delete_future.result(timeout=300)
+            delete_status, _, _ = delete_future.result(timeout=300)
         assert delete_status == 204
         del self.vms[vm_id]
         self.deleted.add(vm_id)
         self.repeat_delete(vm_id)
         if snapshot_status != 200:
             return None
-        assert set(snapshot_row) == {"snapshot_id"}, snapshot_row
+        self.check_snapshot_response(snapshot_row)
         snapshot_id = str(uuid.UUID(snapshot_row["snapshot_id"]))
         self.snapshots[snapshot_id] = proof
         self.snapshot_balloon_targets[snapshot_id] = balloon_target
         return snapshot_id
 
     def database_rows(self, query: str, parameters=()):
-        with sqlite3.connect(self.database, timeout=10) as database:
+        with closing(sqlite3.connect(self.database, timeout=10)) as database, database:
             database.row_factory = sqlite3.Row
             return [dict(row) for row in database.execute(query, parameters)]
+
+    def is_vmm_exe(self, exe: str) -> bool:
+        """The configured VMM, or the private copy taritd stages into each jail
+        (``<jail>/vmm``, byte-identical to the configured binary)."""
+        if exe == self.vmm:
+            return True
+        if os.path.basename(exe) != "vmm" or "/tarit-" not in exe:
+            return False
+        if not hasattr(self, "_vmm_digest"):
+            with open(self.vmm, "rb") as f:
+                self._vmm_digest = hashlib.sha256(f.read()).digest()
+        try:
+            with open(exe, "rb") as f:
+                return hashlib.sha256(f.read()).digest() == self._vmm_digest
+        except OSError:
+            return False
 
     @staticmethod
     def process_exists(pid: int) -> bool:
@@ -393,7 +497,7 @@ class Gate:
             pid = int(row["pid"])
             assert pid not in resident_pids and self.process_exists(pid), (label, row)
             resident_pids.add(pid)
-            assert os.path.realpath(f"/proc/{pid}/exe") == self.vmm, (label, pid)
+            assert self.is_vmm_exe(os.path.realpath(f"/proc/{pid}/exe")), (label, pid)
             euid = os.stat(f"/proc/{pid}").st_uid
             assert self.jail_uid_base <= euid < self.jail_uid_base + self.jail_uid_count, (
                 label, pid, euid
@@ -432,7 +536,7 @@ class Gate:
             if not entry.isdigit():
                 continue
             try:
-                if os.path.realpath(f"/proc/{entry}/exe") == self.vmm:
+                if self.is_vmm_exe(os.path.realpath(f"/proc/{entry}/exe")):
                     pid = int(entry)
                     with open(f"/proc/{entry}/status", encoding="utf-8") as status_file:
                         status_fields = dict(
@@ -454,9 +558,41 @@ class Gate:
                 ancestor = proc_vmm[ancestor]
             assert ancestor in resident_pids, (label, pid, proc_vmm, resident_pids)
 
+    def live_status_during_exec(self, vm_id: str) -> None:
+        path = f"/v1/vms/{vm_id}"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            command = pool.submit(self.request, "POST", "/v1/execute", {
+                "vm_id": vm_id,
+                "command": "sleep 30 && echo status-probe-complete",
+                "timeout_ms": 45000,
+            })
+            # A busy balloon read confirms that exec owns this VM's gate.
+            deadline = time.monotonic() + 5
+            while self.request("GET", path + "/balloon", expected={200, 409})[0] != 409:
+                assert time.monotonic() < deadline, "exec never acquired the operation gate"
+                time.sleep(0.05)
+
+            prior_uptime = None
+            for _ in range(3):
+                start = time.monotonic()
+                _, status = self.request("GET", path + "/status", timeout=2)
+                elapsed_ms = (time.monotonic() - start) * 1000
+                assert not command.done(), "status waited for exec to finish"
+                assert status["state"] == "running" and status["vcpu_alive"], status
+                uptime = status["uptime_ms"]
+                assert prior_uptime is None or uptime > prior_uptime, status
+                print(f"live status during exec: {elapsed_ms:.1f} ms, uptime {uptime} ms",
+                      flush=True)
+                prior_uptime = uptime
+                time.sleep(0.1)
+            _, result = command.result()
+            assert result["status"] == "completed" and result["exit_code"] == 0, result
+            assert result["stdout"].strip() == "status-probe-complete", result
+
     def deterministic(self) -> None:
         print("== deterministic lifecycle transition table ==", flush=True)
         source = self.create("source-v1")
+        self.live_status_during_exec(source)
         assert self.balloon(source, 257) == -1
         assert self.balloon(source, 32) == 32
         self.assert_invariants("create")

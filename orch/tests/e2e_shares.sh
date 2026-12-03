@@ -2250,9 +2250,21 @@ write_vmm_launcher() {
   RACE_VMM_RELEASE="$(mktemp "$RUN_DIR/vmm-race-release.XXXXXX")" ||
     fail "could not allocate a VMM-race release path"
   rm -f -- "$RACE_VMM_ARM" "$RACE_VMM_READY" "$RACE_VMM_RELEASE"
-  cat >"$VMM_LAUNCHER" <<'SH'
-#!/usr/bin/env bash
-set -Eeuo pipefail
+  {
+    printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' '' \
+      '# taritd starts the VMM with an allowlisted environment. Re-exec with this' \
+      "# run's settings and ownership markers so /proc/<pid>/environ names the run." \
+      'if [[ -z "${TARIT_E2E_SHARES_RUN_ID:-}" ]]; then'
+    printf '  export %s=%q\n' \
+      TARIT_E2E_SHARES_RUN_ID "$RUN_ID" \
+      TARIT_E2E_SHARES_RUN_DIR "$RUN_DIR" \
+      TARIT_E2E_VMM_REAL "$VMM_BIN_REAL" \
+      TARIT_E2E_VMM_RACE_ARM "$RACE_VMM_ARM" \
+      TARIT_E2E_VMM_RACE_READY "$RACE_VMM_READY" \
+      TARIT_E2E_VMM_RACE_RELEASE "$RACE_VMM_RELEASE" \
+      TARIT_E2E_VMM_RACE_WAIT_SECS "${TARIT_E2E_VMM_RACE_WAIT_SECS:-20}"
+    printf '%s\n' '  exec "$0" "$@"' 'fi'
+    cat <<'SH'
 
 if [[ -n "${TARIT_E2E_VMM_RACE_ARM:-}" && -f "$TARIT_E2E_VMM_RACE_ARM" ]]; then
   : "${TARIT_E2E_VMM_RACE_READY:?missing deterministic race-ready path}"
@@ -2267,6 +2279,7 @@ fi
 
 exec "${TARIT_E2E_VMM_REAL:?missing real VMM path}" "$@"
 SH
+  } >"$VMM_LAUNCHER"
   chmod 0700 "$VMM_LAUNCHER"
   private_path "$VMM_LAUNCHER"
 }

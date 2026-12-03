@@ -4,7 +4,7 @@
 
 ## Required vs optional
 
-At least one API key is required. Configure it with `TARIT_API_KEY`, `TARIT_API_KEYS`, or `[api_keys]` in `TARIT_CONFIG`. In cluster mode, also set `TARIT_PEER_SECRET` to the same strong value on every node. All other daemon settings have code defaults, although host paths such as the VMM binary, kernel, and rootfs must still point to usable files for VM creation to work.
+At least one API key is required. Configure it with `TARIT_API_KEY`, `TARIT_API_KEYS`, or `[api_keys]` in `TARIT_CONFIG`. Fleet mode also needs a shared HMAC key and a dedicated peer listener. Configure a reachable HTTPS origin and peer certificates for the default mTLS transport. The VMM binary, kernel and rootfs must be readable at their configured paths.
 
 Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0`, `false`, `no`, or `off` for false. Invalid booleans fail startup.
 
@@ -13,11 +13,13 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_API_KEY` | string | unset | Single public API key. When set, it adds tenant `default`, role `admin`, and unlimited VM quota (`max_vms = 0`). Empty values are rejected. |
-| `TARIT_API_KEYS` | comma-separated string | unset | Multi-key config. Format is `key:tenant:role[:max_vms]`. `role` is `admin` or `user`. Omitted or `0` `max_vms` means unlimited. Entries are added to any TOML keys. |
-| `TARIT_LISTEN` | socket address | `0.0.0.0:8080` | HTTP bind address for public and internal routes. Invalid socket addresses are rejected. |
+| `TARIT_API_KEYS` | comma-separated string | unset | Multi-key config. Format is `key:tenant:role[:max_vms]`. `role` is `admin`, `user` or `service` (see [Service keys](#service-keys)). Omitted or `0` `max_vms` means unlimited. Entries are added to any TOML keys. |
+| `TARIT_SERVICE_SHELL_ACCESS` | bool | `false` | Enable native exec, PTY, SSH key registration and SSH gateway access for service tenants. Defaults to off in every mode, including production. See [Service keys](#service-keys). |
+| `TARIT_LISTEN` | socket address | `0.0.0.0:8080` | HTTP bind address for the public API. Peer routes (`/internal/v1/*`) are served only on `TARIT_PEER_LISTEN`. Invalid socket addresses are rejected. |
 | `TARIT_HOST_ID` | string | output of `hostname`, else `localhost` | Stable node identity used in local records and fleet ownership. |
-| `TARIT_RPC_ADDR` | string | `http://{listen.ip()}:{listen.port()}` | HTTP(S) origin advertised to peers. In cluster mode, set this to an address other nodes can reach; HTTPS is required unless insecure peer HTTP is explicitly enabled for development. |
+| `TARIT_RPC_ADDR` | string | `http://{listen.ip()}:{listen.port()}` | HTTP(S) origin advertised to peers. In cluster mode, set this to the address other nodes use to reach this node's `TARIT_PEER_LISTEN`; HTTPS is required unless insecure peer HTTP is explicitly enabled for development. |
 | `TARIT_VMM_BIN` | path | `vmm` (looked up on `PATH`) | Path to the rust-vmm based `vmm` binary. `~/` is expanded. |
+| `TARIT_VMM_AGENT` | path | first that exists: `guest/agent/vmm-agent` in the source tree of `TARIT_VMM_BIN`, `<prefix>/libexec/tarit/vmm-agent` next to it, `/usr/local/libexec/tarit/vmm-agent`, `/usr/libexec/tarit/vmm-agent` | Guest agent that `taritd image build` injects into new images. `~/` is expanded. |
 | `TARIT_KERNEL` | path | `/tmp/vmlinux.microvm` | Default guest kernel path used when a create request omits `kernel_path`. `make guest` writes the release kernel to `guest-assets/vmlinux`. `~/` is expanded. |
 | `TARIT_ROOTFS` | path | `/tmp/debian-rootfs.ext4` | Default rootfs path used when a create request omits `rootfs_path`. `~/` is expanded. |
 | `TARIT_ROOTFS_READONLY` | bool | `false` | Request read-only guest mount semantics (`ro` kernel cmdline). The host base is always immutable and every VM gets a private CoW overlay. |
@@ -26,13 +28,53 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | `TARIT_IMAGES_DIR` | path | `~/.taritd/images` | Directory for registered rootfs images. `~/` is expanded. |
 | `TARIT_CONFIG` | path | `~/.taritd/config.toml` | Optional TOML config file. Missing file is allowed. The default path expands `~/`; a path supplied in `TARIT_CONFIG` is used as given. |
 
+### Service keys
+
+A `service` key lets one trusted backend, such as a platform that keeps its own
+customer accounts, act for many tenants without holding an admin key. The key's
+`tenant` field is a namespace, for example `svc`. Every request made with the
+key must carry exactly one `X-Tarit-On-Behalf-Of: <namespace>.<name>` header,
+for example `X-Tarit-On-Behalf-Of: svc.acct-42`. Use the full tenant ID
+as the owner for VMs, snapshots, volumes, shares, execution results and keys.
+
+- A missing or out-of-namespace assertion returns `403`. A malformed or
+  repeated service assertion, or one longer than 256 bytes, returns `400`.
+  Direct keys ignore the assertion header.
+- The tenant's direct keys and service requests share VM counts and the same
+  API rate and concurrency budget. Delegation uses the tightest `max_vms` of
+  the tenant's user keys. For a tenant without a direct key, the service key's
+  `max_vms` applies separately to that tenant.
+- Service requests require owner equality on snapshot restore, follow normal
+  tenant image and host-path admission, and receive `403` on admin routes.
+  Usage and audit filtering uses a distinct `service:<key id>/<tenant>` ID.
+- Native exec, PTY and SSH key registration require
+  `TARIT_SERVICE_SHELL_ACCESS=1` for service requests. The SSH listener
+  applies this switch to every owner inside the service namespace, including
+  previously registered SSH keys, except that a tenant with its own `user` key
+  keeps SSH to VMs that no service request created (that key can already
+  exec on them). VMs attributed to a service key retain this protection after
+  key removal.
+- User keys may name tenants inside the namespace. Admin tenants must stay
+  outside it. The bare namespace is reserved and service namespaces cannot nest.
+- Upgrade all fleet members before enabling service keys. Configure the
+  namespace and shell policy consistently across management and peer listeners.
+
+Bind `TARIT_LISTEN` to a private address behind authenticated TLS termination.
+Restrict ingress to the trusted backend, and restrict the separate peer
+listener to fleet members. The backend can act for every tenant in its
+namespace and must derive the tenant ID from its own authenticated customer.
+
 ## Cluster and durability
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_DATABASE_URL` | string | unset | PostgreSQL fleet registry URL. Empty string is treated as unset. Setting this enables distributed fleet behavior. `TARIT_PRODUCTION=1` requires `sslmode=require` unless every host is a Unix socket, because the default `sslmode=prefer` silently falls back to plaintext. |
 | `TARIT_PEER_SECRET` | string | random local-only value | Key for short-lived, source/target-bound peer request HMACs. It is never sent on the wire. Explicit values must be at least 32 characters and cannot be `dev-peer-secret`; cluster mode requires this variable. |
-| `TARIT_ALLOW_INSECURE_PEER_HTTP` | bool | `false` | Permit `http://` peer origins in cluster mode. Use only on an isolated development network; production mode forbids it. When set, `TARIT_PEER_LISTEN` and an IP-literal `TARIT_RPC_ADDR` must be loopback or private (RFC 1918 / IPv6 unique-local `fc00::/7`; wildcard binds are refused), and startup logs a loud `INSECURE` warning. |
+| `TARIT_PEER_LISTEN` | socket address | unset | Dedicated listener for peer routes (`/internal/v1/*`). Required in cluster mode. It serves mutual TLS when the three `TARIT_PEER_TLS_*` variables are set, and plain HTTP only with `TARIT_ALLOW_INSECURE_PEER_HTTP=1`. |
+| `TARIT_PEER_TLS_CERT` | path | unset | PEM certificate chain this node presents on the peer listener and as a client to other nodes. Its SAN must match the `TARIT_RPC_ADDR` host, and it needs both the `serverAuth` and `clientAuth` extended key usages. |
+| `TARIT_PEER_TLS_KEY` | path | unset | PEM private key for `TARIT_PEER_TLS_CERT`. Must be a regular file, not a symbolic link, with no group or other permissions. |
+| `TARIT_PEER_TLS_CLIENT_CA` | path | unset | PEM CA bundle trusted for peer certificates in both directions: client certificates on this node's listener, and server certificates of the nodes it calls. The three `TARIT_PEER_TLS_*` variables must be set together. Cluster mode requires them unless `TARIT_ALLOW_INSECURE_PEER_HTTP=1`; `TARIT_PRODUCTION=1` always requires them. |
+| `TARIT_ALLOW_INSECURE_PEER_HTTP` | bool | `false` | Permit `http://` peer origins and a plain HTTP peer listener in cluster mode, without mutual TLS. Use only on an isolated development network; production mode forbids it, and it cannot be combined with the `TARIT_PEER_TLS_*` variables. When set, `TARIT_PEER_LISTEN` and an IP-literal `TARIT_RPC_ADDR` must be loopback or private (RFC 1918 / IPv6 unique-local `fc00::/7`; wildcard binds are refused), and startup logs a loud `INSECURE` warning. |
 | `TARIT_PRODUCTION` | bool | `false` | Enforce the strict production configuration gates, including per-VM PID and network namespaces. This does not by itself satisfy every release gate in `PRODUCTION_READINESS.md`. |
 | `TARIT_IMAGE_REQUIRE_SIGNATURE` | bool | `false` | Require registered OCI images to have been verified with the currently configured cosign public key. `TARIT_PRODUCTION=1` requires this setting. Non-admin production creates must name a registered image and cannot fall back to the raw node default rootfs. |
 | `TARIT_IMAGE_COSIGN_KEY` | path | unset | Trusted cosign public key used at image admission. The key is hashed into the immutable image record; rotating the configured key fences images admitted by the old policy until they are explicitly readmitted or the old key is restored. |
@@ -43,6 +85,15 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 
 `TARIT_RPC_ADDR` is listed in Core / identity because it is always present. In cluster mode it should be a stable private URL reachable by every peer.
 
+### Shared block volumes
+
+Set `TARIT_SHARED_BLOCK_PROVIDER=nfs_v4_1_block` with
+`TARIT_SHARED_BLOCK_ENDPOINT`, `TARIT_SHARED_BLOCK_EXPORT` and an absolute
+`TARIT_SHARED_BLOCK_MOUNT_ROOT`. `TARIT_SHARED_BLOCK_SECURITY` defaults to
+`sys` in development. Production requires `krb5p`. The per-volume size limit
+(`TARIT_SHARED_BLOCK_MAX_BYTES`) defaults to 1 TiB and the operation timeout
+(`TARIT_SHARED_BLOCK_TIMEOUT_MS`) to 20,000 ms. [Volume providers](SANDBOX-MIGRATION-AND-VOLUMES.md)
+
 ## Capacity and admission limits
 
 | Variable | Type | Default | Description |
@@ -51,10 +102,20 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | `TARIT_MAX_VCPUS` | u64 | `ceil(available_parallelism * TARIT_CPU_OVERCOMMIT)` | Local vCPU placement ceiling. If set, it overrides the derived ceiling. |
 | `TARIT_MAX_MEMORY_MIB` | u64 | host `MemTotal` in MiB (`65536` if `/proc/meminfo` is unreadable) | Local memory placement ceiling in MiB. |
 | `TARIT_ADMISSION_TIMEOUT_MS` | u64 | `60000` | Time a create operation may wait for capacity before admission gives up. |
+| `TARIT_API_MAX_IN_FLIGHT` | positive usize | `1024` | Node-wide authenticated handler concurrency limit. |
+| `TARIT_API_REQUESTS_PER_SECOND` | positive u64 | `5000` | Request rate used by API admission budgets. |
+| `TARIT_API_MAX_BODY_BYTES` | positive usize | `1048576` | Largest accepted API request body, in bytes. |
+| `TARIT_MAX_ASYNC_EXECUTIONS` | positive integer | `128` | Unfinished asynchronous commands per API node. Also bounded by `TARIT_API_MAX_IN_FLIGHT`. Excess submissions return 429 with `Retry-After: 1`. |
+| `TARIT_MAX_ASYNC_EXECUTIONS_PER_TENANT` | positive integer | `32` | Unfinished asynchronous commands per tenant on one API node, capped at half the node budget (at least one). Applies to admin keys too. |
+| `TARIT_MAX_ASYNC_EXECUTIONS_PER_VM` | positive integer | `4` | Unfinished asynchronous commands per VM on one API node. |
+| `TARIT_API_REQUEST_TIMEOUT_MS` | positive u64 | `180000` | API handler deadline in milliseconds. |
+| `TARIT_METRICS_EXPOSE_TENANT_LABELS` | bool | `false` | Expose tenant and VM identity labels on the admin metrics endpoint. |
 | `TARIT_CPU_OVERCOMMIT` | f64 | `4.0` | CPU overcommit ratio for the warm pool and for the derived `TARIT_MAX_VCPUS` when it is unset. |
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS` | positive usize | `1024` | Node-wide active guest PTY limit, shared by WebSocket PTYs and SSH gateway channels. |
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS_PER_TENANT` | positive usize | `128` | Active guest PTY limit for one authenticated tenant. Must be less than the node-wide limit so one tenant cannot consume every slot. |
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS_PER_VM` | positive usize | `16` | Active guest PTY limit for one VM. Must not exceed the per-tenant limit. |
+| `TARIT_AGENT_SESSIONS_PER_VM` | positive usize | `32` | Commands (`POST /v1/vms/{id}/exec`) and file transfers one VM serves at once. A request past the limit returns `429`. |
+| `TARIT_FILE_MAX_BYTES` | positive u64 | `536870912` | Largest body `PUT /v1/vms/{id}/files` accepts. A larger upload returns `422` and leaves the existing file in place. |
 
 ## Warm pool
 
@@ -64,6 +125,7 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | `TARIT_WARM_POOL_TARGET` | usize | `8` for the default class | Override the first warm-pool class target. |
 | `TARIT_WARM_POOL_ROOTFS` | path | unset | Override the first warm-pool class rootfs when non-empty. `~/` is expanded. |
 | `TARIT_WARM_POOL_IMAGE` | string | unset | Override the first warm-pool class image reference when non-empty after trimming. |
+| `TARIT_WARM_POOL_PREWARM` | string | unset | Command to run on the first class’s golden VM before capture. |
 | `TARIT_WARM_POOL_RESTORE` | bool | `true` | Restore-from-golden replenishment for the first class. For this variable, only `1` or `true` enables it; any other value refills by cold boot. |
 | `TARIT_WARM_POOL_LOW_WATERMARK` | usize | derived from target | Override the first class low watermark. Refill starts when depth is below this value. |
 | `TARIT_WARM_POOL_HIGH_WATERMARK` | usize | derived from target | Override the first class high watermark. Refill does not intentionally grow past this ceiling. |
@@ -162,7 +224,11 @@ The `TARIT_CONFIG` TOML schema does not define an `[autoscale]` table. Configure
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_ENABLE_NET` | bool | `false` | Enable per-VM tap devices, `/30` addressing, and NAT. Requires host networking privileges. |
-| `TARIT_GUEST_DNS` | comma-separated IPs (at most 3) | unset | Resolvers written to networked guests' `/etc/resolv.conf` at boot and whenever a restored or forked guest's network is repaired. Requires `TARIT_ENABLE_NET=1`. Egress to them still needs an allowlist entry. |
+| `TARIT_REQUIRE_POST_FORK_HOOK` | bool | `false` | Require a successful executable `/usr/libexec/tarit/post-fork` in every live restore, including forks, hibernation wakes and warm clones. Enable on every worker when guest credentials need repair. An installed hook must succeed in either mode. The hook runs before the guest has any network egress (a wake regains its saved allowlist only after repair succeeds), so it must not need the network. Managed restores require a VMM that acknowledges the requested policy. Required-hook mode also needs an updated guest agent in the saved image. |
+| `TARIT_GUEST_DNS` | comma-separated IPs (at most 3) | unset | Resolvers written to networked guests' `/etc/resolv.conf` at boot and whenever a restored or forked guest's network is repaired. Requires `TARIT_ENABLE_NET=1`. Egress to them still needs an allowlist entry. An IPv4 resolver inside a range guests can never reach (the built-in ranges below or `TARIT_DENY_EGRESS_CIDRS`) is rejected at startup; that includes the Azure-provided resolver `168.63.129.16`, so use a resolver outside those ranges. |
+| `TARIT_EGRESS_DNS_REFRESH_SECS` | integer, at least 5 | `30` | How often taritd resolves the host names in egress policies of running VMs again. The same resolvers as `TARIT_GUEST_DNS` are asked, or the host's resolver when that is unset. |
+| `TARIT_EGRESS_DNS_HOLD_SECS` | integer, at least 5 | `3600` | How long an address stays allowed after a lookup of an egress host name last returned it. Must not be shorter than the refresh interval. |
+| `TARIT_DENY_EGRESS_CIDRS` | comma-separated IPv4 CIDRs or addresses (at most 64) | unset | Infrastructure no guest may reach: the worker's own network, peered networks, management and storage endpoints. Every TAP drops these destinations, together with the built-in ranges (IPv4 link-local `169.254.0.0/16`, Azure WireServer `168.63.129.16`, the guest pool `172.16.0.0/16`), before routing or destination NAT, and no egress allowlist can open them. See [ISOLATION.md](ISOLATION.md#network-boundary). Each entry must be a network address (no host bits set); IPv6 is rejected because guests have no IPv6 path. Requires `TARIT_ENABLE_NET=1`. `TARIT_PRODUCTION=1` refuses to start when it is empty. |
 | `TARIT_NET_STATE` | path | next to `TARIT_DB` with `.net.json` appended to the DB file name | Persistent per-VM tap/IP slot state. With the default DB, this is `~/.taritd/fleet.db.net.json`. `~/` is expanded when set. |
 
 ## Access / SSH gateway
@@ -194,6 +260,18 @@ Tarit removes those headers plus the private-share token after gateway
 authorization. Guest applications needing an application credential must use
 `Authorization` or a different non-reserved header, never `X-API-Key`.
 
+Private shares of service tenants (an owner inside a service namespace, or a
+VM created through a service key) also strip the client's `Authorization` and
+`Cookie` headers by default. Other application headers still pass through when
+the allowlist is unset, and other private shares forward `Authorization` and
+`Cookie` as well. Set `TARIT_SHARE_PRIVATE_FORWARD_HEADERS` to decide exactly
+which client headers every private share forwards. `Authorization` and `Cookie`
+then reach the guest only when listed. For a fixed-port guest agent, set it to the headers the agent
+needs, for example `X-InstaVM-Token,Content-Type`. Both the ingress and owner
+gateways apply their lists. WebSocket subprotocol offers require
+`Sec-WebSocket-Protocol` when a list is set. Public shares forward client headers
+outside the control set.
+
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_SHARE_LISTEN` | socket address | unset (disabled) | Bind address for the guest port-share gateway. It is required to be a valid socket address when set. Enabling it also requires `TARIT_SHARE_DOMAIN` and `TARIT_SHARE_TOKEN_KEY`. |
@@ -202,6 +280,7 @@ authorization. Guest applications needing an application credential must use
 | `TARIT_SHARE_TOKEN_TTL_SECS` | positive integer seconds | `300` | Lifetime of an issued private-share token. |
 | `TARIT_SHARE_CONNECT_TIMEOUT_MS` | positive integer milliseconds | `10000` | Maximum time to establish an upstream HTTP or WebSocket connection to the guest. |
 | `TARIT_SHARE_IDLE_TIMEOUT_SECS` | positive integer seconds | `300` | Maximum idle period while proxying an HTTP body or WebSocket connection. |
+| `TARIT_SHARE_PRIVATE_FORWARD_HEADERS` | comma-separated header names | unset | Allowlist of client request headers a private share forwards to the guest. Unset forwards every header outside the control set, except `Authorization` and `Cookie` for shares of service tenants. An explicit list permits only its entries. An empty list removes all client headers. The gateway still adds its own `Forwarded`/`X-Forwarded-*` values, and WebSocket handshake headers are generated by the gateway. Names are case-insensitive. |
 
 Startup validation:
 
@@ -215,6 +294,10 @@ Startup validation:
   canonical unpadded base64url and decode to exactly 32 bytes.
 - Each timeout and TTL setting must be a positive integer. The token TTL must
   also fit UTC timestamp arithmetic.
+- `TARIT_SHARE_PRIVATE_FORWARD_HEADERS` entries must be valid header names and
+  cannot name a header the gateway always strips or rebuilds (`Host`,
+  `X-API-Key`, the share token, `X-Tarit-*`, `X-Peer-Secret`, proxy and
+  hop-by-hop headers, `Forwarded`, `X-Forwarded-*`, `X-Real-IP`).
 
 Use a wildcard DNS record and a wildcard certificate for
 `*.${TARIT_SHARE_DOMAIN}`. The checked-in
@@ -249,6 +332,7 @@ Supported top-level TOML sections are `[api_keys]` and `[warm_pool]`. Other daem
 [api_keys]
 "dev-admin-key" = { tenant = "default", role = "admin", max_vms = 0 }
 "tenant-a-key" = { tenant = "tenant-a", role = "user", max_vms = 20 }
+"backend-service-key" = { tenant = "svc", role = "service", max_vms = 5 } # max_vms per svc.* tenant
 
 [warm_pool]
 enabled = true                 # bool, default false
@@ -311,8 +395,12 @@ export TARIT_PEER_SECRET='replace-with-a-long-random-peer-secret'
 export TARIT_DATABASE_URL='postgres://user:password@postgres.example:5432/taritd?sslmode=require'
 export TARIT_HOST_ID='node-a'
 export TARIT_LISTEN='0.0.0.0:8080'
-# HTTPS endpoint supplied by the private peer TLS proxy.
+# Use this node's private IP, certificate and key.
+export TARIT_PEER_LISTEN='10.0.1.10:8443'
 export TARIT_RPC_ADDR='https://node-a.peer.example.com:8443'
+export TARIT_PEER_TLS_CERT='/etc/taritd/peer/node-a.pem'
+export TARIT_PEER_TLS_KEY='/etc/taritd/peer/node-a.key'
+export TARIT_PEER_TLS_CLIENT_CA='/etc/taritd/peer/ca.pem'
 export TARIT_VMM_BIN='/opt/taritd/bin/vmm'
 export TARIT_KERNEL='/var/lib/taritd/vmlinux'
 export TARIT_ROOTFS='/var/lib/taritd/rootfs.ext4'
@@ -325,14 +413,22 @@ export TARIT_MAX_MEMORY_MIB='65536'
 # export TARIT_RDS_CA_FILE="$HOME/.taritd/rds-global-bundle.pem"
 ```
 
-Nodes B and C should use the same API key, peer secret, database URL, VMM binary, kernel, and rootfs, but distinct `TARIT_HOST_ID`, `TARIT_RPC_ADDR`, `TARIT_SOCKET_DIR`, `TARIT_DB`, and usually `TARIT_IMAGES_DIR`.
-The HTTPS proxy must deny every route except `/internal/v1/*`, support WebSocket
-upgrades, and preserve the method, path, query, body, and `X-Tarit-*` headers
-exactly; `taritd` performs the request-HMAC authentication. Its certificate SAN
-must match the `TARIT_RPC_ADDR` host and chain to the WebPKI roots used by the
-built-in Rustls clients. There is no custom peer-CA setting yet. For an isolated
-development cluster without a compatible TLS proxy, use a private `http://`
-origin and set `TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
+Nodes B and C should use the same API key, peer secret, database URL, peer CA
+bundle, VMM binary, kernel, and rootfs, but distinct `TARIT_HOST_ID`,
+`TARIT_PEER_LISTEN`, `TARIT_RPC_ADDR`, peer certificate and key, `TARIT_SOCKET_DIR`,
+`TARIT_DB`, and usually `TARIT_IMAGES_DIR`.
+
+`TARIT_PEER_LISTEN` serves only `/internal/v1/*`, and `TARIT_LISTEN` does not
+serve those routes. Each peer request carries a request HMAC keyed by
+`TARIT_PEER_SECRET` and must come over a TLS connection whose client certificate
+is the one the sending node registered: at startup each node records the SHA-256
+of its leaf certificate in the fleet registry. A new leaf certificate takes effect
+when the node restarts. To rotate the CA, put the old and new CA in every node's
+bundle, move each node to a certificate from the new CA, then remove the old CA.
+
+For an isolated development cluster, omit the `TARIT_PEER_TLS_*` variables, use
+private `http://` origins and a private `TARIT_PEER_LISTEN`, and set
+`TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
 
 ## Startup validation rules
 
@@ -346,6 +442,12 @@ origin and set `TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
 - Cluster peer origins must use HTTPS unless
   `TARIT_ALLOW_INSECURE_PEER_HTTP=1`; production mode always forbids insecure
   peer HTTP.
+- Cluster mode requires `TARIT_PEER_LISTEN`: `fleet mode requires a dedicated TARIT_PEER_LISTEN`.
+- The three `TARIT_PEER_TLS_*` variables must be set together, and only with
+  `TARIT_PEER_LISTEN`. Cluster mode requires them unless
+  `TARIT_ALLOW_INSECURE_PEER_HTTP=1`: `fleet peer RPC requires mutual TLS
+  certificate, key, and client CA configuration`. `TARIT_PRODUCTION=1` always
+  requires them, and insecure peer HTTP cannot be combined with them.
 - With `TARIT_ALLOW_INSECURE_PEER_HTTP=1`, `TARIT_PEER_LISTEN` and an
   IP-literal `TARIT_RPC_ADDR` must be loopback or private (IPv4 RFC 1918, IPv6
   `fc00::/7`); a public or wildcard (`0.0.0.0`, `::`) address is refused with
@@ -358,11 +460,15 @@ origin and set `TARIT_ALLOW_INSECURE_PEER_HTTP=1` explicitly.
 - `TARIT_API_KEYS` entries reject empty keys and tenants: `TARIT_API_KEYS entries must not contain empty keys` and `TARIT_API_KEYS entries must not contain empty tenants`.
 - `TARIT_API_KEYS` `max_vms` must parse as `usize`: `TARIT_API_KEYS max_vms must be a non-negative integer`.
 - `TARIT_API_KEYS` must include at least one non-empty entry: `TARIT_API_KEYS must include at least one entry`.
-- API key roles must be `admin` or `user`: `API key role must be 'admin' or 'user'`.
+- API keys accept the roles `admin`, `user` and `service`.
+- Service namespaces cannot nest or contain admin tenants. Their bare names are reserved.
 - API keys from all sources must not be empty or duplicated: `API keys must not be empty` and `duplicate API key configured`.
 - Tenant IDs must be non-empty and contain only ASCII letters, digits, `.`, `_`, or `-`: `tenant id must not be empty` and `tenant id may only contain ASCII letters, digits, '.', '_', or '-'`.
 - Cluster mode requires a strong peer secret: `TARIT_PEER_SECRET must be set to a strong value when TARIT_DATABASE_URL is configured for a fleet`.
 - `TARIT_PRODUCTION=1` requires the per-VM jail, PID namespace, network
   namespace, cgroup, and path-staging controls to be enabled together.
+- `TARIT_PRODUCTION=1` requires a non-empty infrastructure deny list: `TARIT_PRODUCTION requires TARIT_DENY_EGRESS_CIDRS listing the worker network, peered networks and management/storage endpoints that guests must never reach`.
+- `TARIT_DENY_EGRESS_CIDRS` entries must be IPv4 network addresses: `TARIT_DENY_EGRESS_CIDRS entry {entry} is not an IPv4 CIDR`, `... is IPv6; guests are IPv4-only`, `... has host bits set; write {network}`, `... would deny every destination` (for `0.0.0.0/0`), and `TARIT_DENY_EGRESS_CIDRS allows at most 64 entries`. It needs networking: `TARIT_DENY_EGRESS_CIDRS requires TARIT_ENABLE_NET=1`.
+- A guest resolver must be reachable: `TARIT_GUEST_DNS resolver {address} is inside {cidr}, which guests can never reach; use a resolver outside the denied ranges`.
 - Warm-pool watermarks must be ordered: `warm-pool watermarks for {vcpus} vCPU/{memory_mib} MiB must satisfy hard_floor <= low_watermark <= target <= high_watermark (got {hard_floor} <= {low_watermark} <= {target} <= {high_watermark})`.
 - A warm-pool class cannot set both `image` and `rootfs`: `warm-pool class for {vcpus} vCPU/{memory_mib} MiB cannot set both image and rootfs`.
