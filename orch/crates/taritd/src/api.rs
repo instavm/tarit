@@ -2885,7 +2885,12 @@ async fn ensure_remote_repair_policy(
     let identity = identity.clone();
     tokio::task::spawn_blocking(move || peer.get_remote(&target, id, &identity))
         .await
-        .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+        .map_err(|e| OrchError::Internal(format!("join: {e}")))?
+        .map_err(|error| match error {
+            // Another tenant's VM answers as a missing one.
+            OrchError::Forbidden(_) => cluster::vm_not_found(state, id),
+            error => error,
+        })?;
     cluster::ensure_peer_repair_policy(state, rpc).await
 }
 
