@@ -239,6 +239,74 @@ fn backfill_legacy_runtime_layouts(
     Ok(())
 }
 
+// Startup reads the locally persisted attachment cache used to launch these
+// VMMs, so readoption can limit attached volumes as a cold launch does. A VM
+// whose attachments cannot be confirmed is still re-adopted, with limits on
+// its rootfs and overlay only, as before this cache was consulted.
+fn readopt_volume_configs(
+    config: &Config,
+    store: &Store,
+    records: &[tarit_types::VmRecord],
+) -> HashMap<Uuid, Vec<supervisor::VmDataVolumeConfig>> {
+    let mut result = HashMap::new();
+    if !config.vm_io_quota.is_configured() || config.vm_cgroup_parent.is_none() {
+        return result;
+    }
+    for record in records.iter().filter(|record| {
+        record.host_id == config.host_id
+            && matches!(
+                record.status,
+                VmStatus::Running | VmStatus::Paused | VmStatus::Suspended
+            )
+    }) {
+        let Some(owner) = record.owner_key.as_deref() else {
+            continue;
+        };
+        match readopt_vm_volume_configs(config, store, owner, record.id) {
+            Ok(volumes) => {
+                result.insert(record.id, volumes);
+            }
+            Err(error) => tracing::warn!(vm = %record.id, %error,
+                "re-adopting VM without attached-volume I/O limits"),
+        }
+    }
+    result
+}
+
+fn readopt_vm_volume_configs(
+    config: &Config,
+    store: &Store,
+    owner: &str,
+    vm_id: Uuid,
+) -> anyhow::Result<Vec<supervisor::VmDataVolumeConfig>> {
+    let attachments = store.list_vm_volume_attachments(owner, vm_id)?;
+    let mut volumes = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let volume = store.get_volume(owner, attachment.volume_id)?;
+        // Only a local block volume has a local device to limit. Reopening a
+        // network volume here would also mount it, and an unresponsive server
+        // could then hold up the readoption of every VM on this host.
+        if volume.provider != "local_block" {
+            continue;
+        }
+        let target = volume_provider::placement_target(config, &volume)?;
+        anyhow::ensure!(
+            volume.generation == attachment.volume_generation
+                && target.as_deref().is_none_or(|host| host == config.host_id),
+            "attachment {} cannot be recovered on this host",
+            volume.id
+        );
+        volumes.push(supervisor::VmDataVolumeConfig {
+            id: volume.id,
+            provider: volume.provider,
+            size_bytes: volume.size_bytes,
+            read_only: attachment.mode == tarit_types::VolumeAttachmentMode::ReadOnly,
+            generation: volume.generation,
+        });
+    }
+    Ok(volumes)
+}
+
 async fn run_server(
     mut config: Config,
     preflight_taps: Vec<String>,
@@ -332,8 +400,9 @@ async fn run_server(
     // mandatory: if it fails, startup aborts rather than serve stale durable
     // Running/Paused/Suspended records for VMs that no longer exist.
     {
+        let volumes = readopt_volume_configs(&config, &store, &persisted_vms);
         let failures = supervisor
-            .readopt_running_vms(&mut persisted_vms)
+            .readopt_running_vms(&mut persisted_vms, &volumes)
             .await
             .context("re-adopt locally owned VMMs")?;
         let failed_ids = failures
@@ -561,7 +630,7 @@ async fn run_server(
         // request. A previous process with the same host_id is fenced as soon
         // as this transaction commits.
         fleet
-            .upsert_host(&initial_host)
+            .upsert_host_with_repair_policy(&initial_host, config.require_post_fork_hook)
             .await
             .context("publish initial host boot session")?;
         // SQLite and the local read cache already contain the restart-fenced
@@ -1761,6 +1830,7 @@ async fn shutdown_signal() -> &'static str {
 async fn shutdown_sweep(state: &AppState, reason: &'static str) -> anyhow::Result<()> {
     let started = Instant::now();
     if !state.config.reap_on_shutdown {
+        state.supervisor.wait_all_owned_tasks().await?;
         tracing::warn!(
             reason = reason,
             "shutdown drain summary: local VM reaping disabled by TARIT_REAP_ON_SHUTDOWN"
@@ -1811,7 +1881,11 @@ fn spawn_fleet_sync(
                 cap.free_vcpus,
                 cap.free_memory_mib,
             );
-            if fleet.upsert_host(&host).await.is_err() {
+            if fleet
+                .upsert_host_with_repair_policy(&host, config.require_post_fork_hook)
+                .await
+                .is_err()
+            {
                 tracing::warn!("fleet heartbeat failed");
                 continue;
             }
@@ -1996,6 +2070,74 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn readoption_loads_tenant_scoped_persisted_volume_attachments() {
+        use tarit_types::{
+            VmVolumeAttachmentRecord, VolumeAttachmentMode, VolumeCapabilities, VolumeRecord,
+            VolumeStatus, VolumeStorageClass,
+        };
+        let mut config = test_config();
+        config.vm_cgroup_parent = Some("/unused/test-cgroups".into());
+        config.vm_io_quota.read_bps_max = Some(1048576);
+        let store = Store::open(":memory:").unwrap();
+        let id = Uuid::new_v4();
+        let record = legacy_active_record(&config, id, PathBuf::from("socket"), Some(42));
+        let now = tarit_types::Timestamp::now();
+        let volume = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: "disk".into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4194304,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: false,
+            },
+            host_id: Some(config.host_id.clone()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_volume(&volume).unwrap();
+        store.insert_vm(&record).unwrap();
+        store
+            .bind_vm_volumes(&[VmVolumeAttachmentRecord {
+                vm_id: id,
+                volume_id: volume.id,
+                device_index: 0,
+                owner_key: "tenant-a".into(),
+                mode: VolumeAttachmentMode::ReadOnly,
+                volume_generation: 1,
+                created_at: now,
+            }])
+            .unwrap();
+        let configs = readopt_volume_configs(&config, &store, std::slice::from_ref(&record));
+        let recovered = &configs[&id];
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, volume.id);
+        assert_eq!(recovered[0].generation, 1);
+        assert!(recovered[0].read_only);
+        let mut other_tenant = record.clone();
+        other_tenant.owner_key = Some("tenant-b".into());
+        assert!(readopt_volume_configs(&config, &store, &[other_tenant])[&id].is_empty());
+        let mut wrong_host = config.clone();
+        wrong_host.host_id = "other-host".into();
+        let mut moved = record;
+        moved.host_id = wrong_host.host_id.clone();
+        // A VM whose attachment cannot be confirmed is still re-adopted, with
+        // limits on its rootfs and overlay only.
+        assert!(!readopt_volume_configs(&wrong_host, &store, &[moved]).contains_key(&id));
     }
 
     #[test]
@@ -2231,7 +2373,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(supervisor.readopt_running_vms(&mut records))
+            .block_on(supervisor.readopt_running_vms(&mut records, &HashMap::new()))
             .unwrap();
         server.join().unwrap();
         assert!(warnings.is_empty());
@@ -2417,6 +2559,36 @@ mod tests {
         wait_for_shutdown(shutdown_rx).await;
         event(&events, name);
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_without_reaping_waits_for_owned_work() {
+        let mut state = test_state();
+        state.config.reap_on_shutdown = false;
+        let task = state
+            .supervisor
+            .begin_owned_task(Uuid::new_v4(), supervisor::SpawnPurpose::Live)
+            .unwrap();
+        state.supervisor.begin_shutdown();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut sweep = Box::pin(shutdown_sweep(&state, "test"));
+                let pending = futures_util::poll!(&mut sweep).is_pending();
+                state.supervisor.finish_owned_task(
+                    &task,
+                    Err(tarit_types::OrchError::Internal("restore failed".into())),
+                );
+                assert!(pending, "shutdown returned while the worker was registered");
+                assert!(sweep
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("restore failed"));
+                assert!(!task.is_cancelled());
+            });
     }
 
     #[tokio::test]

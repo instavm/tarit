@@ -17,5 +17,9 @@ serde_json.workspace = true
 postcard.workspace = true
 crc32fast.workspace = true
 
+[dev-dependencies]
+# Property-based robustness tests (tests/robustness.rs).
+proptest = { version = "1", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true
