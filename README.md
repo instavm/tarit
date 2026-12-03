@@ -175,6 +175,8 @@ Then create and drive VMs over HTTP, and scale to a multi-node cluster:
   [orch/docs/CONFIGURATION.md](orch/docs/CONFIGURATION.md)
 - Architecture and HTTP API: [orch/docs/ARCHITECTURE.md](orch/docs/ARCHITECTURE.md),
   [orch/docs/API.md](orch/docs/API.md)
+- Sandboxes for agents (exec, files, checkpoints, forks, idle sleep, egress):
+  [orch/docs/SANDBOX.md](orch/docs/SANDBOX.md), SDKs in [sdk/README.md](sdk/README.md)
 - Multi-node cluster, failover, autoscaling: [orch/docs/RESILIENCE.md](orch/docs/RESILIENCE.md),
   [orch/docs/AUTOSCALING.md](orch/docs/AUTOSCALING.md)
 - Usage stats and audit trail: [orch/docs/USAGE-AND-AUDIT.md](orch/docs/USAGE-AND-AUDIT.md)
@@ -201,6 +203,8 @@ tested, and consumed on its own. Both depend on `proto/` for the wire types.
   [orch/docs/CONFIGURATION.md](orch/docs/CONFIGURATION.md)
 - Orchestrator architecture + API: [orch/docs/ARCHITECTURE.md](orch/docs/ARCHITECTURE.md),
   [orch/docs/API.md](orch/docs/API.md)
+- Sandboxes for agents, with the SDKs: [orch/docs/SANDBOX.md](orch/docs/SANDBOX.md),
+  [sdk/README.md](sdk/README.md)
 - Resilience and scale (tested scenarios): [orch/docs/RESILIENCE.md](orch/docs/RESILIENCE.md)
 - Usage stats and audit trail: [orch/docs/USAGE-AND-AUDIT.md](orch/docs/USAGE-AND-AUDIT.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)

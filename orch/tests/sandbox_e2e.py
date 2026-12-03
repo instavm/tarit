@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""End-to-end check of the sandbox API against a running taritd, through the Python SDK.
+
+It covers what unit tests cannot: commands and files in a real guest, a checkpoint
+tree with in-place rollback, forks of a running VM, hibernate and wake, the idle
+timeout, and (with --net) egress by host name.
+
+Run it on a KVM host with taritd up and an image whose guest agent is from the
+same build as taritd:
+
+    TARIT_URL=http://127.0.0.1:8080 TARIT_API_KEY=... \\
+        uv run --project sdk/python python orch/tests/sandbox_e2e.py
+
+    ... sandbox_e2e.py --only exec,files      # some stages
+    ... sandbox_e2e.py --net                  # also egress; needs TARIT_ENABLE_NET=1
+                                              # on the server and outbound access
+    ... sandbox_e2e.py --keep                 # leave VMs and checkpoints for inspection
+
+`orch/tests/e2e_sandbox.sh` starts a throwaway taritd and runs this against it.
+
+Guest commands use only sh and coreutils. Every stage makes its own sandbox, so
+stages can run alone. The process exits 0 only if every check in every selected
+stage passed; everything it created is deleted unless --keep is given.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from tarit_sdk.high_level import TaritApiError, TaritClient
+from tarit_sdk.sandbox import (
+    Checkpoint,
+    Exited,
+    Sandbox,
+    Started,
+    Stderr,
+    Stdout,
+)
+
+
+class CheckFailed(Exception):
+    pass
+
+
+class Run:
+    """Shared state of one run: the client, what was created, what failed."""
+
+    def __init__(self, client: TaritClient, args: argparse.Namespace) -> None:
+        self.client = client
+        self.args = args
+        self.sandboxes: list[Sandbox] = []
+        self.checkpoints: list[Checkpoint] = []
+        self.failures: list[str] = []
+        self.stage = ""
+        self.checks = 0
+
+    def sandbox(self, **options: Any) -> Sandbox:
+        if self.args.memory_mib is not None:
+            options.setdefault("memory_mib", self.args.memory_mib)
+        if self.args.image is not None:
+            options.setdefault("image", self.args.image)
+        started = time.monotonic()
+        sandbox = Sandbox.create(client=self.client, **options)
+        self.sandboxes.append(sandbox)
+        self.note(f"created {sandbox.id} in {time.monotonic() - started:.2f}s")
+        return sandbox
+
+    def adopt(self, *sandboxes: Sandbox) -> None:
+        self.sandboxes.extend(sandboxes)
+
+    def remember(self, checkpoint: Checkpoint) -> Checkpoint:
+        self.checkpoints.append(checkpoint)
+        return checkpoint
+
+    def note(self, message: str) -> None:
+        print(f"    {message}", flush=True)
+
+    def check(self, condition: bool, what: str, detail: object = None) -> None:
+        """Record one check. A failure is reported and the stage carries on."""
+        self.checks += 1
+        if condition:
+            print(f"  ok   {what}", flush=True)
+            return
+        suffix = "" if detail is None else f": {detail!r}"
+        print(f"  FAIL {what}{suffix}", flush=True)
+        self.failures.append(f"{self.stage}: {what}{suffix}")
+
+    def need(self, condition: bool, what: str, detail: object = None) -> None:
+        """A check the rest of the stage depends on: a failure ends the stage."""
+        self.check(condition, what, detail)
+        if not condition:
+            raise CheckFailed(what)
+
+    def vm_count(self) -> int:
+        """How many VMs the tenant has. Only meaningful when nothing else uses the server."""
+        response = self.client.raw.get_httpx_client().get("/v1/vms")
+        response.raise_for_status()
+        listed: list[object] = response.json()
+        return len(listed)
+
+    def refused(self, status: int, what: str, action: Callable[[], object]) -> None:
+        try:
+            result = action()
+        except TaritApiError as error:
+            self.check(error.status_code == status, f"{what} is refused with {status}", str(error))
+        else:
+            self.check(False, f"{what} is refused with {status}", result)
+
+
+def alive(sandbox: Sandbox, pid: int) -> bool:
+    return sandbox.run(f"kill -0 {pid}").ok
+
+
+def wait_for(condition: Callable[[], bool], seconds: float, interval: float = 0.5) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(interval)
+    return condition()
+
+
+# --- stages ---
+
+
+def stage_exec(run: Run) -> None:
+    sbx = run.sandbox()
+
+    result = sbx.run("echo hello; echo oops >&2; exit 7")
+    run.check(result.stdout == "hello\n", "stdout is captured on its own", result.stdout)
+    run.check(result.stderr == "oops\n", "stderr is captured on its own", result.stderr)
+    run.check(result.exit_code == 7 and not result.ok, "a non-zero exit status is reported", result.exit_code)
+
+    result = sbx.run(["printf", "%s|%s", "a b", "$HOME"])
+    run.check(result.stdout == "a b|$HOME", "an argument vector runs without a shell", result.stdout)
+
+    result = sbx.run("echo $GREETING; pwd; cat", env={"GREETING": "hi"}, cwd="/tmp", stdin="from stdin")
+    run.check(result.stdout == "hi\n/tmp\nfrom stdin", "env, cwd and stdin reach the command", result.stdout)
+
+    result = sbx.run("head -c 3 | od -An -tx1", stdin=b"\x00\xff\x10")
+    run.check(result.stdout.split() == ["00", "ff", "10"], "binary stdin arrives unchanged", result.stdout)
+
+    started = time.monotonic()
+    result = sbx.run("echo before; sleep 30", timeout=1)
+    elapsed = time.monotonic() - started
+    run.check(result.timed_out and result.exit_code is None, "a command past its timeout is killed", result)
+    run.check(result.stdout == "before\n", "output from before the timeout is kept", result.stdout)
+    run.check(elapsed < 10, "the timeout returns promptly", f"{elapsed:.1f}s")
+
+    run.refused(404, "a missing working directory", lambda: sbx.run("true", cwd="/no/such/dir"))
+
+    outputs: dict[int, str] = {}
+
+    def job(index: int) -> None:
+        outputs[index] = sbx.run(f"sleep 2; echo job-{index}").stdout
+
+    started = time.monotonic()
+    threads = [threading.Thread(target=job, args=(index,)) for index in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    elapsed = time.monotonic() - started
+    run.check(outputs == {index: f"job-{index}\n" for index in range(6)}, "six commands at once all finish", outputs)
+    run.check(elapsed < 8, "they ran concurrently, not one after another", f"{elapsed:.1f}s for 6 x 2s")
+
+    seen: list[tuple[float, object]] = []
+    started = time.monotonic()
+    for event in sbx.stream("echo one; sleep 2; echo two; echo err >&2; exit 3"):
+        seen.append((time.monotonic() - started, event))
+    events = [event for _, event in seen]
+    run.check(isinstance(events[0], Started) and events[0].pid > 0, "a stream starts with the pid", events[:1])
+    stdout = "".join(event.data for event in events if isinstance(event, Stdout))
+    stderr = "".join(event.data for event in events if isinstance(event, Stderr))
+    run.check(stdout == "one\ntwo\n" and stderr == "err\n", "a stream carries stdout and stderr", (stdout, stderr))
+    last = events[-1]
+    run.check(isinstance(last, Exited) and last.exit_code == 3, "a stream ends with the exit status", last)
+    first_output = next((at for at, event in seen if isinstance(event, Stdout)), None)
+    run.check(
+        first_output is not None and seen[-1][0] - first_output > 1.0,
+        "output arrives while the command is still running",
+        [f"{at:.2f}" for at, _ in seen],
+    )
+
+    stream = sbx.stream("sleep 300")
+    first = next(stream)
+    stream.close()
+    if isinstance(first, Started):
+        gone = wait_for(lambda: not alive(sbx, first.pid), 10)
+        run.check(gone, "closing a stream kills its command")
+    else:
+        run.check(False, "a stream starts with the pid", first)
+
+    pid = sbx.spawn("while true; do date +%s; sleep 1; done", log_path="/tmp/ticker.log")
+    time.sleep(3)
+    run.check(alive(sbx, pid), "a spawned command keeps running after the request")
+    lines = sbx.files.read_text("/tmp/ticker.log").split()
+    run.check(len(lines) >= 2, "its output is appended to log_path", lines)
+    sbx.run(f"kill {pid}")
+    run.check(wait_for(lambda: not alive(sbx, pid), 5), "and it can be killed by pid")
+
+
+def stage_files(run: Run) -> None:
+    sbx = run.sandbox()
+    files = sbx.files
+    payload = os.urandom(5 * 1024 * 1024)
+    path = "/work/data/blob.bin"
+
+    run.refused(404, "a write under a missing directory", lambda: files.write(path, b"x"))
+    run.check(files.write(path, payload, parents=True, mode="0600") == len(payload), "a 5 MiB write reports its size")
+    digest = sbx.run(f"sha256sum {path}").stdout.split()
+    run.check(digest[:1] == [hashlib.sha256(payload).hexdigest()], "the guest sees the same bytes", digest[:1])
+    run.check(files.read(path) == payload, "the file reads back unchanged")
+    run.check(files.read(path, offset=1000, length=16) == payload[1000:1016], "a byte range reads back")
+
+    info = files.stat(path)
+    run.check(
+        (info.type, info.size, info.mode) == ("file", len(payload), "0600"), "stat reports type, size and mode", info
+    )
+    files.write(path, "short")
+    run.check(files.stat(path).mode == "0600", "an overwrite keeps the file's mode", files.stat(path).mode)
+    run.check(files.read_text(path) == "short", "an overwrite replaces the whole file")
+
+    files.mkdir("/work/a/b/c")
+    files.write("/work/a/note.txt", "héllo\n")
+    listing = {item.name: item.type for item in files.list("/work/a")}
+    run.check(listing == {"b": "dir", "note.txt": "file"}, "a listing has names and types", listing)
+    files.move("/work/a/note.txt", "/work/a/b/moved.txt")
+    run.check(not files.exists("/work/a/note.txt") and files.exists("/work/a/b/moved.txt"), "a move renames the file")
+    run.check(files.read_text("/work/a/b/moved.txt") == "héllo\n", "text round-trips as UTF-8")
+
+    sbx.run("ln -s b/moved.txt /work/a/link", check=True)
+    files.write("/work/a/link", "via link\n")
+    run.check(files.stat("/work/a/link").type == "symlink", "stat reports the symbolic link after a write")
+    link_target = sbx.run("readlink /work/a/link").stdout.strip()
+    run.check(link_target == "b/moved.txt", "a write to a symbolic link keeps the link", link_target)
+    run.check(files.read_text("/work/a/b/moved.txt") == "via link\n", "and replaces the file it points at")
+
+    sbx.run(
+        'target=b/moved.txt; for i in $(seq 1 41); do ln -s "$target" "link$i" || exit 1; target=link$i; done',
+        cwd="/work/a",
+        check=True,
+    )
+    files.write("/work/a/link40", "forty hops")
+    run.check(files.read_text("/work/a/b/moved.txt") == "forty hops", "a write follows 40 symbolic links")
+    run.refused(400, "a write through 41 symbolic links", lambda: files.write("/work/a/link41", "too far"))
+    run.check(files.read_text("/work/a/b/moved.txt") == "forty hops", "the refused write keeps the target intact")
+
+    with tempfile.TemporaryDirectory() as scratch:
+        local = os.path.join(scratch, "up.bin")
+        with open(local, "wb") as handle:
+            handle.write(payload)
+        run.check(files.upload(local, "/work/up.bin") == len(payload), "a local file uploads")
+        back = os.path.join(scratch, "down.bin")
+        files.download("/work/up.bin", back)
+        with open(back, "rb") as handle:
+            run.check(handle.read() == payload, "and downloads unchanged")
+
+    run.refused(404, "reading a missing file", lambda: files.read("/work/none"))
+    run.refused(400, "reading a directory", lambda: files.read("/work/a"))
+    run.refused(400, "a relative path", lambda: files.read("work/a"))
+    run.refused(400, "removing /", lambda: files.remove("/", recursive=True))
+    files.remove("/work", recursive=True)
+    run.check(not files.exists("/work"), "a recursive remove takes the tree")
+
+
+def stage_checkpoints(run: Run) -> None:
+    sbx = run.sandbox()
+    witness = sbx.spawn("sleep 100000")
+    sbx.files.write("/work/a", "A", parents=True)
+
+    one = run.remember(sbx.checkpoint("one"))
+    run.check(one.name == "one", "a checkpoint keeps its name", one)
+    sbx.files.write("/work/b", "B")
+    two = run.remember(sbx.checkpoint("two"))
+    run.check(two.parent_id == one.id, "the next checkpoint descends from the first", two)
+    head = sbx.head()
+    run.check(head is not None and head.id == two.id, "the newest checkpoint is the head", head)
+
+    sbx.files.write("/work/c", "C")
+    info = sbx.rollback(one)
+    run.need(info.id == sbx.id and info.status == "running", "rollback keeps the id and leaves it running", info)
+    present = [name for name in "abc" if sbx.files.exists(f"/work/{name}")]
+    run.check(present == ["a"], "the disk is as it was at the checkpoint", present)
+    run.check(alive(sbx, witness), "a process from before the checkpoint is still running")
+    head = sbx.head()
+    run.check(head is not None and head.id == one.id, "the head moves to the checkpoint rolled back to", head)
+
+    three = run.remember(sbx.checkpoint("three"))
+    run.check(three.parent_id == one.id, "a checkpoint after a rollback branches from it", three)
+    listed = {item.id: item for item in sbx.checkpoints()}
+    run.check({one.id, two.id, three.id} <= set(listed), "all three checkpoints are listed", list(listed))
+    heads = [item.name for item in listed.values() if item.is_head]
+    run.check(heads == ["three"], "exactly one of them is the head", heads)
+
+    sbx.rollback(two)
+    present = [name for name in "abc" if sbx.files.exists(f"/work/{name}")]
+    run.check(present == ["a", "b"], "rolling forward to a sibling branch works", present)
+
+    other = Sandbox.restore(two, client=run.client)
+    run.adopt(other)
+    run.check(other.id != sbx.id, "restore starts a separate sandbox")
+    run.check(other.files.read_text("/work/b") == "B", "with the checkpoint's disk")
+    run.check(alive(other, witness), "and its processes")
+
+    run.refused(
+        404, "a rollback to an unknown checkpoint", lambda: sbx.rollback("00000000-0000-4000-8000-000000000000")
+    )
+    run.refused(404, "a rollback to another sandbox's checkpoint", lambda: _foreign_rollback(run, sbx))
+
+    sbx.delete_checkpoint(three)
+    run.checkpoints.remove(three)
+    remaining = {item.id for item in sbx.checkpoints()}
+    run.check(three.id not in remaining and one.id in remaining, "a deleted checkpoint leaves the list", remaining)
+
+
+def _foreign_rollback(run: Run, sbx: Sandbox) -> object:
+    stranger = run.sandbox()
+    foreign = run.remember(stranger.checkpoint("foreign"))
+    return sbx.rollback(foreign)
+
+
+def stage_fork(run: Run) -> None:
+    sbx = run.sandbox(idle_timeout=900)
+    witness = sbx.spawn("sleep 100000")
+    sbx.files.write("/work/shared", "from parent", parents=True)
+
+    started = time.monotonic()
+    child = sbx.fork()
+    run.adopt(child)
+    run.note(f"fork took {time.monotonic() - started:.2f}s")
+    run.need(child.id != sbx.id, "a fork is a separate sandbox")
+    run.check(child.files.read_text("/work/shared") == "from parent", "with the parent's disk")
+    run.check(alive(child, witness), "and the parent's running processes")
+    child.files.write("/work/child-only", "x")
+    sbx.files.write("/work/parent-only", "y")
+    run.check(not sbx.files.exists("/work/child-only"), "a write in the child stays in the child")
+    run.check(not child.files.exists("/work/parent-only"), "a write in the parent stays in the parent")
+    run.check(child.idle().timeout == 900, "a fork inherits the idle timeout", child.idle())
+
+    started = time.monotonic()
+    children = sbx.fork_many(3, keep_checkpoint=True)
+    run.adopt(*children)
+    run.note(f"fork_many(3) took {time.monotonic() - started:.2f}s")
+    run.need(len({kid.id for kid in children} | {sbx.id}) == 4, "fork_many(3) makes three distinct sandboxes")
+    for kid in children:
+        kid.files.write("/work/who", str(kid.id))
+    seen = [(kid.files.read_text("/work/who"), kid.files.exists("/work/parent-only")) for kid in children]
+    run.check(seen == [(str(kid.id), True) for kid in children], "each child has the source's disk and its own writes")
+    run.check(all(alive(kid, witness) for kid in children), "each child has the source's processes")
+    run.check(not sbx.files.exists("/work/who"), "the source is untouched")
+
+    head = sbx.head()
+    run.need(head is not None, "keep_checkpoint leaves the fork point as the source's head")
+    assert head is not None
+    run.remember(head)
+    heads = [kid.head() for kid in children]
+    run.check(all(item is not None and item.id == head.id for item in heads), "and as every child's head", heads)
+    children[0].rollback(head)
+    run.check(not children[0].files.exists("/work/who"), "a child can roll back to the fork point")
+    run.check(children[1].files.exists("/work/who"), "without affecting its siblings")
+
+    before = run.vm_count()
+    run.refused(400, "a fork of more than 16", lambda: sbx.fork_many(17))
+    run.check(run.vm_count() == before, "and it creates nothing")
+
+
+def stage_hibernate(run: Run) -> None:
+    sbx = run.sandbox()
+    witness = sbx.spawn("sleep 100000")
+    sbx.files.write("/work/f", "kept", parents=True)
+
+    started = time.monotonic()
+    info = sbx.hibernate()
+    run.note(f"hibernate took {time.monotonic() - started:.2f}s")
+    run.need(info.status == "hibernated" and sbx.status == "hibernated", "hibernate stops the sandbox", info)
+
+    started = time.monotonic()
+    result = sbx.run("cat /work/f")
+    run.note(f"wake + command took {time.monotonic() - started:.2f}s")
+    run.check(result.stdout == "kept", "a command wakes it, with its disk", result)
+    run.check(sbx.status == "running", "and it is running again", sbx.status)
+    run.check(alive(sbx, witness), "with the processes it had")
+
+    sbx.hibernate()
+    run.check(sbx.files.read_text("/work/f") == "kept", "a file read wakes it too")
+    sbx.hibernate()
+    run.check(sbx.resume().status == "running", "resume wakes it explicitly")
+    run.refused(409, "hibernating a sandbox that is paused", lambda: _hibernate_paused(sbx))
+    sbx.resume()
+
+
+def _hibernate_paused(sbx: Sandbox) -> object:
+    sbx.pause()
+    return sbx.hibernate()
+
+
+def stage_idle(run: Run) -> None:
+    sbx = run.sandbox(idle_timeout=5)
+    run.check(sbx.idle().timeout == 5, "the idle timeout given at create is in force", sbx.idle())
+
+    sbx.run("sleep 9")
+    run.check(sbx.status == "running", "a command longer than the timeout is not cut short", sbx.status)
+
+    started = time.monotonic()
+    slept = wait_for(lambda: sbx.status == "hibernated", 60, interval=1)
+    run.need(slept, "an unused sandbox hibernates by itself", sbx.status)
+    run.note(f"hibernated {time.monotonic() - started:.1f}s after its last use (timeout 5s)")
+    run.check(sbx.idle().timeout == 5, "the timeout survives hibernation", sbx.idle())
+
+    run.check(sbx.run("echo up").stdout == "up\n", "the next command wakes it")
+    status = sbx.set_idle_timeout(None)
+    run.check(status.timeout is None, "the timeout can be turned off", status)
+    time.sleep(10)
+    run.check(sbx.status == "running", "and then it stays up", sbx.status)
+    run.refused(400, "an idle timeout under five seconds", lambda: sbx.set_idle_timeout(1))
+
+
+def tcp_probe(sbx: Sandbox) -> Callable[[str, int], bool] | None:
+    """A way to try a TCP connection from inside the guest, or None if it has no tool for it."""
+    if sbx.run("command -v bash && command -v timeout").ok:
+        return lambda host, port: sbx.run(f"timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}'", timeout=15).ok
+    if sbx.run("command -v nc").ok:
+        return lambda host, port: sbx.run(f"nc -z -w 5 {host} {port}", timeout=15).ok
+    return None
+
+
+def stage_egress(run: Run) -> None:
+    name = run.args.egress_host
+    sbx = run.sandbox(egress=[f"{name}:443"])
+    policy = sbx.egress()
+    rule = policy.rules[0]
+    run.need(rule.kind == "domain" and bool(rule.addresses), f"{name} resolves to addresses", rule)
+    run.check(rule.error is None and rule.resolved_at is not None, "with a resolution time and no error", rule)
+    run.need(policy.applied is not None, "the address rules are installed on the host", policy)
+    assert policy.applied is not None
+    address = rule.addresses[0]
+    run.check(any(address in applied for applied in policy.applied), "and include the resolved address", policy.applied)
+
+    connect = tcp_probe(sbx)
+    if connect is None:
+        run.note("the guest has neither bash+timeout nor nc: connection checks skipped")
+    else:
+        run.check(connect(address, 443), f"the guest reaches {name} on the allowed port")
+        run.check(not connect(address, 80), "but not on another port")
+        run.check(
+            not connect(run.args.blocked_address, 443), f"and not {run.args.blocked_address}, which is not listed"
+        )
+
+        sbx.hibernate()
+        run.check(connect(address, 443), "the policy is back in force after a wake")
+
+        policy = sbx.set_egress([f"{run.args.blocked_address}:443"])
+        # The server stores address rules in canonical form, so compare the shape, not the text.
+        kinds = [item.kind for item in policy.rules]
+        run.check(kinds == ["address"], "the policy can be replaced", policy.allowlist)
+        run.check(connect(run.args.blocked_address, 443), "the newly listed address is reachable")
+        run.check(not connect(address, 443), "and the old one no longer is")
+
+        sbx.set_egress([])
+        run.check(not connect(run.args.blocked_address, 443), "an empty policy closes everything")
+
+    missing = sbx.set_egress(["no-such-host.invalid:443"])
+    run.check(
+        missing.rules[0].addresses == () and missing.rules[0].error is not None,
+        "a name that does not resolve opens nothing and says why",
+        missing.rules[0],
+    )
+    run.refused(400, "a wildcard host name", lambda: sbx.set_egress(["*.example.com:443"]))
+
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(
+        child.egress().allowlist == sbx.egress().allowlist, "a fork inherits the policy", child.egress().allowlist
+    )
+
+
+STAGES: dict[str, Callable[[Run], None]] = {
+    "exec": stage_exec,
+    "files": stage_files,
+    "checkpoints": stage_checkpoints,
+    "fork": stage_fork,
+    "hibernate": stage_hibernate,
+    "idle": stage_idle,
+    "egress": stage_egress,
+}
+
+
+def cleanup(run: Run) -> None:
+    for sandbox in reversed(run.sandboxes):
+        try:
+            sandbox.delete()
+        except Exception as error:  # noqa: BLE001 - report and keep cleaning
+            print(f"  warning: could not delete sandbox {sandbox.id}: {error}", flush=True)
+    http = run.client.raw.get_httpx_client()
+    for checkpoint in reversed(run.checkpoints):
+        response = http.delete(f"/v1/snapshots/{checkpoint.id}", timeout=190.0)
+        if response.status_code not in (204, 404):
+            print(f"  warning: could not delete checkpoint {checkpoint.id}: HTTP {response.status_code}", flush=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--url", default=os.environ.get("TARIT_URL"), help="server address (TARIT_URL)")
+    parser.add_argument("--api-key", default=os.environ.get("TARIT_API_KEY"), help="tenant API key (TARIT_API_KEY)")
+    parser.add_argument("--only", help="comma-separated stages: " + ",".join(STAGES))
+    parser.add_argument("--net", action="store_true", help="also run the egress stage")
+    parser.add_argument("--keep", action="store_true", help="do not delete what the run created")
+    parser.add_argument("--memory-mib", type=int, help="memory of the sandboxes; the server default when omitted")
+    parser.add_argument("--image", help="image of the sandboxes; the server default when omitted")
+    parser.add_argument("--egress-host", default="example.com", help="a public HTTPS host for the egress stage")
+    parser.add_argument("--blocked-address", default="1.1.1.1", help="a public address serving 443, not --egress-host")
+    args = parser.parse_args()
+    if not args.url or not args.api_key:
+        parser.error("set TARIT_URL and TARIT_API_KEY, or pass --url and --api-key")
+
+    selected = args.only.split(",") if args.only else [name for name in STAGES if name != "egress" or args.net]
+    unknown = [name for name in selected if name not in STAGES]
+    if unknown:
+        parser.error(f"unknown stage {unknown[0]!r}; choose from {', '.join(STAGES)}")
+
+    with TaritClient(args.url, args.api_key) as client:
+        run = Run(client, args)
+        try:
+            for name in selected:
+                run.stage = name
+                print(f"== {name}", flush=True)
+                started = time.monotonic()
+                try:
+                    STAGES[name](run)
+                except CheckFailed:
+                    print("  stage stopped: the rest depends on the failed check", flush=True)
+                except Exception as error:  # noqa: BLE001 - one broken stage must not hide the others
+                    print(f"  FAIL stage raised {type(error).__name__}: {error}", flush=True)
+                    run.failures.append(f"{name}: raised {type(error).__name__}: {error}")
+                print(f"   {name} took {time.monotonic() - started:.1f}s", flush=True)
+        finally:
+            if args.keep:
+                print("== kept: " + " ".join(str(sandbox.id) for sandbox in run.sandboxes), flush=True)
+            else:
+                print("== cleanup", flush=True)
+                cleanup(run)
+
+    if run.failures:
+        print(f"SANDBOX_E2E_FAIL {len(run.failures)} of {run.checks} checks failed", flush=True)
+        for failure in run.failures:
+            print(f"  {failure}", flush=True)
+        return 1
+    print(f"SANDBOX_E2E_PASS stages={','.join(selected)} checks={run.checks}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

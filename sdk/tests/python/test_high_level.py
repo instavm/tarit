@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
@@ -354,6 +356,21 @@ class AsyncClientTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(client.delete_pty_session(VM_ID, PTY_ID, deadline_seconds=0.02), 1)
         self.assertTrue(started.is_set())
         self.assertTrue(cancelled.is_set())
+
+
+class ApiErrorTests(unittest.TestCase):
+    def test_an_api_error_passes_through_a_generator_context_manager(self) -> None:
+        @contextmanager
+        def scope() -> Iterator[None]:
+            yield
+
+        with self.assertRaises(TaritApiError) as raised, scope():
+            raise TaritApiError("exec", 409, "VM is not running")
+        self.assertEqual(
+            raised.exception, TaritApiError(operation="exec", status_code=409, message="VM is not running")
+        )
+        self.assertEqual(str(raised.exception), "exec failed with HTTP 409: VM is not running")
+        self.assertEqual(len({raised.exception, TaritApiError("exec", 409, "VM is not running")}), 1)
 
 
 class ApiKeyAndDeleteTests(unittest.TestCase):

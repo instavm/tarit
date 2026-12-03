@@ -765,8 +765,41 @@ impl VmmClient {
         rows: u16,
         shell: Option<String>,
     ) -> Result<UnixStream, VmmError> {
-        let mut stream = self.connect()?;
+        Self::attach_pty_on(self.connect()?, cols, rows, shell)
+    }
+
+    /// Open a fresh UDS connection and send nothing on it yet. A caller that
+    /// must check something once connected does so before passing it to
+    /// `attach_pty_on` or `attach_agent_on`, so a refused attach sends nothing.
+    pub fn connect_attach(&self) -> Result<UnixStream, VmmError> {
+        self.connect()
+    }
+
+    /// Send the `AttachPty` request on a connection from `connect_attach`.
+    pub fn attach_pty_on(
+        mut stream: UnixStream,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+    ) -> Result<UnixStream, VmmError> {
         let body = serde_json::to_vec(&ApiRequest::AttachPty { cols, rows, shell })?;
+        write_api_frame(&mut stream, &body)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        Ok(stream)
+    }
+
+    /// Open a guest agent session. This opens a fresh UDS connection, sends
+    /// one `AttachAgent` request frame, then returns the stream: from here on
+    /// it is a byte relay to the guest agent, and the caller speaks
+    /// `tarit_proto::agent` over it.
+    pub fn attach_agent(&self) -> Result<UnixStream, VmmError> {
+        Self::attach_agent_on(self.connect()?)
+    }
+
+    /// Send the `AttachAgent` request on a connection from `connect_attach`.
+    pub fn attach_agent_on(mut stream: UnixStream) -> Result<UnixStream, VmmError> {
+        let body = serde_json::to_vec(&ApiRequest::AttachAgent)?;
         write_api_frame(&mut stream, &body)?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
@@ -852,7 +885,32 @@ impl VmmClient {
         memory_integrity: Option<MemoryIntegrity>,
         target_memory_mib: Option<u64>,
     ) -> Result<(), VmmError> {
-        match self.request_ok(&ApiRequest::Restore {
+        self.restore_with_repair_policy(
+            snapshot_path,
+            overlay,
+            net,
+            volumes,
+            memory_policy,
+            memory_integrity,
+            target_memory_mib,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
+    pub fn restore_with_repair_policy(
+        &self,
+        snapshot_path: &str,
+        overlay: Option<String>,
+        net: Option<Vec<NetConfig>>,
+        volumes: Option<Vec<VolumeConfig>>,
+        memory_policy: RestoreMemoryPolicy,
+        memory_integrity: Option<MemoryIntegrity>,
+        target_memory_mib: Option<u64>,
+        repair: Option<CloneRepairPolicy>,
+    ) -> Result<(), VmmError> {
+        let response = self.request_ok(&ApiRequest::Restore {
+            repair,
             target_memory_mib,
             snapshot_path: snapshot_path.to_string(),
             overlay,
@@ -860,10 +918,8 @@ impl VmmClient {
             volumes,
             memory_policy,
             memory_integrity,
-        })? {
-            ApiResponse::Restored | ApiResponse::Ok => Ok(()),
-            other => Err(VmmError::Api(format!("unexpected response: {other:?}"))),
-        }
+        })?;
+        verify_restore_response(response, repair)
     }
 
     pub fn repair_guest_network(&self, network: GuestNetworkRepair) -> Result<(), VmmError> {
@@ -871,6 +927,19 @@ impl VmmClient {
             ApiResponse::GuestNetworkRepaired | ApiResponse::Ok => Ok(()),
             other => Err(VmmError::Api(format!("unexpected response: {other:?}"))),
         }
+    }
+}
+
+fn verify_restore_response(
+    response: ApiResponse,
+    repair: Option<CloneRepairPolicy>,
+) -> Result<(), VmmError> {
+    match response {
+        ApiResponse::CloneRepaired { policy } if repair == Some(policy) => Ok(()),
+        ApiResponse::Restored | ApiResponse::Ok if repair.is_none() => Ok(()),
+        _ => Err(VmmError::Api(
+            "missing matching restore acknowledgement".into(),
+        )),
     }
 }
 
@@ -959,8 +1028,30 @@ mod tests {
     }
 
     #[test]
+    fn managed_restore_requires_an_explicit_matching_repair_acknowledgement() {
+        use CloneRepairPolicy::{Identity, RequireHook};
+        for policy in [Identity, RequireHook] {
+            for reply in [ApiResponse::Restored, ApiResponse::Ok] {
+                assert!(verify_restore_response(reply, Some(policy)).is_err());
+            }
+            for reported in [Identity, RequireHook] {
+                assert_eq!(
+                    verify_restore_response(
+                        ApiResponse::CloneRepaired { policy: reported },
+                        Some(policy)
+                    )
+                    .is_ok(),
+                    reported == policy
+                );
+            }
+        }
+        assert!(verify_restore_response(ApiResponse::Restored, None).is_ok());
+    }
+
+    #[test]
     fn restore_request_round_trips_with_lazy_memory_policy() {
         let req = ApiRequest::Restore {
+            repair: None,
             target_memory_mib: None,
             snapshot_path: "/snapshots/golden.snap".into(),
             memory_integrity: None,
@@ -1282,6 +1373,7 @@ mod tests {
     #[test]
     fn restore_request_round_trips_without_overlay() {
         let req = ApiRequest::Restore {
+            repair: None,
             target_memory_mib: None,
             snapshot_path: "/snapshots/golden.snap".into(),
             memory_integrity: None,
@@ -1303,6 +1395,7 @@ mod tests {
         let decoded: ApiRequest = serde_json::from_value(value).unwrap();
         match decoded {
             ApiRequest::Restore {
+                repair: None,
                 target_memory_mib: None,
                 snapshot_path,
                 memory_integrity,
@@ -1325,6 +1418,7 @@ mod tests {
     #[test]
     fn restore_request_round_trips_with_overlay() {
         let req = ApiRequest::Restore {
+            repair: None,
             target_memory_mib: None,
             snapshot_path: "/snapshots/golden.snap".into(),
             memory_integrity: None,
@@ -1347,6 +1441,7 @@ mod tests {
         let decoded: ApiRequest = serde_json::from_value(value).unwrap();
         match decoded {
             ApiRequest::Restore {
+                repair: None,
                 target_memory_mib: None,
                 snapshot_path,
                 memory_integrity,
