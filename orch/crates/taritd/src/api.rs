@@ -531,7 +531,10 @@ impl IntoResponse for ApiError {
             StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let code = err.code().map(str::to_owned);
         let mut response = (status, Json(ErrorBody { error, code })).into_response();
-        if let Some(retry_after_secs) = err.retry_after_secs() {
+        let retry_after_secs = err.retry_after_secs().or_else(|| {
+            cluster::is_fleet_outage(&err).then_some(cluster::FLEET_OUTAGE_RETRY_AFTER_SECS)
+        });
+        if let Some(retry_after_secs) = retry_after_secs {
             if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
             }
@@ -4991,6 +4994,35 @@ pub(crate) mod tests {
     pub(crate) static API_POSTGRES_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn a_fleet_outage_answer_says_when_to_retry() {
+        let outage = cluster::fleet_error(
+            "fleet get_vm_host",
+            test_runtime().block_on(cluster::refused_fleet_error()),
+        );
+        let response = ApiError::from(outage).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(header::RETRY_AFTER).unwrap(),
+            &cluster::FLEET_OUTAGE_RETRY_AFTER_SECS.to_string()
+        );
+
+        // Another 503 makes no promise about when it ends.
+        let response = ApiError::from(OrchError::Unavailable(
+            "owner host node-b is not registered".into(),
+        ))
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().get(header::RETRY_AFTER).is_none());
+
+        let response = ApiError::from(OrchError::Overloaded {
+            message: "busy".into(),
+            retry_after_secs: 2,
+        })
+        .into_response();
+        assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "2");
+    }
+
+    #[test]
     fn a_branch_store_outage_is_503_and_rejections_keep_their_status() {
         let outage = branch_fleet_err(test_runtime().block_on(cluster::refused_fleet_error()));
         assert_eq!(outage.http_status(), 503, "{outage}");
@@ -6488,6 +6520,7 @@ pub(crate) mod tests {
             }),
         ));
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
         assert!(matches!(
             state.store.lock().unwrap().get_volume("tenant-a", id),
             Err(tarit_store::StoreError::NotFound)

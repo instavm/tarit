@@ -1634,6 +1634,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER));
 
             let request =
                 signed_router_request(&state, "GET", &path, "admin", String::new(), "unused", true);

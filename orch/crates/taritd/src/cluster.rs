@@ -139,6 +139,10 @@ async fn fleet_lookup_within<T>(
     })
 }
 
+/// Retry-After for a fleet outage answer: the store is retried no sooner
+/// than a pooled connection could be opened again.
+pub(crate) const FLEET_OUTAGE_RETRY_AFTER_SECS: u64 = 5;
+
 /// Whether `error` came from the fleet store being out of reach.
 pub(crate) fn is_fleet_outage(error: &OrchError) -> bool {
     matches!(error, OrchError::Unavailable(message) if message.starts_with(FLEET_OUTAGE))
