@@ -1353,14 +1353,15 @@ async fn finish_failed_boot(
 /// leaves VMMs running. The periodic lifecycle retry has stopped by then, and
 /// a VMM still running while SQLite records the VM otherwise is treated as
 /// unpersisted on the next start. This only moves a publication forward to
-/// `Running`, through the same steps as that retry; one it cannot finish is
-/// reported and left exactly as it was.
+/// `Running`, through the same steps as that retry: a step that fails stops
+/// it there and is reported, and nothing is rolled back or stopped.
 ///
 /// A publication that still needs its fleet write is left alone when a fleet
 /// is configured: if the fleet write then landed and SQLite's did not, the
 /// fleet would hold a revision the next start cannot reconcile. It holds the
 /// terminal-transition gate, as DELETE does, so a DELETE still running
-/// cannot interleave with it, and it starts no publication after `deadline`.
+/// cannot interleave with it, and it starts no publication after `deadline`
+/// (one already started may finish after it).
 pub(crate) async fn finish_pending_publications(
     state: &AppState,
     deadline: tokio::time::Instant,
