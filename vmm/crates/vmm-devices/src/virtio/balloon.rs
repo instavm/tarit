@@ -7,7 +7,7 @@
 //! snapshot bytes.
 
 use crate::bus::{MmioDevice, MmioReadResult, MmioWriteResult};
-use crate::persist::Persist;
+use crate::persist::{Persist, PersistError};
 use crate::virtio::blk_transport::status_bits;
 use crate::virtio::regs::{reg, MAGIC};
 use crate::virtio::vqueue::{
@@ -102,6 +102,25 @@ pub struct VirtioBalloonMmioState {
     config_generation: u32,
     target_pages: u32,
     actual_pages: u32,
+}
+
+impl VirtioBalloonMmioState {
+    fn validate_layout(&self) -> Result<(), PersistError> {
+        if self.queues.len() != QUEUE_COUNT || self.processors.len() != QUEUE_COUNT {
+            return Err(PersistError::Unavailable(
+                "virtio-balloon requires two queues and one processor slot per queue".into(),
+            ));
+        }
+        for queue in &self.queues {
+            if (queue.ready || queue.size != 0) && !queue.valid_size() {
+                return Err(PersistError::Unavailable(format!(
+                    "invalid virtio-balloon queue size {}",
+                    queue.size
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct VirtioBalloonMmio {
@@ -349,7 +368,8 @@ impl VirtioBalloonMmio {
             (0..QUEUE_COUNT).map(|_| None).collect();
     }
 
-    fn apply_state(&self, state: VirtioBalloonMmioState) {
+    fn apply_state(&self, state: VirtioBalloonMmioState) -> Result<(), PersistError> {
+        state.validate_layout()?;
         self.status.store(state.status, Ordering::Relaxed);
         self.queue_sel.store(state.queue_sel, Ordering::Relaxed);
         self.host_features_sel
@@ -390,6 +410,7 @@ impl VirtioBalloonMmio {
             .store(state.target_pages, Ordering::Relaxed);
         self.actual_pages
             .store(state.actual_pages, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -426,7 +447,13 @@ impl Persist for VirtioBalloonMmio {
     }
 
     fn restore(&mut self, state: Self::State) {
-        self.apply_state(state);
+        if let Err(error) = self.try_restore(state) {
+            log::error!("balloon restore failed: {error}");
+        }
+    }
+
+    fn try_restore(&mut self, state: Self::State) -> Result<(), PersistError> {
+        self.apply_state(state)
     }
 }
 
@@ -438,7 +465,13 @@ impl Persist for std::sync::Arc<VirtioBalloonMmio> {
     }
 
     fn restore(&mut self, state: Self::State) {
-        self.apply_state(state);
+        if let Err(error) = self.try_restore(state) {
+            log::error!("balloon restore failed: {error}");
+        }
+    }
+
+    fn try_restore(&mut self, state: Self::State) -> Result<(), PersistError> {
+        self.apply_state(state)
     }
 }
 
@@ -554,6 +587,22 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     use crate::virtio::vqueue::{AvailRing, Descriptor, UsedElem};
+
+    #[test]
+    fn restore_checks_queue_sizes_before_installing_state() {
+        let mut dev = std::sync::Arc::new(VirtioBalloonMmio::new(9, memory(), 0).unwrap());
+        let original = dev.save();
+        for (size, ready) in [(0, true), (3, false), (MAX_QUEUE_SIZE * 2, true)] {
+            let mut state = original.clone();
+            state.queues[1].size = size;
+            state.queues[1].ready = ready;
+            assert!(dev.try_restore(state).is_err());
+            assert_eq!(dev.save(), original);
+        }
+        let mut state = original;
+        state.queues[0].size = MAX_QUEUE_SIZE;
+        dev.try_restore(state).unwrap();
+    }
 
     fn memory() -> GuestMemory {
         GuestMemory::new(8 * 1024 * 1024).unwrap()

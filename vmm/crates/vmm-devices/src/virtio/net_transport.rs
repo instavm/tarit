@@ -49,6 +49,14 @@ pub const NET_QUEUE_SIZE_MAX: u16 = 1024;
 /// Max Ethernet frame we accept end-to-end (header + 1500 MTU + slack).
 pub(super) const MAX_FRAME_BYTES: usize = 1600;
 
+/// How many times one receive call looks again at the ring, after the guest
+/// published more buffers, without delivering a frame in between (#207). A
+/// guest that keeps publishing buffers that take no frame would otherwise
+/// keep the call, and the net worker with it, running for as long as it
+/// publishes; past this the frame waits for the next kick or retry like any
+/// other blocked frame.
+const RX_RECHECKS: usize = 4;
+
 /// Max frame with offloads: the 65550-byte packet virtio-net allows with TSO,
 /// plus the header.
 pub const MAX_GSO_FRAME_BYTES: usize = VIRTIO_NET_HDR_LEN + 65550;
@@ -763,9 +771,13 @@ impl VirtioNetMmio {
 
         let mut delivered = 0usize;
         let mut tap_empty = false;
+        let mut idle_passes = 0usize;
+        let mut delivered_before = 0usize;
         // A pass stops after one ring's worth of chains. If the guest posted
         // more while it ran (EVENT_IDX: no kick for those), keep going here
-        // rather than leave them for the worker's 100 ms retry.
+        // rather than leave them for the worker's 100 ms retry, but not for
+        // passes that deliver nothing: chains the guest keeps posting that
+        // take no frame must not keep this call running.
         while processor
             .process_queue_descriptors_pass(&mem, dirty.as_ref(), |_readable, writable| {
                 if delivered == max_frames {
@@ -848,7 +860,17 @@ impl VirtioNetMmio {
             .budget_exhausted
             && delivered < max_frames
             && !tap_empty
-        {}
+        {
+            if delivered == delivered_before {
+                idle_passes += 1;
+                if idle_passes == RX_RECHECKS {
+                    break;
+                }
+            } else {
+                idle_passes = 0;
+            }
+            delivered_before = delivered;
+        }
         if delivered > 0 && processor.needs_notification(&mem, old_used) {
             self.rx_irq_pending.store(true, Ordering::Release);
         }
@@ -908,9 +930,17 @@ impl VirtioNetMmio {
         let mut buffers: Vec<(u64, u32)> = Vec::new();
         let mut capacities: Vec<usize> = Vec::new();
         let mut lens: Vec<u32> = Vec::new();
+        // Frames read, delivered or dropped: a stream of frames the guest
+        // did not accept must not keep this call reading either. The slack
+        // over `max_frames` keeps an occasional dropped frame from ending a
+        // batch short, which the worker would read as out of buffers.
+        let max_attempts = max_frames.saturating_mul(4);
+        let mut attempts = 0usize;
+        let mut idle_rechecks = 0usize;
+        let mut delivered_before = 0usize;
         loop {
             let mut waiting = false;
-            while delivered < max_frames {
+            while delivered < max_frames && attempts < max_attempts {
                 buffers.clear();
                 capacities.clear();
                 let mut room = 0usize;
@@ -953,6 +983,7 @@ impl VirtioNetMmio {
                     tap_empty = true;
                     break;
                 }
+                attempts += 1;
                 let len = rc as usize;
                 // The buffers stay posted for the next frame if this one is
                 // empty or uses offloads the guest did not accept.
@@ -1004,7 +1035,17 @@ impl VirtioNetMmio {
                     .fetch_add((len - VIRTIO_NET_HDR_LEN) as u64, Ordering::Relaxed);
             }
             // Buffers posted after the kick request was read would not kick.
-            if !processor.publish_used(mem, dirty) || !waiting || self.is_failed() {
+            if delivered == delivered_before {
+                idle_rechecks += 1;
+            } else {
+                idle_rechecks = 0;
+            }
+            delivered_before = delivered;
+            if !processor.publish_used(mem, dirty)
+                || !waiting
+                || self.is_failed()
+                || idle_rechecks > RX_RECHECKS
+            {
                 return (delivered, tap_empty);
             }
         }
@@ -1021,6 +1062,7 @@ impl VirtioNetMmio {
         packet: &[u8],
     ) -> Result<bool, MmioError> {
         let need = VIRTIO_NET_HDR_LEN + packet.len();
+        let mut rechecks = 0usize;
         loop {
             let room: usize = processor
                 .peek_writable(mem, need)
@@ -1030,7 +1072,8 @@ impl VirtioNetMmio {
             if room >= need {
                 break;
             }
-            if !processor.publish_used(mem, dirty) {
+            rechecks += 1;
+            if !processor.publish_used(mem, dirty) || rechecks > RX_RECHECKS {
                 return Ok(false);
             }
         }

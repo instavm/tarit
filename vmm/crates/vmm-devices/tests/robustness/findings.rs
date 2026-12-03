@@ -1,12 +1,4 @@
-//! Inputs the properties found that the product code does not yet handle.
-//! Each is a minimal literal case, `#[ignore]`d so the default suite stays
-//! green, and excluded from the property that found it (see the pointers
-//! there). Run them with:
-//!
-//!   cargo test -p vmm-devices --test robustness findings -- --ignored
-//!
-//! A test here passes once the product code is fixed; then drop `#[ignore]`
-//! and the exclusion.
+//! Regression cases found by the properties, plus two opt-in observations.
 
 use crate::blk::{activate, configure_queue, negotiate};
 use crate::support::*;
@@ -15,15 +7,13 @@ use serde_json::json;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use vm_memory::{Bytes, GuestAddress};
-use vmm_devices::bus::MmioDevice;
 use vmm_devices::persist::Persist;
 use vmm_devices::virtio::balloon::{VirtioBalloonMmio, VirtioBalloonMmioState};
 use vmm_devices::virtio::net_transport::{net_features, VirtioNetMmio};
-use vmm_devices::virtio::regs::reg;
 use vmm_devices::virtio::vqueue::{desc_flags, Descriptor, VirtQueueProcessor};
 use vmm_memory_backend::GuestMemory;
 
-/// Findings run only when asked for (see the module comment).
+/// Keep the two outstanding observations opt-in when CI runs ignored tests.
 fn opted_in() -> bool {
     let on = std::env::var_os("TARIT_ROBUSTNESS_FINDINGS").is_some_and(|v| v == "1");
     if !on {
@@ -78,60 +68,45 @@ fn net_rx_guest(second: Option<Descriptor>, avail_idx: u16) -> (Arc<VirtioNetMmi
     (dev, rings)
 }
 
-/// FINDING 1 (guest-reachable): virtio-net receive spins forever.
-///
-/// With VIRTIO_NET_F_MRG_RXBUF and VIRTIO_RING_F_EVENT_IDX negotiated (both
-/// offered; Linux negotiates both), `inject_rx_mergeable` loops
-/// `peek_writable` / `publish_used` until `publish_used` returns false.
-/// With EVENT_IDX, `publish_used` returns true whenever the avail index is
-/// not `last_avail_idx + peeked`. If the guest publishes a chain the walker
-/// cannot take (here an INDIRECT descriptor behind a good chain), the peek
-/// never advances past it and the call never returns: the net worker thread
-/// spins holding the RX processor lock for any frame bigger than the good
-/// buffers. Found by `net_vsock::net_tx_and_rx_survive_malformed_rings` and
-/// `mmio::net_registers`.
-///
-/// Not executed here (by reading the code): `rx_from_vnet_tap`, the Linux
-/// vnet-header path, ends its loop on the same `publish_used` result; the
-/// net worker's `pause()` then times out and fails the device (snapshot
-/// fails), and `stop()` joins the worker thread, which would not return.
+/// A malformed chain behind a valid prefix must not keep RX looping.
 #[test]
-#[ignore = "finding: virtio-net mergeable RX spins forever on a malformed chain"]
 fn net_mergeable_rx_with_malformed_chain_terminates() {
-    if !opted_in() {
-        return;
-    }
     let bad = Descriptor {
         addr: BUFFERS + 0x100,
         len: 16,
         flags: desc_flags::WRITE | desc_flags::INDIRECT,
         next: 0,
     };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let (dev, _) = net_rx_guest(Some(bad), 2);
+        dev.set_vnet_hdr(true);
+        let (tap, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        tap.set_nonblocking(true).unwrap();
+        assert!(finishes_within(Duration::from_secs(5), move || {
+            let _ = dev.rx_from_vnet_tap(tap.as_raw_fd(), 64);
+        }));
+    }
     let (dev, _) = net_rx_guest(Some(bad), 2);
     let returned = finishes_within(Duration::from_secs(5), move || {
-        let _ = dev.inject_rx_packet(&[0xAB; 100]);
+        assert!(!matches!(dev.inject_rx_packet(&[0xAB; 100]), Ok(true)));
     });
     assert!(
         returned,
-        "inject_rx_packet did not return within 5 s (spinning in inject_rx_mergeable)"
+        "inject_rx_packet did not return within 5 s on a malformed receive chain"
     );
 }
 
-/// Same loop, second trigger: the guest's avail index runs more than a ring
-/// ahead (`peek_writable` stops at the ring size, so the index never
-/// matches).
+/// A driver cannot publish more outstanding chains than there are slots.
 #[test]
-#[ignore = "finding: virtio-net mergeable RX spins forever when avail idx runs past the ring"]
 fn net_mergeable_rx_with_avail_idx_past_ring_terminates() {
-    if !opted_in() {
-        return;
-    }
     // Every ring slot names the good 16-byte chain: 8 peeked chains hold
     // 128 bytes, short of the frame, and the 9th published entry is never
     // peeked.
     let (dev, _) = net_rx_guest(None, 9);
     let returned = finishes_within(Duration::from_secs(5), move || {
-        let _ = dev.inject_rx_packet(&[0xAB; 1000]);
+        assert!(!matches!(dev.inject_rx_packet(&[0xAB; 1000]), Ok(true)));
     });
     assert!(returned, "inject_rx_packet did not return within 5 s");
 }
@@ -146,15 +121,8 @@ fn net_mergeable_rx_with_good_chains_returns() {
     assert!(returned);
 }
 
-/// Whether a net device has negotiated the feature pair that can make RX
-/// spin (finding 1); properties skip RX injection then.
-pub fn net_rx_may_spin(features: u32) -> bool {
-    let both = net_features::MRG_RXBUF | net_features::RING_EVENT_IDX;
-    features & both == both
-}
-
 /// The balloon snapshot state with two ready queues but one processor slot.
-pub fn short_balloon_state() -> VirtioBalloonMmioState {
+fn short_balloon_state() -> VirtioBalloonMmioState {
     serde_json::from_value(json!({
         "status": 15, "queue_sel": 0, "host_features_sel": 0, "guest_features_sel": 0,
         "guest_features_low": 0, "guest_features_high": 1,
@@ -169,37 +137,16 @@ pub fn short_balloon_state() -> VirtioBalloonMmioState {
     .unwrap()
 }
 
-/// Whether a balloon state has fewer processor slots than queues
-/// (finding 2); properties do not restore such states.
-pub fn balloon_state_is_short(state: &VirtioBalloonMmioState) -> bool {
-    let value = serde_json::to_value(state).unwrap();
-    let len = |key: &str| value[key].as_array().map_or(0, Vec::len);
-    len("processors") < len("queues").min(2)
-}
-
-/// FINDING 2 (restore-only): virtio-balloon panics after restoring a state
-/// whose `processors` list is shorter than its queue list.
-///
-/// `Persist::restore` (used by controller.rs for the balloon trailer)
-/// stores both vectors as decoded. The next QUEUE_NOTIFY indexes
-/// `processors[queue_index]`: "index out of bounds: the len is 1 but the
-/// index is 1" at balloon.rs:303 (process_queue). The balloon has no
-/// ioeventfd (controller.rs registers them for blk, net and vsock only), so
-/// the kick is handled on the vCPU thread that took the MMIO exit. virtio-mem rejects the same shape in
-/// `validate_layout`. Found by `restore::balloon::edited_saved_state`.
 #[test]
-#[ignore = "finding: balloon restore with fewer processors than queues panics on kick"]
-fn balloon_restore_with_short_processor_list_rejects_or_survives() {
-    if !opted_in() {
-        return;
-    }
+fn balloon_restore_rejects_short_processor_list() {
     let state = short_balloon_state();
     // The snapshot bytes as the controller would decode them.
     let bytes = postcard::to_allocvec(&state).unwrap();
     let decoded: VirtioBalloonMmioState = postcard::from_bytes(&bytes).unwrap();
     let mut dev = VirtioBalloonMmio::new(9, GuestMemory::new(8 << 20).unwrap(), 16).unwrap();
-    Persist::restore(&mut dev, decoded);
-    let _ = dev.mmio_write(reg::QUEUE_NOTIFY, 1, 4); // panics here
+    let before = dev.save();
+    assert!(dev.try_restore(decoded).is_err());
+    assert_eq!(dev.save(), before);
 }
 
 /// Observation (not a crash): `process_queue_descriptors` with EVENT_IDX
