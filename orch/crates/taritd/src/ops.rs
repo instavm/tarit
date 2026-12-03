@@ -3427,11 +3427,37 @@ pub async fn recover_hibernated_on_stale_owner(
 
 /// Resolve an activation-capable ingress and transparently recover a durable
 /// hibernated VM when its former owner is stale. Healthy remote owners remain
-/// remote and continue through the ordinary fenced peer path.
+/// remote and continue through the ordinary fenced peer path. Fails closed
+/// while the fleet store is unavailable; see [`resolve_owner_for_session`].
 pub async fn resolve_owner_for_activation(
     state: &AppState,
     id: Uuid,
     identity: &crate::config::ApiIdentity,
+) -> Result<cluster::Owner, OrchError> {
+    resolve_activation_owner(state, id, identity, false).await
+}
+
+/// [`resolve_owner_for_activation`] for ingress that keeps no fleet-wide
+/// record of its own (exec and files under `/v1/vms/{id}`, PTY, SSH): while
+/// the fleet store is unavailable it still reaches a running VM this node
+/// supervises. `/v1/execute` must not use it: its command runs before its
+/// fleet-wide execution record is written, so it would run commands whose
+/// result no other node can find and then report them as failed. Shares do
+/// not use it either: in fleet mode share records, and their revocation, live
+/// only in the store.
+pub async fn resolve_owner_for_session(
+    state: &AppState,
+    id: Uuid,
+    identity: &crate::config::ApiIdentity,
+) -> Result<cluster::Owner, OrchError> {
+    resolve_activation_owner(state, id, identity, true).await
+}
+
+async fn resolve_activation_owner(
+    state: &AppState,
+    id: Uuid,
+    identity: &crate::config::ApiIdentity,
+    serve_during_outage: bool,
 ) -> Result<cluster::Owner, OrchError> {
     match cluster::resolve_owner(state, id).await {
         Ok(cluster::Owner::Local) => {
@@ -3441,14 +3467,36 @@ pub async fn resolve_owner_for_activation(
             Ok(cluster::Owner::Local)
         }
         Ok(owner) => Ok(owner),
-        // Recovery reads the same store; with it out of reach, say so now.
-        Err(error) if cluster::is_fleet_outage(&error) => Err(error),
+        // Without the fleet store ownership cannot be read, but a VM whose VMM
+        // this process runs is owned here: running VMs never change owner (only
+        // hibernated ones can be claimed by another node), and no other node
+        // can delete one while this node is unreachable. Serve it so that exec,
+        // files, PTY and SSH keep working through the outage. Nothing else
+        // is: a VM that is not running would need a wake, which requires the
+        // store (see `confirm_wake_ownership`), and lifecycle operations
+        // resolve their owner through `cluster::resolve_owner`, which still
+        // fails closed. Recovery would read the same store, so it is skipped.
+        Err(error) if cluster::is_fleet_outage(&error) => {
+            if serve_during_outage && serving_without_fleet(state, id) {
+                tracing::debug!(vm = %id, %error, "fleet store unavailable; serving a VM this node runs");
+                Ok(cluster::Owner::Local)
+            } else {
+                Err(error)
+            }
+        }
         Err(OrchError::Unavailable(_)) => {
             recover_hibernated_on_stale_owner(state, id, identity).await?;
             Ok(cluster::Owner::Local)
         }
         Err(error) => Err(error),
     }
+}
+
+/// Whether `id` is a running VM whose VMM this process supervises, the only
+/// VM ingress may reach while the fleet store is unavailable.
+fn serving_without_fleet(state: &AppState, id: Uuid) -> bool {
+    state.supervisor.is_running(id)
+        && matches!(vm_get(state, id), Ok(vm) if vm.status == VmStatus::Running)
 }
 
 type ActivationGateMap =
@@ -3628,6 +3676,27 @@ async fn resume_hibernated_local(
     wake_hibernated_local(state, current, tenant, allow_degraded_artifact, activation).await
 }
 
+/// In fleet mode, start a hibernated VM only once the fleet store confirms
+/// this node still owns it. A node that missed heartbeats can lose its
+/// hibernated VMs to another node; starting one here as well would run it
+/// twice. With the store out of reach the wake fails closed (503).
+async fn confirm_wake_ownership(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    let Some(fleet) = state.fleet.as_ref() else {
+        return Ok(());
+    };
+    const CONTEXT: &str = "confirm ownership before wake";
+    match cluster::fleet_lookup(CONTEXT, fleet.get_vm_host(id))
+        .await?
+        .map_err(|error| cluster::fleet_error(CONTEXT, error))?
+    {
+        Some(host) if host == state.config.host_id => Ok(()),
+        Some(host) => Err(OrchError::Conflict(format!(
+            "VM {id} is now owned by node {host}; send the request to that node"
+        ))),
+        None => Err(OrchError::NotFound(format!("vm {id} not found"))),
+    }
+}
+
 async fn wake_hibernated_local(
     state: &AppState,
     current: VmRecord,
@@ -3636,6 +3705,7 @@ async fn wake_hibernated_local(
     activation: OwnedActivationGuard,
 ) -> Result<VmRecord, OrchError> {
     crate::api::ensure_vm_ancestry_owner(tenant, &current)?;
+    confirm_wake_ownership(state, current.id).await?;
     let worker_state = state.clone();
     let owner_key = tenant.to_owned();
     run_supervised_lifecycle(state, current.id, move |task| async move {
@@ -9353,6 +9423,43 @@ mod tests {
         for kept in [running, recent, terminating] {
             vm_get(&state, kept).unwrap();
         }
+    }
+
+    #[test]
+    fn only_a_running_vm_this_node_supervises_is_served_without_the_fleet() {
+        let (state, _writes) = test_state_with_durable_writer();
+        assert!(!serving_without_fleet(&state, Uuid::new_v4()), "unknown VM");
+
+        let id = insert_running_vm(&state);
+        assert!(
+            !serving_without_fleet(&state, id),
+            "a Running record without a supervised VMM is not proof of ownership"
+        );
+        state
+            .supervisor
+            .install_test_control_runtime(id, "unused.sock".into());
+        assert!(serving_without_fleet(&state, id));
+
+        for status in [
+            VmStatus::Paused,
+            VmStatus::Suspended,
+            VmStatus::Hibernated,
+            VmStatus::Creating,
+        ] {
+            state.vm_cache.write().unwrap().get_mut(&id).unwrap().status = status;
+            assert!(
+                !serving_without_fleet(&state, id),
+                "{status:?} would need a lifecycle change"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wake_without_a_fleet_needs_no_ownership_check() {
+        let (state, _writes) = test_state_with_durable_writer();
+        test_runtime()
+            .block_on(confirm_wake_ownership(&state, Uuid::new_v4()))
+            .expect("single-node wakes are owned locally");
     }
 
     fn insert_running_vm(state: &AppState) -> Uuid {

@@ -592,7 +592,7 @@ async fn attach_authorized_pty(
         max_vms: None,
         api_key_id: format!("ssh:{}", auth.fingerprint),
     };
-    match ops::resolve_owner_for_activation(state, auth.vm_id, &identity).await? {
+    match ops::resolve_owner_for_session(state, auth.vm_id, &identity).await? {
         Owner::Local => {}
         Owner::Remote(_) => {
             return Err(OrchError::Conflict(
