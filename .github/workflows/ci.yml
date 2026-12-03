@@ -234,6 +234,15 @@ jobs:
           python3 -m unittest orch/tests/test_lifecycle_state_machine.py
           bash -n orch/tests/continuous_mixed_oci_soak.sh
 
+      - name: Test soak phases (host-free)
+        if: matrix.workspace == 'orch'
+        run: |
+          python3 -m unittest orch/tests/test_soak_phases.py \
+            orch/tests/test_vmm_invariants_phase.py orch/tests/test_tenant_isolation.py \
+            orch/tests/test_soak_network_guards.py orch/tests/soak_phases/test_wake_fork_churn.py
+          bash -n orch/tests/soak_phases/mixed_soak_phases.sh
+          bash -n orch/tests/e2e_mixed_oci_soak.sh
+
       - name: Type-check KVM/Linux code paths
         if: matrix.workspace == 'vmm'
         working-directory: ${{ matrix.workspace }}

@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 
 
@@ -61,9 +62,10 @@ class Vm:
 class Gate:
     def __init__(self, base_url: str, api_key: str, database: str, vmm: str,
                  jail_uid_base: int, jail_uid_count: int, max_vms: int,
-                 max_snapshots: int) -> None:
+                 max_snapshots: int, *, tenant_assertion: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
+        self.tenant_assertion = tenant_assertion
         self.database = database
         self.vmm = os.path.realpath(vmm)
         self.jail_uid_base = jail_uid_base
@@ -81,19 +83,23 @@ class Gate:
     def request(self, method: str, path: str, body: object | None = None,
                 expected: int | set[int] = 200, timeout: int = 180):
         data = None if body is None else json.dumps(body).encode()
+        headers = {"X-API-Key": self.api_key, "Content-Type": "application/json"}
+        if self.tenant_assertion is not None:
+            headers["X-Tarit-On-Behalf-Of"] = self.tenant_assertion
         request = urllib.request.Request(
             self.base_url + path,
             data=data,
             method=method,
-            headers={"X-API-Key": self.api_key, "Content-Type": "application/json"},
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 status = response.status
                 payload = response.read()
         except urllib.error.HTTPError as error:
-            status = error.code
-            payload = error.read()
+            with error:
+                status = error.code
+                payload = error.read()
         allowed = {expected} if isinstance(expected, int) else expected
         if status not in allowed:
             raise AssertionError(
@@ -143,6 +149,18 @@ class Gate:
                 flush=True,
             )
         return status, payload, retries
+
+    @staticmethod
+    def check_snapshot_response(row: dict) -> None:
+        """An unnamed snapshot answers its opaque id and, once the VM already
+        descends from a snapshot, that parent's id (orch/docs/API.md). Nothing
+        else: no name was sent, and no path or host detail may appear."""
+        assert isinstance(row, dict), row
+        assert set(row) in ({"snapshot_id"}, {"snapshot_id", "parent_snapshot_id"}), row
+        uuid.UUID(row["snapshot_id"])
+        if "parent_snapshot_id" in row:
+            parent = str(uuid.UUID(row["parent_snapshot_id"]))
+            assert parent != str(uuid.UUID(row["snapshot_id"])), row
 
     @staticmethod
     def check_public_vm(row: dict, expected_status: str | None = None) -> None:
@@ -223,7 +241,7 @@ class Gate:
         )
         if expected != 200:
             return None
-        assert set(row) == {"snapshot_id"}, row
+        self.check_snapshot_response(row)
         snapshot_id = str(uuid.UUID(row["snapshot_id"]))
         self.snapshots[snapshot_id] = self.vms[vm_id].proof
         self.snapshot_balloon_targets[snapshot_id] = self.vms[vm_id].balloon_target_mib
@@ -415,14 +433,14 @@ class Gate:
         self.repeat_delete(vm_id)
         if snapshot_status != 200:
             return None
-        assert set(snapshot_row) == {"snapshot_id"}, snapshot_row
+        self.check_snapshot_response(snapshot_row)
         snapshot_id = str(uuid.UUID(snapshot_row["snapshot_id"]))
         self.snapshots[snapshot_id] = proof
         self.snapshot_balloon_targets[snapshot_id] = balloon_target
         return snapshot_id
 
     def database_rows(self, query: str, parameters=()):
-        with sqlite3.connect(self.database, timeout=10) as database:
+        with closing(sqlite3.connect(self.database, timeout=10)) as database, database:
             database.row_factory = sqlite3.Row
             return [dict(row) for row in database.execute(query, parameters)]
 
