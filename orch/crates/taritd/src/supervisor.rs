@@ -4795,8 +4795,14 @@ impl VmmSupervisor {
                 .unwrap_or_else(|| PathBuf::from(rootfs))
         });
         let overlay = layout.overlay_path.as_deref().map(PathBuf::from);
+        // The VMM already holds these volumes open. If one cannot be opened
+        // again here, keep the VM and limit only the rootfs and overlay.
         let prepared = if self.config.vm_io_quota.is_configured() {
-            self.prepare_data_volumes(volumes)?
+            self.prepare_data_volumes(volumes).unwrap_or_else(|error| {
+                tracing::warn!(vm = %record.id, %error,
+                    "re-adopting VM without attached-volume I/O limits");
+                Vec::new()
+            })
         } else {
             Vec::new()
         };
@@ -12826,7 +12832,7 @@ mod tests {
     }
 
     #[test]
-    fn readoption_limits_data_only_volume_devices_and_rejects_missing_backing() {
+    fn readoption_limits_data_only_volume_devices_and_keeps_vm_on_missing_backing() {
         let root = std::env::current_dir()
             .unwrap()
             .join(format!("target/readopt-volume-{}", Uuid::new_v4()));
@@ -12868,9 +12874,12 @@ mod tests {
         assert_eq!(limits, format!("{device} rbps=1048576"));
         let mut missing = volume;
         missing.id = Uuid::new_v4();
-        assert!(supervisor
-            .readopted_cgroup_io_max(&record, &[missing])
-            .is_err());
+        assert_eq!(
+            supervisor
+                .readopted_cgroup_io_max(&record, &[missing])
+                .unwrap(),
+            None
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -239,16 +239,18 @@ fn backfill_legacy_runtime_layouts(
     Ok(())
 }
 
-// Startup reads the locally persisted attachment cache used to launch these VMMs.
-// Invalid metadata aborts startup rather than adopting a VM with incomplete limits.
+// Startup reads the locally persisted attachment cache used to launch these
+// VMMs, so readoption can limit attached volumes as a cold launch does. A VM
+// whose attachments cannot be confirmed is still re-adopted, with limits on
+// its rootfs and overlay only, as before this cache was consulted.
 fn readopt_volume_configs(
     config: &Config,
     store: &Store,
     records: &[tarit_types::VmRecord],
-) -> anyhow::Result<HashMap<Uuid, Vec<supervisor::VmDataVolumeConfig>>> {
+) -> HashMap<Uuid, Vec<supervisor::VmDataVolumeConfig>> {
     let mut result = HashMap::new();
     if !config.vm_io_quota.is_configured() || config.vm_cgroup_parent.is_none() {
-        return Ok(result);
+        return result;
     }
     for record in records.iter().filter(|record| {
         record.host_id == config.host_id
@@ -260,29 +262,43 @@ fn readopt_volume_configs(
         let Some(owner) = record.owner_key.as_deref() else {
             continue;
         };
-        let attachments = store.list_vm_volume_attachments(owner, record.id)?;
-        let mut volumes = Vec::with_capacity(attachments.len());
-        for attachment in attachments {
-            let volume = store.get_volume(owner, attachment.volume_id)?;
-            let target = volume_provider::placement_target(config, &volume)?;
-            anyhow::ensure!(
-                volume.generation == attachment.volume_generation
-                    && target.as_deref().is_none_or(|host| host == config.host_id),
-                "VM {} attachment {} cannot be recovered on this host",
-                record.id,
-                volume.id
-            );
-            volumes.push(supervisor::VmDataVolumeConfig {
-                id: volume.id,
-                provider: volume.provider,
-                size_bytes: volume.size_bytes,
-                read_only: attachment.mode == tarit_types::VolumeAttachmentMode::ReadOnly,
-                generation: volume.generation,
-            });
+        match readopt_vm_volume_configs(config, store, owner, record.id) {
+            Ok(volumes) => {
+                result.insert(record.id, volumes);
+            }
+            Err(error) => tracing::warn!(vm = %record.id, %error,
+                "re-adopting VM without attached-volume I/O limits"),
         }
-        result.insert(record.id, volumes);
     }
-    Ok(result)
+    result
+}
+
+fn readopt_vm_volume_configs(
+    config: &Config,
+    store: &Store,
+    owner: &str,
+    vm_id: Uuid,
+) -> anyhow::Result<Vec<supervisor::VmDataVolumeConfig>> {
+    let attachments = store.list_vm_volume_attachments(owner, vm_id)?;
+    let mut volumes = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let volume = store.get_volume(owner, attachment.volume_id)?;
+        let target = volume_provider::placement_target(config, &volume)?;
+        anyhow::ensure!(
+            volume.generation == attachment.volume_generation
+                && target.as_deref().is_none_or(|host| host == config.host_id),
+            "attachment {} cannot be recovered on this host",
+            volume.id
+        );
+        volumes.push(supervisor::VmDataVolumeConfig {
+            id: volume.id,
+            provider: volume.provider,
+            size_bytes: volume.size_bytes,
+            read_only: attachment.mode == tarit_types::VolumeAttachmentMode::ReadOnly,
+            generation: volume.generation,
+        });
+    }
+    Ok(volumes)
 }
 
 async fn run_server(
@@ -378,8 +394,7 @@ async fn run_server(
     // mandatory: if it fails, startup aborts rather than serve stale durable
     // Running/Paused/Suspended records for VMs that no longer exist.
     {
-        let volumes = readopt_volume_configs(&config, &store, &persisted_vms)
-            .context("load persisted volumes for cgroup readoption")?;
+        let volumes = readopt_volume_configs(&config, &store, &persisted_vms);
         let failures = supervisor
             .readopt_running_vms(&mut persisted_vms, &volumes)
             .await
@@ -2058,7 +2073,7 @@ mod tests {
         let store = Store::open(":memory:").unwrap();
         let id = Uuid::new_v4();
         let record = legacy_active_record(&config, id, PathBuf::from("socket"), Some(42));
-        let now = chrono::Utc::now();
+        let now = tarit_types::Timestamp::now();
         let volume = VolumeRecord {
             id: Uuid::new_v4(),
             owner_key: "tenant-a".into(),
@@ -2096,8 +2111,7 @@ mod tests {
                 created_at: now,
             }])
             .unwrap();
-        let configs =
-            readopt_volume_configs(&config, &store, std::slice::from_ref(&record)).unwrap();
+        let configs = readopt_volume_configs(&config, &store, std::slice::from_ref(&record));
         let recovered = &configs[&id];
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].id, volume.id);
@@ -2105,12 +2119,14 @@ mod tests {
         assert!(recovered[0].read_only);
         let mut other_tenant = record.clone();
         other_tenant.owner_key = Some("tenant-b".into());
-        assert!(readopt_volume_configs(&config, &store, &[other_tenant]).unwrap()[&id].is_empty());
+        assert!(readopt_volume_configs(&config, &store, &[other_tenant])[&id].is_empty());
         let mut wrong_host = config.clone();
         wrong_host.host_id = "other-host".into();
         let mut moved = record;
         moved.host_id = wrong_host.host_id.clone();
-        assert!(readopt_volume_configs(&wrong_host, &store, &[moved]).is_err());
+        // A VM whose attachment cannot be confirmed is still re-adopted, with
+        // limits on its rootfs and overlay only.
+        assert!(!readopt_volume_configs(&wrong_host, &store, &[moved]).contains_key(&id));
     }
 
     #[test]
