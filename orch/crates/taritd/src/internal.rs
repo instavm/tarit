@@ -16,7 +16,6 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::Utc;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -29,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tarit_store::HostRecord;
+use tarit_types::Timestamp;
 use tarit_types::{
     ArtifactReplicaStatus, ArtifactStatus, CreateVmRequest, EgressPolicyRecord,
     EgressUpdateRequest, PeerSnapshotResponse, PutEgressPolicyRequest, VmRecord,
@@ -48,17 +48,17 @@ use crate::{
 const IDENTITY_SIGNATURE_VERSION: &str = "tarit-peer-identity-v1";
 const REQUEST_SIGNATURE_VERSION: &str = "tarit-peer-request-v2";
 const STREAMING_PAYLOAD: &str = "STREAMING-UNSIGNED-PAYLOAD";
-// A 10-second acceptance window tolerates ordinary clock skew while keeping a
-// captured signature's replay lifetime short. At the default 5,000 request/s
-// limit, a single source can retain the full window without saturating its
-// 65,536-entry bucket.
+// Timestamps are accepted inclusively within +/-10 whole seconds. A request
+// first seen ten seconds in the future remains valid for almost 21 seconds
+// after receipt. Retain its nonce for that entire interval, including rounding.
 const MAX_PEER_IDENTITY_AGE_SECS: u64 = 10;
+const PEER_NONCE_RETENTION_SECS: u64 = 2 * MAX_PEER_IDENTITY_AGE_SECS + 1;
+// Keep the existing memory bounds. Saturation rejects new authentication;
+// it must never evict a still-valid nonce to make room.
 const MAX_PEER_SOURCE_LEN: usize = 128;
 const MAX_TRACKED_NONCES_PER_SOURCE: usize = 65_536;
 const MAX_TRACKED_NONCES_TOTAL: usize = 262_144;
 const MAX_TRACKED_PEER_SOURCES: usize = 1_024;
-const MAX_PEER_SOURCE_HEARTBEAT_AGE_SECS: i64 = 15;
-const MAX_PEER_SOURCE_FUTURE_SKEW_SECS: i64 = 5;
 static USED_PEER_IDENTITY_NONCES: OnceLock<Mutex<ReplayCache>> = OnceLock::new();
 static USED_PEER_REQUEST_NONCES: OnceLock<Mutex<ReplayCache>> = OnceLock::new();
 
@@ -118,6 +118,8 @@ pub struct InternalSnapshotBody {
     pub diff: bool,
     #[serde(default)]
     pub fork_child_id: Option<Uuid>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,7 +133,7 @@ struct InternalRestoreRequest {
 }
 
 pub fn internal_router(state: AppState) -> Router {
-    let traffic_limits = ApiTrafficLimits::new(&state.config);
+    let traffic_limits = ApiTrafficLimits::new_peer(&state.config);
     let max_body_bytes = state.config.api_max_body_bytes;
     let exec_routes = Router::new()
         .route("/internal/v1/vms/{id}/exec", post(internal_exec))
@@ -149,6 +151,11 @@ pub fn internal_router(state: AppState) -> Router {
         ));
     Router::new()
         .route("/internal/v1/vms", post(internal_create))
+        .route("/internal/v1/snapshots", get(internal_list_snapshots))
+        .route(
+            "/internal/v1/snapshots/{id}",
+            axum::routing::delete(internal_delete_snapshot),
+        )
         .route("/internal/v1/restore", post(internal_restore))
         .route("/internal/v1/restore-memory-target", post(internal_restore))
         .route(
@@ -546,7 +553,7 @@ async fn verify_peer_request(
     }
     let issued_at = single_header(headers, "X-Tarit-Peer-Timestamp")
         .and_then(|value| value.parse::<i64>().ok())?;
-    if Utc::now().timestamp().abs_diff(issued_at) > MAX_PEER_IDENTITY_AGE_SECS {
+    if Timestamp::now().unix_timestamp().abs_diff(issued_at) > MAX_PEER_IDENTITY_AGE_SECS {
         return None;
     }
     let nonce = single_header(headers, "X-Tarit-Peer-Nonce")
@@ -613,15 +620,25 @@ async fn verify_peer_request(
     }
     mac.verify_slice(&signature).ok()?;
     if let Some(fleet) = state.fleet.as_ref() {
-        let current_source = fleet.get_host(&source).await.ok().flatten()?;
-        let connection_certificate = request.extensions().get::<VerifiedPeerCertificate>()?;
-        if !current_peer_source(
-            &current_source,
-            &source,
-            source_session,
-            &connection_certificate.0,
-            Utc::now(),
-        ) {
+        let (registry_now, current_source) =
+            fleet.get_host_with_clock(&source).await.ok().flatten()?;
+        let authenticated = match request.extensions().get::<VerifiedPeerCertificate>() {
+            Some(certificate) => current_peer_source(
+                &current_source,
+                &source,
+                source_session,
+                &certificate.0,
+                registry_now,
+            ),
+            // The dedicated listener is plaintext only in this explicitly
+            // configured development mode. Production configuration requires
+            // TLS, and combining this flag with TLS is rejected at startup.
+            None if state.config.allow_insecure_peer_http && state.config.peer_tls.is_none() => {
+                current_peer_source_session(&current_source, &source, source_session, registry_now)
+            }
+            None => false,
+        };
+        if !authenticated {
             return None;
         }
     }
@@ -635,15 +652,22 @@ fn current_peer_source(
     source: &str,
     session: Uuid,
     peer_certificate_sha256: &str,
-    now: chrono::DateTime<Utc>,
+    now: tarit_types::Timestamp,
 ) -> bool {
-    let age = now - host.last_heartbeat;
+    host.peer_certificate_sha256.as_deref() == Some(peer_certificate_sha256)
+        && current_peer_source_session(host, source, session, now)
+}
+
+fn current_peer_source_session(
+    host: &HostRecord,
+    source: &str,
+    session: Uuid,
+    now: tarit_types::Timestamp,
+) -> bool {
     host.host_id == source
         && host.boot_session_id == Some(session)
-        && host.peer_certificate_sha256.as_deref() == Some(peer_certificate_sha256)
         && host.healthy
-        && age <= chrono::Duration::seconds(MAX_PEER_SOURCE_HEARTBEAT_AGE_SECS)
-        && age >= -chrono::Duration::seconds(MAX_PEER_SOURCE_FUTURE_SKEW_SECS)
+        && tarit_fleet::host_heartbeat_is_fresh(host.last_heartbeat, now)
 }
 
 async fn internal_share_proxy_root(
@@ -746,7 +770,7 @@ fn peer_identity_from_headers(
     let api_key_id = single_header(headers, "X-Tarit-Api-Key-Id")?;
     let issued_at = single_header(headers, "X-Tarit-Identity-Timestamp")
         .and_then(|value| value.parse::<i64>().ok())?;
-    if Utc::now().timestamp().abs_diff(issued_at) > MAX_PEER_IDENTITY_AGE_SECS {
+    if Timestamp::now().unix_timestamp().abs_diff(issued_at) > MAX_PEER_IDENTITY_AGE_SECS {
         return None;
     }
     let nonce = single_header(headers, "X-Tarit-Identity-Nonce")
@@ -787,7 +811,7 @@ fn consume_nonce(cache: &OnceLock<Mutex<ReplayCache>>, source: &str, nonce: Uuid
         source,
         nonce,
         now,
-        Duration::from_secs(MAX_PEER_IDENTITY_AGE_SECS),
+        Duration::from_secs(PEER_NONCE_RETENTION_SECS),
     )
 }
 
@@ -892,12 +916,28 @@ async fn internal_create(
     // behalf of another tenant (owner_key carried in the request); everyone
     // else can only create VMs owned by their own tenant.
     if identity.role == ApiRole::Admin {
+        if !req.volumes.is_empty()
+            && req
+                .owner_key
+                .as_ref()
+                .is_some_and(|owner| owner != &identity.tenant)
+        {
+            return Err(tarit_types::OrchError::Forbidden(
+                "volume attachment requires the caller's own tenant".into(),
+            )
+            .into());
+        }
         if req.owner_key.is_none() {
             req.owner_key = Some(identity.tenant.clone());
             req.api_key_id = Some(identity.api_key_id.clone());
         }
     } else {
         enforce_create_path_policy(identity, &req)?;
+        crate::api::enforce_image_admission_policy(
+            identity,
+            &req,
+            &state.config.image_admission_policy,
+        )?;
         if let Some(owner) = req.owner_key.as_deref() {
             if owner != identity.tenant {
                 return Err(tarit_types::OrchError::Forbidden(
@@ -953,17 +993,31 @@ async fn internal_restore(
     Json(req): Json<InternalRestoreRequest>,
 ) -> Result<(StatusCode, Json<InternalVmRecord>), ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
+    let (owner_key, api_key_id) =
+        peer_restore_attribution(identity, req.owner_key, req.api_key_id)?;
     let rec = ops::restore_local_with_target(
         &state,
         &req.snapshot_path,
         Some(req.id),
-        Some(req.owner_key),
-        Some(req.api_key_id),
-        identity.is_admin(),
+        Some(owner_key),
+        Some(api_key_id),
         req.target_memory_mib,
     )
     .await?;
     Ok((StatusCode::CREATED, Json(rec.into())))
+}
+
+fn peer_restore_attribution(
+    identity: &ApiIdentity,
+    owner_key: String,
+    api_key_id: String,
+) -> Result<(String, String), tarit_types::OrchError> {
+    if owner_key != identity.tenant || api_key_id != identity.api_key_id {
+        return Err(tarit_types::OrchError::Forbidden(
+            "restore attribution must match the forwarded caller".into(),
+        ));
+    }
+    Ok((identity.tenant.clone(), identity.api_key_id.clone()))
 }
 
 async fn internal_exec(
@@ -972,13 +1026,18 @@ async fn internal_exec(
     Path(id): Path<Uuid>,
     Json(body): Json<InternalExecBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let vm = enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
+    let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
+    state.config.api_keys.ensure_native_shell(identity)?;
+    let vm = enforce_peer_vm_access(&state, id, Some(identity))?;
     crate::api::validate_exec_timeout(body.timeout_ms, None)?;
+    // The peer waits timeout_ms plus the admission budget (exec_rpc_timeout),
+    // so a command must not start once that admission budget has elapsed.
     let admission_deadline = tokio::time::Instant::now()
         + crate::peer::EXEC_ADMISSION_TIMEOUT
             .min(Duration::from_millis(state.config.api_request_timeout_ms));
     let (code, stdout, stderr, duration_ms) = ops::exec_local_with_admission_deadline(
         &state,
+        &identity.tenant,
         &vm,
         body.command,
         body.timeout_ms,
@@ -1021,8 +1080,8 @@ async fn internal_status(
     identity: Option<Extension<ApiIdentity>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
-    Ok(Json(ops::status_local(&state, id).await?))
+    let vm = enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
+    Ok(Json(ops::status_local(&state, &vm).await?))
 }
 
 async fn internal_pause(
@@ -1060,8 +1119,13 @@ async fn internal_resume(
     identity: Option<Extension<ApiIdentity>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<InternalVmRecord>, ApiError> {
-    enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
-    Ok(Json(ops::resume_local(&state, id).await?.into()))
+    let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
+    enforce_peer_vm_access(&state, id, Some(identity))?;
+    Ok(Json(
+        ops::resume_local(&state, id, &identity.tenant)
+            .await?
+            .into(),
+    ))
 }
 
 async fn internal_snapshot(
@@ -1070,34 +1134,37 @@ async fn internal_snapshot(
     Path(id): Path<Uuid>,
     Json(body): Json<InternalSnapshotBody>,
 ) -> Result<Json<PeerSnapshotResponse>, ApiError> {
-    enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
-    let (path, live_snapshot) = if let Some(child_id) = body.fork_child_id {
-        if body.diff {
-            return Err(tarit_types::OrchError::Unprocessable(
-                "fork snapshots must be full snapshots".into(),
-            )
-            .into());
-        }
-        let snapshot = ops::snapshot_local_for_fork(&state, id, child_id).await?;
-        (
-            snapshot.path,
-            snapshot
-                .live_stats
-                .map(crate::api::public_fork_snapshot_metrics),
-        )
-    } else {
-        (ops::snapshot_local(&state, id, body.diff).await?, None)
+    let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
+    let Some(child_id) = body.fork_child_id else {
+        let node = ops::snapshot_local_named(&state, id, &identity.tenant, body.name).await?;
+        return Ok(Json(PeerSnapshotResponse {
+            snapshot_id: node.snapshot.snapshot_id,
+            live_snapshot: None,
+            parent_snapshot_id: node.parent_snapshot_id,
+            name: node.name,
+        }));
     };
+    if body.diff {
+        return Err(tarit_types::OrchError::Unprocessable(
+            "fork snapshots must be full snapshots".into(),
+        )
+        .into());
+    }
+    let fork = ops::snapshot_local_for_fork(&state, id, &identity.tenant, child_id).await?;
     let snapshot = state
         .store
         .lock()
         .map_err(|_| tarit_types::OrchError::Internal("store lock poisoned".into()))?
-        .get_snapshot(&path)
+        .get_snapshot(&fork.path)
         .map_err(crate::api::store_err)?
         .ok_or_else(|| tarit_types::OrchError::Internal("snapshot publication missing".into()))?;
     Ok(Json(PeerSnapshotResponse {
         snapshot_id: snapshot.snapshot_id,
-        live_snapshot,
+        live_snapshot: fork
+            .live_stats
+            .map(crate::api::public_fork_snapshot_metrics),
+        parent_snapshot_id: None,
+        name: None,
     }))
 }
 
@@ -1110,6 +1177,26 @@ async fn internal_egress(
     enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
     let rules = ops::egress_local(&state, id, body.allowlist, body.allow_existing).await?;
     Ok(Json(serde_json::json!({ "rules_applied": rules })))
+}
+
+async fn internal_list_snapshots(
+    State(state): State<AppState>,
+    identity: Option<Extension<ApiIdentity>>,
+) -> Result<Json<Vec<crate::api::PublicSnapshot>>, ApiError> {
+    let identity = require_peer_identity(identity.as_ref().map(|identity| &identity.0))?;
+    Ok(Json(crate::api::public_snapshots_local(&state, identity)?))
+}
+
+async fn internal_delete_snapshot(
+    State(state): State<AppState>,
+    identity: Option<Extension<ApiIdentity>>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let identity = require_peer_identity(identity.as_ref().map(|identity| &identity.0))?;
+    // Admins are scoped to their own tenant here too (owner decision,
+    // 2026-11-13); a foreign snapshot answers exactly like a missing one.
+    ops::delete_snapshot_local(&state, Some(identity.tenant.as_str()), id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn internal_get_egress_policy(
@@ -1154,8 +1241,499 @@ async fn internal_put_egress_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use tarit_types::Timestamp;
     use tarit_types::VmStatus;
+
+    #[test]
+    fn peer_restore_attribution_is_bound_for_every_role() {
+        for role in [ApiRole::User, ApiRole::Admin] {
+            let identity = ApiIdentity {
+                tenant: "owner".into(),
+                api_key_id: "key-id".into(),
+                role,
+                max_vms: None,
+            };
+            assert!(peer_restore_attribution(&identity, "owner".into(), "key-id".into()).is_ok());
+            for (owner, key) in [("other", "key-id"), ("owner", "other"), ("", "")] {
+                assert!(matches!(
+                    peer_restore_attribution(&identity, owner.into(), key.into()),
+                    Err(tarit_types::OrchError::Forbidden(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn signed_service_requests_enforce_ownership_shell_and_image_policy_on_the_peer() {
+        use tower::ServiceExt;
+        let mut state = crate::api::tests::test_state();
+        state.config.image_admission_policy.require_signature = true;
+        let own = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, own, "tenant-a", VmStatus::Running);
+        crate::api::tests::insert_vm(&state, foreign, "tenant-b", VmStatus::Hibernated);
+        let app = internal_router(state.clone());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for (method, path, body, expected) in [
+                    ("GET", format!("/internal/v1/vms/{own}"), "", StatusCode::OK),
+                    (
+                        "GET",
+                        format!("/internal/v1/vms/{foreign}"),
+                        "",
+                        StatusCode::FORBIDDEN,
+                    ),
+                    (
+                        "POST",
+                        format!("/internal/v1/vms/{foreign}/resume"),
+                        "",
+                        StatusCode::FORBIDDEN,
+                    ),
+                    (
+                        "POST",
+                        format!("/internal/v1/vms/{own}/exec"),
+                        r#"{"command":"id","timeout_ms":1000}"#,
+                        StatusCode::FORBIDDEN,
+                    ),
+                    (
+                        "POST",
+                        "/internal/v1/vms".into(),
+                        r#"{"rootfs_path":"/tmp/host-file"}"#,
+                        StatusCode::FORBIDDEN,
+                    ),
+                    (
+                        "POST",
+                        "/internal/v1/vms".into(),
+                        "{}",
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    ),
+                ] {
+                    let request = signed_router_request(
+                        &state,
+                        method,
+                        &path,
+                        "service",
+                        body.into(),
+                        "unused",
+                        false,
+                    );
+                    let response = app.clone().oneshot(request).await.unwrap();
+                    assert_eq!(response.status(), expected, "{method} {path}");
+                }
+            });
+    }
+
+    fn signed_test_request(
+        state: &AppState,
+        source: &str,
+        session: Uuid,
+        nonce: Uuid,
+    ) -> Request<Body> {
+        let path = "/internal/v1/vms/00000000-0000-0000-0000-000000000000";
+        let payload_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(b""));
+        let timestamp = Timestamp::now().unix_timestamp().to_string();
+        let session = session.to_string();
+        let target_session = state.config.host_session_id.to_string();
+        let nonce = nonce.to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(state.config.peer_secret.as_bytes()).unwrap();
+        for value in [
+            REQUEST_SIGNATURE_VERSION,
+            "GET",
+            path,
+            &payload_hash,
+            &timestamp,
+            &nonce,
+            source,
+            &state.config.host_id,
+            &session,
+            &target_session,
+            "",
+        ] {
+            mac.update(value.as_bytes());
+            mac.update(b"\n");
+        }
+        let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        Request::builder()
+            .uri(path)
+            .header("X-Tarit-Peer-Version", REQUEST_SIGNATURE_VERSION)
+            .header("X-Tarit-Peer-Source", source)
+            .header("X-Tarit-Peer-Target", &state.config.host_id)
+            .header("X-Tarit-Peer-Source-Session", session)
+            .header("X-Tarit-Peer-Target-Session", target_session)
+            .header("X-Tarit-Peer-Timestamp", timestamp)
+            .header("X-Tarit-Peer-Nonce", nonce)
+            .header("X-Tarit-Peer-Body-SHA256", payload_hash)
+            .header("X-Tarit-Peer-Signature", signature)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn explicit_http_fleet_auth_preserves_signatures_sessions_replay_and_tls_defaults() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|s| !s.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut state = crate::api::tests::test_state();
+        state.config.allow_insecure_peer_http = true;
+        state.config.peer_tls = None;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fleet =
+                std::sync::Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            state.fleet = Some(fleet.clone());
+            let source = format!("http-auth-test-{}", Uuid::new_v4());
+            let session = Uuid::new_v4();
+            let mut host = tarit_fleet::host_record_from_capacity(
+                &source,
+                session,
+                None,
+                Some("http://127.0.0.1:1".into()),
+                0,
+                4,
+                4096,
+            );
+            fleet.upsert_host(&host).await.unwrap();
+            let nonce = Uuid::new_v4();
+            assert!(verify_peer_request(
+                signed_test_request(&state, &source, session, nonce),
+                &state
+            )
+            .await
+            .is_some());
+            assert!(
+                verify_peer_request(signed_test_request(&state, &source, session, nonce), &state)
+                    .await
+                    .is_none(),
+                "request replay is still rejected"
+            );
+            assert!(
+                verify_peer_request(
+                    signed_test_request(&state, &source, Uuid::new_v4(), Uuid::new_v4()),
+                    &state
+                )
+                .await
+                .is_none(),
+                "old process cannot use current host registration"
+            );
+            let mut tampered = signed_test_request(&state, &source, session, Uuid::new_v4());
+            *tampered.body_mut() = Body::from("tampered");
+            assert!(verify_peer_request(tampered, &state).await.is_none());
+            let mut unsigned = signed_test_request(&state, &source, session, Uuid::new_v4());
+            unsigned.headers_mut().remove("X-Tarit-Peer-Signature");
+            assert!(verify_peer_request(unsigned, &state).await.is_none());
+            state.config.allow_insecure_peer_http = false;
+            assert!(
+                verify_peer_request(
+                    signed_test_request(&state, &source, session, Uuid::new_v4()),
+                    &state
+                )
+                .await
+                .is_none(),
+                "default mode requires connection certificate"
+            );
+            state.config.allow_insecure_peer_http = true;
+            state.config.peer_tls = Some(crate::config::PeerTlsConfig {
+                certificate_chain: "unused.pem".into(),
+                private_key: "unused-key.pem".into(),
+                client_ca_bundle: "unused-ca.pem".into(),
+            });
+            assert!(
+                verify_peer_request(
+                    signed_test_request(&state, &source, session, Uuid::new_v4()),
+                    &state
+                )
+                .await
+                .is_none(),
+                "TLS configuration never falls back to plaintext"
+            );
+            state.config.peer_tls = None;
+            host.peer_certificate_sha256 = Some("certificate-a".into());
+            fleet.upsert_host(&host).await.unwrap();
+            let mut bad_certificate = signed_test_request(&state, &source, session, Uuid::new_v4());
+            bad_certificate
+                .extensions_mut()
+                .insert(VerifiedPeerCertificate("certificate-b".into()));
+            assert!(
+                verify_peer_request(bad_certificate, &state).await.is_none(),
+                "present certificate must match even in development mode"
+            );
+            host.healthy = false;
+            fleet.upsert_host(&host).await.unwrap();
+            assert!(
+                verify_peer_request(
+                    signed_test_request(&state, &source, session, Uuid::new_v4()),
+                    &state
+                )
+                .await
+                .is_none(),
+                "unhealthy registration remains fenced"
+            );
+        });
+    }
+
+    fn signed_router_request(
+        state: &AppState,
+        method: &str,
+        path: &str,
+        role: &str,
+        body: String,
+        key: &str,
+        tamper: bool,
+    ) -> Request<Body> {
+        let source = Uuid::new_v4().to_string();
+        let timestamp = Timestamp::now().unix_timestamp().to_string();
+        let identity_nonce = Uuid::new_v4().to_string();
+        let nonce = Uuid::new_v4().to_string();
+        let source_session = Uuid::new_v4().to_string();
+        let target_session = state.config.host_session_id.to_string();
+        let mut identity_mac =
+            Hmac::<Sha256>::new_from_slice(state.config.peer_secret.as_bytes()).unwrap();
+        identity_mac.update(format!("{IDENTITY_SIGNATURE_VERSION}\n{source}\n{timestamp}\n{identity_nonce}\ntenant-a\n{role}\ntest-key-id").as_bytes());
+        let identity_signature = URL_SAFE_NO_PAD.encode(identity_mac.finalize().into_bytes());
+        let payload = URL_SAFE_NO_PAD.encode(Sha256::digest(body.as_bytes()));
+        let mut request_mac =
+            Hmac::<Sha256>::new_from_slice(state.config.peer_secret.as_bytes()).unwrap();
+        for component in [
+            REQUEST_SIGNATURE_VERSION,
+            method,
+            path,
+            &payload,
+            &timestamp,
+            &nonce,
+            &source,
+            &state.config.host_id,
+            &source_session,
+            &target_session,
+            &identity_signature,
+        ] {
+            request_mac.update(component.as_bytes());
+            request_mac.update(b"\n");
+        }
+        let signature = URL_SAFE_NO_PAD.encode(request_mac.finalize().into_bytes());
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Content-Type", "application/json")
+            .header("X-API-Key", key)
+            .header("X-Tarit-Peer-Version", REQUEST_SIGNATURE_VERSION)
+            .header("X-Tarit-Peer-Source", source)
+            .header("X-Tarit-Peer-Target", &state.config.host_id)
+            .header("X-Tarit-Peer-Source-Session", source_session)
+            .header("X-Tarit-Peer-Target-Session", target_session)
+            .header("X-Tarit-Peer-Timestamp", &timestamp)
+            .header("X-Tarit-Peer-Nonce", nonce)
+            .header("X-Tarit-Peer-Body-SHA256", payload)
+            .header(
+                "X-Tarit-Peer-Signature",
+                if tamper { "invalid" } else { &signature },
+            )
+            .header("X-Tarit-Tenant", "tenant-a")
+            .header("X-Tarit-Role", role)
+            .header("X-Tarit-Api-Key-Id", "test-key-id")
+            .header("X-Tarit-Identity-Timestamp", timestamp)
+            .header("X-Tarit-Identity-Nonce", identity_nonce)
+            .header("X-Tarit-Identity-Signature", identity_signature)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[test]
+    fn signed_restore_routes_validate_attribution_before_creating_a_vm() {
+        use tower::ServiceExt;
+        let state = crate::api::tests::test_state();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let body = serde_json::json!({"owner_key":"other","volumes":[{"volume_id":Uuid::new_v4(),"mode":"read_write"}]}).to_string();
+            let request = signed_router_request(&state, "POST", "/internal/v1/vms", "admin", body, "unused", false);
+            assert_eq!(internal_router(state.clone()).oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN);
+            for path in ["/internal/v1/restore", "/internal/v1/restore-memory-target"] {
+                for (role, owner, key, expected) in [
+                    ("admin", "foreign", "test-key-id", StatusCode::FORBIDDEN),
+                    ("admin", "tenant-a", "foreign-key", StatusCode::FORBIDDEN),
+                    ("user", "foreign", "test-key-id", StatusCode::FORBIDDEN),
+                    ("user", "tenant-a", "foreign-key", StatusCode::FORBIDDEN),
+                    ("service", "foreign", "test-key-id", StatusCode::FORBIDDEN),
+                    ("service", "tenant-a", "foreign-key", StatusCode::FORBIDDEN),
+                ] {
+                    let id = Uuid::new_v4();
+                    let body = serde_json::json!({"id":id,"snapshot_path":"missing","owner_key":owner,"api_key_id":key}).to_string();
+                    let request = signed_router_request(&state, "POST", path, role, body, "unused", false);
+                    let response = internal_router(state.clone()).oneshot(request).await.unwrap();
+                    assert_eq!(response.status(), expected);
+                    let store = state.store.lock().unwrap();
+                    assert!(matches!(store.get_vm(id), Err(tarit_store::StoreError::NotFound)));
+                    assert!(store.get_billing_watermark(id).unwrap().is_none());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn signed_peer_requests_use_global_admission_and_reject_tampering() {
+        use tower::ServiceExt;
+        let mut state = crate::api::tests::test_state();
+        let id = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", VmStatus::Running);
+        let path = format!("/internal/v1/vms/{id}");
+        let signed_request = |key: &str, tamper: bool| {
+            signed_router_request(&state, "GET", &path, "user", String::new(), key, tamper)
+        };
+        let valid = signed_request("junk", false);
+        let exhausted = signed_request("tenant-b-key", false);
+        let tampered = signed_request("tenant-a-key", true);
+        state.config.api_requests_per_second = 1;
+        let app = internal_router(state.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert_eq!(
+                app.clone().oneshot(valid).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                app.oneshot(exhausted).await.unwrap().status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+            assert_eq!(
+                internal_router(state)
+                    .oneshot(tampered)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        });
+    }
+
+    #[test]
+    fn snapshot_peer_handlers_require_identity_and_enforce_tenant_visibility() {
+        let state = crate::api::tests::test_state();
+        let snapshot = crate::api::tests::snapshot_fixture(&state, "tenant-a", true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let owner = state.config.api_keys.resolve("tenant-a-key").unwrap();
+        let foreign = state.config.api_keys.resolve("tenant-b-key").unwrap();
+        let admin = state.config.api_keys.resolve("admin-key").unwrap();
+        runtime.block_on(async {
+            // An admin identity forwarded to the owner is scoped to its own
+            // tenant like any other (owner decision, 2026-11-13), and a
+            // foreign snapshot answers exactly like a missing one.
+            assert!(
+                internal_list_snapshots(State(state.clone()), Some(Extension(admin.clone())))
+                    .await
+                    .unwrap_or_else(|error| panic!("{}", error.0))
+                    .0
+                    .is_empty()
+            );
+            let delete_as_admin = |id| {
+                let state = state.clone();
+                let admin = admin.clone();
+                async move {
+                    crate::api::tests::snapshot_error_response(
+                        internal_delete_snapshot(State(state), Some(Extension(admin)), Path(id))
+                            .await
+                            .err()
+                            .unwrap(),
+                    )
+                    .await
+                }
+            };
+            let missing_id = Uuid::new_v4();
+            let missing = delete_as_admin(missing_id).await;
+            assert_eq!(missing.0, StatusCode::NOT_FOUND);
+            let foreign_as_admin = delete_as_admin(snapshot.snapshot_id).await;
+            assert_eq!(foreign_as_admin.0, missing.0);
+            assert_eq!(
+                foreign_as_admin.1,
+                missing
+                    .1
+                    .replace(&missing_id.to_string(), &snapshot.snapshot_id.to_string()),
+                "the requested id is echoed, nothing else differs"
+            );
+            assert_eq!(
+                internal_list_snapshots(State(state.clone()), None)
+                    .await
+                    .err()
+                    .unwrap()
+                    .into_response()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                internal_delete_snapshot(State(state.clone()), None, Path(snapshot.snapshot_id))
+                    .await
+                    .err()
+                    .unwrap()
+                    .into_response()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert!(internal_list_snapshots(
+                State(state.clone()),
+                Some(Extension(foreign.clone()))
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.0))
+            .0
+            .is_empty());
+            assert_eq!(
+                internal_delete_snapshot(
+                    State(state.clone()),
+                    Some(Extension(foreign)),
+                    Path(snapshot.snapshot_id)
+                )
+                .await
+                .err()
+                .unwrap()
+                .into_response()
+                .status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                internal_delete_snapshot(
+                    State(state.clone()),
+                    Some(Extension(owner)),
+                    Path(snapshot.snapshot_id)
+                )
+                .await
+                .err()
+                .unwrap()
+                .into_response()
+                .status(),
+                StatusCode::CONFLICT
+            );
+        });
+        assert!(state
+            .store
+            .lock()
+            .unwrap()
+            .get_snapshot_by_id(snapshot.snapshot_id)
+            .unwrap()
+            .is_some());
+    }
 
     #[test]
     fn peer_delete_retries_pending_hibernation_without_bypassing_tenant_identity() {
@@ -1165,11 +1743,13 @@ mod tests {
         let mut record = state.vm_cache.read().unwrap().get(&id).unwrap().clone();
         record.status = VmStatus::Hibernated;
         record.revision += 1;
-        state
-            .lifecycle
-            .lock()
-            .unwrap()
-            .insert(id, crate::api::LifecycleState::Hibernating { record });
+        state.lifecycle.lock().unwrap().insert(
+            id,
+            crate::api::LifecycleState::Hibernating {
+                record,
+                stopped_at: None,
+            },
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1251,8 +1831,8 @@ mod tests {
             runtime_layout: None,
             socket_path: Some("/run/taritd/vm.sock".into()),
             pid: Some(42),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 
@@ -1277,7 +1857,7 @@ mod tests {
 
     #[test]
     fn peer_source_session_must_match_the_current_healthy_heartbeat() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let session = Uuid::new_v4();
         let mut host = HostRecord {
             host_id: "node-a".into(),
@@ -1320,7 +1900,7 @@ mod tests {
             now
         ));
         host.healthy = true;
-        host.last_heartbeat = now - chrono::Duration::seconds(16);
+        host.last_heartbeat = now - time::SignedDuration::seconds(16);
         assert!(!current_peer_source(
             &host,
             "node-a",
@@ -1328,7 +1908,7 @@ mod tests {
             "certificate-a",
             now
         ));
-        host.last_heartbeat = now + chrono::Duration::seconds(6);
+        host.last_heartbeat = now + time::SignedDuration::seconds(6);
         assert!(!current_peer_source(
             &host,
             "node-a",
@@ -1368,6 +1948,38 @@ mod tests {
             .consume_at_with_limits("node-c", Uuid::new_v4(), now, ttl, limits)
             .is_none());
         assert_eq!(cache.tracked, 3);
+    }
+
+    #[test]
+    fn future_timestamp_nonce_survives_the_entire_inclusive_acceptance_window() {
+        let received = Instant::now();
+        let wall_received = 100_i64;
+        let issued_at = wall_received + MAX_PEER_IDENTITY_AGE_SECS as i64;
+        let ttl = Duration::from_secs(PEER_NONCE_RETENTION_SECS);
+        let nonce = Uuid::new_v4();
+        let mut cache = ReplayCache::default();
+        assert!(cache.consume_at("peer", nonce, received, ttl).is_some());
+        // Both HMAC envelope types use this cache policy. The old ten-second
+        // TTL forgot this nonce while its signed timestamp was still valid.
+        for elapsed_ms in [10_000, 10_001, 20_000, 20_999] {
+            let wall_now = wall_received + elapsed_ms / 1000;
+            assert!(wall_now.abs_diff(issued_at) <= MAX_PEER_IDENTITY_AGE_SECS);
+            assert!(cache
+                .consume_at(
+                    "peer",
+                    nonce,
+                    received + Duration::from_millis(elapsed_ms as u64),
+                    ttl
+                )
+                .is_none());
+        }
+        assert!(
+            (wall_received + PEER_NONCE_RETENTION_SECS as i64).abs_diff(issued_at)
+                > MAX_PEER_IDENTITY_AGE_SECS
+        );
+        assert!(cache
+            .consume_at("peer", nonce, received + ttl, ttl)
+            .is_some());
     }
 
     #[test]

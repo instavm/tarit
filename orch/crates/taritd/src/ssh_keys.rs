@@ -4,8 +4,8 @@ use axum::{
     Json,
 };
 use base64::{engine::general_purpose, Engine as _};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tarit_types::Timestamp;
 use tarit_types::{openssh_sha256_fingerprint, OrchError, SshKeyRecord};
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ pub(crate) struct SshKeyResponse {
     id: Uuid,
     fingerprint: String,
     key_type: String,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,6 +40,7 @@ pub(crate) async fn create_ssh_key(
     Extension(identity): Extension<ApiIdentity>,
     Json(req): Json<CreateSshKeyRequest>,
 ) -> Result<(StatusCode, Json<SshKeyResponse>), ApiError> {
+    state.config.api_keys.ensure_native_shell(&identity)?;
     let parsed = parse_openssh_public_key(&req.public_key)?;
     let record = SshKeyRecord {
         id: Uuid::new_v4(),
@@ -47,7 +48,7 @@ pub(crate) async fn create_ssh_key(
         fingerprint: openssh_sha256_fingerprint(&parsed.blob),
         public_key: req.public_key.trim().to_string(),
         key_type: parsed.key_type,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         is_active: true,
     };
 

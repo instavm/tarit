@@ -1,9 +1,9 @@
 //! SQLite persistence for VM and execution records.
 
-use chrono::{DateTime, Utc};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::path::Path;
 use std::time::Duration;
+use tarit_types::Timestamp;
 use tarit_types::{
     ArtifactKind, ArtifactRecord, ArtifactReplicaRecord, ArtifactReplicaStatus,
     ArtifactReplicationState, ArtifactStatus, AuditEvent, BranchRecord, EgressPolicyRecord,
@@ -31,7 +31,7 @@ pub struct HostRecord {
     pub free_vcpus: u64,
     pub free_memory_mib: u64,
     pub healthy: bool,
-    pub last_heartbeat: DateTime<Utc>,
+    pub last_heartbeat: Timestamp,
 }
 
 /// Registered immutable rootfs image.
@@ -40,7 +40,7 @@ pub struct ImageRecord {
     pub name: String,
     pub tag: String,
     pub rootfs_path: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub size_bytes: u64,
     pub source_ref: String,
     /// Registry manifest digest resolved exactly once at admission. Legacy
@@ -52,7 +52,9 @@ pub struct ImageRecord {
     pub agent_digest: Option<String>,
     /// SHA-256 of the trusted cosign public key used for verification.
     pub provenance_key_digest: Option<String>,
-    pub provenance_verified_at: Option<DateTime<Utc>>,
+    pub provenance_verified_at: Option<Timestamp>,
+    /// Only the operator image builder may designate a cross-tenant base.
+    pub operator_base: bool,
     pub golden_snapshot_path: Option<String>,
     /// Command a warm golden VM of this image runs before its snapshot, so
     /// clones start with the image's runtime already read in.
@@ -90,7 +92,18 @@ pub struct SnapshotRecord {
     /// exact open inodes before publication. Absent only on legacy rows.
     pub content_digest: Option<String>,
     pub size_bytes: Option<u64>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+}
+
+/// Where a user snapshot sits in its tenant's snapshot tree: the snapshot its
+/// source VM was last restored from or checkpointed at when it was taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotLineage {
+    pub snapshot_id: Uuid,
+    pub owner_key: String,
+    pub parent_snapshot_id: Option<Uuid>,
+    pub name: Option<String>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +111,8 @@ pub struct HibernationRecord {
     pub vm_id: Uuid,
     pub owner_key: String,
     pub snapshot_path: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -139,8 +152,15 @@ pub struct VolumeTransition<'a> {
     pub expected_revision: u64,
     pub status: VolumeStatus,
     pub last_error: Option<&'a str>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
+
+const UNBOUND_HIBERNATION_SNAPSHOTS_QUERY: &str = "SELECT path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
+                    kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest,
+                    size_bytes, created_at, snapshot_id
+             FROM snapshots s
+             WHERE ephemeral_owner_vm_id = ?1 AND vm_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM hibernations h WHERE h.snapshot_path = s.path)";
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -247,6 +267,7 @@ impl Store {
                provenance_verified_at TEXT,
                golden_snapshot_path TEXT,
                prewarm TEXT,
+               operator_base INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY (name, tag)
              );
              CREATE TABLE IF NOT EXISTS volumes (
@@ -319,6 +340,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS billing_watermark (
                vm_id TEXT PRIMARY KEY,
                last_billed_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS billing_runtime_end (
+               vm_id TEXT PRIMARY KEY,
+               ended_at TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS snapshots (
                path TEXT PRIMARY KEY NOT NULL,
@@ -423,6 +448,29 @@ impl Store {
                created_at TEXT NOT NULL,
                updated_at TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS vm_idle_policies (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               idle_timeout_secs INTEGER NOT NULL CHECK (idle_timeout_secs > 0),
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS snapshot_lineage (
+               snapshot_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               parent_snapshot_id TEXT,
+               name TEXT,
+               created_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS vm_snapshot_heads (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               snapshot_id TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS snapshot_lineage_parent
+               ON snapshot_lineage(parent_snapshot_id);
+             CREATE INDEX IF NOT EXISTS vm_snapshot_heads_snapshot
+               ON vm_snapshot_heads(snapshot_id);
              CREATE INDEX IF NOT EXISTS usage_outbox_unsent ON usage_outbox(sent);
              CREATE INDEX IF NOT EXISTS audit_outbox_unsent ON audit_outbox(sent);
              CREATE INDEX IF NOT EXISTS usage_outbox_window_end ON usage_outbox(window_end);
@@ -439,6 +487,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS branches_owner_created
                ON branches(owner_key, created_at DESC);
              CREATE INDEX IF NOT EXISTS branches_head ON branches(head_artifact_id);
+             CREATE INDEX IF NOT EXISTS hibernations_snapshot_path
+               ON hibernations(snapshot_path);
              CREATE INDEX IF NOT EXISTS hibernations_owner
                ON hibernations(owner_key, updated_at DESC);
              CREATE INDEX IF NOT EXISTS vm_egress_policies_owner
@@ -464,6 +514,25 @@ impl Store {
         ensure_column(&conn, "snapshots", "memory_mib", "INTEGER")?;
         ensure_column(&conn, "snapshots", "overlay_path", "TEXT")?;
         ensure_column(&conn, "images", "prewarm", "TEXT")?;
+        // Before this column, only the operator image builder and peer
+        // localization registered images; peer localization always writes
+        // `peer-<artifact id>:immutable` under `peer-boot-inputs/`. Carry the
+        // builder's rows forward once, in the same transaction that adds the
+        // column, and leave anything with either peer marker unmarked.
+        if !has_column(&conn, "images", "operator_base")? {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "ALTER TABLE images ADD COLUMN operator_base INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE images SET operator_base = 1
+                  WHERE name NOT LIKE 'peer-%'
+                    AND rootfs_path NOT LIKE '%peer-boot-inputs%'",
+                [],
+            )?;
+            tx.commit()?;
+        }
         // Every create counts its tenant's active VMs; without this the count
         // read the whole table, deleted VMs included, under the store lock.
         conn.execute_batch(
@@ -546,12 +615,102 @@ impl Store {
                                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE vm_id = OLD.id AND revoked_at IS NULL;
              END;
+             CREATE TRIGGER IF NOT EXISTS delete_policy_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_egress_policies WHERE vm_id = NEW.id AND owner_key = OLD.owner_key;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_policy_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_egress_policies WHERE vm_id = OLD.id AND owner_key = OLD.owner_key;
+             END;
              CREATE TRIGGER IF NOT EXISTS revoke_shares_on_vm_stop
              AFTER UPDATE OF status ON vms WHEN NEW.status = 'stopped' BEGIN
                UPDATE shares SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE vm_id = NEW.id AND revoked_at IS NULL;
              END;",
+        )?;
+        // A watermark represents an open live-runtime interval, not VM age.
+        // Triggers couple its creation to the durable status publication, across
+        // all writers and retries. Paused/suspended VMMs retain their interval.
+        // Inactive transitions atomically settle any unconsumed interval before
+        // clearing it, including startup recovery and administrative writers.
+        // A previously frozen death boundary wins over the observation time.
+        conn.execute_batch(
+            "SAVEPOINT migrate_runtime_triggers;
+             CREATE TRIGGER IF NOT EXISTS start_runtime_on_vm_insert
+             AFTER INSERT ON vms WHEN NEW.status IN ('running','paused','suspended') BEGIN
+               INSERT OR REPLACE INTO billing_watermark VALUES (NEW.id, NEW.updated_at);
+             END;
+             CREATE TRIGGER IF NOT EXISTS start_runtime_on_vm_activation
+             AFTER UPDATE OF status ON vms
+             WHEN NEW.status IN ('running','paused','suspended')
+              AND OLD.status NOT IN ('running','paused','suspended') BEGIN
+               INSERT OR REPLACE INTO billing_watermark VALUES (NEW.id, NEW.updated_at);
+             END;
+             DROP TRIGGER IF EXISTS clear_runtime_end_on_watermark_delete;
+             CREATE TRIGGER clear_runtime_end_on_watermark_delete
+             AFTER DELETE ON billing_watermark
+             WHEN NOT EXISTS (SELECT 1 FROM vms WHERE id = OLD.vm_id
+                              AND status IN ('running','paused','suspended')) BEGIN
+               DELETE FROM billing_runtime_end WHERE vm_id = OLD.vm_id;
+             END;
+             DROP TRIGGER IF EXISTS clear_runtime_on_vm_inactive;
+             DROP TRIGGER IF EXISTS clear_runtime_on_vm_delete;
+             DROP TRIGGER IF EXISTS finalize_runtime_on_vm_inactive;
+             CREATE TRIGGER finalize_runtime_on_vm_inactive
+             AFTER UPDATE OF status ON vms
+             WHEN NEW.status NOT IN ('running','paused','suspended') BEGIN
+               INSERT INTO usage_outbox
+                 (id, api_key_id, owner_key, host_id, vm_id, kind, seconds,
+                  window_start, window_end, created_at)
+               SELECT lower(hex(randomblob(16))), OLD.api_key_id, OLD.owner_key,
+                      OLD.host_id, OLD.id, 'vm_runtime',
+                      round((julianday(COALESCE(e.ended_at, NEW.updated_at)) -
+                             julianday(w.last_billed_at)) * 86400000) / 1000.0,
+                      w.last_billed_at, COALESCE(e.ended_at, NEW.updated_at),
+                      NEW.updated_at
+                 FROM billing_watermark w
+                 LEFT JOIN billing_runtime_end e ON e.vm_id = w.vm_id
+                WHERE w.vm_id = OLD.id AND OLD.api_key_id IS NOT NULL
+                  AND OLD.owner_key IS NOT NULL
+                  AND julianday(COALESCE(e.ended_at, NEW.updated_at)) > julianday(w.last_billed_at);
+               DELETE FROM billing_watermark WHERE vm_id = NEW.id;
+               DELETE FROM billing_runtime_end WHERE vm_id = NEW.id;
+             END;
+             DROP TRIGGER IF EXISTS finalize_runtime_on_vm_delete;
+             CREATE TRIGGER finalize_runtime_on_vm_delete
+             BEFORE DELETE ON vms BEGIN
+               INSERT INTO usage_outbox
+                 (id, api_key_id, owner_key, host_id, vm_id, kind, seconds,
+                  window_start, window_end, created_at)
+               SELECT lower(hex(randomblob(16))), OLD.api_key_id, OLD.owner_key,
+                      OLD.host_id, OLD.id, 'vm_runtime',
+                      round((julianday(COALESCE(e.ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) -
+                             julianday(w.last_billed_at)) * 86400000) / 1000.0,
+                      w.last_billed_at, COALESCE(e.ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 FROM billing_watermark w
+                 LEFT JOIN billing_runtime_end e ON e.vm_id = w.vm_id
+                WHERE w.vm_id = OLD.id AND OLD.api_key_id IS NOT NULL
+                  AND OLD.owner_key IS NOT NULL
+                  AND julianday(COALESCE(e.ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) > julianday(w.last_billed_at);
+               DELETE FROM billing_watermark WHERE vm_id = OLD.id;
+               DELETE FROM billing_runtime_end WHERE vm_id = OLD.id;
+             END;
+             UPDATE vms SET status = status
+              WHERE status NOT IN ('running','paused','suspended')
+                AND id IN (SELECT vm_id FROM billing_watermark);
+             RELEASE migrate_runtime_triggers;",
+        )?;
+        // Upgrade/readoption of an existing live VM without a watermark starts
+        // at observation time. Its historical runtime is unknown; never infer
+        // it from created_at (which may predate many hibernations).
+        conn.execute(
+            "INSERT OR IGNORE INTO billing_watermark (vm_id, last_billed_at)
+             SELECT id, ?1 FROM vms WHERE status IN ('running','paused','suspended')
+               AND NOT EXISTS (SELECT 1 FROM billing_runtime_end WHERE vm_id = vms.id)",
+            params![Timestamp::now().to_rfc3339()],
         )?;
         Ok(Self { conn })
     }
@@ -654,8 +813,23 @@ impl Store {
 
     /// Record ownership of a node-local snapshot file. `INSERT OR REPLACE` so a
     /// path that is re-snapshotted keeps a single current owner record.
+    /// `OR REPLACE` would also delete another row holding the same unique
+    /// `snapshot_id`, so a row of another owner makes the insert fail instead.
     pub fn insert_snapshot(&self, snap: &SnapshotRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let id_owner = tx
+            .query_row(
+                "SELECT owner_key FROM snapshots WHERE snapshot_id = ?1 AND path <> ?2",
+                params![snap.snapshot_id.to_string(), snap.path],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        if id_owner.is_some_and(|owner| owner != snap.owner_key) {
+            return Err(StoreError::Conflict(
+                "snapshot identity belongs to another tenant".into(),
+            ));
+        }
+        tx.execute(
             "INSERT OR REPLACE INTO snapshots (
                path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
                kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest, size_bytes,
@@ -681,6 +855,7 @@ impl Store {
                 snap.snapshot_id.to_string(),
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -747,6 +922,19 @@ impl Store {
         Ok(snapshots)
     }
 
+    /// Hibernation-owned images no durable binding still needs. Live-fork
+    /// images have a different source VM and must survive their child's wake.
+    pub fn list_unbound_hibernation_snapshots_for_vm(
+        &self,
+        vm_id: Uuid,
+    ) -> Result<Vec<SnapshotRecord>, StoreError> {
+        let mut statement = self.conn.prepare(UNBOUND_HIBERNATION_SNAPSHOTS_QUERY)?;
+        let snapshots = statement
+            .query_map(params![vm_id.to_string()], row_to_snapshot)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(snapshots)
+    }
+
     pub fn bind_snapshot_ephemeral_owner(&self, path: &str, vm_id: Uuid) -> Result<(), StoreError> {
         let changed = self.conn.execute(
             "UPDATE snapshots SET ephemeral_owner_vm_id = ?2
@@ -773,13 +961,13 @@ impl Store {
     }
 
     pub fn upsert_hibernation(&self, record: &HibernationRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let changed = self.conn.execute(
             "INSERT INTO hibernations (vm_id, owner_key, snapshot_path, created_at, updated_at)
              VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(vm_id) DO UPDATE SET
-               owner_key = excluded.owner_key,
                snapshot_path = excluded.snapshot_path,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at
+             WHERE hibernations.owner_key = excluded.owner_key",
             params![
                 record.vm_id.to_string(),
                 record.owner_key,
@@ -788,6 +976,11 @@ impl Store {
                 record.updated_at.to_rfc3339(),
             ],
         )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict(
+                "hibernation belongs to another tenant".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1221,7 +1414,7 @@ impl Store {
         branch_id: Uuid,
         expected_revision: u64,
         new_head_artifact_id: Uuid,
-        updated_at: DateTime<Utc>,
+        updated_at: Timestamp,
     ) -> Result<BranchRecord, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         let current = tx
@@ -1327,7 +1520,7 @@ impl Store {
             params![
                 branch.head_artifact_id.to_string(),
                 owner_key,
-                Utc::now().to_rfc3339()
+                Timestamp::now().to_rfc3339()
             ],
         )?;
         if released != 1 {
@@ -1376,7 +1569,11 @@ impl Store {
             let released = tx.execute(
                 "UPDATE artifacts SET reference_count = reference_count - 1, updated_at = ?3
                  WHERE artifact_id = ?1 AND owner_key = ?2 AND reference_count > 0",
-                params![parent_id.to_string(), owner_key, Utc::now().to_rfc3339()],
+                params![
+                    parent_id.to_string(),
+                    owner_key,
+                    Timestamp::now().to_rfc3339()
+                ],
             )?;
             if released != 1 {
                 return Err(StoreError::Conflict(
@@ -1439,7 +1636,11 @@ impl Store {
             if tx.execute(
                 "UPDATE artifacts SET reference_count = reference_count - 1, updated_at = ?3
                   WHERE artifact_id = ?1 AND owner_key = ?2 AND reference_count > 0",
-                params![parent_id.to_string(), owner_key, Utc::now().to_rfc3339()],
+                params![
+                    parent_id.to_string(),
+                    owner_key,
+                    Timestamp::now().to_rfc3339()
+                ],
             )? != 1
             {
                 return Err(StoreError::Conflict(
@@ -1468,6 +1669,18 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Every stored egress policy, of every tenant.
+    pub fn list_egress_policies(&self) -> Result<Vec<EgressPolicyRecord>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT vm_id, owner_key, revision, allowlist_json, allow_existing,
+                    created_at, updated_at
+             FROM vm_egress_policies",
+        )?;
+        let rows = statement.query_map([], row_to_egress_policy)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Persist a desired policy with compare-and-swap semantics. A missing row
     /// behaves as the implicit default-deny revision 1 resource, so the first
     /// update must expect revision 1 and creates revision 2.
@@ -1478,7 +1691,7 @@ impl Store {
         expected_revision: u64,
         allowlist: &[String],
         allow_existing: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<EgressPolicyRecord, StoreError> {
         if expected_revision == 0 {
             return Err(StoreError::Conflict(
@@ -1584,6 +1797,219 @@ impl Store {
                 "egress policy belongs to another tenant".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// The idle timeout of one VM, if it has one.
+    pub fn get_idle_timeout(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<u64>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT idle_timeout_secs FROM vm_idle_policies
+                 WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| sql_i64_to_u64(row.get(0)?, 0, "invalid idle timeout"),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Set or, with `None`, clear a VM's idle timeout. A row that belongs to
+    /// another tenant is left alone and reported as a conflict.
+    pub fn set_idle_timeout(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        idle_timeout_secs: Option<u64>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let Some(secs) = idle_timeout_secs else {
+            self.conn.execute(
+                "DELETE FROM vm_idle_policies WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+            return Ok(());
+        };
+        if secs == 0 {
+            return Err(StoreError::Conflict("idle timeout must be positive".into()));
+        }
+        let changed = self.conn.execute(
+            "INSERT INTO vm_idle_policies (vm_id, owner_key, idle_timeout_secs, updated_at)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(vm_id) DO UPDATE SET
+               idle_timeout_secs = excluded.idle_timeout_secs,
+               updated_at = excluded.updated_at
+             WHERE vm_idle_policies.owner_key = excluded.owner_key",
+            params![
+                vm_id.to_string(),
+                owner_key,
+                u64_to_sql_i64(secs)?,
+                now.to_rfc3339(),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict(
+                "idle policy belongs to another tenant".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every VM with an idle timeout: `(vm_id, owner_key, idle_timeout_secs)`.
+    pub fn list_idle_timeouts(&self) -> Result<Vec<(Uuid, String, u64)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id, owner_key, idle_timeout_secs FROM vm_idle_policies")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            Ok((
+                parse_uuid_col(&vm_id, 0)?,
+                row.get::<_, String>(1)?,
+                sql_i64_to_u64(row.get(2)?, 2, "invalid idle timeout")?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Add a new snapshot of `vm_id` to the tenant's snapshot tree, under the
+    /// snapshot the VM currently descends from, and make it the VM's head.
+    /// Returns the parent it was given.
+    pub fn record_snapshot_lineage(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        snapshot_id: Uuid,
+        name: Option<&str>,
+        now: Timestamp,
+    ) -> Result<Option<Uuid>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let parent: Option<String> = tx
+            .query_row(
+                "SELECT snapshot_id FROM vm_snapshot_heads
+                 WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "INSERT INTO snapshot_lineage
+               (snapshot_id, owner_key, parent_snapshot_id, name, created_at)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![
+                snapshot_id.to_string(),
+                owner_key,
+                parent,
+                name,
+                now.to_rfc3339(),
+            ],
+        )?;
+        set_snapshot_head_in(&tx, owner_key, vm_id, snapshot_id, now)?;
+        tx.commit()?;
+        parse_optional_uuid_col(parent, 0).map_err(StoreError::from)
+    }
+
+    /// Tree position of every snapshot of one tenant, or of all tenants.
+    pub fn list_snapshot_lineage(
+        &self,
+        owner_key: Option<&str>,
+    ) -> Result<Vec<SnapshotLineage>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT snapshot_id, owner_key, parent_snapshot_id, name, created_at
+             FROM snapshot_lineage WHERE ?1 IS NULL OR owner_key = ?1",
+        )?;
+        let rows = statement.query_map(params![owner_key], |row| {
+            let snapshot_id: String = row.get(0)?;
+            let created_at: String = row.get(4)?;
+            Ok(SnapshotLineage {
+                snapshot_id: parse_uuid_col(&snapshot_id, 0)?,
+                owner_key: row.get(1)?,
+                parent_snapshot_id: parse_optional_uuid_col(row.get(2)?, 2)?,
+                name: row.get(3)?,
+                created_at: parse_ts(&created_at)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// The snapshot a VM currently descends from: the one it was last
+    /// restored from, rolled back to, or checkpointed at.
+    pub fn get_snapshot_head(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<Uuid>, StoreError> {
+        let head: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT snapshot_id FROM vm_snapshot_heads
+                 WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        parse_optional_uuid_col(head, 0).map_err(StoreError::from)
+    }
+
+    /// Point a VM at the snapshot it now descends from, or with `None` forget
+    /// it. A row that belongs to another tenant is reported as a conflict.
+    pub fn set_snapshot_head(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        snapshot_id: Option<Uuid>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        match snapshot_id {
+            Some(snapshot_id) => {
+                set_snapshot_head_in(&self.conn, owner_key, vm_id, snapshot_id, now)
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM vm_snapshot_heads WHERE vm_id = ?1 AND owner_key = ?2",
+                    params![vm_id.to_string(), owner_key],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Take a deleted snapshot out of the tree. Its children, and the VMs
+    /// that descend from it directly, move up to its parent.
+    pub fn delete_snapshot_lineage(&self, snapshot_id: Uuid) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = snapshot_id.to_string();
+        let parent: Option<String> = tx
+            .query_row(
+                "SELECT parent_snapshot_id FROM snapshot_lineage WHERE snapshot_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute(
+            "UPDATE snapshot_lineage SET parent_snapshot_id = ?2 WHERE parent_snapshot_id = ?1",
+            params![id, parent],
+        )?;
+        match &parent {
+            Some(parent) => tx.execute(
+                "UPDATE vm_snapshot_heads SET snapshot_id = ?2 WHERE snapshot_id = ?1",
+                params![id, parent],
+            )?,
+            None => tx.execute(
+                "DELETE FROM vm_snapshot_heads WHERE snapshot_id = ?1",
+                params![id],
+            )?,
+        };
+        tx.execute(
+            "DELETE FROM snapshot_lineage WHERE snapshot_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1784,10 +2210,10 @@ impl Store {
         owner_key: &str,
         id: Uuid,
         max_vms: usize,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
     ) -> Result<VmQuotaReservationOutcome, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_rfc3339();
         tx.execute(
             "DELETE FROM vm_quota_reservations WHERE expires_at <= ?1",
             params![now],
@@ -1851,10 +2277,10 @@ impl Store {
         &self,
         operation: &ForkOperationRecord,
         max_vms: usize,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
     ) -> Result<ForkOperationClaimOutcome, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_rfc3339();
         tx.execute(
             "DELETE FROM vm_quota_reservations WHERE expires_at <= ?1",
             params![now],
@@ -2013,8 +2439,8 @@ impl Store {
         child_vm_id: Uuid,
         source_vm_id: Uuid,
         owner_key: &str,
-        child_created_at: DateTime<Utc>,
-        updated_at: DateTime<Utc>,
+        child_created_at: Timestamp,
+        updated_at: Timestamp,
     ) -> Result<(), StoreError> {
         let changed = self.conn.execute(
             "UPDATE vm_fork_operations
@@ -2057,7 +2483,7 @@ impl Store {
                host_id = ?2, owner_key = ?3, api_key_id = ?4, status = ?5, revision = ?6,
                startup_path = ?7, memory_mib = ?8, vcpus = ?9, kernel_path = ?10,
                rootfs_path = ?11, cmdline = ?12, socket_path = ?13, pid = ?14, updated_at = ?15
-             WHERE id = ?1 AND revision < ?6",
+             WHERE id = ?1 AND revision < ?6 AND host_id = ?2 AND created_at = ?16",
             params![
                 vm.id.to_string(),
                 vm.host_id,
@@ -2074,6 +2500,7 @@ impl Store {
                 vm.socket_path,
                 vm.pid,
                 vm.updated_at.to_rfc3339(),
+                vm.created_at.to_rfc3339(),
             ],
         )?;
         if n == 0 {
@@ -2098,18 +2525,6 @@ impl Store {
                 Err(StoreError::NotFound) => return Err(StoreError::NotFound),
                 Err(error) => return Err(error),
             }
-        }
-        Ok(())
-    }
-
-    pub fn update_vm_status(&self, id: Uuid, status: VmStatus) -> Result<(), StoreError> {
-        let now = Utc::now().to_rfc3339();
-        let n = self.conn.execute(
-            "UPDATE vms SET status = ?2, revision = revision + 1, updated_at = ?3 WHERE id = ?1",
-            params![id.to_string(), status.as_str(), now],
-        )?;
-        if n == 0 {
-            return Err(StoreError::NotFound);
         }
         Ok(())
     }
@@ -2340,8 +2755,8 @@ impl Store {
             "INSERT INTO images (
                name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                rootfs_digest, agent_digest, provenance_key_digest, provenance_verified_at,
-               golden_snapshot_path, prewarm
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+               golden_snapshot_path, prewarm, operator_base
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(name, tag) DO UPDATE SET
                rootfs_path = excluded.rootfs_path,
                created_at = excluded.created_at,
@@ -2353,7 +2768,8 @@ impl Store {
                provenance_key_digest = excluded.provenance_key_digest,
                provenance_verified_at = excluded.provenance_verified_at,
                golden_snapshot_path = excluded.golden_snapshot_path,
-               prewarm = excluded.prewarm",
+               prewarm = excluded.prewarm,
+               operator_base = excluded.operator_base",
             params![
                 image.name,
                 image.tag,
@@ -2368,6 +2784,7 @@ impl Store {
                 image.provenance_verified_at.map(|time| time.to_rfc3339()),
                 image.golden_snapshot_path,
                 image.prewarm,
+                image.operator_base,
             ],
         )?;
         Ok(())
@@ -2378,7 +2795,7 @@ impl Store {
             .query_row(
                 "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                         rootfs_digest, agent_digest, provenance_key_digest,
-                        provenance_verified_at, golden_snapshot_path, prewarm
+                        provenance_verified_at, golden_snapshot_path, prewarm, operator_base
                  FROM images WHERE name = ?1 AND tag = ?2",
                 params![name, tag],
                 row_to_image,
@@ -2395,7 +2812,7 @@ impl Store {
             .query_row(
                 "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                         rootfs_digest, agent_digest, provenance_key_digest,
-                        provenance_verified_at, golden_snapshot_path, prewarm
+                        provenance_verified_at, golden_snapshot_path, prewarm, operator_base
                  FROM images WHERE rootfs_path = ?1",
                 params![rootfs_path],
                 row_to_image,
@@ -2412,7 +2829,7 @@ impl Store {
             .query_row(
                 "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                         rootfs_digest, agent_digest, provenance_key_digest,
-                        provenance_verified_at, golden_snapshot_path, prewarm
+                        provenance_verified_at, golden_snapshot_path, prewarm, operator_base
                  FROM images WHERE source_digest = ?1 ORDER BY created_at DESC LIMIT 1",
                 params![source_digest],
                 row_to_image,
@@ -2425,7 +2842,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT name, tag, rootfs_path, created_at, size_bytes, source_ref, source_digest,
                     rootfs_digest, agent_digest, provenance_key_digest,
-                    provenance_verified_at, golden_snapshot_path, prewarm
+                    provenance_verified_at, golden_snapshot_path, prewarm, operator_base
              FROM images ORDER BY name, tag",
         )?;
         let rows = stmt.query_map([], row_to_image)?;
@@ -2578,7 +2995,7 @@ impl Store {
         id: Uuid,
         expected_status: VolumeStatus,
         expected_revision: u64,
-        updated_at: DateTime<Utc>,
+        updated_at: Timestamp,
     ) -> Result<VolumeRecord, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         let attached: bool = tx.query_row(
@@ -2669,8 +3086,14 @@ impl Store {
                 .query_row(
                     "SELECT owner_key, status, generation, read_only_many, read_write_once,
                             read_write_many
-                     FROM volumes WHERE id = ?1",
-                    params![attachment.volume_id.to_string()],
+                     FROM volumes WHERE id = ?1 AND EXISTS (
+                         SELECT 1 FROM vms WHERE id = ?2 AND owner_key = ?3
+                     )",
+                    params![
+                        attachment.volume_id.to_string(),
+                        attachment.vm_id.to_string(),
+                        attachment.owner_key
+                    ],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
@@ -2892,7 +3315,54 @@ impl Store {
         mark_outbox_sent(&self.conn, "audit_outbox", ids)
     }
 
-    pub fn set_billing_watermark(&self, vm_id: Uuid, ts: DateTime<Utc>) -> Result<(), StoreError> {
+    /// Freeze the first confirmed teardown boundary before attempting outbox
+    /// writes. A failed final transaction must never move this end on retry.
+    pub fn freeze_billing_end(
+        &self,
+        vm_id: Uuid,
+        end: Timestamp,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO billing_runtime_end (vm_id, ended_at)
+             SELECT vm_id, ?2 FROM billing_watermark WHERE vm_id = ?1",
+            params![vm_id.to_string(), end.to_rfc3339()],
+        )?;
+        self.get_billing_end(vm_id)
+    }
+
+    pub fn get_billing_end(&self, vm_id: Uuid) -> Result<Option<Timestamp>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT ended_at FROM billing_runtime_end WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |row| {
+                    let ts: String = row.get(0)?;
+                    parse_ts(&ts)
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Commit the event and interval advancement/closure as one durable unit.
+    /// The caller holds the store mutex from watermark read through this write.
+    pub fn commit_runtime_usage(
+        &self,
+        event: &UsageEvent,
+        final_interval: bool,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.enqueue_usage(event)?;
+        if final_interval {
+            self.clear_billing_watermark(event.vm_id)?;
+        } else {
+            self.set_billing_watermark(event.vm_id, event.window_end)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_billing_watermark(&self, vm_id: Uuid, ts: Timestamp) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO billing_watermark (vm_id, last_billed_at) VALUES (?1,?2)
              ON CONFLICT(vm_id) DO UPDATE SET last_billed_at = excluded.last_billed_at",
@@ -2901,7 +3371,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn get_billing_watermark(&self, vm_id: Uuid) -> Result<Option<DateTime<Utc>>, StoreError> {
+    pub fn get_billing_watermark(&self, vm_id: Uuid) -> Result<Option<Timestamp>, StoreError> {
         self.conn
             .query_row(
                 "SELECT last_billed_at FROM billing_watermark WHERE vm_id = ?1",
@@ -2930,8 +3400,8 @@ impl Store {
     pub fn local_usage_summary(
         &self,
         api_key_id: Option<&str>,
-        from: DateTime<Utc>,
-        to: DateTime<Utc>,
+        from: Timestamp,
+        to: Timestamp,
     ) -> Result<Vec<UsageSummary>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT api_key_id, owner_key,
@@ -2985,7 +3455,7 @@ impl Store {
 
     /// Drop every outbox row older than `older_than`, sent or not. Only for a
     /// host with no fleet store, where nothing is ever marked sent.
-    pub fn prune_local_outbox(&self, older_than: DateTime<Utc>) -> Result<(), StoreError> {
+    pub fn prune_local_outbox(&self, older_than: Timestamp) -> Result<(), StoreError> {
         let older_than = older_than.to_rfc3339();
         self.conn.execute(
             "DELETE FROM usage_outbox WHERE created_at < ?1",
@@ -3003,7 +3473,7 @@ impl Store {
     /// can prune a large backlog in short batches.
     pub fn prune_finished_executions(
         &self,
-        older_than: DateTime<Utc>,
+        older_than: Timestamp,
         limit: usize,
     ) -> Result<usize, StoreError> {
         let deleted = self.conn.execute(
@@ -3028,7 +3498,7 @@ impl Store {
     /// many rows were deleted.
     pub fn prune_stopped_vms(
         &self,
-        older_than: DateTime<Utc>,
+        older_than: Timestamp,
         limit: usize,
     ) -> Result<usize, StoreError> {
         let deleted = self.conn.execute(
@@ -3057,7 +3527,7 @@ impl Store {
     /// that child id is then treated as a new fork.
     pub fn prune_committed_fork_operations(
         &self,
-        older_than: DateTime<Utc>,
+        older_than: Timestamp,
         limit: usize,
     ) -> Result<usize, StoreError> {
         let deleted = self.conn.execute(
@@ -3075,7 +3545,7 @@ impl Store {
         Ok(deleted)
     }
 
-    pub fn prune_sent_outbox(&self, older_than: DateTime<Utc>) -> Result<(), StoreError> {
+    pub fn prune_sent_outbox(&self, older_than: Timestamp) -> Result<(), StoreError> {
         let older_than = older_than.to_rfc3339();
         self.conn.execute(
             "DELETE FROM usage_outbox WHERE sent = 1 AND created_at < ?1",
@@ -3181,6 +3651,17 @@ fn row_to_fork_operation(row: &rusqlite::Row<'_>) -> Result<ForkOperationRecord,
     })
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for existing in columns {
+        if existing? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn ensure_column(
     conn: &Connection,
     table: &str,
@@ -3281,6 +3762,7 @@ fn row_to_image(row: &rusqlite::Row<'_>) -> Result<ImageRecord, rusqlite::Error>
             .transpose()?,
         golden_snapshot_path: row.get(11)?,
         prewarm: row.get(12)?,
+        operator_base: row.get(13)?,
     })
 }
 
@@ -3446,7 +3928,7 @@ fn recompute_artifact_replication_sqlite(
     artifact_id: Uuid,
     min_replicas: u64,
     min_failure_domains: u64,
-    updated_at: DateTime<Utc>,
+    updated_at: Timestamp,
 ) -> Result<ArtifactReplicationState, StoreError> {
     let (available, failure_domains): (i64, i64) = tx.query_row(
         "SELECT COUNT(*), COUNT(DISTINCT failure_domain)
@@ -3608,6 +4090,35 @@ fn row_to_audit(row: &rusqlite::Row<'_>) -> Result<AuditEvent, rusqlite::Error> 
     })
 }
 
+fn set_snapshot_head_in(
+    conn: &Connection,
+    owner_key: &str,
+    vm_id: Uuid,
+    snapshot_id: Uuid,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let changed = conn.execute(
+        "INSERT INTO vm_snapshot_heads (vm_id, owner_key, snapshot_id, updated_at)
+         VALUES (?1,?2,?3,?4)
+         ON CONFLICT(vm_id) DO UPDATE SET
+           snapshot_id = excluded.snapshot_id,
+           updated_at = excluded.updated_at
+         WHERE vm_snapshot_heads.owner_key = excluded.owner_key",
+        params![
+            vm_id.to_string(),
+            owner_key,
+            snapshot_id.to_string(),
+            now.to_rfc3339(),
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::Conflict(
+            "snapshot head belongs to another tenant".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_uuid_col(s: &str, column: usize) -> Result<Uuid, rusqlite::Error> {
     Uuid::parse_str(s).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e))
@@ -3701,12 +4212,10 @@ fn constraint_conflict(error: rusqlite::Error, message: &str) -> StoreError {
     }
 }
 
-fn parse_ts(s: &str) -> Result<DateTime<Utc>, rusqlite::Error> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-        })
+fn parse_ts(s: &str) -> Result<Timestamp, rusqlite::Error> {
+    s.parse::<Timestamp>().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
 }
 
 #[cfg(test)]
@@ -3714,8 +4223,33 @@ mod tests {
     use super::*;
     use tarit_types::{ShareRecord, ShareVisibility, VmRuntimeLayout};
 
+    #[test]
+    fn bundled_sqlite_and_unsigned_integer_compatibility() {
+        // Guard the bundled security floor and the fallible_uint feature:
+        // counters remain INTEGERs, with checked bounds rather than wrapping.
+        assert!(rusqlite::version_number() >= 3_054_000);
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE counters (value INTEGER NOT NULL)", [])
+            .unwrap();
+        for value in [0_u64, i64::MAX as u64] {
+            conn.execute("DELETE FROM counters", []).unwrap();
+            conn.execute("INSERT INTO counters VALUES (?1)", [value])
+                .unwrap();
+            let actual: u64 = conn
+                .query_row("SELECT value FROM counters", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, value);
+        }
+        assert!(conn
+            .execute("INSERT INTO counters VALUES (?1)", [i64::MAX as u64 + 1])
+            .is_err());
+        assert!(conn
+            .query_row("SELECT -1", [], |row| row.get::<_, u64>(0))
+            .is_err());
+    }
+
     fn test_share(slug: &str, owner_key: &str) -> ShareRecord {
-        let now = Utc::now();
+        let now = Timestamp::now();
         ShareRecord {
             id: Uuid::new_v4(),
             slug: slug.into(),
@@ -3731,7 +4265,7 @@ mod tests {
     }
 
     fn test_vm(id: Uuid, owner_key: &str) -> VmRecord {
-        let now = Utc::now();
+        let now = Timestamp::now();
         VmRecord {
             id,
             host_id: "host-a".into(),
@@ -3755,7 +4289,7 @@ mod tests {
     }
 
     fn test_artifact(owner_key: &str, locator: &str) -> ArtifactRecord {
-        let now = Utc::now();
+        let now = Timestamp::now();
         ArtifactRecord {
             artifact_id: Uuid::new_v4(),
             owner_key: owner_key.into(),
@@ -3808,7 +4342,7 @@ mod tests {
             store.get_artifact("tenant-b", first.artifact_id),
             Err(StoreError::NotFound)
         ));
-        let now = Utc::now();
+        let now = Timestamp::now();
         let branch = BranchRecord {
             branch_id: Uuid::new_v4(),
             owner_key: "tenant-a".into(),
@@ -3835,7 +4369,7 @@ mod tests {
                 branch.branch_id,
                 1,
                 second.artifact_id,
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         assert_eq!(updated.revision, 2);
@@ -3860,7 +4394,7 @@ mod tests {
                 branch.branch_id,
                 1,
                 first.artifact_id,
-                Utc::now()
+                Timestamp::now()
             ),
             Err(StoreError::Conflict(_))
         ));
@@ -3870,7 +4404,7 @@ mod tests {
                 branch.branch_id,
                 2,
                 foreign.artifact_id,
-                Utc::now()
+                Timestamp::now()
             ),
             Err(StoreError::NotFound)
         ));
@@ -3945,7 +4479,7 @@ mod tests {
             "idempotent replay must not duplicate the primary replica"
         );
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let replica = ArtifactReplicaRecord {
             artifact_id: artifact.artifact_id,
             owner_key: artifact.owner_key.clone(),
@@ -3975,7 +4509,7 @@ mod tests {
         let mut corrupt = replica.clone();
         corrupt.status = ArtifactReplicaStatus::Corrupt;
         corrupt.verified_at = None;
-        corrupt.updated_at = Utc::now();
+        corrupt.updated_at = Timestamp::now();
         assert_eq!(
             store.upsert_artifact_replica(&corrupt, 2, 2).unwrap(),
             ArtifactReplicationState::Degraded
@@ -4016,18 +4550,28 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: Some("sha256:test".into()),
             size_bytes: Some(42),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         store.insert_snapshot(&snapshot).unwrap();
         let record = HibernationRecord {
             vm_id,
             owner_key: "tenant-a".into(),
             snapshot_path: snapshot.path.clone(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         };
         store.upsert_hibernation(&record).unwrap();
         assert_eq!(store.get_hibernation("tenant-a", vm_id).unwrap(), record);
+        let other = HibernationRecord {
+            owner_key: "tenant-b".into(),
+            ..record.clone()
+        };
+        assert!(matches!(
+            store.upsert_hibernation(&other),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(store.get_hibernation("tenant-a", vm_id).unwrap(), record);
+        store.upsert_hibernation(&record).unwrap();
         assert!(matches!(
             store.get_hibernation("tenant-b", vm_id),
             Err(StoreError::NotFound)
@@ -4038,6 +4582,99 @@ mod tests {
         ));
         store.delete_hibernation("tenant-a", vm_id).unwrap();
         store.delete_snapshot(&snapshot.path).unwrap();
+    }
+
+    #[test]
+    fn activation_cleanup_uses_indexes_and_preserves_cross_vm_bindings() {
+        let store = Store::open(":memory:").unwrap();
+        let vm_id = Uuid::new_v4();
+        let snapshot = SnapshotRecord {
+            snapshot_id: Uuid::new_v4(),
+            path: "/private/hibernate.ram".into(),
+            overlay_path: None,
+            host_id: "host-a".into(),
+            owner_key: Some("tenant-a".into()),
+            api_key_id: Some("key-a".into()),
+            vm_id,
+            ephemeral_owner_vm_id: Some(vm_id),
+            memory_mib: Some(256),
+            vcpus: Some(1),
+            kernel_path: Some("kernel".into()),
+            rootfs_path: None,
+            rootfs_read_only: Some(false),
+            cmdline: Some("console=ttyS0".into()),
+            content_digest: Some("sha256:test".into()),
+            size_bytes: Some(42),
+            created_at: Timestamp::now(),
+        };
+        store.insert_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            store
+                .list_unbound_hibernation_snapshots_for_vm(vm_id)
+                .unwrap(),
+            vec![snapshot.clone()]
+        );
+        let bound_id = Uuid::new_v4();
+        store
+            .upsert_hibernation(&HibernationRecord {
+                vm_id: bound_id,
+                owner_key: "tenant-b".into(),
+                snapshot_path: snapshot.path.clone(),
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
+            })
+            .unwrap();
+        assert!(store
+            .list_unbound_hibernation_snapshots_for_vm(vm_id)
+            .unwrap()
+            .is_empty());
+        store.delete_hibernation("tenant-b", bound_id).unwrap();
+        let fork = SnapshotRecord {
+            snapshot_id: Uuid::new_v4(),
+            path: "/private/fork.ram".into(),
+            vm_id: Uuid::new_v4(),
+            ..snapshot.clone()
+        };
+        store.insert_snapshot(&fork).unwrap();
+        assert_eq!(
+            store
+                .list_unbound_hibernation_snapshots_for_vm(vm_id)
+                .unwrap(),
+            vec![snapshot.clone()]
+        );
+        // Invalid unrelated timestamps prove activation does not decode the
+        // full binding table. Live-fork images remain owned by the child.
+        for _ in 0..2000 {
+            store.conn.execute("INSERT INTO hibernations (vm_id, owner_key, snapshot_path, created_at, updated_at) VALUES (?1, 'other', ?2, 'invalid', 'invalid')",
+                params![Uuid::new_v4().to_string(), fork.path]).unwrap();
+        }
+        assert!(store.list_hibernations().is_err());
+        assert_eq!(
+            store
+                .list_unbound_hibernation_snapshots_for_vm(vm_id)
+                .unwrap(),
+            vec![snapshot]
+        );
+        let plan: Vec<String> = store
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {UNBOUND_HIBERNATION_SNAPSHOTS_QUERY}"
+            ))
+            .unwrap()
+            .query_map(params![vm_id.to_string()], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("snapshots_ephemeral_owner")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("hibernations_snapshot_path")),
+            "{plan:?}"
+        );
     }
 
     #[test]
@@ -4103,7 +4740,7 @@ mod tests {
             fingerprint: "SHA256:conflict-test".into(),
             public_key: "ssh-ed25519 AAAA conflict-test".into(),
             key_type: "ssh-ed25519".into(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             is_active: true,
         };
         store.insert_ssh_key(&key).unwrap();
@@ -4117,9 +4754,9 @@ mod tests {
     fn share_listing_is_tenant_scoped_ordered_and_updatable() {
         let store = Store::open(":memory:").unwrap();
         let mut older = test_share("older-share", "tenant-a");
-        older.created_at -= chrono::Duration::seconds(1);
+        older.created_at -= time::SignedDuration::seconds(1);
         let mut newer = test_share("newer-share", "tenant-a");
-        newer.revoked_at = Some(Utc::now());
+        newer.revoked_at = Some(Timestamp::now());
         let other_tenant = test_share("other-tenant-share", "tenant-b");
         store.insert_share(&older).unwrap();
         store.insert_share(&newer).unwrap();
@@ -4139,7 +4776,7 @@ mod tests {
         newer.guest_port = 9090;
         newer.visibility = ShareVisibility::Public;
         newer.token_version += 1;
-        newer.updated_at = Utc::now();
+        newer.updated_at = Timestamp::now();
         newer.owner_key = "tenant-b".into();
         store.update_share(&newer).unwrap();
         let persisted = store.get_share(newer.id).unwrap();
@@ -4179,7 +4816,7 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: Some("sha256:test".into()),
             size_bytes: Some(42),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         store.insert_snapshot(&snap).unwrap();
         assert_eq!(
@@ -4240,13 +4877,66 @@ mod tests {
         ));
     }
 
+    /// `snapshot_id` is unique, so `INSERT OR REPLACE` would delete whichever
+    /// row already holds the id. Another tenant's row must make the insert
+    /// fail instead; the same tenant may still move its id to a new path.
+    #[test]
+    fn snapshot_insert_never_replaces_another_tenants_snapshot_id() {
+        let store = Store::open(":memory:").unwrap();
+        let owned = SnapshotRecord {
+            snapshot_id: Uuid::new_v4(),
+            path: "/run/tarit/tenant-a.snap".into(),
+            overlay_path: None,
+            host_id: "node0".into(),
+            owner_key: Some("tenant-a".into()),
+            api_key_id: None,
+            vm_id: Uuid::new_v4(),
+            ephemeral_owner_vm_id: None,
+            memory_mib: Some(256),
+            vcpus: Some(1),
+            kernel_path: None,
+            rootfs_path: None,
+            rootfs_read_only: None,
+            cmdline: None,
+            content_digest: None,
+            size_bytes: Some(1),
+            created_at: Timestamp::now(),
+        };
+        store.insert_snapshot(&owned).unwrap();
+        let foreign = SnapshotRecord {
+            path: "/run/tarit/tenant-b.snap".into(),
+            owner_key: Some("tenant-b".into()),
+            vm_id: Uuid::new_v4(),
+            ..owned.clone()
+        };
+        assert!(matches!(
+            store.insert_snapshot(&foreign),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(
+            store.get_snapshot(&owned.path).unwrap(),
+            Some(owned.clone())
+        );
+        assert_eq!(store.get_snapshot(&foreign.path).unwrap(), None);
+
+        let moved = SnapshotRecord {
+            path: "/run/tarit/tenant-a-localized.snap".into(),
+            ..owned.clone()
+        };
+        store.insert_snapshot(&moved).unwrap();
+        assert_eq!(
+            store.get_snapshot_by_id(owned.snapshot_id).unwrap(),
+            Some(moved)
+        );
+    }
+
     #[test]
     fn quota_reservation_distinguishes_limit_from_id_conflict_and_expires() {
         let store = Store::open(":memory:").unwrap();
         let owner = "tenant-a";
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
-        let expiry = Utc::now() + chrono::Duration::minutes(1);
+        let expiry = Timestamp::now() + time::SignedDuration::minutes(1);
 
         assert_eq!(
             store.reserve_vm_quota(owner, first, 1, expiry).unwrap(),
@@ -4268,7 +4958,7 @@ mod tests {
         );
         store.release_vm_quota(owner, second).unwrap();
 
-        let expired = Utc::now() - chrono::Duration::seconds(1);
+        let expired = Timestamp::now() - time::SignedDuration::seconds(1);
         assert_eq!(
             store
                 .reserve_vm_quota(owner, Uuid::new_v4(), 1, expired)
@@ -4284,11 +4974,33 @@ mod tests {
     }
 
     #[test]
+    fn stale_high_revision_cannot_overwrite_a_reused_vm_incarnation() {
+        let store = Store::open(":memory:").unwrap();
+        let current = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&current).unwrap();
+        for change_host in [false, true] {
+            let mut stale = current.clone();
+            stale.revision += 100;
+            stale.status = VmStatus::Error;
+            if change_host {
+                stale.host_id.push_str("-previous");
+            } else {
+                stale.created_at -= time::SignedDuration::days(1);
+            }
+            assert!(matches!(
+                store.update_vm(&stale),
+                Err(StoreError::Conflict(_))
+            ));
+            assert_eq!(store.get_vm(current.id).unwrap(), current);
+        }
+    }
+
+    #[test]
     fn stopped_vm_shares_are_revoked_before_uuid_reuse_and_stale_publication_fails() {
         let store = Store::open(":memory:").unwrap();
         let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
         vm.status = VmStatus::Running;
-        vm.created_at = Utc::now() - chrono::Duration::days(3);
+        vm.created_at = Timestamp::now() - time::SignedDuration::days(3);
         store.insert_vm(&vm).unwrap();
         let share = ShareRecord {
             vm_id: vm.id,
@@ -4296,7 +5008,9 @@ mod tests {
             ..test_share("lifetime-test", "tenant-a")
         };
         store.insert_share_for_vm(&share, &vm).unwrap();
-        store.update_vm_status(vm.id, VmStatus::Stopped).unwrap();
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
         assert!(store.get_share(share.id).unwrap().revoked_at.is_some());
         assert!(store
             .insert_share_for_vm(
@@ -4309,7 +5023,7 @@ mod tests {
             )
             .is_err());
         vm = store.get_vm(vm.id).unwrap();
-        vm.updated_at = Utc::now() - chrono::Duration::days(2);
+        vm.updated_at = Timestamp::now() - time::SignedDuration::days(2);
         vm.revision += 1;
         store.insert_vm(&vm).unwrap();
         // Legacy/orphaned shares created before the fix are also fenced by deletion.
@@ -4321,7 +5035,7 @@ mod tests {
         store.insert_share(&legacy).unwrap();
         assert_eq!(
             store
-                .prune_stopped_vms(Utc::now() - chrono::Duration::days(1), 10)
+                .prune_stopped_vms(Timestamp::now() - time::SignedDuration::days(1), 10)
                 .unwrap(),
             1
         );
@@ -4348,9 +5062,9 @@ mod tests {
     #[test]
     fn stopped_vms_past_retention_are_pruned_unless_still_referenced() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
-        let old = now - chrono::Duration::days(2);
-        let insert = |id: Uuid, status: VmStatus, updated_at: DateTime<Utc>| {
+        let now = Timestamp::now();
+        let old = now - time::SignedDuration::days(2);
+        let insert = |id: Uuid, status: VmStatus, updated_at: Timestamp| {
             let vm = VmRecord {
                 status,
                 updated_at,
@@ -4364,7 +5078,7 @@ mod tests {
         let recent = insert(
             Uuid::new_v4(),
             VmStatus::Stopped,
-            now - chrono::Duration::hours(1),
+            now - time::SignedDuration::hours(1),
         );
         let running = insert(Uuid::new_v4(), VmStatus::Running, old);
         // A fork that never committed still names its child.
@@ -4381,14 +5095,14 @@ mod tests {
             created_at: old,
             updated_at: old,
         };
-        let expiry = now + chrono::Duration::minutes(1);
+        let expiry = now + time::SignedDuration::minutes(1);
         store
             .claim_fork_operation(&operation, usize::MAX, expiry)
             .unwrap();
         store.release_vm_quota("tenant-a", forking).unwrap();
         insert(forking, VmStatus::Stopped, old);
 
-        let cutoff = now - chrono::Duration::days(1);
+        let cutoff = now - time::SignedDuration::days(1);
         assert_eq!(store.prune_stopped_vms(cutoff, 10).unwrap(), 1);
         assert!(matches!(store.get_vm(expired), Err(StoreError::NotFound)));
         for kept in [recent, running, forking] {
@@ -4407,8 +5121,8 @@ mod tests {
     #[test]
     fn committed_fork_records_are_pruned_only_after_their_child() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
-        let old = now - chrono::Duration::days(2);
+        let now = Timestamp::now();
+        let old = now - time::SignedDuration::days(2);
         let child = VmRecord {
             status: VmStatus::Stopped,
             created_at: old,
@@ -4427,7 +5141,7 @@ mod tests {
             created_at: old,
             updated_at: old,
         };
-        let expiry = now + chrono::Duration::minutes(1);
+        let expiry = now + time::SignedDuration::minutes(1);
         store
             .claim_fork_operation(&operation, usize::MAX, expiry)
             .unwrap();
@@ -4443,7 +5157,7 @@ mod tests {
         store.release_vm_quota("tenant-a", child.id).unwrap();
         store.insert_vm(&child).unwrap();
 
-        let cutoff = now - chrono::Duration::days(1);
+        let cutoff = now - time::SignedDuration::days(1);
         assert_eq!(
             store.prune_committed_fork_operations(cutoff, 10).unwrap(),
             0
@@ -4459,7 +5173,7 @@ mod tests {
     #[test]
     fn fork_operation_is_source_bound_recoverable_and_incarnation_fenced() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let operation = ForkOperationRecord {
             child_vm_id: Uuid::new_v4(),
             source_vm_id: Uuid::new_v4(),
@@ -4472,7 +5186,7 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        let expiry = now + chrono::Duration::minutes(1);
+        let expiry = now + time::SignedDuration::minutes(1);
 
         assert_eq!(
             store.claim_fork_operation(&operation, 2, expiry).unwrap(),
@@ -4485,7 +5199,7 @@ mod tests {
 
         let restarted_operation = ForkOperationRecord {
             target_boot_session_id: Some(Uuid::new_v4()),
-            updated_at: now + chrono::Duration::seconds(1),
+            updated_at: now + time::SignedDuration::seconds(1),
             ..operation.clone()
         };
         assert_eq!(
@@ -4526,14 +5240,14 @@ mod tests {
             ForkOperationClaimOutcome::Resumed
         );
 
-        let child_created_at = now + chrono::Duration::seconds(1);
+        let child_created_at = now + time::SignedDuration::seconds(1);
         store
             .commit_fork_operation(
                 operation.child_vm_id,
                 operation.source_vm_id,
                 &operation.owner_key,
                 child_created_at,
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         let committed = store
@@ -4547,8 +5261,8 @@ mod tests {
                 operation.child_vm_id,
                 operation.source_vm_id,
                 &operation.owner_key,
-                Utc::now(),
-                Utc::now(),
+                Timestamp::now(),
+                Timestamp::now(),
             ),
             Err(StoreError::Conflict(_))
         ));
@@ -4573,7 +5287,7 @@ mod tests {
     #[test]
     fn image_registry_crud_round_trips_records() {
         let store = Store::open(":memory:").unwrap();
-        let created_at = Utc::now();
+        let created_at = Timestamp::now();
         let image = ImageRecord {
             name: "node".into(),
             tag: "20".into(),
@@ -4588,6 +5302,7 @@ mod tests {
             provenance_verified_at: None,
             golden_snapshot_path: Some("target/tarit-store-test/node__20.snap".into()),
             prewarm: Some("node -e 0".into()),
+            operator_base: true,
         };
 
         store.upsert_image(&image).unwrap();
@@ -4614,9 +5329,9 @@ mod tests {
     #[test]
     fn finished_executions_past_retention_are_pruned_in_batches() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let record = |age_hours: i64, status: ExecutionStatus| {
-            let at = now - chrono::Duration::hours(age_hours);
+            let at = now - time::SignedDuration::hours(age_hours);
             let exec = ExecutionRecord {
                 id: Uuid::new_v4(),
                 vm_id: Uuid::new_v4(),
@@ -4643,7 +5358,7 @@ mod tests {
         let old_running = record(48, ExecutionStatus::Running);
         let recent = record(1, ExecutionStatus::Completed);
 
-        let cutoff = now - chrono::Duration::hours(24);
+        let cutoff = now - time::SignedDuration::hours(24);
         assert_eq!(store.prune_finished_executions(cutoff, 4).unwrap(), 4);
         assert_eq!(store.prune_finished_executions(cutoff, 4).unwrap(), 2);
         assert_eq!(store.prune_finished_executions(cutoff, 4).unwrap(), 0);
@@ -4697,13 +5412,44 @@ mod tests {
                    PRIMARY KEY (name, tag));
                  INSERT INTO images VALUES ('py', '1', '/images/py.ext4',
                    '2026-11-01T00:00:00+00:00', 7, 'docker://python:3.12-slim',
-                   NULL, NULL, NULL, NULL, NULL, NULL);",
+                   NULL, NULL, NULL, NULL, NULL, NULL);
+                 INSERT INTO images VALUES
+                   ('peer-6f1c2d4e-0000-4000-8000-000000000001', 'immutable',
+                    '/images/peer-boot-inputs/rootfs-a.ext4',
+                    '2026-11-01T00:00:00+00:00', 7, 'docker://node:22', NULL, NULL,
+                    NULL, NULL, NULL, NULL),
+                   ('node', '22', '/images/peer-boot-inputs/rootfs-b.ext4',
+                    '2026-11-01T00:00:00+00:00', 7, 'docker://node:22', NULL, NULL,
+                    NULL, NULL, NULL, NULL);",
             )
             .unwrap();
         }
         let store = Store::open(path.to_str().unwrap()).unwrap();
         assert_eq!(store.get_image("py", "1").unwrap().prewarm, None);
         let mut image = store.get_image("py", "1").unwrap();
+        assert!(
+            image.operator_base,
+            "an image the operator builder registered before the column stays usable"
+        );
+        for (name, tag) in [
+            ("peer-6f1c2d4e-0000-4000-8000-000000000001", "immutable"),
+            ("node", "22"),
+        ] {
+            assert!(
+                !store.get_image(name, tag).unwrap().operator_base,
+                "a peer-localized image must never become a base: {name}:{tag}"
+            );
+        }
+        // The carry-forward happens only when the column is added.
+        image.operator_base = false;
+        store.upsert_image(&image).unwrap();
+        drop(store);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let mut image = store.get_image("py", "1").unwrap();
+        assert!(
+            !image.operator_base,
+            "a reopen must not promote images again"
+        );
         image.prewarm = Some("python3 -c pass".into());
         store.upsert_image(&image).unwrap();
         assert_eq!(
@@ -4717,7 +5463,7 @@ mod tests {
     #[test]
     fn volume_crud_is_tenant_scoped_idempotent_and_revision_fenced() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let volume = VolumeRecord {
             id: Uuid::new_v4(),
             owner_key: "tenant-a".into(),
@@ -4818,7 +5564,7 @@ mod tests {
     #[test]
     fn volume_attachments_are_atomic_tenant_scoped_and_single_writer_fenced() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let volume = VolumeRecord {
             id: Uuid::new_v4(),
             owner_key: "tenant-a".into(),
@@ -4858,6 +5604,22 @@ mod tests {
             volume_generation: 7,
             created_at: now,
         };
+        let foreign_vm = Uuid::new_v4();
+        store.insert_vm(&test_vm(foreign_vm, "tenant-b")).unwrap();
+        for mode in [
+            VolumeAttachmentMode::ReadOnly,
+            VolumeAttachmentMode::ReadWrite,
+        ] {
+            let binding = VmVolumeAttachmentRecord {
+                vm_id: foreign_vm,
+                mode,
+                ..first.clone()
+            };
+            assert!(matches!(
+                store.bind_vm_volumes(&[binding]),
+                Err(StoreError::NotFound)
+            ));
+        }
         store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
         store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
         assert_eq!(
@@ -4899,7 +5661,7 @@ mod tests {
     #[test]
     fn read_write_many_volume_allows_multiple_writers() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let first_vm = Uuid::new_v4();
         let second_vm = Uuid::new_v4();
         store.insert_vm(&test_vm(first_vm, "tenant-a")).unwrap();
@@ -4959,7 +5721,7 @@ mod tests {
             fingerprint: "SHA256:test".into(),
             public_key: "ssh-ed25519 AAAA test".into(),
             key_type: "ssh-ed25519".into(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             is_active: true,
         };
         store.insert_ssh_key(&key).unwrap();
@@ -4984,7 +5746,7 @@ mod tests {
             fingerprint: "SHA256:test".into(),
             public_key: "ssh-ed25519 AAAA test".into(),
             key_type: "ssh-ed25519".into(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             is_active: true,
         };
         store.insert_ssh_key(&key).unwrap();
@@ -4997,7 +5759,7 @@ mod tests {
         let other = SshKeyRecord {
             id: Uuid::new_v4(),
             owner_key: "owner-b".into(),
-            created_at: key.created_at + chrono::Duration::seconds(1),
+            created_at: key.created_at + time::SignedDuration::seconds(1),
             ..key.clone()
         };
         store.insert_ssh_key(&other).unwrap();
@@ -5032,7 +5794,7 @@ mod tests {
     #[test]
     fn usage_and_audit_outboxes_round_trip_and_mark_sent() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let vm_id = Uuid::new_v4();
         let usage = UsageEvent {
             id: Uuid::new_v4(),
@@ -5087,7 +5849,7 @@ mod tests {
     #[test]
     fn local_outbox_serves_usage_and_audit_without_a_fleet() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let vm_id = Uuid::new_v4();
         let usage = |key: &str, kind, seconds, duration_ms, at| UsageEvent {
             id: Uuid::new_v4(),
@@ -5102,7 +5864,7 @@ mod tests {
             window_end: at,
             created_at: at,
         };
-        let old = now - chrono::Duration::days(40);
+        let old = now - time::SignedDuration::days(40);
         store
             .enqueue_usage(&usage("a", UsageKind::VmRuntime, Some(10.0), None, now))
             .unwrap();
@@ -5119,8 +5881,8 @@ mod tests {
             .enqueue_usage(&usage("a", UsageKind::VmRuntime, Some(99.0), None, old))
             .unwrap();
 
-        let from = now - chrono::Duration::days(30);
-        let to = now + chrono::Duration::seconds(1);
+        let from = now - time::SignedDuration::days(30);
+        let to = now + time::SignedDuration::seconds(1);
         let all = store.local_usage_summary(None, from, to).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].api_key_id, "a");
@@ -5160,20 +5922,264 @@ mod tests {
         );
 
         store
-            .prune_local_outbox(now - chrono::Duration::days(30))
+            .prune_local_outbox(now - time::SignedDuration::days(30))
             .unwrap();
         assert_eq!(store.list_local_audit(None, None, 10).unwrap().len(), 2);
         let wide = store
-            .local_usage_summary(Some("a"), old - chrono::Duration::days(1), to)
+            .local_usage_summary(Some("a"), old - time::SignedDuration::days(1), to)
             .unwrap();
         assert_eq!(wide[0].vm_runtime_seconds, 12.5);
+    }
+
+    #[test]
+    fn billing_activation_is_durable_and_does_not_reset_on_live_updates() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "owner");
+        vm.created_at = Timestamp::now() - time::SignedDuration::days(7);
+        store.insert_vm(&vm).unwrap();
+        assert_eq!(store.get_billing_watermark(vm.id).unwrap(), None);
+        vm.status = VmStatus::Running;
+        vm.revision += 1;
+        store.insert_vm(&vm).unwrap();
+        assert_eq!(
+            store.get_billing_watermark(vm.id).unwrap(),
+            Some(vm.updated_at)
+        );
+        let advanced = vm.updated_at + time::SignedDuration::seconds(5);
+        store.set_billing_watermark(vm.id, advanced).unwrap();
+        vm.status = VmStatus::Paused;
+        vm.revision += 1;
+        store.insert_vm(&vm).unwrap();
+        store.insert_vm(&vm).unwrap();
+        assert_eq!(store.get_billing_watermark(vm.id).unwrap(), Some(advanced));
+        vm.status = VmStatus::Hibernated;
+        vm.revision += 1;
+        store.insert_vm(&vm).unwrap();
+        assert_eq!(store.get_billing_watermark(vm.id).unwrap(), None);
+        // A new node has no local runtime history. Importing the durable
+        // Hibernated record must wait for a successful Running publication.
+        let destination = Store::open(":memory:").unwrap();
+        vm.host_id = "host-b".into();
+        destination.insert_vm(&vm).unwrap();
+        assert_eq!(destination.get_billing_watermark(vm.id).unwrap(), None);
+        vm.status = VmStatus::Running;
+        vm.revision += 1;
+        vm.updated_at = advanced + time::SignedDuration::hours(1);
+        destination.insert_vm(&vm).unwrap();
+        assert_eq!(
+            destination.get_billing_watermark(vm.id).unwrap(),
+            Some(vm.updated_at)
+        );
+    }
+
+    #[test]
+    fn final_billing_reads_existing_sqlite_timestamp_text() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "owner");
+        vm.api_key_id = Some("key".into());
+        vm.status = VmStatus::Running;
+        store.insert_vm(&vm).unwrap();
+
+        // Literal rows in the format written by releases before the time migration.
+        let id = vm.id.to_string();
+        store.conn.execute(
+            "UPDATE billing_watermark SET last_billed_at = '2026-01-01T23:59:59.100+00:00' WHERE vm_id = ?1", [&id],
+        ).unwrap();
+        store.conn.execute(
+            "INSERT INTO billing_runtime_end (vm_id, ended_at) VALUES (?1, '2026-01-02T00:00:09.225+00:00')", [&id],
+        ).unwrap();
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        vm.updated_at = "2026-01-02T12:00:00Z".parse().unwrap();
+        store.update_vm(&vm).unwrap();
+
+        let events = store.list_unsent_usage(10).unwrap();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(
+            serde_json::to_value(event.window_start).unwrap(),
+            "2026-01-01T23:59:59.100Z"
+        );
+        assert_eq!(
+            serde_json::to_value(event.window_end).unwrap(),
+            "2026-01-02T00:00:09.225Z"
+        );
+        assert_eq!(event.seconds, Some(10.125));
+        assert_eq!(store.get_billing_watermark(vm.id).unwrap(), None);
+    }
+
+    #[test]
+    fn inactive_transition_and_delete_finalize_frozen_usage_atomically() {
+        for delete in [false, true] {
+            let store = Store::open(":memory:").unwrap();
+            let mut vm = test_vm(Uuid::new_v4(), "owner");
+            vm.api_key_id = Some("key".into());
+            vm.status = VmStatus::Running;
+            vm.updated_at = Timestamp::now() - time::SignedDuration::hours(2);
+            let start = vm.updated_at;
+            let end = start + time::SignedDuration::seconds(10);
+            store.insert_vm(&vm).unwrap();
+            store.freeze_billing_end(vm.id, end).unwrap();
+            store.conn.execute_batch("CREATE TRIGGER reject_final_usage BEFORE INSERT ON usage_outbox BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+            let close = || {
+                if delete {
+                    store.delete_vm(vm.id)
+                } else {
+                    let mut hibernated = vm.clone();
+                    hibernated.status = VmStatus::Hibernated;
+                    hibernated.revision += 1;
+                    hibernated.updated_at = Timestamp::now();
+                    store.update_vm(&hibernated)
+                }
+            };
+            assert!(close().is_err());
+            assert_eq!(store.get_vm(vm.id).unwrap().status, VmStatus::Running);
+            assert_eq!(store.get_billing_watermark(vm.id).unwrap(), Some(start));
+            assert_eq!(store.get_billing_end(vm.id).unwrap(), Some(end));
+            store
+                .conn
+                .execute_batch("DROP TRIGGER reject_final_usage")
+                .unwrap();
+            close().unwrap();
+            let events = store.list_unsent_usage(10).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].window_start, start);
+            assert_eq!(events[0].window_end, end);
+            assert_eq!(events[0].seconds, Some(10.0));
+            assert_eq!(store.get_billing_watermark(vm.id).unwrap(), None);
+            if !delete {
+                let mut errored = vm.clone();
+                errored.status = VmStatus::Error;
+                errored.revision += 2;
+                errored.updated_at = Timestamp::now();
+                store.update_vm(&errored).unwrap();
+                assert_eq!(store.list_unsent_usage(10).unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn billing_event_and_watermark_rollback_together() {
+        let store = Store::open(":memory:").unwrap();
+        let id = Uuid::new_v4();
+        let start = Timestamp::now() - time::SignedDuration::seconds(5);
+        let end = Timestamp::now();
+        store.set_billing_watermark(id, start).unwrap();
+        let event = UsageEvent {
+            id: Uuid::new_v4(),
+            api_key_id: "key".into(),
+            owner_key: "owner".into(),
+            host_id: "host-a".into(),
+            vm_id: id,
+            kind: UsageKind::VmRuntime,
+            seconds: Some(5.0),
+            duration_ms: None,
+            window_start: start,
+            window_end: end,
+            created_at: end,
+        };
+        assert_eq!(store.freeze_billing_end(id, end).unwrap(), Some(end));
+        store.conn.execute_batch("CREATE TRIGGER reject_billing_close BEFORE DELETE ON billing_watermark BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+        assert!(store.commit_runtime_usage(&event, true).is_err());
+        assert!(store.list_unsent_usage(100).unwrap().is_empty());
+        assert_eq!(store.get_billing_watermark(id).unwrap(), Some(start));
+        // Advancing retry time cannot bill the stopped gap, even though the
+        // final outbox transaction rolled back and its watermark remains open.
+        let retried_end = store
+            .freeze_billing_end(id, end + time::SignedDuration::hours(8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried_end, end);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER reject_billing_close")
+            .unwrap();
+        store.commit_runtime_usage(&event, true).unwrap();
+        let events = store.list_unsent_usage(100).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].window_end, end);
+        assert_eq!(store.get_billing_watermark(id).unwrap(), None);
+        assert_eq!(store.get_billing_end(id).unwrap(), None);
+    }
+
+    #[test]
+    fn restart_preserves_guest_stop_before_and_after_final_usage_commit() {
+        for settled in [false, true] {
+            let path = std::env::temp_dir().join(format!("tarit-cutoff-{}.sqlite", Uuid::new_v4()));
+            let id = Uuid::new_v4();
+            let mut vm = test_vm(id, "owner");
+            let start = Timestamp::now() - time::SignedDuration::seconds(30);
+            let end = start + time::SignedDuration::seconds(5);
+            vm.status = VmStatus::Running;
+            vm.api_key_id = Some("key".into());
+            vm.updated_at = start;
+            let store = Store::open(&path).unwrap();
+            store.insert_vm(&vm).unwrap();
+            store.freeze_billing_end(id, end).unwrap();
+            if settled {
+                let event = UsageEvent {
+                    id: Uuid::new_v4(),
+                    api_key_id: "key".into(),
+                    owner_key: "owner".into(),
+                    host_id: vm.host_id.clone(),
+                    vm_id: id,
+                    kind: UsageKind::VmRuntime,
+                    seconds: Some(5.0),
+                    duration_ms: None,
+                    window_start: start,
+                    window_end: end,
+                    created_at: end,
+                };
+                store.commit_runtime_usage(&event, true).unwrap();
+            }
+            drop(store);
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.get_billing_end(id).unwrap(), Some(end));
+            assert_eq!(
+                store.get_billing_watermark(id).unwrap(),
+                (!settled).then_some(start)
+            );
+            vm.status = VmStatus::Stopped;
+            vm.updated_at = Timestamp::now();
+            vm.revision += 1;
+            store.update_vm(&vm).unwrap();
+            let events = store.list_unsent_usage(10).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!((events[0].window_start, events[0].window_end), (start, end));
+            assert_eq!(store.get_billing_end(id).unwrap(), None);
+            drop(store);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn billing_restart_preserves_live_progress_and_fences_unknown_history() {
+        let path = std::env::temp_dir().join(format!("tarit-billing-{}.sqlite", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let store = Store::open(&path).unwrap();
+        let mut vm = test_vm(id, "owner");
+        vm.status = VmStatus::Running;
+        vm.created_at = Timestamp::now() - time::SignedDuration::days(30);
+        store.insert_vm(&vm).unwrap();
+        let billed = Timestamp::now() - time::SignedDuration::seconds(2);
+        store.set_billing_watermark(id, billed).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.get_billing_watermark(id).unwrap(), Some(billed));
+        store.clear_billing_watermark(id).unwrap();
+        drop(store);
+        let observation = Timestamp::now();
+        let store = Store::open(&path).unwrap();
+        assert!(store.get_billing_watermark(id).unwrap().unwrap() >= observation);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn billing_watermark_round_trips_and_clears() {
         let store = Store::open(":memory:").unwrap();
         let vm_id = Uuid::new_v4();
-        let ts = Utc::now();
+        let ts = Timestamp::now();
 
         assert_eq!(store.get_billing_watermark(vm_id).unwrap(), None);
         store.set_billing_watermark(vm_id, ts).unwrap();
@@ -5185,7 +6191,7 @@ mod tests {
     #[test]
     fn vm_api_key_id_round_trips() {
         let store = Store::open(":memory:").unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let vm = VmRecord {
             id: Uuid::new_v4(),
             host_id: "host-a".into(),
@@ -5228,7 +6234,7 @@ mod tests {
         let mut updated = vm.clone();
         updated.api_key_id = Some("api-key-b".into());
         updated.revision += 1;
-        updated.updated_at += chrono::Duration::milliseconds(1);
+        updated.updated_at += time::SignedDuration::milliseconds(1);
         store.update_vm(&updated).unwrap();
         assert_eq!(
             store.list_vms().unwrap()[0].api_key_id,
@@ -5255,7 +6261,7 @@ mod tests {
             Uuid::new_v4()
         ));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let created_at = Utc::now();
+        let created_at = Timestamp::now();
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(
@@ -5323,7 +6329,7 @@ mod tests {
             free_vcpus: 7,
             free_memory_mib: 4096,
             healthy: true,
-            last_heartbeat: Utc::now(),
+            last_heartbeat: Timestamp::now(),
         };
         store.upsert_host(&host).unwrap();
         assert_eq!(
@@ -5351,10 +6357,133 @@ mod tests {
     }
 
     #[test]
+    fn terminal_guest_cleanup_retires_policy_before_uuid_reuse() {
+        let store = Store::open(":memory:").unwrap();
+        let id = Uuid::new_v4();
+        let mut vm = test_vm(id, "first");
+        vm.status = VmStatus::Running;
+        store.insert_vm(&vm).unwrap();
+        store
+            .update_egress_policy("first", id, 1, &[], false, Timestamp::now())
+            .unwrap();
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert!(store.get_egress_policy("first", id).unwrap().is_none());
+        store.delete_vm(id).unwrap();
+        store.insert_vm(&test_vm(id, "second")).unwrap();
+        store
+            .update_egress_policy("second", id, 1, &[], false, Timestamp::now())
+            .unwrap();
+    }
+
+    #[test]
+    fn snapshot_lineage_follows_each_vm_and_closes_over_deleted_nodes() {
+        let store = Store::open(":memory:").unwrap();
+        let now = Timestamp::now();
+        let (vm, fork) = (Uuid::new_v4(), Uuid::new_v4());
+        let [a, b, c, d] = [(); 4].map(|_| Uuid::new_v4());
+        let record = |vm, snapshot, name| {
+            store
+                .record_snapshot_lineage("tenant-a", vm, snapshot, name, now)
+                .unwrap()
+        };
+        // Each snapshot of a VM hangs under the one before it.
+        assert_eq!(record(vm, a, Some("clean")), None);
+        assert_eq!(record(vm, b, None), Some(a));
+        assert_eq!(store.get_snapshot_head("tenant-a", vm).unwrap(), Some(b));
+        // Another tenant sees neither the head nor the tree.
+        assert_eq!(store.get_snapshot_head("tenant-b", vm).unwrap(), None);
+        assert!(store
+            .list_snapshot_lineage(Some("tenant-b"))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            store.set_snapshot_head("tenant-b", vm, Some(a), now),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // After a rollback to `a`, the next snapshot branches from `a`; a VM
+        // restored from `b` continues from `b`.
+        store
+            .set_snapshot_head("tenant-a", vm, Some(a), now)
+            .unwrap();
+        assert_eq!(record(vm, c, None), Some(a));
+        store
+            .set_snapshot_head("tenant-a", fork, Some(b), now)
+            .unwrap();
+        assert_eq!(record(fork, d, None), Some(b));
+
+        // Deleting `b` moves its child and any VM resting on it up to `a`.
+        store
+            .set_snapshot_head("tenant-a", fork, Some(b), now)
+            .unwrap();
+        store.delete_snapshot_lineage(b).unwrap();
+        assert_eq!(store.get_snapshot_head("tenant-a", fork).unwrap(), Some(a));
+        let tree = store.list_snapshot_lineage(Some("tenant-a")).unwrap();
+        let parent = |id| {
+            tree.iter()
+                .find(|node| node.snapshot_id == id)
+                .unwrap()
+                .parent_snapshot_id
+        };
+        assert_eq!(tree.len(), 3);
+        assert_eq!(parent(d), Some(a));
+        assert_eq!(parent(c), Some(a));
+        assert_eq!(
+            tree.iter().find(|node| node.snapshot_id == a).unwrap().name,
+            Some("clean".into())
+        );
+
+        // Deleting a root leaves its children as roots and drops heads on it.
+        store
+            .set_snapshot_head("tenant-a", fork, Some(a), now)
+            .unwrap();
+        store.delete_snapshot_lineage(a).unwrap();
+        assert_eq!(store.get_snapshot_head("tenant-a", fork).unwrap(), None);
+        let tree = store.list_snapshot_lineage(None).unwrap();
+        assert!(tree.iter().all(|node| node.parent_snapshot_id.is_none()));
+        store.set_snapshot_head("tenant-a", vm, None, now).unwrap();
+        assert_eq!(store.get_snapshot_head("tenant-a", vm).unwrap(), None);
+    }
+
+    #[test]
+    fn idle_timeout_is_tenant_scoped_and_clearable() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = Uuid::new_v4();
+        let now = Timestamp::now();
+        assert_eq!(store.get_idle_timeout("tenant-a", vm).unwrap(), None);
+        store
+            .set_idle_timeout("tenant-a", vm, Some(300), now)
+            .unwrap();
+        store
+            .set_idle_timeout("tenant-a", vm, Some(60), now)
+            .unwrap();
+        assert_eq!(store.get_idle_timeout("tenant-a", vm).unwrap(), Some(60));
+        // Another tenant can neither read, replace nor clear it.
+        assert_eq!(store.get_idle_timeout("tenant-b", vm).unwrap(), None);
+        assert!(matches!(
+            store.set_idle_timeout("tenant-b", vm, Some(5), now),
+            Err(StoreError::Conflict(_))
+        ));
+        store.set_idle_timeout("tenant-b", vm, None, now).unwrap();
+        assert_eq!(
+            store.list_idle_timeouts().unwrap(),
+            vec![(vm, "tenant-a".to_string(), 60)]
+        );
+        assert!(matches!(
+            store.set_idle_timeout("tenant-a", vm, Some(0), now),
+            Err(StoreError::Conflict(_))
+        ));
+        store.set_idle_timeout("tenant-a", vm, None, now).unwrap();
+        assert!(store.list_idle_timeouts().unwrap().is_empty());
+    }
+
+    #[test]
     fn egress_policy_is_tenant_scoped_revisioned_and_deletable() {
         let store = Store::open(":memory:").unwrap();
         let vm_id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(store.get_egress_policy("tenant-a", vm_id).unwrap(), None);
 
         let first = store
@@ -5370,12 +6499,12 @@ mod tests {
         assert_eq!(first.revision, 2);
         assert_eq!(first.allowlist, vec!["1.1.1.1:443/tcp"]);
         assert!(matches!(
-            store.update_egress_policy("tenant-a", vm_id, 1, &[], false, Utc::now()),
+            store.update_egress_policy("tenant-a", vm_id, 1, &[], false, Timestamp::now()),
             Err(StoreError::Conflict(_))
         ));
         assert_eq!(store.get_egress_policy("tenant-b", vm_id).unwrap(), None);
         assert!(matches!(
-            store.update_egress_policy("tenant-b", vm_id, 1, &[], false, Utc::now()),
+            store.update_egress_policy("tenant-b", vm_id, 1, &[], false, Timestamp::now()),
             Err(StoreError::NotFound)
         ));
 
@@ -5386,7 +6515,7 @@ mod tests {
                 first.revision,
                 &["10.0.0.0/8".into()],
                 true,
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         assert_eq!(second.revision, 3);
@@ -5400,7 +6529,7 @@ mod tests {
             allowlist: vec!["203.0.113.9/32:443/tcp".into()],
             allow_existing: false,
             created_at: now,
-            updated_at: Utc::now(),
+            updated_at: Timestamp::now(),
         };
         store.upsert_recovered_egress_policy(&recovered).unwrap();
         assert_eq!(

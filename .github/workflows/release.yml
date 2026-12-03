@@ -180,7 +180,7 @@ jobs:
           ./sdk/generate.sh
           git diff --exit-code -- sdk/python sdk/typescript/src/generated sdk/typescript/LICENSE
           uv run --project sdk/python --with mypy==2.3.1 mypy --strict \
-            sdk/python/tarit_sdk/high_level.py sdk/verify_release.py
+            sdk/python/tarit_sdk/high_level.py sdk/python/tarit_sdk/sandbox.py sdk/verify_release.py
           uvx --from ruff==0.16.5 ruff check \
             sdk/python-high-level sdk/python/tarit_sdk sdk/tests/python sdk/verify_release.py
           uv run --project sdk/python python -m unittest discover -s sdk/tests/python -v
