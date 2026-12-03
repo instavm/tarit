@@ -139,6 +139,11 @@ versions may contain breaking changes.
   but Rust code that builds or matches `Err { msg }` needs `code: None` or `..`.
   See [failure classifications](docs/typed-failure-compatibility.md).
 
+- The share gateway limits concurrent share requests per node: 256 in total,
+  32 per tenant and 8 per share. Requests over a limit get `429 Too Many
+  Requests` instead of queueing. See
+  [share gateway admission](orch/docs/share-gateway-admission.md).
+
 - Python `TaritApiError` is a plain exception class instead of a frozen
   dataclass, so it passes through `@contextmanager` blocks unchanged. Its
   constructor, attributes and message are the same.
