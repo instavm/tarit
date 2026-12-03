@@ -36,6 +36,7 @@ import random
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -53,8 +54,76 @@ IMAGE_NAME = "chaos-image"
 ALL_SCENARIOS = [
     "taritd_sigkill", "node_freeze", "pg_stop", "pg_blackhole", "leader_kill",
     "vmm_kill", "restart_keeps_vms", "hibernate_failover", "deleted_vm_stays_deleted",
-    "cordon_drain",
+    "cordon_drain", "pg_partition",
 ]
+
+
+class PgProxy:
+    """TCP relay in front of PostgreSQL for one node, so a scenario can cut
+    that node off the database while the other nodes keep it."""
+
+    def __init__(self, port):
+        self.target = ("127.0.0.1", port)
+        self.server = socket.socket()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(128)
+        self.port = self.server.getsockname()[1]
+        self.is_cut = threading.Event()
+        self.lock = threading.Lock()
+        self.open = set()
+        threading.Thread(target=self.accept_loop, daemon=True).start()
+
+    def accept_loop(self):
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            if self.is_cut.is_set():
+                client.close()
+                continue
+            try:
+                upstream = socket.create_connection(self.target, timeout=5)
+                upstream.settimeout(None)
+            except OSError:
+                client.close()
+                continue
+            with self.lock:
+                self.open |= {client, upstream}
+            for src, dst in ((client, upstream), (upstream, client)):
+                threading.Thread(target=self.pipe, args=(src, dst), daemon=True).start()
+
+    def pipe(self, src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for sock in (src, dst):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def cut(self):
+        """Drop every open connection and refuse new ones."""
+        self.is_cut.set()
+        with self.lock:
+            conns, self.open = list(self.open), set()
+        for sock in conns:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+                sock.close()
+            except OSError:
+                pass
+
+    def restore(self):
+        self.is_cut.clear()
 
 
 class Fleet:
@@ -81,6 +150,15 @@ class Fleet:
         self.t0 = time.monotonic()
         self.pg_container = None if a.database_url else f"tarit-chaos-pg-{os.getpid()}"
         self.db = a.database_url or f"postgres://tarit:tarit@127.0.0.1:{a.pg_port}/tarit"
+        # Node 1 reaches PostgreSQL through a relay that pg_partition can cut.
+        self.proxy = None
+        if self.pg_container and "pg_partition" in a.scenarios:
+            self.proxy = PgProxy(a.pg_port)
+
+    def db_for(self, i):
+        if i == 0 and self.proxy:
+            return f"postgres://tarit:tarit@127.0.0.1:{self.proxy.port}/tarit"
+        return self.db
 
     # ------------------------------------------------------------ helpers
     def now(self):
@@ -165,7 +243,7 @@ class Fleet:
         os.makedirs(f"{nd}/sockets", exist_ok=True)
         env = dict(
             os.environ,
-            TARIT_API_KEY=self.key, TARIT_PEER_SECRET=self.peer_secret, TARIT_DATABASE_URL=self.db,
+            TARIT_API_KEY=self.key, TARIT_PEER_SECRET=self.peer_secret, TARIT_DATABASE_URL=self.db_for(i),
             TARIT_LISTEN=f"127.0.0.1:{self.api[i]}", TARIT_PEER_LISTEN=f"127.0.0.1:{self.peer[i]}",
             TARIT_RPC_ADDR=f"http://127.0.0.1:{self.peer[i]}", TARIT_ALLOW_INSECURE_PEER_HTTP="1",
             TARIT_HOST_ID=self.hosts[i], TARIT_SOCKET_DIR=f"{nd}/sockets", TARIT_DB=f"{nd}/taritd.sqlite",
@@ -230,6 +308,15 @@ class Fleet:
     def exec_vm(self, node, vm, cmd="echo ok", timeout=20):
         s, j, dt = self.req(node, "POST", "/v1/execute",
                             {"vm_id": vm, "command": cmd, "timeout_ms": 10000}, timeout=timeout)
+        ok = s == 200 and isinstance(j, dict) and j.get("exit_code") == 0
+        return ok, s, j, dt
+
+    def vm_exec(self, node, vm, cmd="echo ok", timeout=20):
+        """POST /v1/vms/{id}/exec, which keeps no fleet-wide record and so is
+        served for a running VM while the fleet store is down. It needs the
+        current guest agent (422 otherwise), which only image VMs get."""
+        s, j, dt = self.req(node, "POST", f"/v1/vms/{vm}/exec",
+                            {"command": cmd, "timeout_ms": 10000}, timeout=timeout)
         ok = s == 200 and isinstance(j, dict) and j.get("exit_code") == 0
         return ok, s, j, dt
 
@@ -383,17 +470,42 @@ class Fleet:
         if not self.pg_container:
             self.log(f"skip {sc}: needs the Docker-managed PostgreSQL")
             return
+        parked, serving = None, {}
+        if self.a.oci_image:
+            parked = self.create_vm(0, image=IMAGE_NAME, marker=False, track=False)
+            if parked and self.hibernate(0, parked)[0] != 200:
+                parked = None
+            # The image is registered on the first node only.
+            vm = self.create_vm(0, image=IMAGE_NAME, marker=False, track=False)
+            if vm:
+                serving[vm] = 0
+        else:
+            self.log(f"{sc}: without --oci-image no VM has the guest agent /v1/vms/{{id}}/exec needs; "
+                     "running VMs are not checked")
         start = time.monotonic()
         self.pg_down(how)
         time.sleep(3)
         sample = list(self.vms.items())[: self.n]
-        local = {v[:8]: self.exec_vm(o, v, timeout=30) for v, o in sample}
-        # Ownership is unconfirmable without the fleet store, so the owner
-        # fails closed: 503, not 500, and never a command on an unconfirmed VM.
-        self.check(sc, "requests for VMs answer 503 while ownership cannot be confirmed",
-                   all(r[1] == 503 for r in local.values()),
-                   {k: (r[1], round(r[3], 1)) for k, r in local.items()})
-        slow = {k: round(r[3], 1) for k, r in local.items() if r[3] > 10}
+        local = {v[:8]: self.vm_exec(o, v, timeout=30) for v, o in serving.items()}
+        if self.a.oci_image:
+            # A node that runs a VM's VMM owns it: running VMs never change owner.
+            self.check(sc, "the owner node still runs commands in its running VMs",
+                       serving and all(r[0] for r in local.values()),
+                       {k: (r[1], round(r[3], 1)) for k, r in local.items()})
+        # /v1/execute writes a fleet-wide record after running the command, so
+        # it must refuse before running anything.
+        legacy = {v[:8]: self.exec_vm(o, v, timeout=30) for v, o in sample}
+        self.check(sc, "/v1/execute answers 503 without the fleet store",
+                   all(r[1] == 503 for r in legacy.values()),
+                   {k: (r[1], round(r[3], 1)) for k, r in legacy.items()})
+        timed = {f"{k} vm_exec": r[3] for k, r in local.items()}
+        timed.update({f"{k} execute": r[3] for k, r in legacy.items()})
+        if parked:
+            ok, status, _, dt = self.vm_exec(0, parked, timeout=30)
+            timed["parked"] = dt
+            self.check(sc, "a hibernated VM is not woken without the fleet store (503)",
+                       status == 503 and not self.vmm_pids(vm=parked), f"{status} in {round(dt, 1)}s")
+        slow = {k: round(t, 1) for k, t in timed.items() if t > 10}
         self.check(sc, "requests fail fast instead of hanging", not slow, slow or "")
         time.sleep(max(0, secs - (time.monotonic() - start)))
         back = time.monotonic()
@@ -403,12 +515,68 @@ class Fleet:
                    rec and time.monotonic() - back <= 60, round(time.monotonic() - back, 2))
         self.check(sc, "no taritd exited during the outage", len(self.live_nodes()) == self.n,
                    [self.hosts[i] for i in range(self.n) if not self.alive(i)])
+        if parked:
+            self.req(0, "DELETE", f"/v1/vms/{parked}")
+        for vm, i in serving.items():
+            self.req(i, "DELETE", f"/v1/vms/{vm}")
 
     def sc_pg_stop(self, sc):
         self.pg_outage(sc, "stop")
 
     def sc_pg_blackhole(self, sc):
         self.pg_outage(sc, "pause")
+
+    def sc_pg_partition(self, sc):
+        """Only node 1 loses PostgreSQL. It keeps serving its running VMs, but
+        must not wake its hibernated VM, which another node claims meanwhile:
+        the VM runs exactly once throughout."""
+        if not self.proxy:
+            self.log(f"skip {sc}: needs the Docker-managed PostgreSQL")
+            return
+        if not self.a.oci_image:
+            self.log(f"skip {sc}: needs --oci-image (fleet hibernation needs an admitted image)")
+            return
+        a, b = 0, 1 % self.n
+        vm = self.create_vm(a, image=IMAGE_NAME, track=False)
+        if not vm or self.hibernate(a, vm)[0] != 200:
+            self.check(sc, "hibernate a VM on the node to be cut off", False)
+            return
+        running = [v for v in [self.create_vm(a, image=IMAGE_NAME, marker=False, track=False)] if v]
+        self.fault = a
+        self.proxy.cut()
+        try:
+            time.sleep(3)
+            res = {v[:8]: self.vm_exec(a, v, timeout=30) for v in running}
+            self.check(sc, "the cut-off node still runs commands in its running VMs",
+                       running and all(r[0] for r in res.values()),
+                       {k: (r[1], round(r[3], 1)) for k, r in res.items()})
+            stale = self.wait(lambda: self.healthy(b) == self.n - 1, DETECT_LIMIT_S + 10)
+            self.check(sc, "the other nodes see the cut-off node as stale", bool(stale))
+            ok, status, _, _ = self.vm_exec(a, vm, timeout=30)
+            self.check(sc, "the cut-off node does not wake its hibernated VM",
+                       status == 503 and not self.vmm_pids(vm=vm), status)
+            woke = self.first_ok(vm, nodes=[b], timeout=90)
+            owner = self.fleet_owner(vm)
+            self.check(sc, "another node claims and wakes the hibernated VM with its data",
+                       woke is not None and owner == self.hosts[b] and self.marker_ok(b, vm),
+                       f"after {woke}s, owner {owner}")
+            status = self.vm_exec(a, vm, timeout=30)[1]
+            self.check(sc, "the VM runs once while the partition lasts",
+                       len(self.vmm_pids(vm=vm)) == 1 and status == 503,
+                       f"{len(self.vmm_pids(vm=vm))} VMMs, cut-off node answered {status}")
+        finally:
+            self.proxy.restore()
+        healed = self.wait(self.all_healthy, 120)
+        self.check(sc, "every node healthy after the partition heals", bool(healed))
+        self.check(sc, "the VM still runs once, on the node that claimed it",
+                   len(self.vmm_pids(vm=vm)) == 1 and self.fleet_owner(vm) == self.hosts[b],
+                   f"{len(self.vmm_pids(vm=vm))} VMMs, owner {self.fleet_owner(vm)}")
+        self.check(sc, "the cut-off node reaches the moved VM through its new owner",
+                   self.exec_vm(a, vm, timeout=30)[0])
+        self.req(b, "DELETE", f"/v1/vms/{vm}")
+        for v in running:
+            self.req(a, "DELETE", f"/v1/vms/{v}")
+        self.fault = None
 
     def sc_leader_kill(self, sc):
         leader = self.leader()

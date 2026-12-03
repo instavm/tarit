@@ -225,8 +225,9 @@ any check fails.
 |---|---|---|
 | `taritd_sigkill` | SIGKILL one taritd, restart it | peers mark it down within 25 s; its VMMs keep running; its VMs answer 503 through peers; it serves them again after restart |
 | `node_freeze` | SIGSTOP one taritd for 45 s | marked down within 25 s; a create lands on a live node; after SIGCONT it still owns and serves its VMs |
-| `pg_stop` | stop PostgreSQL for 30 s | requests for VMs answer 503 within 10 s, because ownership cannot be confirmed (fail closed); no taritd exits; all nodes healthy within 60 s of PostgreSQL returning |
+| `pg_stop` | stop PostgreSQL for 30 s | with `--oci-image`, the node that runs a VM still runs `POST /v1/vms/{id}/exec` in it (that endpoint needs the guest agent image VMs get) and a hibernated VM answers 503 and is not woken; `POST /v1/execute`, which writes a fleet-wide record, answers 503; every answer within 10 s; no taritd exits; all nodes healthy within 60 s of PostgreSQL returning |
 | `pg_blackhole` | `docker pause` PostgreSQL for 30 s (connections hang instead of failing) | same as `pg_stop` |
+| `pg_partition` | cut only the first node off from PostgreSQL (its connections go through a relay the test closes), then restore it. Needs `--oci-image` | the cut-off node still runs commands in its running VMs; the others see it as stale; it answers 503 for its hibernated VM and does not wake it; another node claims and wakes that VM with its data; the VM runs in one VMM throughout; after the cut heals the VM stays on the claiming node and the first node reaches it through that node |
 | `leader_kill` | SIGKILL the autoscaler leader | the lease moves to a survivor within 50 s |
 | `vmm_kill` | SIGKILL one VMM | the VM is reported as failed, not as missing, and can be deleted |
 | `restart_keeps_vms` | each node in turn: SIGTERM with `TARIT_REAP_ON_SHUTDOWN=false`, then start again, optionally with `--upgrade-taritd`, and with `--upgrade-vmm` after replacing the VMM binary by rename | VMMs survive the stop; every VM answers with its data afterwards; with `--upgrade-vmm`, running VMMs keep the old binary and a new VM runs the new one |
@@ -245,7 +246,7 @@ sudo python3 orch/tests/fleet_chaos.py \
 ```
 
 It needs Docker for the throwaway PostgreSQL (or `--database-url` for an empty
-database you provide; the two PostgreSQL scenarios are then skipped). In fleet
+database you provide; the three PostgreSQL scenarios are then skipped). In fleet
 mode a hibernation snapshot must be a replicable artifact, which only a VM
 booted from an admitted image produces, so the two hibernate scenarios need
 `--oci-image` and `--vmm-agent`, plus `skopeo` and `umoci`; without them they are
