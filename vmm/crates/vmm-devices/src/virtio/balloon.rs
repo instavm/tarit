@@ -65,6 +65,17 @@ impl QueueState {
         self.ready = ready && self.valid_size();
     }
 
+    /// The queue's registers as they are, ready or not.
+    fn registers(&self) -> QueueConfig {
+        QueueConfig {
+            size: self.size,
+            desc_table_addr: self.desc_table_addr,
+            avail_ring_addr: self.avail_ring_addr,
+            used_ring_addr: self.used_ring_addr,
+            ready: self.ready,
+        }
+    }
+
     fn config(&self) -> Option<QueueConfig> {
         (self.ready && self.valid_size()).then_some(QueueConfig {
             size: self.size,
@@ -168,8 +179,8 @@ impl VirtioBalloonMmio {
         }
         self.target_pages.store(pages, Ordering::Release);
         self.config_generation.fetch_add(1, Ordering::AcqRel);
-        self.trigger_interrupt(INT_CONFIG);
-        Ok(())
+        self.trigger_interrupt(INT_CONFIG)
+            .map_err(|error| error.to_string())
     }
 
     /// Fire the interrupt again if one is still unacknowledged. A restore
@@ -177,34 +188,24 @@ impl VirtioBalloonMmio {
     /// raised just before the snapshot captured the vCPUs exists nowhere
     /// else, and the guest would wait for it forever. The guest reads the
     /// status before acting, so a repeated interrupt is harmless.
-    pub fn reassert_pending_interrupt(&self) {
+    pub fn reassert_pending_interrupt(&self) -> MmioWriteResult {
         #[cfg(target_os = "linux")]
-        {
-            if self.interrupt_status.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            if let Some(event) = self
+        if self.interrupt_status.load(Ordering::SeqCst) != 0 {
+            if let Some(evt) = self
                 .irq_evt
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
             {
-                let _ = event.write(1);
+                super::signal_irq(evt).map_err(crate::bus::MmioError::Interrupt)?;
             }
         }
+        Ok(())
     }
 
-    fn trigger_interrupt(&self, kind: u32) {
+    fn trigger_interrupt(&self, kind: u32) -> MmioWriteResult {
         self.interrupt_status.fetch_or(kind, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
-        if let Some(event) = self
-            .irq_evt
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            let _ = event.write(1);
-        }
+        self.reassert_pending_interrupt()
     }
 
     fn selected_queue(&self) -> Option<QueueState> {
@@ -281,9 +282,9 @@ impl VirtioBalloonMmio {
         true
     }
 
-    fn process_queue(&self, queue_index: usize) -> usize {
+    fn process_queue(&self, queue_index: usize) -> Result<usize, crate::bus::MmioError> {
         if queue_index >= QUEUE_COUNT {
-            return 0;
+            return Ok(0);
         }
         let Some(config) = self
             .queues
@@ -292,7 +293,7 @@ impl VirtioBalloonMmio {
             .get(queue_index)
             .and_then(QueueState::config)
         else {
-            return 0;
+            return Ok(0);
         };
         let mut processors = self.processors.lock().unwrap_or_else(|p| p.into_inner());
         let processor =
@@ -318,9 +319,9 @@ impl VirtioBalloonMmio {
             },
         );
         if processed > 0 {
-            self.trigger_interrupt(INT_VRING);
+            self.trigger_interrupt(INT_VRING)?;
         }
-        processed
+        Ok(processed)
     }
 
     fn reset(&self) {
@@ -366,11 +367,13 @@ impl VirtioBalloonMmio {
             .into_iter()
             .enumerate()
             .map(|(index, saved)| {
+                // Keep the cursor of a queue the driver had stopped, so
+                // re-enabling the same ring continues where it was; the live
+                // config replaces this one before every pass, and a device
+                // reset still starts from zero.
                 saved.and_then(|saved| {
-                    queues
-                        .get(index)?
-                        .config()
-                        .map(|config| VirtQueueProcessor::from_state(config, saved))
+                    let config = queues.get(index)?.registers();
+                    Some(VirtQueueProcessor::from_state(config, saved))
                 })
             })
             .collect();
@@ -524,7 +527,7 @@ impl MmioDevice for VirtioBalloonMmio {
                 q.used_ring_addr = (q.used_ring_addr & 0xffff_ffff) | (u64::from(value) << 32)
             }),
             reg::QUEUE_NOTIFY => {
-                self.process_queue(value as usize);
+                self.process_queue(value as usize)?;
             }
             reg::INTERRUPT_ACK => {
                 self.interrupt_status.fetch_and(!value, Ordering::SeqCst);
@@ -552,7 +555,6 @@ mod tests {
         GuestMemory::new(8 * 1024 * 1024).unwrap()
     }
 
-    #[cfg(target_os = "linux")]
     fn configure(dev: &VirtioBalloonMmio, queue: u32, base: u64) {
         dev.mmio_write(reg::QUEUE_SEL, u64::from(queue), 4).unwrap();
         dev.mmio_write(reg::QUEUE_NUM, 16, 4).unwrap();
@@ -682,6 +684,31 @@ mod tests {
         assert_eq!(restored.actual_pages(), 32);
     }
 
+    /// The cursor of a queue the driver had stopped (QueueReady 0) survives
+    /// save and restore, so re-enabling the same ring continues from it.
+    #[test]
+    fn snapshot_keeps_the_cursor_of_a_stopped_queue() {
+        let dev = VirtioBalloonMmio::new(9, memory(), 0).unwrap();
+        configure(&dev, 0, 0x10_0000);
+        let config = dev.queues.lock().unwrap()[0].config().unwrap();
+        dev.processors.lock().unwrap()[0] =
+            Some(VirtQueueProcessor::new_with_indices(config, 2, 2));
+        dev.mmio_write(reg::QUEUE_READY, 0, 4).unwrap();
+        let state = Persist::save(&dev);
+        let mut restored = VirtioBalloonMmio::new(9, memory(), 0).unwrap();
+        Persist::restore(&mut restored, state);
+        let cursor = restored.processors.lock().unwrap()[0]
+            .as_ref()
+            .map(VirtQueueProcessor::save_state);
+        assert_eq!(
+            cursor,
+            Some(VirtQueueProcessorState {
+                last_avail_idx: 2,
+                last_used_idx: 2
+            })
+        );
+    }
+
     #[test]
     fn pfn_payload_is_bounded_before_guest_memory_allocation_or_read() {
         let dev = VirtioBalloonMmio::new(9, memory(), 0).unwrap();
@@ -729,10 +756,10 @@ mod tests {
         let dev = VirtioBalloonMmio::new(9, memory(), 0).unwrap();
         let evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).expect("evt");
         dev.set_irq_evt(evt.try_clone().expect("clone evt"));
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert!(evt.read().is_err(), "nothing pending, nothing raised");
         dev.interrupt_status.store(1, Ordering::SeqCst);
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert_eq!(evt.read().expect("interrupt raised"), 1);
     }
 }

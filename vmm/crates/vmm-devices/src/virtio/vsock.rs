@@ -21,6 +21,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_memory_backend::dirty::SoftwareDirtyBitmap;
 
@@ -41,6 +42,7 @@ const MAX_PENDING_RX: usize = 4096;
 /// Maximum active stream connections for this device. One vsock device maps to
 /// one guest, so this bounds guest-controlled REQUEST fan-out.
 const MAX_CONNECTIONS: usize = 1024;
+const HOST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const VIRTIO_MMIO_INT_VRING: u32 = 0x01;
 const VSOCK_FEATURES_LOW: u32 = 0;
 const VSOCK_FEATURES_HIGH: u32 = 1;
@@ -299,6 +301,7 @@ struct Connection {
     pending_host_write: VecDeque<u8>,
     shutdown_pending: Option<u32>,
     established: bool,
+    handshake_deadline: Option<Instant>,
 }
 
 impl Connection {
@@ -496,6 +499,8 @@ impl VirtioVsockMmio {
     pub fn connect_guest_stream(&self, guest_port: u32) -> io::Result<UnixStream> {
         self.ensure_operational()
             .map_err(|_| io::Error::other("virtio-vsock requires reset"))?;
+        self.expire_handshakes_at(Instant::now())
+            .map_err(|_| io::Error::other("virtio-vsock requires reset"))?;
         if self
             .try_lock_state(&self.connections, "connections")
             .map_err(|_| io::Error::other("virtio-vsock requires reset"))?
@@ -547,6 +552,7 @@ impl VirtioVsockMmio {
                     pending_host_write: VecDeque::new(),
                     shutdown_pending: None,
                     established: false,
+                    handshake_deadline: Some(Instant::now() + HOST_HANDSHAKE_TIMEOUT),
                 },
             );
             (key, port)
@@ -628,28 +634,20 @@ impl VirtioVsockMmio {
     /// raised just before the snapshot captured the vCPUs exists nowhere
     /// else, and the guest would wait for it forever. The guest reads the
     /// status before acting, so a repeated interrupt is harmless.
-    pub fn reassert_pending_interrupt(&self) {
+    pub fn reassert_pending_interrupt(&self) -> MmioWriteResult {
         #[cfg(target_os = "linux")]
-        {
-            if self.interrupt_status.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            if let Ok(guard) = self.try_lock_state(&self.irq_evt, "irq_evt") {
-                if let Some(evt) = guard.as_ref() {
-                    let _ = evt.write(1);
-                }
+        if self.interrupt_status.load(Ordering::SeqCst) != 0 {
+            if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
+                super::signal_irq(evt).map_err(crate::bus::MmioError::Interrupt)?;
             }
         }
+        Ok(())
     }
 
     fn trigger_interrupt(&self) -> MmioWriteResult {
         self.interrupt_status
             .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
-        if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
-            let _ = evt.write(1);
-        }
-        Ok(())
+        self.reassert_pending_interrupt()
     }
 
     fn queue_config(&self, idx: usize) -> Result<Option<QueueConfig>, MmioError> {
@@ -796,17 +794,33 @@ impl VirtioVsockMmio {
                         return None;
                     }
                 };
-                let packet = match packet {
+                let mut packet = match packet {
                     Some(packet) => packet,
                     None => return None,
                 };
-                let bytes = packet.to_bytes();
                 let Some(cap) = writable
                     .iter()
                     .try_fold(0usize, |acc, (_, len)| acc.checked_add(*len as usize))
                 else {
                     return Some(0);
                 };
+                // Linux posts receive buffers that include the transport header,
+                // and may be smaller than one host read. Stream RW payloads can
+                // span packets: retain the tail at the queue head until delivered.
+                let payload_len = if packet.header.op == op::RW && !packet.data.is_empty() {
+                    if cap <= VSOCK_HEADER_LEN {
+                        return Some(0);
+                    }
+                    packet.data.len().min(cap - VSOCK_HEADER_LEN)
+                } else {
+                    packet.data.len()
+                };
+                // `packet` is already this closure's own copy of the queue head,
+                // so truncate it in place rather than cloning it again.
+                let full_len = packet.data.len();
+                packet.data.truncate(payload_len);
+                packet.header.len = payload_len as u32;
+                let bytes = packet.to_bytes();
                 if cap < bytes.len() {
                     return Some(0);
                 }
@@ -815,7 +829,14 @@ impl VirtioVsockMmio {
                 }
                 match self.try_lock_state(&self.pending_rx, "pending_rx") {
                     Ok(mut pending) => {
-                        pending.pop_front();
+                        if payload_len < full_len {
+                            if let Some(remainder) = pending.front_mut() {
+                                remainder.data.drain(..payload_len);
+                                remainder.header.len = remainder.data.len() as u32;
+                            }
+                        } else {
+                            pending.pop_front();
+                        }
                     }
                     Err(_) => {
                         processing_failed = true;
@@ -824,7 +845,7 @@ impl VirtioVsockMmio {
                 }
                 self.rx_packets.fetch_add(1, Ordering::Relaxed);
                 self.rx_bytes
-                    .fetch_add(packet.data.len() as u64, Ordering::Relaxed);
+                    .fetch_add(payload_len as u64, Ordering::Relaxed);
                 Some(bytes.len() as u32)
             });
 
@@ -846,8 +867,46 @@ impl VirtioVsockMmio {
         }
     }
 
+    fn expire_handshakes_at(&self, now: Instant) -> Result<usize, MmioError> {
+        let expired = {
+            let mut connections = self.try_lock_state(&self.connections, "connections")?;
+            let expired: Vec<_> = connections
+                .iter()
+                .filter_map(|(key, conn)| {
+                    (!conn.established
+                        && conn
+                            .handshake_deadline
+                            .is_some_and(|deadline| now >= deadline))
+                    .then_some((*key, conn.fwd_cnt))
+                })
+                .collect();
+            for (key, _) in &expired {
+                connections.remove(key);
+            }
+            if expired.is_empty() {
+                return Ok(0);
+            }
+            // Same connections -> pending_rx ordering as REQUEST processing.
+            // Remove an undelivered REQUEST before queuing its terminal reset.
+            let mut pending = self.try_lock_state(&self.pending_rx, "pending_rx")?;
+            pending.retain(|packet| {
+                !expired.iter().any(|(key, _)| {
+                    packet.header.dst_cid == key.guest_cid
+                        && packet.header.dst_port == key.guest_port
+                        && packet.header.src_port == key.host_port
+                })
+            });
+            expired
+        };
+        for (key, fwd_cnt) in &expired {
+            self.enqueue_rx(host_packet(*key, op::RST, 0, Vec::new(), *fwd_cnt))?;
+        }
+        Ok(expired.len())
+    }
+
     pub fn pump_host_streams(&self) -> Result<usize, MmioError> {
         self.ensure_operational()?;
+        self.expire_handshakes_at(Instant::now())?;
         let mut packets = Vec::new();
         let mut closed = Vec::new();
         {
@@ -1045,6 +1104,7 @@ impl VirtioVsockMmio {
                         pending_host_write: VecDeque::new(),
                         shutdown_pending: None,
                         established: true,
+                        handshake_deadline: None,
                     },
                 );
                 log::info!(
@@ -1065,6 +1125,7 @@ impl VirtioVsockMmio {
             .get_mut(&key)
         {
             conn.established = true;
+            conn.handshake_deadline = None;
             conn.peer_buf_alloc = header.buf_alloc;
             conn.peer_fwd_cnt = header.fwd_cnt;
             log::info!(
@@ -1072,6 +1133,10 @@ impl VirtioVsockMmio {
                 header.dst_port,
                 header.src_port
             );
+        } else {
+            // A delayed response must not leave a peer believing an expired
+            // host handshake established a usable connection.
+            return self.enqueue_rx(self.reply_packet(&header, op::RST, 0, Vec::new(), 0));
         }
         Ok(())
     }
@@ -1360,7 +1425,15 @@ impl MmioDevice for VirtioVsockMmio {
         Ok(val as u64)
     }
 
-    fn mmio_write(&self, off: u64, val: u64, _len: u8) -> MmioWriteResult {
+    fn mmio_write(&self, off: u64, val: u64, len: u8) -> MmioWriteResult {
+        // Virtio MMIO control registers require aligned 32-bit accesses
+        // (Virtio 1.2, 4.2.2.2). KVM's u32 ioeventfd only catches that width:
+        // malformed notifications otherwise reach the confined vCPU thread,
+        // where processing TX could attempt a forbidden host socket connect.
+        // Reject before acquiring queue locks or changing transport state.
+        if len != 4 || !off.is_multiple_of(4) {
+            return Err(MmioError::Device);
+        }
         let val = val as u32;
         if self.is_failed() && !(off == reg::STATUS && val == 0) {
             return Err(MmioError::Device);
@@ -1710,13 +1783,7 @@ mod tests {
         )
     }
 
-    fn submit_tx(
-        dev: &VirtioVsockMmio,
-        mem: &Arc<GuestMemoryMmap>,
-        head_idx: u16,
-        avail_idx: u16,
-        packet: &VsockPacket,
-    ) {
+    fn publish_tx(mem: &Arc<GuestMemoryMmap>, head_idx: u16, avail_idx: u16, packet: &VsockPacket) {
         let bytes = packet.to_bytes();
         let pkt_addr = TX_BUF + head_idx as u64 * 0x1000;
         mem.write_slice(&bytes, GuestAddress(pkt_addr)).unwrap();
@@ -1743,6 +1810,16 @@ mod tests {
             GuestAddress(TX_AVAIL),
         )
         .unwrap();
+    }
+
+    fn submit_tx(
+        dev: &VirtioVsockMmio,
+        mem: &Arc<GuestMemoryMmap>,
+        head_idx: u16,
+        avail_idx: u16,
+        packet: &VsockPacket,
+    ) {
+        publish_tx(mem, head_idx, avail_idx, packet);
         dev.mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, 4)
             .unwrap();
     }
@@ -1758,6 +1835,100 @@ mod tests {
                 .unwrap();
         }
         VsockPacket { header, data }
+    }
+
+    #[test]
+    fn malformed_control_writes_preserve_pending_tx_and_transport_state() {
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let mem = new_mem();
+        setup_queues(&dev, &mem, 4);
+        let listener = Arc::new(FakeListener {
+            connects: AtomicUsize::new(0),
+            state: Arc::new(Mutex::new(FakeStreamState::default())),
+        });
+        dev.set_host_listener(listener.clone());
+        publish_tx(&mem, 0, 0, &guest_packet(5000, op::REQUEST, &[]));
+        for width in [0, 1, 2, 3, 5, 8, 16] {
+            assert!(dev
+                .mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, width)
+                .is_err());
+            assert!(dev.mmio_write(reg::STATUS, 0, width).is_err());
+        }
+        assert!(dev
+            .mmio_write(reg::QUEUE_NOTIFY + 1, QUEUE_TX as u64, 4)
+            .is_err());
+        assert_eq!(listener.connects.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(dev.notify_count.load(Ordering::Relaxed), 0);
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(TX_USED + 2)).unwrap(), 0);
+        assert!(Persist::try_save(&dev).is_ok());
+        // A valid notification still consumes precisely the preserved request.
+        dev.mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, 4)
+            .unwrap();
+        assert_eq!(listener.connects.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(TX_USED + 2)).unwrap(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn malformed_notify_survives_real_vcpu_seccomp_and_preserves_socket_request() {
+        const CHILD_ENV: &str = "VMM_VSOCK_MMIO_SECCOMP_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "virtio::vsock::tests::malformed_notify_survives_real_vcpu_seccomp_and_preserves_socket_request", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .spawn().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "seccomp child failed: {status}");
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    let _ = child.wait();
+                    panic!("malformed notify killed or wedged confined worker");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let dev = Arc::new(VirtioVsockMmio::new(7, GUEST_CID));
+        let mem = new_mem();
+        setup_queues(&dev, &mem, 4);
+        dev.set_host_listener(Arc::new(UdsHostListener { path }));
+        // The control socket admits only privileged guest source ports (what
+        // guest root and the agent use); others are reset without connect().
+        publish_tx(&mem, 0, 0, &guest_packet(1023, op::REQUEST, &[]));
+        let confined = dev.clone();
+        std::thread::spawn(move || {
+            vmm_jailer::seccomp::SeccompProfile::vcpu()
+                .install()
+                .unwrap();
+            for width in [1, 2, 8] {
+                assert!(confined
+                    .mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, width)
+                    .is_err());
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(
+            Persist::try_save(dev.as_ref()).is_ok(),
+            "queue locks remain usable"
+        );
+        assert_eq!(
+            dev.process_tx_queue().unwrap(),
+            1,
+            "pump context drains preserved request"
+        );
+        assert!(
+            listener.accept().is_ok(),
+            "normal host socket connection succeeds"
+        );
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(TX_USED + 2)).unwrap(), 1);
     }
 
     #[test]
@@ -1882,6 +2053,58 @@ mod tests {
             assert_eq!(restored.mmio_read(reg::QUEUE_READY, 4).unwrap(), 1);
             assert_eq!(restored.mmio_read(reg::QUEUE_NUM, 4).unwrap(), size);
         }
+    }
+
+    #[test]
+    fn rx_splits_stream_payload_to_guest_capacity_without_losing_tail_or_order() {
+        let mem = new_mem();
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let bufs = setup_queues(&dev, &mem, 4);
+        // Model Linux's sub-page RX buffers, including the 44-byte header.
+        for (i, buf) in bufs.iter().enumerate() {
+            mem.write_obj(
+                Descriptor {
+                    addr: *buf,
+                    len: 3000,
+                    flags: desc_flags::WRITE,
+                    next: 0,
+                },
+                GuestAddress(RX_DESC + i as u64 * std::mem::size_of::<Descriptor>() as u64),
+            )
+            .unwrap();
+        }
+        let key = ConnectionKey {
+            guest_cid: GUEST_CID,
+            guest_port: GUEST_PORT,
+            host_port: SERVICE_PORT,
+        };
+        let data: Vec<u8> = (0..8192).map(|i| i as u8).collect();
+        dev.enqueue_rx(host_packet(key, op::RW, 0, data.clone(), 123))
+            .unwrap();
+        dev.enqueue_rx(host_packet(key, op::CREDIT_UPDATE, 0, Vec::new(), 456))
+            .unwrap();
+        mem.write_obj(1u16, GuestAddress(RX_AVAIL + 2)).unwrap();
+        assert_eq!(dev.process_rx_queue().unwrap(), 1);
+        assert_eq!(
+            dev.pending_rx.lock().unwrap().front().unwrap().data.len(),
+            8192 - (3000 - VSOCK_HEADER_LEN)
+        );
+        mem.write_obj(4u16, GuestAddress(RX_AVAIL + 2)).unwrap();
+        assert_eq!(dev.process_rx_queue().unwrap(), 3);
+        let mut received = Vec::new();
+        for buf in &bufs[..3] {
+            let packet = read_rx_packet(&mem, *buf);
+            assert_eq!(packet.header.op, op::RW);
+            assert_eq!(packet.header.fwd_cnt, 123);
+            assert!(packet.data.len() <= 3000 - VSOCK_HEADER_LEN);
+            received.extend(packet.data);
+        }
+        assert_eq!(received, data);
+        let credit = read_rx_packet(&mem, bufs[3]);
+        assert_eq!(credit.header.op, op::CREDIT_UPDATE);
+        assert_eq!(credit.header.fwd_cnt, 456);
+        assert!(dev.pending_rx.lock().unwrap().is_empty());
+        assert_eq!(dev.rx_bytes.load(Ordering::Relaxed), 8192);
     }
 
     #[test]
@@ -2106,6 +2329,85 @@ mod tests {
             &guest_packet(GUEST_PORT, op::RW, b"fresh"),
         );
         assert_eq!(restored_stream.lock().unwrap().outbound, b"fresh");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unanswered_host_handshake_expires_and_closes_stream_without_stale_request() {
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let mut host = dev.connect_guest_stream(1025).unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (key, deadline) = {
+            let table = dev.connections.lock().unwrap();
+            let (key, connection) = table.iter().next().unwrap();
+            (*key, connection.handshake_deadline.unwrap())
+        };
+        assert_eq!(
+            dev.expire_handshakes_at(deadline - Duration::from_nanos(1))
+                .unwrap(),
+            0
+        );
+        assert_eq!(dev.expire_handshakes_at(deadline).unwrap(), 1);
+        assert!(dev.connections.lock().unwrap().is_empty());
+        assert_eq!(host.read(&mut [0; 1]).unwrap(), 0);
+        let pending = dev.pending_rx.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].header.op, op::RST);
+        drop(pending);
+        assert_eq!(
+            dev.expire_handshakes_at(deadline + HOST_HANDSHAKE_TIMEOUT)
+                .unwrap(),
+            0
+        );
+        let late = VsockPacketHeader {
+            src_cid: key.guest_cid,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: key.guest_port,
+            dst_port: key.host_port,
+            len: 0,
+            type_: packet_type::STREAM,
+            op: op::RESPONSE,
+            flags: 0,
+            buf_alloc: DEFAULT_BUF_ALLOC,
+            fwd_cnt: 0,
+        };
+        dev.handle_response(late).unwrap();
+        assert!(dev.connections.lock().unwrap().is_empty());
+        assert_eq!(
+            dev.pending_rx.lock().unwrap().back().unwrap().header.op,
+            op::RST
+        );
+        let _replacement = dev.connect_guest_stream(1025).unwrap();
+        assert_eq!(dev.connections.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timely_host_handshake_response_cancels_expiry() {
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let _host = dev.connect_guest_stream(1025).unwrap();
+        let request = dev.pending_rx.lock().unwrap()[0].header;
+        dev.handle_response(VsockPacketHeader {
+            src_cid: request.dst_cid,
+            dst_cid: request.src_cid,
+            src_port: request.dst_port,
+            dst_port: request.src_port,
+            op: op::RESPONSE,
+            ..request
+        })
+        .unwrap();
+        assert_eq!(
+            dev.expire_handshakes_at(Instant::now() + HOST_HANDSHAKE_TIMEOUT * 2)
+                .unwrap(),
+            0
+        );
+        assert_eq!(dev.connections.lock().unwrap().len(), 1);
+        assert!(dev
+            .connections
+            .lock()
+            .unwrap()
+            .values()
+            .all(|conn| conn.established && conn.handshake_deadline.is_none()));
     }
 
     #[cfg(unix)]
@@ -2657,10 +2959,10 @@ mod tests {
         let dev = VirtioVsockMmio::new(7, GUEST_CID);
         let evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).expect("evt");
         dev.set_irq_evt(evt.try_clone().expect("clone evt"));
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert!(evt.read().is_err(), "nothing pending, nothing raised");
         dev.interrupt_status.store(1, Ordering::SeqCst);
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert_eq!(evt.read().expect("interrupt raised"), 1);
     }
 }

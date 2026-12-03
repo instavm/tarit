@@ -6,7 +6,6 @@
 //! cross-node placement when the local host is at capacity, and keeps the
 //! ownership map in sync. Single-host mode degrades to the local store.
 
-use std::time::Duration;
 use uuid::Uuid;
 
 use crate::api::AppState;
@@ -18,12 +17,6 @@ use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
 };
-
-/// A host is a placement/routing candidate only if its heartbeat is fresher
-/// than this. 3x the 5s heartbeat interval tolerates a missed beat without
-/// flapping a node out of the cluster.
-const HOST_STALE_AFTER: Duration = Duration::from_secs(15);
-const HOST_FUTURE_SKEW: chrono::Duration = chrono::Duration::seconds(5);
 
 /// Where a VM lives relative to this node.
 pub enum Owner {
@@ -72,6 +65,39 @@ pub(crate) fn set_test_authoritative_owner(
         );
 }
 
+pub(crate) const HOOK_PEER_UNAVAILABLE: &str =
+    "peer has not advertised enforcement of the required post-fork hook; retry after the peer upgrade";
+
+pub(crate) async fn ensure_peer_repair_policy(
+    state: &AppState,
+    target: &PeerTarget,
+) -> Result<(), OrchError> {
+    if !state.config.require_post_fork_hook {
+        return Ok(());
+    }
+    if let Some(fleet) = &state.fleet {
+        if fleet
+            .peer_requires_post_fork_hook(&target.host_id, target.boot_session_id)
+            .await
+            .map_err(|error| {
+                OrchError::Unavailable(format!("peer repair policy lookup: {error}"))
+            })?
+        {
+            return Ok(());
+        }
+    }
+    Err(OrchError::Unavailable(HOOK_PEER_UNAVAILABLE.into()))
+}
+
+pub(crate) fn vm_not_found(state: &AppState, id: Uuid) -> OrchError {
+    let registry = if state.fleet.is_some() {
+        "fleet"
+    } else {
+        "cluster"
+    };
+    OrchError::NotFound(format!("vm {id} not found in {registry}"))
+}
+
 /// Resolve the owner of `id`. In cluster mode the fleet ownership map is
 /// authoritative and unavailable authority fails closed. Single-host mode
 /// falls back to the local store so the node still answers for VMs it owns.
@@ -81,18 +107,18 @@ pub async fn resolve_owner(state: &AppState, id: Uuid) -> Result<Owner, OrchErro
             .get_vm_host(id)
             .await
             .map_err(|error| OrchError::Internal(format!("fleet get_vm_host: {error}")))?
-            .ok_or_else(|| OrchError::NotFound(format!("vm {id} not found in fleet")))?;
+            .ok_or_else(|| vm_not_found(state, id))?;
         if host_id == state.config.host_id {
             return Ok(Owner::Local);
         }
-        let host = fleet
-            .get_host(&host_id)
+        let (now, host) = fleet
+            .get_host_with_clock(&host_id)
             .await
             .map_err(|error| OrchError::Internal(format!("fleet get_host: {error}")))?
             .ok_or_else(|| {
                 OrchError::Unavailable(format!("owner host {host_id} is not registered"))
             })?;
-        ensure_routable_host(&host, "VM owner")?;
+        ensure_routable_host(&host, now, "VM owner")?;
         let boot_session_id = host.boot_session_id.ok_or_else(|| {
             OrchError::Unavailable(format!("owner host {host_id} has no boot session"))
         })?;
@@ -137,7 +163,7 @@ pub async fn resolve_owner(state: &AppState, id: Uuid) -> Result<Owner, OrchErro
     if exists {
         Ok(Owner::Local)
     } else {
-        Err(OrchError::NotFound(format!("vm {id} not found in cluster")))
+        Err(vm_not_found(state, id))
     }
 }
 
@@ -149,11 +175,9 @@ pub async fn place_candidates(state: &AppState, vcpus: u8, mem_mib: u64) -> Vec<
     let Some(fleet) = state.fleet.as_ref() else {
         return Vec::new();
     };
-    let Ok(hosts) = fleet.list_hosts().await else {
+    let Ok((now, hosts)) = fleet.list_hosts_with_clock().await else {
         return Vec::new();
     };
-    let now = chrono::Utc::now();
-
     let mut candidates: Vec<_> = hosts
         .into_iter()
         .filter(|h| {
@@ -161,10 +185,7 @@ pub async fn place_candidates(state: &AppState, vcpus: u8, mem_mib: u64) -> Vec<
                 && h.healthy
                 && h.rpc_addr.is_some()
                 && h.boot_session_id.is_some()
-                && (now - h.last_heartbeat)
-                    .to_std()
-                    .map(|d| d < HOST_STALE_AFTER)
-                    .unwrap_or(false)
+                && tarit_fleet::host_heartbeat_is_fresh(h.last_heartbeat, now)
                 && h.free_vcpus >= vcpus as u64
                 && h.free_memory_mib >= mem_mib
         })
@@ -194,9 +215,9 @@ pub async fn peer_rpc(state: &AppState, host_id: &str) -> Result<Option<PeerTarg
     let Some(fleet) = state.fleet.as_ref() else {
         return Ok(None);
     };
-    match fleet.get_host(host_id).await {
-        Ok(Some(h)) => {
-            ensure_routable_host(&h, "snapshot owner")?;
+    match fleet.get_host_with_clock(host_id).await {
+        Ok(Some((now, h))) => {
+            ensure_routable_host(&h, now, "snapshot owner")?;
             let boot_session_id = h.boot_session_id.ok_or_else(|| {
                 OrchError::Unavailable(format!("snapshot owner host {host_id} has no boot session"))
             })?;
@@ -221,13 +242,12 @@ pub async fn peer_rpc(state: &AppState, host_id: &str) -> Result<Option<PeerTarg
     }
 }
 
-fn ensure_routable_host(host: &HostRecord, purpose: &str) -> Result<(), OrchError> {
-    let age = chrono::Utc::now() - host.last_heartbeat;
-    // Compare signed durations: converting a slightly-future (negative) age
-    // through to_std() fails and would reject healthy owners on any skew.
-    let stale_after = chrono::Duration::from_std(HOST_STALE_AFTER)
-        .expect("stale-after constant fits chrono range");
-    let fresh = age >= -HOST_FUTURE_SKEW && age < stale_after;
+fn ensure_routable_host(
+    host: &HostRecord,
+    now: tarit_types::Timestamp,
+    purpose: &str,
+) -> Result<(), OrchError> {
+    let fresh = tarit_fleet::host_heartbeat_is_fresh(host.last_heartbeat, now);
     if !host.healthy || !fresh {
         return Err(OrchError::Unavailable(format!(
             "{purpose} host {} is unhealthy or its heartbeat is stale",
@@ -279,7 +299,7 @@ pub async fn clear_ownership(state: &AppState, id: Uuid) -> Result<(), OrchError
 mod tests {
     use super::*;
 
-    fn host(last_heartbeat: chrono::DateTime<chrono::Utc>, healthy: bool) -> HostRecord {
+    fn host(last_heartbeat: tarit_types::Timestamp, healthy: bool) -> HostRecord {
         HostRecord {
             host_id: "node-a".into(),
             boot_session_id: Some(Uuid::nil()),
@@ -295,21 +315,38 @@ mod tests {
 
     #[test]
     fn routing_rejects_stale_unhealthy_and_far_future_hosts() {
-        assert!(ensure_routable_host(&host(chrono::Utc::now(), true), "owner").is_ok());
+        assert!(ensure_routable_host(
+            &host(tarit_types::Timestamp::now(), true),
+            tarit_types::Timestamp::now(),
+            "owner"
+        )
+        .is_ok());
         assert!(matches!(
             ensure_routable_host(
-                &host(chrono::Utc::now() - chrono::Duration::seconds(16), true),
+                &host(
+                    tarit_types::Timestamp::now() - time::SignedDuration::seconds(16),
+                    true
+                ),
+                tarit_types::Timestamp::now(),
                 "owner",
             ),
             Err(OrchError::Unavailable(_))
         ));
         assert!(matches!(
-            ensure_routable_host(&host(chrono::Utc::now(), false), "owner"),
+            ensure_routable_host(
+                &host(tarit_types::Timestamp::now(), false),
+                tarit_types::Timestamp::now(),
+                "owner"
+            ),
             Err(OrchError::Unavailable(_))
         ));
         assert!(matches!(
             ensure_routable_host(
-                &host(chrono::Utc::now() + chrono::Duration::seconds(6), true),
+                &host(
+                    tarit_types::Timestamp::now() + time::SignedDuration::seconds(6),
+                    true
+                ),
+                tarit_types::Timestamp::now(),
                 "owner",
             ),
             Err(OrchError::Unavailable(_))

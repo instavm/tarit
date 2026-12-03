@@ -30,6 +30,11 @@ event-manager.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# Property-based robustness tests (tests/robustness). No fork/timeout
+# features: bounded work is asserted by counting, not by wall clock.
+proptest = { version = "1", default-features = false, features = ["std"] }
+postcard.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -36,9 +36,16 @@ pub(crate) struct QueueWorkBudget {
 #[derive(Default)]
 pub(crate) struct QueueProcessResult {
     pub processed: usize,
-    /// Work remains because this pass used its budget, not because the
-    /// device deferred a request (for example, for rate limiting).
+    /// Work remains because this pass used its budget (without one, its
+    /// one-ring bound), not because the device deferred a request (for
+    /// example, for rate limiting).
     pub budget_exhausted: bool,
+}
+
+/// Whether two (address, length) ranges share a byte. Empty ranges share none.
+fn ranges_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+    let end = |(addr, len): (u64, u64)| addr.saturating_add(len);
+    a.1 > 0 && b.1 > 0 && a.0 < end(b) && b.0 < end(a)
 }
 
 /// Validate a guest-selected QUEUE_NUM against the device-advertised cap.
@@ -258,6 +265,13 @@ pub struct VirtQueueProcessor {
     /// here is device state: snapshots carry only the two indices and a
     /// processor rebuilt from them walks the ring again.
     peeked: std::collections::VecDeque<PeekedChain>,
+    /// The avail index [`Self::peek_writable`] last read. Entries published
+    /// up to it were already looked at; only an index past it is new.
+    peek_read_avail: Option<u16>,
+    /// Runs where the EVENT_IDX recheck reads the avail index again, so a
+    /// test can publish exactly in the window a concurrent driver would.
+    #[cfg(test)]
+    pub(crate) on_recheck: Option<Box<dyn FnMut() + Send>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -278,6 +292,9 @@ impl VirtQueueProcessor {
             last_used_idx,
             event_idx: false,
             peeked: Default::default(),
+            peek_read_avail: None,
+            #[cfg(test)]
+            on_recheck: None,
         }
     }
 
@@ -288,6 +305,9 @@ impl VirtQueueProcessor {
             last_used_idx: state.last_used_idx,
             event_idx: false,
             peeked: Default::default(),
+            peek_read_avail: None,
+            #[cfg(test)]
+            on_recheck: None,
         }
     }
 
@@ -310,6 +330,7 @@ impl VirtQueueProcessor {
             || c.ready != config.ready
         {
             self.peeked.clear();
+            self.peek_read_avail = None;
         }
         self.config = config;
     }
@@ -413,13 +434,60 @@ impl VirtQueueProcessor {
             None => return false,
         };
 
-        guest_range_is_valid(
+        if !(guest_range_is_valid(
             mem,
             self.config.desc_table_addr,
             desc_bytes,
             "descriptor table",
         ) && guest_range_is_valid(mem, self.config.avail_ring_addr, avail_bytes, "avail ring")
-            && guest_range_is_valid(mem, self.config.used_ring_addr, used_bytes, "used ring")
+            && guest_range_is_valid(mem, self.config.used_ring_addr, used_bytes, "used ring"))
+        {
+            return false;
+        }
+        let Some(areas) = self.ring_areas() else {
+            return false;
+        };
+        for (i, a) in areas.iter().enumerate() {
+            for b in &areas[i + 1..] {
+                if ranges_overlap(*a, *b) {
+                    log::warn!(
+                        "{caller}: virtqueue areas overlap ({:#x}+{:#x} and {:#x}+{:#x})",
+                        a.0,
+                        a.1,
+                        b.0,
+                        b.1
+                    );
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The three parts of the split virtqueue as (address, bytes the device
+    /// reads or writes): the descriptor table, the available ring and the
+    /// used ring, each with its event field when EVENT_IDX is on. Virtio 1.2
+    /// 2.7: "The split virtqueue format separates the virtqueue into several
+    /// parts, where each part is write-able by either the driver or the
+    /// device, but not both." The device writes only the used ring, so a used
+    /// ring over the other parts (or a driver part over another) is not a
+    /// queue a driver can run; publishing completions there rewrites the
+    /// driver's indices and makes work appear that no driver published.
+    fn ring_areas(&self) -> Option<[(u64, u64); 3]> {
+        let size = u64::from(self.config.size);
+        let event = if self.event_idx { 2 } else { 0 };
+        let desc = checked_mul_u64(size, std::mem::size_of::<Descriptor>() as u64, "desc")?;
+        let avail = checked_add_u64(4 + event, checked_mul_u64(size, 2, "avail")?, "avail")?;
+        let used = checked_add_u64(
+            4 + event,
+            checked_mul_u64(size, std::mem::size_of::<UsedElem>() as u64, "used")?,
+            "used",
+        )?;
+        Some([
+            (self.config.desc_table_addr, desc),
+            (self.config.avail_ring_addr, avail),
+            (self.config.used_ring_addr, used),
+        ])
     }
 
     fn avail_entry_addr(&self) -> Option<GuestAddress> {
@@ -546,6 +614,22 @@ impl VirtQueueProcessor {
             if !guest_range_is_valid(mem, desc.addr, desc.len as u64, "descriptor buffer") {
                 return None;
             }
+            // A buffer the device writes must not be part of the queue
+            // itself (see `ring_areas`): filling it would rewrite the rings.
+            if desc.flags & desc_flags::WRITE != 0
+                && self.ring_areas().is_some_and(|areas| {
+                    areas
+                        .iter()
+                        .any(|&area| ranges_overlap(area, (desc.addr, u64::from(desc.len))))
+                })
+            {
+                log::warn!(
+                    "vqueue: device-writable buffer {:#x}+{:#x} overlaps the queue — rejecting chain",
+                    desc.addr,
+                    desc.len
+                );
+                return None;
+            }
 
             if desc.flags & desc_flags::WRITE != 0 {
                 writable.push((desc.addr, desc.len));
@@ -570,6 +654,31 @@ impl VirtQueueProcessor {
 
     fn reject_available_chain(&mut self) {
         self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
+    }
+
+    /// Whether a driver could have written `avail_idx`, given the chains the
+    /// device has already consumed (`last_avail_idx`).
+    ///
+    /// Virtio 1.2, 2.7: "Queue Size corresponds to the maximum number of
+    /// buffers in the virtqueue". A buffer occupies at least one of the
+    /// `size` descriptors until the device returns it, and 2.7.13 notes the
+    /// avail ring "is the same size as the descriptor table" so it cannot
+    /// wrap. The index is therefore at most `size` ahead of the device. An
+    /// index further ahead, or behind (which wraps to a large distance), is
+    /// a malformed ring: nothing is consumed from it, and the next kick
+    /// looks again.
+    fn avail_idx_is_plausible(&self, avail_idx: u16, caller: &str) -> bool {
+        let pending = avail_idx.wrapping_sub(self.last_avail_idx);
+        if pending > self.config.size {
+            log::warn!(
+                "{caller}: avail index {avail_idx} is {pending} past the device's {} \
+                 but the ring holds {} — ignoring the ring",
+                self.last_avail_idx,
+                self.config.size
+            );
+            return false;
+        }
+        true
     }
 
     /// Process all available requests on the queue. Returns the number
@@ -616,8 +725,11 @@ impl VirtQueueProcessor {
                 return 0;
             }
         };
+        if !self.avail_idx_is_plausible(avail.idx, "process_queue") {
+            return 0;
+        }
 
-        // Process all new available entries.
+        // Process all new available entries (at most one ring's worth).
         while self.last_avail_idx != avail.idx {
             // Get the descriptor index from the avail ring.
             // avail ring layout: [flags: u16][idx: u16][ring: u16 * size]
@@ -770,6 +882,11 @@ impl VirtQueueProcessor {
     /// call retries the same chain. Use this on RX when no packet is
     /// available yet — the descriptor must stay in-flight for the next
     /// inbound frame.
+    ///
+    /// One call attempts at most one ring's worth (queue size) of chains.
+    /// Only EVENT_IDX can leave work behind at that bound; a device that
+    /// negotiates it uses [`Self::process_queue_descriptors_pass`] to learn
+    /// that and come back.
     pub fn process_queue_descriptors<F>(&mut self, mem: &GuestMemoryMmap, handler: F) -> usize
     where
         F: FnMut(&[(u64, u32)], &[(u64, u32)]) -> Option<u32>,
@@ -781,15 +898,31 @@ impl VirtQueueProcessor {
         &mut self,
         mem: &GuestMemoryMmap,
         dirty: Option<&SoftwareDirtyBitmap>,
-        mut handler: F,
+        handler: F,
     ) -> usize
+    where
+        F: FnMut(&[(u64, u32)], &[(u64, u32)]) -> Option<u32>,
+    {
+        self.process_queue_descriptors_pass(mem, dirty, handler)
+            .processed
+    }
+
+    /// [`Self::process_queue_descriptors_dirty`], also reporting whether the
+    /// call stopped at its one-ring bound with chains still published
+    /// (`budget_exhausted`). With EVENT_IDX the driver will not kick for
+    /// those, so the caller must run the queue again.
+    pub(crate) fn process_queue_descriptors_pass<F>(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        dirty: Option<&SoftwareDirtyBitmap>,
+        mut handler: F,
+    ) -> QueueProcessResult
     where
         F: FnMut(&[(u64, u32)], &[(u64, u32)]) -> Option<u32>,
     {
         self.process_queue_chains_inner(mem, dirty, false, None, |chain| {
             handler(chain.readable, chain.writable).map(|used| (used, 0))
         })
-        .processed
     }
 
     /// Let a device stream an oversized but otherwise valid request, or
@@ -797,6 +930,7 @@ impl VirtQueueProcessor {
     /// links are still validated, and payloads are never read by this method. Other queue
     /// entry points retain their strict size rejection. The handler returns
     /// (used bytes, serviced payload bytes); only block workers supply a budget.
+    /// Without one, a call attempts at most one ring's worth of chains.
     pub(crate) fn process_queue_chains_dirty<F>(
         &mut self,
         mem: &GuestMemoryMmap,
@@ -828,6 +962,15 @@ impl VirtQueueProcessor {
         let avail_addr = GuestAddress(self.config.avail_ring_addr);
         let mut result = QueueProcessResult::default();
         let started = budget.map(|_| std::time::Instant::now());
+        // Without a budget, one call attempts at most one ring's worth of
+        // chains. Each pass is already at most a ring
+        // (`avail_idx_is_plausible`), but the EVENT_IDX recheck below starts
+        // another pass whenever the avail index moved: a guest refilling
+        // from another vCPU, or the device's
+        // own used-ring writes landing on a misplaced avail index, can keep
+        // that going forever. A caller told `budget_exhausted` comes back
+        // without waiting for a kick (avail_event no longer asks for one).
+        let max_chains = budget.map_or(usize::from(self.config.size), |b| b.max_chains);
         let mut attempted = 0usize;
         let mut serviced_bytes = 0u64;
         loop {
@@ -835,16 +978,22 @@ impl VirtQueueProcessor {
                 Some(a) => a,
                 None => return result,
             };
+            if !self.avail_idx_is_plausible(avail.idx, "process_queue_descriptors") {
+                return result;
+            }
             let mut stopped = false;
             while self.last_avail_idx != avail.idx {
                 if attempted > 0
-                    && budget.is_some_and(|budget| {
-                        attempted >= budget.max_chains
-                            || serviced_bytes >= budget.max_bytes
-                            || started.unwrap().elapsed() >= budget.max_duration
-                    })
+                    && (attempted >= max_chains
+                        || budget.is_some_and(|budget| {
+                            serviced_bytes >= budget.max_bytes
+                                || started.unwrap().elapsed() >= budget.max_duration
+                        }))
                 {
-                    result.budget_exhausted = true;
+                    // Without a budget, report work left only if this call
+                    // completed a chain: a run of nothing but malformed
+                    // chains is not worth coming back for without a kick.
+                    result.budget_exhausted = budget.is_some() || result.processed > 0;
                     stopped = true;
                     break;
                 }
@@ -927,6 +1076,10 @@ impl VirtQueueProcessor {
             // A buffer published between reading the avail index and writing
             // avail_event did not kick us; look again after a full barrier.
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            #[cfg(test)]
+            if let Some(hook) = self.on_recheck.as_mut() {
+                hook();
+            }
             let avail_idx = checked_guest_addr(self.config.avail_ring_addr, 2, "avail idx address")
                 .and_then(|addr| read_obj_mem::<u16>(mem, addr));
             match avail_idx {
@@ -950,6 +1103,7 @@ impl VirtQueueProcessor {
         let mut have: usize = self.peeked.iter().map(|chain| chain.capacity).sum();
         let avail_idx = checked_guest_addr(self.config.avail_ring_addr, 2, "avail idx address")
             .and_then(|addr| read_obj_mem::<u16>(mem, addr));
+        self.peek_read_avail = avail_idx;
         if let Some(avail_idx) = avail_idx {
             // A driver never has more than a ring's worth outstanding.
             while have < want
@@ -1026,6 +1180,11 @@ impl VirtQueueProcessor {
         mem: &GuestMemoryMmap,
         dirty: Option<&SoftwareDirtyBitmap>,
     ) -> bool {
+        // Nothing is written to a queue that is not usable (overlapping
+        // areas, rings outside RAM): peeking found nothing there either.
+        if !self.queue_is_usable(mem, "publish_used") {
+            return false;
+        }
         if let Some(addr) = self.used_idx_addr() {
             let _ = write_obj_mem(mem, dirty, self.last_used_idx, addr);
         }
@@ -1039,7 +1198,11 @@ impl VirtQueueProcessor {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         checked_guest_addr(self.config.avail_ring_addr, 2, "avail idx address")
             .and_then(|addr| read_obj_mem::<u16>(mem, addr))
-            .is_some_and(|idx| idx != seen)
+            // Look again only for entries published after the last peek read
+            // the index. Entries it already walked and could not use (a
+            // malformed chain, or a ring holding too little) are not news, and
+            // retrying them would spin until the driver publishes again.
+            .is_some_and(|idx| idx != seen && Some(idx) != self.peek_read_avail)
     }
 }
 
@@ -1219,6 +1382,260 @@ mod tests {
         assert!(!progress.budget_exhausted);
         assert_eq!(processor.avail_idx(), 0);
         assert_eq!(processor.used_idx(), 0);
+    }
+
+    /// Handler calls allowed before a test stops a runaway call itself, so a
+    /// regression fails instead of hanging. More than the whole u16 index
+    /// space: reaching it means the call walked the ring without bound.
+    const RUNAWAY: usize = 1 << 17;
+
+    /// Run both unbudgeted entry points (net, vsock, rng, balloon and mem use
+    /// the first; blk's direct MMIO fallback the second) on a fresh copy of
+    /// the queue `setup` builds. Returns (handler calls, processed, result).
+    fn unbudgeted_runs(
+        setup: impl Fn() -> (GuestMemoryMmap, VirtQueueProcessor),
+    ) -> Vec<(usize, usize, VirtQueueProcessor)> {
+        let mut runs = Vec::new();
+        {
+            let (mem, mut processor) = setup();
+            let mut calls = 0usize;
+            let processed = processor.process_queue_descriptors(&mem, |_, _| {
+                calls += 1;
+                (calls <= RUNAWAY).then_some(0)
+            });
+            runs.push((calls, processed, processor));
+        }
+        {
+            let (mem, mut processor) = setup();
+            let mut calls = 0usize;
+            let progress = processor.process_queue_chains_dirty(&mem, None, None, |_| {
+                calls += 1;
+                (calls <= RUNAWAY).then_some((0, 0))
+            });
+            runs.push((calls, progress.processed, processor));
+        }
+        runs
+    }
+
+    /// Queue areas that overlap are rejected before any chain is touched.
+    /// The first layout is the loop of the kind the robustness properties
+    /// reported (#212): the used ring over the avail ring, EVENT_IDX on and
+    /// one rejected chain, so publishing the used index rewrote the avail
+    /// index one behind the device (65,535 "new" chains) after every pass.
+    /// The second is restored indices whose completions re-publish the same
+    /// chains forever. Either kept a call, or a worker kicking itself, busy
+    /// with no driver publishing anything.
+    #[test]
+    fn overlapping_queue_areas_are_rejected() {
+        const DESC: u64 = 0x1_0000;
+        const AVAIL: u64 = 0x2_0000;
+        type Layout = fn(&GuestMemoryMmap, &mut VirtQueueProcessor);
+        let layouts: [(&str, Layout); 5] = [
+            ("used ring on the avail ring", |mem, p| {
+                mem.write_obj(u16::MAX, GuestAddress(AVAIL + 4)).unwrap();
+                mem.write_obj(1u16, GuestAddress(AVAIL + 6)).unwrap();
+                p.config.used_ring_addr = AVAIL;
+            }),
+            ("restored indices, used ring on the avail ring", |_, p| {
+                p.config.used_ring_addr = AVAIL;
+                p.last_used_idx = 4;
+            }),
+            ("used ring inside the descriptor table", |_, p| {
+                p.config.used_ring_addr = DESC + 8;
+            }),
+            ("avail ring over the last descriptor byte", |_, p| {
+                p.config.avail_ring_addr = DESC + 16 * 8 - 1;
+            }),
+            ("used ring on avail's used_event", |_, p| {
+                p.config.used_ring_addr = AVAIL + 4 + 2 * 8 + 1;
+            }),
+        ];
+        for (name, layout) in layouts {
+            let setup = || {
+                let (mem, mut processor) = event_idx_queue(8, 2);
+                layout(&mem, &mut processor);
+                (mem, processor)
+            };
+            for (calls, processed, processor) in unbudgeted_runs(setup) {
+                assert_eq!(calls, 0, "{name}");
+                assert_eq!(processed, 0, "{name}");
+                assert_eq!(processor.avail_idx(), 0, "{name}");
+            }
+            let (mem, mut processor) = setup();
+            let progress = processor.process_queue_chains_dirty(&mem, None, None, |_| Some((0, 0)));
+            assert!(
+                !progress.budget_exhausted,
+                "{name}: no work to come back for"
+            );
+            assert!(
+                processor.peek_writable(&mem, usize::MAX).is_empty(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Drivers place the three areas back to back; touching is not
+    /// overlapping, with or without the EVENT_IDX fields, at every size.
+    #[test]
+    fn back_to_back_queue_areas_are_accepted() {
+        const DESC: u64 = 0x1_0000;
+        const BUF: u64 = 0x8_0000;
+        for size in [1u16, 8, 256, 1024] {
+            for event_idx in [false, true] {
+                let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1024 * 1024)]).unwrap();
+                let n = u64::from(size);
+                let avail = DESC + 16 * n;
+                let used = avail + 4 + 2 * n + if event_idx { 2 } else { 0 };
+                mem.write_obj(
+                    Descriptor {
+                        addr: BUF,
+                        len: 16,
+                        flags: 0,
+                        next: 0,
+                    },
+                    GuestAddress(DESC),
+                )
+                .unwrap();
+                mem.write_obj(0u16, GuestAddress(avail + 4)).unwrap();
+                mem.write_obj(AvailRing { flags: 0, idx: 1 }, GuestAddress(avail))
+                    .unwrap();
+                let mut processor = VirtQueueProcessor::new(QueueConfig {
+                    size,
+                    desc_table_addr: DESC,
+                    avail_ring_addr: avail,
+                    used_ring_addr: used,
+                    ready: true,
+                });
+                processor.set_event_idx(event_idx);
+                let processed = processor.process_queue_descriptors(&mem, |_, _| Some(0));
+                assert_eq!(processed, 1, "size {size}, event_idx {event_idx}");
+                assert_eq!(mem.read_obj::<u16>(GuestAddress(used + 2)).unwrap(), 1);
+            }
+        }
+    }
+
+    /// A chain whose device-writable buffer lies on any queue area is
+    /// rejected (filling it would rewrite the rings); the next chain is
+    /// served. Buffers the device only reads may lie anywhere in RAM.
+    #[test]
+    fn device_writable_buffers_on_the_queue_are_rejected() {
+        const DESC: u64 = 0x1_0000;
+        const AVAIL: u64 = 0x2_0000;
+        const USED: u64 = 0x3_0000;
+        let cases = [
+            // (buffer, len, flags, EVENT_IDX, chains served)
+            (AVAIL, 4, desc_flags::WRITE, true, 1),
+            (USED + 4, 8, desc_flags::WRITE, true, 1),
+            (DESC + 16 * 7, 16, desc_flags::WRITE, true, 1),
+            (DESC + 16 * 8 - 1, 1, desc_flags::WRITE, true, 1),
+            // avail_event belongs to the used ring only with EVENT_IDX.
+            (USED + 4 + 8 * 8, 2, desc_flags::WRITE, true, 1),
+            (USED + 4 + 8 * 8, 2, desc_flags::WRITE, false, 2),
+            (AVAIL, 4, 0, true, 2),
+            (AVAIL - 4, 4, desc_flags::WRITE, true, 2),
+        ];
+        for (addr, len, flags, event_idx, served) in cases {
+            let (mem, mut processor) = event_idx_queue(8, 2);
+            processor.set_event_idx(event_idx);
+            mem.write_obj(
+                Descriptor {
+                    addr,
+                    len,
+                    flags,
+                    next: 0,
+                },
+                GuestAddress(DESC),
+            )
+            .unwrap();
+            let mut calls = 0;
+            processor.process_queue_descriptors(&mem, |_, _| {
+                calls += 1;
+                Some(0)
+            });
+            assert_eq!(calls, served, "buffer {addr:#x}+{len} flags {flags}");
+            assert_eq!(processor.avail_idx(), 2);
+        }
+    }
+
+    /// A call that reaches its one-ring bound having completed nothing
+    /// (only malformed chains, here with the driver publishing another in
+    /// the EVENT_IDX recheck window) does not report work left, so a worker
+    /// does not reschedule itself for it; the next kick looks again.
+    #[test]
+    fn a_bound_reached_with_no_completed_chain_reports_no_work_left() {
+        let (mem, mut processor) = event_idx_queue(8, 8);
+        for slot in 0..8u64 {
+            mem.write_obj(u16::MAX, GuestAddress(0x2_0000 + 4 + slot * 2))
+                .unwrap();
+        }
+        let guest = mem.clone();
+        let mut published = false;
+        processor.on_recheck = Some(Box::new(move || {
+            if !std::mem::replace(&mut published, true) {
+                guest.write_obj(9u16, GuestAddress(0x2_0000 + 2)).unwrap();
+            }
+        }));
+        let progress = processor.process_queue_chains_dirty(&mem, None, None, |_| Some((0, 0)));
+        assert_eq!(progress.processed, 0);
+        assert!(!progress.budget_exhausted);
+        assert_eq!(processor.avail_idx(), 8);
+    }
+
+    /// A guest that keeps publishing while the device works (another vCPU
+    /// refilling under EVENT_IDX) gets one ring's worth per unbudgeted call,
+    /// is told work remains, and the next call continues with no new kick.
+    #[test]
+    fn continuous_refill_yields_after_one_ring_and_resumes() {
+        let (mem, mut processor) = event_idx_queue(8, 1);
+        let mut published = 1u16;
+        let progress = processor.process_queue_chains_dirty(&mem, None, None, |_| {
+            // The guest stops after 32 more, so an unbounded call ends too.
+            if published < 33 {
+                published += 1;
+                mem.write_obj(published, GuestAddress(0x2_0000 + 2))
+                    .unwrap();
+            }
+            Some((0, 0))
+        });
+        assert_eq!(progress.processed, 8);
+        assert!(progress.budget_exhausted);
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(0x3_0000 + 2)).unwrap(), 8);
+        let rest = processor.process_queue_chains_dirty(&mem, None, None, |_| Some((0, 0)));
+        assert_eq!(rest.processed, 1);
+        assert!(!rest.budget_exhausted);
+        assert_eq!(processor.avail_idx(), 9);
+    }
+
+    /// A ring holds at most `size` entries, so an avail index more than
+    /// `size` past the device's position (or behind it) cannot come from a
+    /// driver: no chain is consumed. Exactly `size` ahead is a full ring.
+    #[test]
+    fn avail_index_more_than_a_ring_ahead_is_rejected() {
+        for event_idx in [false, true] {
+            for (published, expected) in [(8u16, 8usize), (9, 0), (u16::MAX, 0), (0x8000, 0)] {
+                let setup = || {
+                    let (mem, mut processor) = event_idx_queue(8, published);
+                    processor.set_event_idx(event_idx);
+                    (mem, processor)
+                };
+                for (calls, processed, processor) in unbudgeted_runs(setup) {
+                    assert_eq!(calls, expected, "avail idx {published}");
+                    assert_eq!(processed, expected);
+                    assert_eq!(processor.avail_idx(), expected as u16);
+                }
+                let (mem, mut processor) = setup();
+                let mut calls = 0usize;
+                processor.process_queue(&mem, |_, _| {
+                    calls += 1;
+                    0
+                });
+                assert_eq!(
+                    calls, expected,
+                    "copying entry point, avail idx {published}"
+                );
+                assert_eq!(processor.avail_idx(), expected as u16);
+            }
+        }
     }
 
     /// [`event_idx_queue`] with device-writable 16-byte buffers, as a

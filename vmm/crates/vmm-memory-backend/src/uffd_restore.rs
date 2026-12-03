@@ -13,7 +13,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum UffdRestoreError {
-    #[error("userfaultfd syscall: {0}")]
+    #[error(
+        "/dev/userfaultfd: {0} (lazy restore needs Linux 6.1 or newer and the device \
+         opened before the jail, or a node this process may open)"
+    )]
     Userfaultfd(#[source] std::io::Error),
     #[error("userfaultfd: {0}")]
     Uffd(String),
@@ -60,6 +63,7 @@ pub struct LazyPageDiscard {
     // restored with. A live snapshot of this guest records it as the next
     // restore's working set.
     touched: Option<TouchedChunks>,
+    initially_missing: bool,
 }
 
 /// One bit per integrity chunk, set by the fault handler.
@@ -142,6 +146,28 @@ impl LazyPageDiscard {
         self.touched
             .as_ref()
             .map_or_else(Vec::new, TouchedChunks::indices)
+    }
+
+    /// A conservative page map when this range started entirely missing. A
+    /// chunk that the handler has never attempted to populate still comes
+    /// from the snapshot. A marked chunk can include pages still missing.
+    pub fn possibly_populated_pages(&self) -> Option<Vec<bool>> {
+        const PAGE: usize = 4096;
+        if !self.initially_missing {
+            return None;
+        }
+        let touched = self.touched.as_ref()?;
+        let chunk_pages = self.untouched_chunk() / PAGE;
+        let mut pages = vec![false; self.guest_len / PAGE];
+        // Synchronize with in-flight copy/zeropage ioctls before sampling the
+        // bits. Subsequent writes are covered by the live snapshot dirty log.
+        let _guard = self.discarded_pages.lock().ok()?;
+        for chunk in touched.indices() {
+            let start = chunk as usize * chunk_pages;
+            let end = (start + chunk_pages).min(pages.len());
+            pages[start..end].fill(true);
+        }
+        Some(pages)
     }
 
     /// The unit [`Self::read_untouched`] reads: one integrity chunk, or
@@ -488,6 +514,15 @@ impl LazyRestore {
         self.page_discard.clone()
     }
 
+    /// Use only for a newly allocated, untouched anonymous mapping. An
+    /// in-place restore can have live pages that never faulted through UFFD.
+    pub fn page_discard_for_fresh_mapping(&self) -> LazyPageDiscard {
+        LazyPageDiscard {
+            initially_missing: true,
+            ..self.page_discard()
+        }
+    }
+
     #[cfg(all(feature = "test-failpoints", test))]
     fn close_uffd_for_test(&mut self) {
         self.uffd_fd.take();
@@ -655,6 +690,61 @@ const UFFD_PAGEFAULT_ADDRESS_OFFSET: usize = 16;
 const UFFD_REMOVE_START_OFFSET: usize = 8;
 const UFFD_REMOVE_END_OFFSET: usize = 16;
 
+/// `USERFAULTFD_IOC_NEW` (`_IO(0xAA, 0x00)`): create a userfaultfd from an open
+/// `/dev/userfaultfd`.
+const USERFAULTFD_IOC_NEW: u32 = (UFFDIO as u32) << 8;
+
+/// `/dev/userfaultfd`, kept open by [`preopen_userfaultfd_device`].
+static USERFAULTFD_DEVICE: std::sync::OnceLock<OwnedFd> = std::sync::OnceLock::new();
+
+fn open_userfaultfd_device() -> std::io::Result<OwnedFd> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/userfaultfd")
+        .map(Into::into)
+}
+
+/// Open `/dev/userfaultfd` and keep it for later lazy restores. A jailed VMM
+/// calls this before it enters the jail and drops privileges, because the
+/// node is then out of reach and normally openable by root only.
+pub fn preopen_userfaultfd_device() -> std::io::Result<()> {
+    if USERFAULTFD_DEVICE.get().is_none() {
+        let _ = USERFAULTFD_DEVICE.set(open_userfaultfd_device()?);
+    }
+    Ok(())
+}
+
+/// Create a userfaultfd through `/dev/userfaultfd` (Linux 6.1+). Access to
+/// that node, not a host-wide sysctl, decides who may handle the kernel-mode
+/// faults KVM takes on guest memory. `userfaultfd(2)` is deliberately not
+/// used: without CAP_SYS_PTRACE it needs `vm.unprivileged_userfaultfd=1`,
+/// which gives the same ability to every process on the host.
+fn new_userfaultfd() -> std::io::Result<OwnedFd> {
+    let opened;
+    let device = match USERFAULTFD_DEVICE.get() {
+        Some(device) => device,
+        None => {
+            opened = open_userfaultfd_device()?;
+            &opened
+        }
+    };
+    // SAFETY: `device` is an open `/dev/userfaultfd`; the request takes its
+    // flags by value and returns a new descriptor owned here.
+    let fd = unsafe {
+        libc::ioctl(
+            device.as_raw_fd(),
+            USERFAULTFD_IOC_NEW as _,
+            libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 pub fn start_lazy_restore(
     guest_mem_ptr: *mut u8,
     guest_mem_len: usize,
@@ -794,22 +884,15 @@ pub fn start_lazy_restore_with_integrity(
     }
 
     // 2. Create the userfaultfd.
-    // SAFETY: `syscall(SYS_userfaultfd, flags)` has no Rust memory-safety
-    // preconditions. On success the returned fd is immediately wrapped in
-    // `OwnedFd`; on failure no fd is owned.
-    let uffd_raw =
-        unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | libc::O_NONBLOCK) };
-    if uffd_raw < 0 {
-        // SAFETY: `snapshot_mmap` is the successful `mmap` result above with
-        // length `snapshot_mmap_len`, and has not been unmapped yet.
-        unsafe { libc::munmap(snapshot_mmap, snapshot_mmap_len) };
-        return Err(UffdRestoreError::Userfaultfd(
-            std::io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: `uffd_raw` is a fresh fd returned by `userfaultfd` and is not
-    // aliased by any other `OwnedFd`.
-    let uffd_fd = unsafe { OwnedFd::from_raw_fd(uffd_raw as RawFd) };
+    let uffd_fd = match new_userfaultfd() {
+        Ok(uffd_fd) => uffd_fd,
+        Err(error) => {
+            // SAFETY: `snapshot_mmap` is the successful `mmap` result above
+            // with length `snapshot_mmap_len`, and has not been unmapped yet.
+            unsafe { libc::munmap(snapshot_mmap, snapshot_mmap_len) };
+            return Err(UffdRestoreError::Userfaultfd(error));
+        }
+    };
 
     // 3. UFFDIO_API.
     let mut api = UffdioApi {
@@ -888,6 +971,7 @@ pub fn start_lazy_restore_with_integrity(
     let handler_thread = match std::thread::Builder::new()
         .name("uffd-restore".into())
         .spawn(move || {
+            vmm_jailer::seccomp::SeccompProfile::uffd().install_or_exit();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 fault_handler_loop(FaultHandlerContext {
                     uffd_fd_raw,
@@ -955,6 +1039,7 @@ pub fn start_lazy_restore_with_integrity(
                 integrity: source_integrity,
             },
             touched,
+            initially_missing: false,
         },
     })
 }
@@ -1373,6 +1458,13 @@ fn fault_handler_loop(context: FaultHandlerContext) {
             }
         };
 
+        // A copy can wake a writer before ioctl returns, or populate only
+        // part of a chunk before an error. Publish the whole attempted range
+        // under the discard lock before making any page accessible.
+        if let (Some(touched), Some(integrity)) = (&touched, &chunk_integrity) {
+            touched.mark(copy_offset / integrity.chunk_size);
+        }
+
         // A chunk the manifest records as all zeros needs neither a read nor
         // a hash: zeros are exactly its authenticated content, which
         // UFFDIO_ZEROPAGE maps without copying. A discard inside it changes
@@ -1567,9 +1659,6 @@ fn fault_handler_loop(context: FaultHandlerContext) {
                         *word |= 1 << (chunk % 64);
                     }
                 }
-                if let Some(touched) = touched.as_ref() {
-                    touched.mark(chunk);
-                }
             }
             if prefetching {
                 prefetched_chunks += 1;
@@ -1598,6 +1687,56 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::io::Write;
 
+    /// `/dev/userfaultfd` is root-only by default and absent before Linux
+    /// 6.1, so unprivileged test runs skip. The KVM suite runs as root.
+    fn userfaultfd_unavailable(error: &std::io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EACCES | libc::EPERM | libc::ENOENT)
+        )
+    }
+
+    #[test]
+    #[ignore = "requires root, a restricted /dev/userfaultfd and vm.unprivileged_userfaultfd=0"]
+    fn preopened_userfaultfd_survives_privilege_drop() {
+        const CHILD: &str = "VMM_TEST_UFFD_PRIVILEGE_DROP";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "uffd_restore::tests::preopened_userfaultfd_survives_privilege_drop",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
+        preopen_userfaultfd_device().unwrap();
+        // SAFETY: this dedicated subprocess permanently drops all groups and
+        // switches to the unprivileged nobody UID before testing both paths.
+        unsafe {
+            assert_eq!(libc::setgroups(0, std::ptr::null()), 0);
+            assert_eq!(libc::setgid(65534), 0);
+            assert_eq!(libc::setuid(65534), 0);
+        }
+        assert_eq!(
+            open_userfaultfd_device().unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        // SAFETY: userfaultfd takes a scalar flags argument.
+        assert_eq!(
+            unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        new_userfaultfd().expect("create userfaultfd using the preopened factory");
+    }
+
     #[cfg(feature = "test-failpoints")]
     #[test]
     fn fatal_uffd_event_child() {
@@ -1623,10 +1762,8 @@ mod tests {
         assert_ne!(guest, libc::MAP_FAILED);
         let mut lazy = match start_lazy_restore(guest.cast(), LEN, &file, 0, LEN as u64, None) {
             Ok(lazy) => lazy,
-            Err(UffdRestoreError::Userfaultfd(error))
-                if error.raw_os_error() == Some(libc::EPERM) =>
-            {
-                // GitHub-hosted Linux runners commonly deny unprivileged UFFD.
+            Err(UffdRestoreError::Userfaultfd(error)) if userfaultfd_unavailable(&error) => {
+                // GitHub-hosted Linux runners run tests without root.
                 // SAFETY: this dedicated subprocess has no cleanup to preserve.
                 unsafe { libc::_exit(77) }
             }
@@ -1791,9 +1928,7 @@ mod tests {
             }),
         ) {
             Ok(lazy) => lazy,
-            Err(UffdRestoreError::Userfaultfd(error))
-                if error.raw_os_error() == Some(libc::EPERM) =>
-            {
+            Err(UffdRestoreError::Userfaultfd(error)) if userfaultfd_unavailable(&error) => {
                 // SAFETY: `guest` is the live mapping created above.
                 assert_eq!(unsafe { libc::munmap(guest, LEN) }, 0);
                 std::fs::remove_file(path).unwrap();
@@ -1802,6 +1937,9 @@ mod tests {
             Err(error) => panic!("start lazy restore: {error}"),
         };
         let source = lazy.page_discard();
+        assert!(source.possibly_populated_pages().is_none());
+        let fresh = lazy.page_discard_for_fresh_mapping();
+        assert_eq!(fresh.possibly_populated_pages().unwrap(), [false; 4]);
         assert_eq!(source.untouched_chunk(), CHUNK);
         // Page 1 is returned by the balloon before anything faults it in.
         source.discard(PAGE, PAGE).unwrap();
@@ -1823,6 +1961,13 @@ mod tests {
         std::os::unix::fs::FileExt::write_all_at(&file, &[0], (CHUNK + 5) as u64).unwrap();
         assert!(source.read_untouched(CHUNK, &mut out[..CHUNK]).is_err());
         assert!(source.read_untouched(0, &mut out[..CHUNK]).is_ok());
+
+        // SAFETY: the registered mapping holds LEN live bytes.
+        assert_eq!(unsafe { std::ptr::read_volatile(guest.cast::<u8>()) }, 1);
+        assert_eq!(
+            fresh.possibly_populated_pages().unwrap(),
+            [true, true, false, false]
+        );
 
         drop(lazy);
         // SAFETY: `guest` is still mapped.
@@ -1896,9 +2041,7 @@ mod tests {
             }),
         ) {
             Ok(lazy) => lazy,
-            Err(UffdRestoreError::Userfaultfd(error))
-                if error.raw_os_error() == Some(libc::EPERM) =>
-            {
+            Err(UffdRestoreError::Userfaultfd(error)) if userfaultfd_unavailable(&error) => {
                 // SAFETY: `guest` is the live mapping created above.
                 assert_eq!(unsafe { libc::munmap(guest, LEN) }, 0);
                 cleanup();
@@ -1975,9 +2118,7 @@ mod tests {
         assert_ne!(guest, libc::MAP_FAILED);
         let lazy = match start_lazy_restore(guest.cast(), LEN, &file, 0, LEN as u64, None) {
             Ok(lazy) => lazy,
-            Err(UffdRestoreError::Userfaultfd(error))
-                if error.raw_os_error() == Some(libc::EPERM) =>
-            {
+            Err(UffdRestoreError::Userfaultfd(error)) if userfaultfd_unavailable(&error) => {
                 // SAFETY: `guest` is the live mapping created above.
                 assert_eq!(unsafe { libc::munmap(guest, LEN) }, 0);
                 return;
@@ -2053,9 +2194,7 @@ mod tests {
             }),
         ) {
             Ok(lazy) => lazy,
-            Err(UffdRestoreError::Userfaultfd(error))
-                if error.raw_os_error() == Some(libc::EPERM) =>
-            {
+            Err(UffdRestoreError::Userfaultfd(error)) if userfaultfd_unavailable(&error) => {
                 // SAFETY: `guest` is the live mapping created above.
                 assert_eq!(unsafe { libc::munmap(guest, LEN) }, 0);
                 std::fs::remove_file(path).unwrap();
@@ -2143,9 +2282,7 @@ mod tests {
             }),
         ) {
             Ok(lazy) => lazy,
-            Err(UffdRestoreError::Userfaultfd(error))
-                if error.raw_os_error() == Some(libc::EPERM) =>
-            {
+            Err(UffdRestoreError::Userfaultfd(error)) if userfaultfd_unavailable(&error) => {
                 // SAFETY: `guest` is the live mapping created above.
                 assert_eq!(unsafe { libc::munmap(guest, LEN) }, 0);
                 std::fs::remove_file(path).unwrap();
@@ -2250,10 +2387,8 @@ mod tests {
             }),
         ) {
             Ok(lazy) => lazy,
-            Err(UffdRestoreError::Userfaultfd(error))
-                if error.raw_os_error() == Some(libc::EPERM) =>
-            {
-                // Some CI kernels disable unprivileged userfaultfd. The real
+            Err(UffdRestoreError::Userfaultfd(error)) if userfaultfd_unavailable(&error) => {
+                // Unprivileged CI cannot open /dev/userfaultfd. The real
                 // UFFD path remains mandatory on the c8i promotion runner.
                 // SAFETY: `guest` is the live mapping created above.
                 assert_eq!(unsafe { libc::munmap(guest, LEN) }, 0);

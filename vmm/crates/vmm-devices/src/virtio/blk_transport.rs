@@ -148,6 +148,18 @@ pub struct VirtioBlkMmioState {
     processor: Option<VirtQueueProcessorState>,
 }
 
+#[cfg(feature = "test-failpoints")]
+#[derive(Clone, Copy, Debug)]
+pub enum BlockTestPoint {
+    BeforeBacking,
+    BeforeIrq,
+    BeforeWorkerPause,
+    WorkerPauseRequested,
+}
+
+#[cfg(feature = "test-failpoints")]
+type BlockTestHook = std::sync::Arc<dyn Fn(BlockTestPoint) + Send + Sync>;
+
 /// The virtio-mmio transport for a block device.
 /// Owns the BlkBackend and processes virtqueue requests on QUEUE_NOTIFY.
 pub struct VirtioBlkMmio {
@@ -189,6 +201,8 @@ pub struct VirtioBlkMmio {
     irq_evt: Mutex<Option<vmm_sys_util::eventfd::EventFd>>,
     #[cfg(feature = "test-failpoints")]
     delayed_services: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(feature = "test-failpoints")]
+    test_hook: Mutex<Option<BlockTestHook>>,
     /// Diagnostic counter: number of QUEUE_NOTIFY writes received from the
     /// guest. Used by the OCI-boot-to-login probe to distinguish "guest never
     /// kicked the queue" (driver didn't activate) from "queue kicked but
@@ -219,6 +233,26 @@ impl VirtioBlkMmio {
     #[cfg(feature = "test-failpoints")]
     pub fn test_delayed_services(&self) -> usize {
         self.delayed_services.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    pub fn set_test_hook(&self, hook: BlockTestHook) {
+        *self.test_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    pub fn test_point(&self, point: BlockTestPoint) {
+        let hook = self.test_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(point);
+        }
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    pub fn test_ring(&self) -> (std::sync::Arc<GuestMemoryMmap>, QueueConfig) {
+        let mem = self.guest_mem.lock().unwrap().clone().unwrap();
+        let queue = Self::queue_config_from_state(&self.queues.lock().unwrap()[0]);
+        (mem, queue)
     }
 
     fn fail_device(&self, context: &str) {
@@ -355,6 +389,8 @@ impl VirtioBlkMmio {
             irq_evt: Mutex::new(None),
             #[cfg(feature = "test-failpoints")]
             delayed_services,
+            #[cfg(feature = "test-failpoints")]
+            test_hook: Mutex::new(None),
             notify_count: AtomicU64::new(0),
             status_writes: AtomicU64::new(0),
         }
@@ -386,6 +422,8 @@ impl VirtioBlkMmio {
             irq_evt: Mutex::new(None),
             #[cfg(feature = "test-failpoints")]
             delayed_services: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(feature = "test-failpoints")]
+            test_hook: Mutex::new(None),
             notify_count: AtomicU64::new(0),
             status_writes: AtomicU64::new(0),
         }
@@ -412,36 +450,23 @@ impl VirtioBlkMmio {
     /// raised just before the snapshot captured the vCPUs exists nowhere
     /// else, and the guest would wait for it forever. The guest reads the
     /// status before acting, so a repeated interrupt is harmless.
-    pub fn reassert_pending_interrupt(&self) {
+    pub fn reassert_pending_interrupt(&self) -> MmioWriteResult {
         #[cfg(target_os = "linux")]
-        {
-            if self.interrupt_status.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            if let Ok(guard) = self.try_lock_state(&self.irq_evt, "irq_evt") {
-                if let Some(evt) = guard.as_ref() {
-                    let _ = evt.write(1);
-                }
+        if self.interrupt_status.load(Ordering::SeqCst) != 0 {
+            if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
+                super::signal_irq(evt).map_err(crate::bus::MmioError::Interrupt)?;
             }
         }
+        Ok(())
     }
 
     /// Signal an interrupt to the guest.
-    #[cfg(target_os = "linux")]
     fn trigger_interrupt(&self) -> MmioWriteResult {
         self.interrupt_status
             .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
-        if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
-            let _ = evt.write(1);
-        }
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn trigger_interrupt(&self) -> MmioWriteResult {
-        self.interrupt_status
-            .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
-        Ok(())
+        #[cfg(feature = "test-failpoints")]
+        self.test_point(BlockTestPoint::BeforeIrq);
+        self.reassert_pending_interrupt()
     }
 
     /// Set the guest memory (called after KvmVm creation).
@@ -637,8 +662,13 @@ impl VirtioBlkMmio {
     /// Process the virtqueue when the guest kicks. Production KVM guests route
     /// QUEUE_NOTIFY to the block I/O worker; direct MMIO callers retain this
     /// entry point as a portable fallback.
+    ///
+    /// Runs passes until none reports work left (see
+    /// `VirtioNetMmio::process_tx_queue`): with EVENT_IDX the driver does not
+    /// kick for chains it published while a pass was finishing.
     pub fn process_queue(&self, _queue_idx: u32) -> MmioWriteResult {
-        self.process_queue_inner(None).map(|_| ())
+        while self.process_queue_inner(None)? {}
+        Ok(())
     }
 
     /// Cooperatively yield to worker pause/stop between bounded passes. True
@@ -853,6 +883,8 @@ impl VirtioBlkMmio {
                 // For OUT (write): the readable data after the header is the data.
                 // For FLUSH: no data, just status.
                 let mut data_written = 0;
+                #[cfg(feature = "test-failpoints")]
+                self.test_point(BlockTestPoint::BeforeBacking);
                 let st = match header.req_type {
                     req_type::IN => {
                         if request_bytes == 0 {
@@ -1128,7 +1160,16 @@ impl MmioDevice for VirtioBlkMmio {
         Ok(val as u64)
     }
 
-    fn mmio_write(&self, off: u64, val: u64, _len: u8) -> MmioWriteResult {
+    fn mmio_write(&self, off: u64, val: u64, len: u8) -> MmioWriteResult {
+        // Virtio MMIO control registers require aligned 32-bit accesses
+        // (Virtio 1.2, 4.2.2.2). KVM's u32 ioeventfd routes only that width
+        // of the queue-0 kick to the block worker; any other width reaches
+        // the confined vCPU thread, where servicing a request would issue
+        // file I/O its seccomp profile kills, with the queue locks held.
+        // Reject before acquiring queue locks or changing transport state.
+        if len != 4 || !off.is_multiple_of(4) {
+            return Err(MmioError::Device);
+        }
         let val = val as u32;
         log::debug!("BLK-W off=0x{off:x} val=0x{val:x}");
         if self.is_failed() && !(off == reg::STATUS && val == 0) {
@@ -1229,6 +1270,13 @@ impl MmioDevice for VirtioBlkMmio {
                 }
             }
             reg::QUEUE_NOTIFY => {
+                // Queue 0 is the only queue. Its kick is routed to the block
+                // worker by ioeventfd (datamatch 0); a notification naming any
+                // other queue traps to the vCPU thread and must not service
+                // queue 0 there (Virtio 1.2, 4.2.3.3: ignore unknown queues).
+                if val != 0 {
+                    return Ok(());
+                }
                 // THE CRITICAL PATH: guest kicked the queue — process I/O.
                 self.notify_count.fetch_add(1, Ordering::Relaxed);
                 return self.process_queue(val);
@@ -1469,6 +1517,90 @@ mod tests {
         let dev = VirtioBlkMmio::new_stub(5, 2);
         // Should not panic even without guest memory set.
         dev.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+    }
+
+    #[test]
+    fn malformed_notify_writes_leave_pending_request_for_the_worker() {
+        let (backend, path) = new_test_backend("blk-malformed-notify");
+        let mem = new_test_mem();
+        let dev = VirtioBlkMmio::new(5, backend);
+        configure_test_blk_queue(&dev, mem.clone());
+        setup_blk_out_requests(&mem, 1);
+
+        for width in [0, 1, 2, 3, 5, 8, 16] {
+            assert!(dev.mmio_write(reg::QUEUE_NOTIFY, 0, width).is_err());
+            assert!(dev.mmio_write(reg::STATUS, 0, width).is_err());
+        }
+        assert!(dev.mmio_write(reg::QUEUE_NOTIFY + 1, 0, 4).is_err());
+        // A 32-bit kick naming a queue that does not exist is ignored.
+        for queue in [1, 2, u32::MAX] {
+            dev.mmio_write(reg::QUEUE_NOTIFY, u64::from(queue), 4)
+                .unwrap();
+        }
+        assert_eq!(used_idx(&mem), 0, "malformed kicks serviced the request");
+        assert_eq!(dev.notify_count.load(Ordering::Relaxed), 0);
+        assert!(Persist::try_save(&dev).is_ok());
+
+        // The valid queue-0 kick still services exactly the preserved request.
+        dev.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+        assert_eq!(used_idx(&mem), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn malformed_notify_survives_real_vcpu_seccomp_and_preserves_request() {
+        const CHILD_ENV: &str = "VMM_BLK_MMIO_SECCOMP_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "virtio::blk_transport::tests::malformed_notify_survives_real_vcpu_seccomp_and_preserves_request",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "seccomp child failed: {status}");
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    let _ = child.wait();
+                    panic!("malformed notify killed or wedged the confined vCPU");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let (backend, path) = new_test_backend("blk-malformed-notify-seccomp");
+        let mem = new_test_mem();
+        let dev = Arc::new(VirtioBlkMmio::new(5, backend));
+        configure_test_blk_queue(&dev, mem.clone());
+        setup_blk_out_requests(&mem, 1);
+        let confined = Arc::clone(&dev);
+        std::thread::spawn(move || {
+            vmm_jailer::seccomp::SeccompProfile::vcpu()
+                .install()
+                .unwrap();
+            for width in [1, 2, 8] {
+                assert!(confined.mmio_write(reg::QUEUE_NOTIFY, 0, width).is_err());
+            }
+            confined.mmio_write(reg::QUEUE_NOTIFY, 1, 4).unwrap();
+        })
+        .join()
+        .unwrap();
+        assert!(
+            Persist::try_save(dev.as_ref()).is_ok(),
+            "queue locks remain usable"
+        );
+        assert_eq!(used_idx(&mem), 0);
+        // The block worker's (unconfined here) pass services the request.
+        dev.process_queue(0).unwrap();
+        assert_eq!(used_idx(&mem), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2041,6 +2173,49 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// With EVENT_IDX a driver does not kick for requests it publishes while
+    /// the device finishes a pass. When that happens after a full ring's
+    /// worth, the direct (QUEUE_NOTIFY) path must still serve them in the
+    /// same call.
+    #[test]
+    fn direct_path_serves_requests_published_after_a_full_ring() {
+        let (backend, path) = new_test_backend("blk-direct-late-refill");
+        let mem = new_test_mem();
+        let dev = VirtioBlkMmio::new(5, backend);
+        configure_test_blk_queue(&dev, mem.clone());
+        dev.mmio_write(reg::GUEST_FEATURES, u64::from(VIRTIO_RING_F_EVENT_IDX), 4)
+            .unwrap();
+        setup_blk_out_requests(&mem, 5);
+        let config =
+            VirtioBlkMmio::queue_config_from_state(&dev.lock_state(&dev.queues, "queues")[0]);
+        let mut processor = VirtQueueProcessor::new(config);
+        // At each of the first three rechecks the driver reuses the five
+        // completed requests' descriptors for five more: 20 in all, more
+        // than the 16-entry ring's worth one call handles.
+        let guest = mem.clone();
+        let mut refills = 0u16;
+        processor.on_recheck = Some(Box::new(move || {
+            if refills < 3 {
+                refills += 1;
+                let from = 5 * refills;
+                for k in from..from + 5 {
+                    let head = (k % 5) * 3;
+                    let slot = u64::from(k % TEST_QUEUE_SIZE);
+                    guest
+                        .write_obj(head, GuestAddress(TEST_AVAIL + 4 + slot * 2))
+                        .unwrap();
+                }
+                guest
+                    .write_obj(from + 5, GuestAddress(TEST_AVAIL + 2))
+                    .unwrap();
+            }
+        }));
+        *dev.lock_state(&dev.processor, "processor") = Some(processor);
+        dev.mmio_write(reg::QUEUE_NOTIFY, 0, 4).unwrap();
+        assert_eq!(used_idx(&mem), 20);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn bounded_pass_preserves_pending_read_write_work_across_restore() {
         use std::os::unix::fs::FileExt;
@@ -2176,9 +2351,17 @@ mod tests {
         setup_blk_out_requests(&mem, 3);
         make_flush_request(&mem, 1);
 
-        // The worker's pass completes the first write and stops at the
-        // FLUSH instead of flushing the backing store with the queue held.
-        assert!(!dev.process_queue_pass().unwrap());
+        // A slow write can use the worker's time slice before it reaches FLUSH.
+        // Retry each budget yield as the worker does, without another guest kick.
+        let run_until_blocked = |device: &VirtioBlkMmio, memory: &GuestMemoryMmap| {
+            let mut used = used_idx(memory);
+            while device.process_queue_pass().unwrap() {
+                let next = used_idx(memory);
+                assert!(next > used, "worker yielded without completing a request");
+                used = next;
+            }
+        };
+        run_until_blocked(&dev, &mem);
         assert_eq!(used_idx(&mem), 1);
         assert!(dev.host_flush_wanted());
 
@@ -2188,6 +2371,7 @@ mod tests {
         assert_eq!(state.processor.as_ref().unwrap().last_avail_idx, 1);
         assert_eq!(state.processor.as_ref().unwrap().last_used_idx, 1);
         assert_eq!(request_status(&mem, 1), 0xff);
+        assert_eq!(request_status(&mem, 2), 0xff);
 
         // The restored VM serves it again, on its own backing store.
         let restored_mem = new_test_mem();
@@ -2197,11 +2381,13 @@ mod tests {
         let mut restored = VirtioBlkMmio::new(5, BlkBackend::open(&path, false).unwrap());
         restored.restore(state.clone());
         restored.set_guest_memory(restored_mem.clone());
-        assert!(!restored.process_queue_pass().unwrap());
+        run_until_blocked(&restored, &restored_mem);
         assert_eq!(used_idx(&restored_mem), 1);
         assert!(restored.host_flush_wanted());
+        assert_eq!(request_status(&restored_mem, 1), 0xff);
+        assert_eq!(request_status(&restored_mem, 2), 0xff);
         restored.service_host_flush().unwrap();
-        assert!(!restored.process_queue_pass().unwrap());
+        run_until_blocked(&restored, &restored_mem);
         assert_eq!(used_idx(&restored_mem), 3);
         for request in 0..3 {
             assert_eq!(request_status(&restored_mem, request), status::OK);
@@ -2219,7 +2405,7 @@ mod tests {
         // Complete the replayed FLUSH before the write behind it.
         dev.service_host_flush().unwrap();
         assert!(!dev.host_flush_wanted());
-        assert!(!dev.process_queue_pass().unwrap());
+        run_until_blocked(&dev, &mem);
         assert_eq!(used_idx(&mem), 3);
         assert_eq!(request_status(&mem, 1), status::OK);
         assert_eq!(request_status(&mem, 2), status::OK);
@@ -2420,7 +2606,7 @@ mod tests {
         restored.set_irq_evt(evt.try_clone().expect("clone evt"));
         restored.restore(state);
         assert!(evt.read().is_err(), "restore alone raises nothing");
-        restored.reassert_pending_interrupt();
+        restored.reassert_pending_interrupt().unwrap();
         assert_eq!(evt.read().expect("interrupt raised"), 1);
         assert_eq!(
             restored.mmio_read(reg::INTERRUPT_STATUS, 4).unwrap(),
@@ -2431,7 +2617,7 @@ mod tests {
         restored
             .mmio_write(reg::INTERRUPT_ACK, u64::from(VIRTIO_MMIO_INT_VRING), 4)
             .unwrap();
-        restored.reassert_pending_interrupt();
+        restored.reassert_pending_interrupt().unwrap();
         assert!(evt.read().is_err());
     }
 }

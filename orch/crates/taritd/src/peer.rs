@@ -14,7 +14,6 @@ use axum::{
     },
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use reqwest::blocking::Client;
@@ -27,6 +26,7 @@ use std::{
     str::FromStr,
     time::Duration,
 };
+use tarit_types::Timestamp;
 use tarit_types::{
     CreateVmRequest, EgressPolicyRecord, EgressUpdateRequest, OrchError, PutEgressPolicyRequest,
     VmRecord,
@@ -59,6 +59,7 @@ pub type PeerWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const IDENTITY_SIGNATURE_VERSION: &str = "tarit-peer-identity-v1";
 // v2 binds the forwarded identity envelope into the request signature.
 const REQUEST_SIGNATURE_VERSION: &str = "tarit-peer-request-v2";
+pub(crate) const RESTORE_REQUIRE_HOOK_PATH: &str = "/internal/v1/restore-require-hook";
 const STREAMING_PAYLOAD: &str = "STREAMING-UNSIGNED-PAYLOAD";
 
 struct RequestSignature<'a> {
@@ -100,6 +101,8 @@ struct RemoteSnapshotRequest {
     diff: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     fork_child_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -126,7 +129,7 @@ pub(crate) struct ArtifactTransferDescriptor {
     pub rootfs_bytes: u64,
     pub image_source_ref: String,
     pub provenance_key_digest: Option<String>,
-    pub provenance_verified_at: Option<DateTime<Utc>>,
+    pub provenance_verified_at: Option<Timestamp>,
     pub creation_revision: u64,
     pub integrity_manifest_digest: String,
     pub chunk_size_bytes: u64,
@@ -141,6 +144,12 @@ pub(crate) struct ArtifactTransferDescriptor {
     pub overlay_bytes: u64,
     pub integrity_bytes: u64,
 }
+
+/// Per-node deadline for one tenant's snapshot list. Listing reads the owner
+/// node's local store, so a node that has not answered by then is reported as
+/// unavailable in the partial list rather than holding the whole
+/// `GET /v1/snapshots` for the client's general 120 s budget.
+pub(crate) const SNAPSHOT_LIST_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl PeerClient {
     #[cfg(test)]
@@ -289,7 +298,7 @@ impl PeerClient {
     }
 
     fn sign_identity(&self, identity: &ApiIdentity) -> SignedIdentity {
-        let issued_at = Utc::now().timestamp();
+        let issued_at = Timestamp::now().unix_timestamp();
         let nonce = Uuid::new_v4().to_string();
         let signature = self.identity_signature(identity, issued_at, &nonce);
         SignedIdentity {
@@ -313,7 +322,7 @@ impl PeerClient {
             .as_ref()
             .map(|(_, signed)| signed.signature.as_str())
             .unwrap_or("");
-        let issued_at = Utc::now().timestamp();
+        let issued_at = Timestamp::now().unix_timestamp();
         let nonce = Uuid::new_v4().to_string();
         let request = request
             .header("X-Tarit-Peer-Version", REQUEST_SIGNATURE_VERSION)
@@ -365,7 +374,7 @@ impl PeerClient {
         payload_hash: &str,
         identity_signature: &str,
     ) -> Result<(), OrchError> {
-        let issued_at = Utc::now().timestamp();
+        let issued_at = Timestamp::now().unix_timestamp();
         let nonce = Uuid::new_v4().to_string();
         let signature = self.request_signature(
             method,
@@ -857,12 +866,15 @@ impl PeerClient {
         id: Uuid,
         identity: &ApiIdentity,
         target_memory_mib: Option<u64>,
+        require_hook: bool,
     ) -> Result<VmRecord, OrchError> {
         self.post_json(
             target,
             // Older peers may ignore an unknown optional JSON field. A new
             // endpoint makes an explicit growth request fail closed on them.
-            if target_memory_mib.is_some() {
+            if require_hook {
+                RESTORE_REQUIRE_HOOK_PATH
+            } else if target_memory_mib.is_some() {
                 "/internal/v1/restore-memory-target"
             } else {
                 "/internal/v1/restore"
@@ -965,6 +977,7 @@ impl PeerClient {
         target: &PeerTarget,
         vm_id: Uuid,
         diff: bool,
+        name: Option<String>,
         identity: &ApiIdentity,
     ) -> Result<tarit_types::SnapshotResponse, OrchError> {
         self.post_json(
@@ -973,6 +986,7 @@ impl PeerClient {
             &RemoteSnapshotRequest {
                 diff,
                 fork_child_id: None,
+                name,
             },
             Some(identity),
             "snapshot",
@@ -992,6 +1006,7 @@ impl PeerClient {
             &RemoteSnapshotRequest {
                 diff: false,
                 fork_child_id: Some(child_id),
+                name: None,
             },
             Some(identity),
             "fork snapshot",
@@ -1021,6 +1036,62 @@ impl PeerClient {
             .send()
             .map_err(|e| OrchError::Internal(format!("peer egress request: {e}")))?;
         Self::decode(resp, "egress")
+    }
+
+    pub fn list_snapshots_remote(
+        &self,
+        target: &PeerTarget,
+        identity: &ApiIdentity,
+    ) -> Result<Vec<crate::api::PublicSnapshot>, OrchError> {
+        self.list_snapshots_remote_within(target, identity, SNAPSHOT_LIST_PEER_TIMEOUT)
+    }
+
+    fn list_snapshots_remote_within(
+        &self,
+        target: &PeerTarget,
+        identity: &ApiIdentity,
+        timeout: Duration,
+    ) -> Result<Vec<crate::api::PublicSnapshot>, OrchError> {
+        let request = self.empty_request(
+            target,
+            reqwest::Method::GET,
+            "/internal/v1/snapshots",
+            Some(identity),
+        )?;
+        let response = request
+            .timeout(timeout)
+            .send()
+            .map_err(|error| OrchError::Unavailable(format!("peer snapshot list: {error}")))?;
+        if response.status().as_u16() == 503 {
+            return Err(OrchError::Unavailable(
+                "peer snapshot list unavailable".into(),
+            ));
+        }
+        Self::decode(response, "snapshot list")
+    }
+
+    pub fn delete_snapshot_remote(
+        &self,
+        target: &PeerTarget,
+        id: Uuid,
+        identity: &ApiIdentity,
+    ) -> Result<(), OrchError> {
+        let path = format!("/internal/v1/snapshots/{id}");
+        let request = self.empty_request(target, reqwest::Method::DELETE, &path, Some(identity))?;
+        let response = request
+            .send()
+            .map_err(|error| OrchError::Unavailable(format!("peer snapshot delete: {error}")))?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        if response.status().as_u16() == 503 {
+            return Err(OrchError::Unavailable(
+                "peer snapshot delete unavailable".into(),
+            ));
+        }
+        // Decode preserves the owner-side lifecycle/authentication error. A
+        // successful delete is 204 and deliberately has no JSON body.
+        Self::decode::<serde_json::Value>(response, "snapshot delete").map(|_| ())
     }
 
     pub fn get_egress_policy_remote(
@@ -1380,6 +1451,48 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), expected);
         assert_eq!(digest, format!("sha256:{:x}", Sha256::digest(&expected)));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn snapshot_list_gives_up_on_a_node_that_never_answers() {
+        use std::net::TcpListener;
+        // A registered node that accepts the connection but never replies
+        // (wedged, or stopped mid-request) must count as unavailable within
+        // the snapshot-list deadline, not the client's 120 s budget.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = release_rx.recv();
+            drop(stream);
+        });
+        let client = PeerClient::new("peer-secret".into());
+        let target = PeerTarget {
+            host_id: "node-b".into(),
+            boot_session_id: Uuid::new_v4(),
+            rpc_addr: format!("http://{address}"),
+        };
+        let identity = ApiIdentity {
+            api_key_id: "key-a".into(),
+            tenant: "tenant-a".into(),
+            role: ApiRole::User,
+            max_vms: None,
+        };
+        let started = std::time::Instant::now();
+        let result =
+            client.list_snapshots_remote_within(&target, &identity, Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        assert!(
+            matches!(result, Err(OrchError::Unavailable(_))),
+            "{result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "silent node held the list for {elapsed:?}"
+        );
     }
 
     #[test]

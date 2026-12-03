@@ -1,11 +1,16 @@
+mod activity;
+mod agent_session;
 mod api;
 mod audit;
 mod autoscale;
+mod checkpoints;
 mod cli;
 mod cluster;
 mod config;
 mod disk;
+mod egress_names;
 mod gateway;
+mod idle;
 mod image;
 mod internal;
 mod metrics;
@@ -15,6 +20,7 @@ mod ops;
 mod peer;
 mod peer_tls;
 mod pty;
+mod sandbox_api;
 mod scheduler;
 mod share_gateway;
 mod shares;
@@ -27,7 +33,7 @@ mod warmpool;
 use anyhow::Context;
 use api::{router, AppState};
 use clap::Parser;
-use config::{Config, PtyConnectionLimits};
+use config::{AgentLimits, Config, PtyConnectionLimits};
 use peer::PeerClient;
 use scheduler::Scheduler;
 use std::collections::{HashMap, HashSet};
@@ -48,6 +54,9 @@ const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 const STORE_QUEUE_CAPACITY: usize = 8_192;
+/// Heartbeat ticks (5 s each) between sweeps that drop the snapshot locators
+/// of retired nodes, about once a minute.
+const RETIRED_HOST_SNAPSHOT_PURGE_TICKS: u32 = 12;
 
 #[derive(Clone)]
 struct ShutdownCoordinator {
@@ -89,12 +98,15 @@ async fn main() -> anyhow::Result<()> {
     if cli.runs_server() {
         init_tracing();
         raise_open_file_limit();
-        let preflight_taps = net::startup_preflight().context(
-            "contain pre-existing Tarit TAPs before configuration, database, image, or VM discovery",
-        )?;
+        // Refuse an invalid configuration before touching any TAP: a refused
+        // start leaves running guests exactly as a stopped taritd does, with
+        // their installed rules, instead of taking every TAP down.
         let config = Config::from_env().context("load config")?;
         let pty_limits = PtyConnectionLimits::from_env().context("load PTY connection limits")?;
-        run_server(config, preflight_taps, pty_limits).await
+        let agent_limits = AgentLimits::from_env().context("load guest agent limits")?;
+        let preflight_taps = net::startup_preflight()
+            .context("contain pre-existing Tarit TAPs before database, image, or VM discovery")?;
+        run_server(config, preflight_taps, pty_limits, agent_limits).await
     } else {
         cli::run_client(cli).await
     }
@@ -178,7 +190,7 @@ fn reconcile_legacy_creating_records(
             })?;
         record.status = VmStatus::Error;
         record.revision = fenced_revision;
-        record.updated_at = chrono::Utc::now();
+        record.updated_at = tarit_types::Timestamp::now();
         persist_startup_vm_observation(
             store,
             record,
@@ -212,7 +224,7 @@ fn backfill_legacy_runtime_layouts(
                 record.id
             )
         })?;
-        record.updated_at = chrono::Utc::now();
+        record.updated_at = tarit_types::Timestamp::now();
         persist_startup_vm_observation(
             store,
             record,
@@ -227,10 +239,79 @@ fn backfill_legacy_runtime_layouts(
     Ok(())
 }
 
+// Startup reads the locally persisted attachment cache used to launch these
+// VMMs, so readoption can limit attached volumes as a cold launch does. A VM
+// whose attachments cannot be confirmed is still re-adopted, with limits on
+// its rootfs and overlay only, as before this cache was consulted.
+fn readopt_volume_configs(
+    config: &Config,
+    store: &Store,
+    records: &[tarit_types::VmRecord],
+) -> HashMap<Uuid, Vec<supervisor::VmDataVolumeConfig>> {
+    let mut result = HashMap::new();
+    if !config.vm_io_quota.is_configured() || config.vm_cgroup_parent.is_none() {
+        return result;
+    }
+    for record in records.iter().filter(|record| {
+        record.host_id == config.host_id
+            && matches!(
+                record.status,
+                VmStatus::Running | VmStatus::Paused | VmStatus::Suspended
+            )
+    }) {
+        let Some(owner) = record.owner_key.as_deref() else {
+            continue;
+        };
+        match readopt_vm_volume_configs(config, store, owner, record.id) {
+            Ok(volumes) => {
+                result.insert(record.id, volumes);
+            }
+            Err(error) => tracing::warn!(vm = %record.id, %error,
+                "re-adopting VM without attached-volume I/O limits"),
+        }
+    }
+    result
+}
+
+fn readopt_vm_volume_configs(
+    config: &Config,
+    store: &Store,
+    owner: &str,
+    vm_id: Uuid,
+) -> anyhow::Result<Vec<supervisor::VmDataVolumeConfig>> {
+    let attachments = store.list_vm_volume_attachments(owner, vm_id)?;
+    let mut volumes = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let volume = store.get_volume(owner, attachment.volume_id)?;
+        // Only a local block volume has a local device to limit. Reopening a
+        // network volume here would also mount it, and an unresponsive server
+        // could then hold up the readoption of every VM on this host.
+        if volume.provider != "local_block" {
+            continue;
+        }
+        let target = volume_provider::placement_target(config, &volume)?;
+        anyhow::ensure!(
+            volume.generation == attachment.volume_generation
+                && target.as_deref().is_none_or(|host| host == config.host_id),
+            "attachment {} cannot be recovered on this host",
+            volume.id
+        );
+        volumes.push(supervisor::VmDataVolumeConfig {
+            id: volume.id,
+            provider: volume.provider,
+            size_bytes: volume.size_bytes,
+            read_only: attachment.mode == tarit_types::VolumeAttachmentMode::ReadOnly,
+            generation: volume.generation,
+        });
+    }
+    Ok(volumes)
+}
+
 async fn run_server(
     mut config: Config,
     preflight_taps: Vec<String>,
     pty_limits: PtyConnectionLimits,
+    agent_limits: AgentLimits,
 ) -> anyhow::Result<()> {
     tracing::info!(
         listen = %config.listen,
@@ -238,6 +319,10 @@ async fn run_server(
         reap_on_shutdown = config.reap_on_shutdown,
         "starting taritd"
     );
+    if let Some(warning) = config::insecure_peer_http_warning(&config) {
+        tracing::warn!("{warning}");
+        eprintln!("WARNING: {warning}");
+    }
 
     // Bind every configured listener before startup begins. Dropping this local
     // releases all sockets if any subsequent setup step fails.
@@ -315,8 +400,9 @@ async fn run_server(
     // mandatory: if it fails, startup aborts rather than serve stale durable
     // Running/Paused/Suspended records for VMs that no longer exist.
     {
+        let volumes = readopt_volume_configs(&config, &store, &persisted_vms);
         let failures = supervisor
-            .readopt_running_vms(&mut persisted_vms)
+            .readopt_running_vms(&mut persisted_vms, &volumes)
             .await
             .context("re-adopt locally owned VMMs")?;
         let failed_ids = failures
@@ -355,7 +441,7 @@ async fn run_server(
                     );
                 }
             };
-            vm.updated_at = chrono::Utc::now();
+            vm.updated_at = tarit_types::Timestamp::now();
             if recoverable_hibernation.is_some() {
                 vm.runtime_layout = None;
                 vm.socket_path = None;
@@ -492,7 +578,7 @@ async fn run_server(
             free_vcpus: cap.free_vcpus,
             free_memory_mib: cap.free_memory_mib,
             healthy: true,
-            last_heartbeat: chrono::Utc::now(),
+            last_heartbeat: tarit_types::Timestamp::now(),
         };
         store.upsert_host(&host).ok();
     }
@@ -506,7 +592,7 @@ async fn run_server(
         Arc::new(RwLock::new(HashMap::new()));
     {
         let mut c = vm_cache.write().unwrap();
-        let now = chrono::Utc::now();
+        let now = tarit_types::Timestamp::now();
         // Deleted VMs past the cache grace are only kept on disk (see
         // usage::evict_stopped_vms_from_cache).
         for vm in persisted_vms
@@ -544,7 +630,7 @@ async fn run_server(
         // request. A previous process with the same host_id is fenced as soon
         // as this transaction commits.
         fleet
-            .upsert_host(&initial_host)
+            .upsert_host_with_repair_policy(&initial_host, config.require_post_fork_hook)
             .await
             .context("publish initial host boot session")?;
         // SQLite and the local read cache already contain the restart-fenced
@@ -625,6 +711,12 @@ async fn run_server(
         lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
         terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
         pty_registry: Arc::new(pty::PtyRegistry::new(pty_limits)),
+        activity: Arc::new(activity::VmActivity::new(agent_limits.sessions_per_vm)),
+        agent_limits,
+        egress_names: Arc::new(egress_names::EgressNames::new(
+            Arc::new(egress_names::DnsLookup::new(&config.guest_dns)),
+            egress_names::EgressDnsLimits::from_env().context("load egress DNS settings")?,
+        )),
         supervisor: Arc::clone(&supervisor),
         scheduler: scheduler.clone(),
         peer: Arc::new(peer),
@@ -729,6 +821,8 @@ async fn run_server(
     );
     let vm_exit_reconciler = spawn_vm_exit_reconciler(state.clone(), shutdown_rx.clone());
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
+    let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
+    let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
@@ -742,6 +836,8 @@ async fn run_server(
             outbox_flusher,
             Some(vm_exit_reconciler),
             Some(artifact_gc),
+            Some(idle_reaper),
+            Some(egress_refresher),
             Some(artifact_repair),
             Some(shutdown_signal_task),
         ],
@@ -901,13 +997,13 @@ fn spawn_artifact_gc(
             };
             if let Some(fleet) = state.fleet.as_ref() {
                 let mut removed_ids = HashSet::new();
-                let minimum_age = chrono::Duration::seconds(
+                let minimum_age = time::SignedDuration::seconds(
                     i64::try_from(state.config.disk_pressure.artifact_min_age_secs)
                         .unwrap_or(i64::MAX),
                 );
                 for snapshot in &snapshots {
                     if snapshot.host_id != state.config.host_id
-                        || chrono::Utc::now() - snapshot.created_at < minimum_age
+                        || tarit_types::Timestamp::now() - snapshot.created_at < minimum_age
                     {
                         continue;
                     }
@@ -1023,7 +1119,7 @@ fn spawn_artifact_repair(
                         &state.config.host_id,
                         state.config.host_session_id,
                         &state.config.zone,
-                        chrono::Utc::now() + chrono::Duration::seconds(30),
+                        tarit_types::Timestamp::now() + time::SignedDuration::seconds(30),
                     )
                     .await
                 {
@@ -1050,7 +1146,7 @@ fn spawn_artifact_repair(
                                 &renew_host,
                                 renew_session,
                                 lease_token,
-                                chrono::Utc::now() + chrono::Duration::seconds(30),
+                                tarit_types::Timestamp::now() + time::SignedDuration::seconds(30),
                             )
                             .await
                         {
@@ -1734,6 +1830,7 @@ async fn shutdown_signal() -> &'static str {
 async fn shutdown_sweep(state: &AppState, reason: &'static str) -> anyhow::Result<()> {
     let started = Instant::now();
     if !state.config.reap_on_shutdown {
+        state.supervisor.wait_all_owned_tasks().await?;
         tracing::warn!(
             reason = reason,
             "shutdown drain summary: local VM reaping disabled by TARIT_REAP_ON_SHUTDOWN"
@@ -1767,6 +1864,7 @@ fn spawn_fleet_sync(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut ticks_since_purge = 0_u32;
         loop {
             tokio::select! {
                 biased;
@@ -1783,17 +1881,30 @@ fn spawn_fleet_sync(
                 cap.free_vcpus,
                 cap.free_memory_mib,
             );
-            if fleet.upsert_host(&host).await.is_err() {
+            if fleet
+                .upsert_host_with_repair_policy(&host, config.require_post_fork_hook)
+                .await
+                .is_err()
+            {
                 tracing::warn!("fleet heartbeat failed");
                 continue;
             }
-            if let Err(error) = fleet
-                .refresh_artifact_replication_health(
-                    chrono::Utc::now() - chrono::Duration::seconds(15),
-                )
-                .await
-            {
+            if let Err(error) = fleet.refresh_artifact_replication_health().await {
                 tracing::warn!(%error, "fleet artifact health reconciliation failed");
+            }
+            ticks_since_purge += 1;
+            if ticks_since_purge >= RETIRED_HOST_SNAPSHOT_PURGE_TICKS {
+                ticks_since_purge = 0;
+                match fleet.purge_retired_host_snapshots().await {
+                    Ok(0) => {}
+                    Ok(removed) => tracing::info!(
+                        removed,
+                        "dropped snapshot locators of retired (deregistered) nodes"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%error, "retired node snapshot locator cleanup failed")
+                    }
+                }
             }
             match fleet.list_hosts().await {
                 Ok(hosts) => {
@@ -1896,7 +2007,7 @@ mod tests {
 
     #[test]
     fn artifact_gc_uses_persisted_runtime_layout_paths() {
-        let now = chrono::Utc::now();
+        let now = tarit_types::Timestamp::now();
         let persisted_overlay = PathBuf::from("/old-layout/overlays/vm.cow");
         let persisted_jail = PathBuf::from("/old-layout/jails/vm");
         let vm = tarit_types::VmRecord {
@@ -1938,7 +2049,7 @@ mod tests {
         socket_path: PathBuf,
         pid: Option<u32>,
     ) -> tarit_types::VmRecord {
-        let now = chrono::Utc::now();
+        let now = tarit_types::Timestamp::now();
         tarit_types::VmRecord {
             id,
             host_id: config.host_id.clone(),
@@ -1959,6 +2070,74 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn readoption_loads_tenant_scoped_persisted_volume_attachments() {
+        use tarit_types::{
+            VmVolumeAttachmentRecord, VolumeAttachmentMode, VolumeCapabilities, VolumeRecord,
+            VolumeStatus, VolumeStorageClass,
+        };
+        let mut config = test_config();
+        config.vm_cgroup_parent = Some("/unused/test-cgroups".into());
+        config.vm_io_quota.read_bps_max = Some(1048576);
+        let store = Store::open(":memory:").unwrap();
+        let id = Uuid::new_v4();
+        let record = legacy_active_record(&config, id, PathBuf::from("socket"), Some(42));
+        let now = tarit_types::Timestamp::now();
+        let volume = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: "disk".into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4194304,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: false,
+            },
+            host_id: Some(config.host_id.clone()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_volume(&volume).unwrap();
+        store.insert_vm(&record).unwrap();
+        store
+            .bind_vm_volumes(&[VmVolumeAttachmentRecord {
+                vm_id: id,
+                volume_id: volume.id,
+                device_index: 0,
+                owner_key: "tenant-a".into(),
+                mode: VolumeAttachmentMode::ReadOnly,
+                volume_generation: 1,
+                created_at: now,
+            }])
+            .unwrap();
+        let configs = readopt_volume_configs(&config, &store, std::slice::from_ref(&record));
+        let recovered = &configs[&id];
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, volume.id);
+        assert_eq!(recovered[0].generation, 1);
+        assert!(recovered[0].read_only);
+        let mut other_tenant = record.clone();
+        other_tenant.owner_key = Some("tenant-b".into());
+        assert!(readopt_volume_configs(&config, &store, &[other_tenant])[&id].is_empty());
+        let mut wrong_host = config.clone();
+        wrong_host.host_id = "other-host".into();
+        let mut moved = record;
+        moved.host_id = wrong_host.host_id.clone();
+        // A VM whose attachment cannot be confirmed is still re-adopted, with
+        // limits on its rootfs and overlay only.
+        assert!(!readopt_volume_configs(&wrong_host, &store, &[moved]).contains_key(&id));
     }
 
     #[test]
@@ -2194,7 +2373,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(supervisor.readopt_running_vms(&mut records))
+            .block_on(supervisor.readopt_running_vms(&mut records, &HashMap::new()))
             .unwrap();
         server.join().unwrap();
         assert!(warnings.is_empty());
@@ -2245,9 +2424,14 @@ mod tests {
         config.net_state_path = root.join("net-state.json");
         config.ssh_gateway_host_key_path = root.join("ssh-host");
 
-        let error = run_server(config, Vec::new(), PtyConnectionLimits::default())
-            .await
-            .unwrap_err();
+        let error = run_server(
+            config,
+            Vec::new(),
+            PtyConnectionLimits::default(),
+            AgentLimits::default(),
+        )
+        .await
+        .unwrap_err();
 
         assert!(error
             .to_string()
@@ -2375,6 +2559,36 @@ mod tests {
         wait_for_shutdown(shutdown_rx).await;
         event(&events, name);
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_without_reaping_waits_for_owned_work() {
+        let mut state = test_state();
+        state.config.reap_on_shutdown = false;
+        let task = state
+            .supervisor
+            .begin_owned_task(Uuid::new_v4(), supervisor::SpawnPurpose::Live)
+            .unwrap();
+        state.supervisor.begin_shutdown();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut sweep = Box::pin(shutdown_sweep(&state, "test"));
+                let pending = futures_util::poll!(&mut sweep).is_pending();
+                state.supervisor.finish_owned_task(
+                    &task,
+                    Err(tarit_types::OrchError::Internal("restore failed".into())),
+                );
+                assert!(pending, "shutdown returned while the worker was registered");
+                assert!(sweep
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("restore failed"));
+                assert!(!task.is_cancelled());
+            });
     }
 
     #[tokio::test]
@@ -2778,9 +2992,12 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
+            async_execution_limits: Default::default(),
             execution_retention_hours: 24,
             max_concurrent_snapshots: 2,
             api_requests_per_second: 10_000,
@@ -2808,6 +3025,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 1_000,
             share_idle_timeout_secs: 1,
+            share_private_forward_headers: None,
         }
     }
 
@@ -2829,6 +3047,9 @@ mod tests {
             lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
             terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
             pty_registry: Arc::new(pty::PtyRegistry::default()),
+            activity: Default::default(),
+            agent_limits: Default::default(),
+            egress_names: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

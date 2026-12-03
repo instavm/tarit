@@ -1,6 +1,6 @@
-//! Real jailer execution — chroot + namespaces + cgroups + privilege drop.
+//! Real jailer execution — pivot_root + namespaces + cgroups + privilege drop.
 //!
-//! Jailer wrapper: chroot, mount/UTS/IPC/network namespaces,
+//! Jailer wrapper: pivot_root, mount/UTS/IPC/network namespaces,
 //! cgroups (CPU/mem/IO/PID limits), drop to unprivileged uid/gid.
 
 #![cfg(target_os = "linux")]
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 static LAUNCHER_LIVENESS_FD: AtomicI32 = AtomicI32::new(-1);
 
-/// Execute the jailer: set up namespaces, chroot, cgroups, drop privs,
+/// Execute the jailer: set up namespaces, pivot root, cgroups, drop privs,
 /// then return (the caller exec's the VMM or runs it in-process).
 pub fn jail(cfg: &JailerConfig) -> Result<(), JailerError> {
     log::info!(
@@ -76,8 +76,8 @@ pub fn jail(cfg: &JailerConfig) -> Result<(), JailerError> {
     unshare_namespaces()?;
     make_mounts_private()?;
 
-    // 4. Chroot into the jail directory.
-    do_chroot(&cfg.chroot_dir)?;
+    // 4. Replace the root mount and detach the host tree.
+    pivot_into_jail(&cfg.chroot_dir)?;
 
     // 5. Prevent privilege gains and clear the capability bounding/ambient
     // sets while CAP_SETPCAP is still effective. Clearing the effective set
@@ -100,6 +100,7 @@ pub fn jail(cfg: &JailerConfig) -> Result<(), JailerError> {
     // SAFETY: umask takes and returns scalar mode values only.
     unsafe { libc::umask(0o077) };
 
+    crate::mark_entered_jail();
     log::info!("jail: all confinement applied successfully");
     Ok(())
 }
@@ -255,12 +256,24 @@ fn arm_launcher_parent_death_signal() -> Result<(), JailerError> {
     Ok(())
 }
 
-fn set_rlimits(cfg: &JailerConfig) -> Result<(), JailerError> {
-    // RLIMIT_NOFILE
-    let rlim = libc::rlimit {
-        rlim_cur: cfg.rlimit_nofile,
-        rlim_max: cfg.rlimit_nofile,
+/// Cap both NOFILE limits at `limit`. Never raises the inherited soft limit.
+fn clamp_nofile(rlim: libc::rlimit, limit: u64) -> libc::rlimit {
+    let rlim_max = rlim.rlim_max.min(limit);
+    libc::rlimit {
+        rlim_cur: rlim.rlim_cur.min(rlim_max),
+        rlim_max,
+    }
+}
+
+pub fn set_nofile(limit: u64) -> Result<(), JailerError> {
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
     };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } < 0 {
+        return Err(JailerError::Io(std::io::Error::last_os_error()));
+    }
+    let rlim = clamp_nofile(rlim, limit);
     // SAFETY: `rlim` points to a valid `libc::rlimit` that lives for the
     // duration of the syscall.
     let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) };
@@ -270,6 +283,12 @@ fn set_rlimits(cfg: &JailerConfig) -> Result<(), JailerError> {
             std::io::Error::last_os_error()
         )));
     }
+
+    Ok(())
+}
+
+fn set_rlimits(cfg: &JailerConfig) -> Result<(), JailerError> {
+    set_nofile(cfg.rlimit_nofile)?;
 
     // RLIMIT_AS (address space)
     if cfg.rlimit_as > 0 {
@@ -384,12 +403,12 @@ fn make_mounts_private() -> Result<(), JailerError> {
     Ok(())
 }
 
-fn do_chroot(dir: &str) -> Result<(), JailerError> {
+fn pivot_into_jail(dir: &str) -> Result<(), JailerError> {
     let c_dir = CString::new(dir)
-        .map_err(|_| JailerError::PrivDrop(format!("chroot path contains NUL: {dir:?}")))?;
+        .map_err(|_| JailerError::PrivDrop(format!("jail path contains NUL: {dir:?}")))?;
     // Open the jail root without following its final component, then operate
     // on the descriptor. This prevents a concurrent final-component symlink
-    // swap between validation and chroot.
+    // swap between validation and pivot_root.
     // SAFETY: c_dir is a valid NUL-terminated path and open retains no pointer.
     let fd = unsafe {
         libc::open(
@@ -405,32 +424,57 @@ fn do_chroot(dir: &str) -> Result<(), JailerError> {
     }
     // SAFETY: fd was returned by open above and is uniquely owned here.
     let jail_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: jail_fd is an open directory descriptor.
-    if unsafe { libc::fchdir(jail_fd.as_raw_fd()) } < 0 {
-        return Err(JailerError::PrivDrop(format!(
-            "fchdir jail root {dir}: {}",
+    // Create and attach a recursive bind mount of the pinned directory. The
+    // mount fd addresses the new mount even if the original path is renamed.
+    let mount = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            jail_fd.as_raw_fd(),
+            c"".as_ptr(),
+            libc::OPEN_TREE_CLONE
+                | libc::OPEN_TREE_CLOEXEC
+                | (libc::AT_EMPTY_PATH | libc::AT_RECURSIVE) as u32,
+        )
+    };
+    let failure = |step| {
+        JailerError::Namespace(format!(
+            "{step} jail {dir}: {} (needs Linux 5.2 or newer with open_tree, move_mount and pivot_root permitted)",
             std::io::Error::last_os_error()
-        )));
+        ))
+    };
+    if mount < 0 {
+        return Err(failure("open_tree"));
     }
-    let dot = CString::new(".").expect("static dot path contains no NUL");
-    // SAFETY: dot is valid and the current directory is the opened jail root.
-    if unsafe { libc::chroot(dot.as_ptr()) } < 0 {
-        return Err(JailerError::PrivDrop(format!(
-            "chroot {dir}: {}",
-            std::io::Error::last_os_error()
-        )));
+    // SAFETY: open_tree returned an owned mount fd. Both empty paths refer
+    // directly to live fds (linux/mount.h flags are missing from musl libc).
+    let mount = unsafe { OwnedFd::from_raw_fd(mount as i32) };
+    const MOVE_MOUNT_F_EMPTY_PATH: u32 = 0x04;
+    const MOVE_MOUNT_T_EMPTY_PATH: u32 = 0x40;
+    if unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            mount.as_raw_fd(),
+            c"".as_ptr(),
+            jail_fd.as_raw_fd(),
+            c"".as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    } < 0
+    {
+        return Err(failure("move_mount"));
     }
-    let root = CString::new("/").expect("static root path contains no NUL");
-    // SAFETY: `root` is a valid NUL-terminated C string that lives for the
-    // duration of the `chdir` call.
-    let rc = unsafe { libc::chdir(root.as_ptr()) };
-    if rc < 0 {
-        return Err(JailerError::PrivDrop(format!(
-            "chdir / after chroot: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    log::info!("jail: chrooted to {dir}");
+    drop(jail_fd);
+    nix::unistd::fchdir(mount.as_raw_fd())
+        .map_err(|e| JailerError::Namespace(format!("enter jail mount: {e}")))?;
+    drop(mount);
+    // pivot_root(2)'s same-directory sequence stacks the old root on top of
+    // the new one until umount2 detaches it. No put_old directory is needed.
+    nix::unistd::pivot_root(".", ".")
+        .map_err(|e| JailerError::Namespace(format!("pivot_root {dir}: {e}")))?;
+    nix::mount::umount2(".", nix::mount::MntFlags::MNT_DETACH)
+        .map_err(|e| JailerError::Namespace(format!("detach old root: {e}")))?;
+    std::env::set_current_dir("/")?;
+    log::info!("jail: pivoted to {dir} and detached old root");
     Ok(())
 }
 
@@ -820,6 +864,30 @@ mod tests {
         };
         let result = jail(&cfg);
         assert!(result.is_err(), "jail() with gid=0 must return an error");
+    }
+
+    #[test]
+    fn nofile_cap_only_tightens() {
+        let limits = |cur, max| libc::rlimit {
+            rlim_cur: cur,
+            rlim_max: max,
+        };
+        for (inherited, expected) in [
+            ((256, 524_288), (256, 4096)),
+            ((1024, 1024), (1024, 1024)),
+            ((524_288, 524_288), (4096, 4096)),
+            ((8192, libc::RLIM_INFINITY), (4096, 4096)),
+        ] {
+            let got = clamp_nofile(limits(inherited.0, inherited.1), 4096);
+            assert_eq!((got.rlim_cur, got.rlim_max), expected, "{inherited:?}");
+        }
+    }
+
+    #[test]
+    fn pivot_rejects_a_symlink_before_mounting() {
+        // /proc/self is a kernel symlink, including for an unprivileged caller.
+        let error = pivot_into_jail("/proc/self").unwrap_err();
+        assert!(matches!(error, JailerError::PrivDrop(msg) if msg.contains("open jail root")));
     }
 
     #[test]

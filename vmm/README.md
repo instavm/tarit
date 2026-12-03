@@ -56,6 +56,45 @@ and `create` commands offer that install when `--kernel` is omitted.
 - [Bring your own orchestrator](docs/INTEGRATION.md): wire protocol, JSON operations, PTY stream framing, and a Rust client using `tarit-proto`.
 - [Build and API reference](docs/BUILD-AND-API.md): build commands, complete CLI reference, API reference, and architecture notes.
 
+## Robustness tests
+
+Property-based tests (proptest, stable toolchain, no KVM) feed malformed
+guest-controlled and snapshot input to the parsers and check that they return
+an error or drop the input, never panic, loop without bound or allocate without
+bound:
+
+- `crates/vmm-devices/tests/robustness/`: virtqueue walking (`vqueue.rs`),
+  virtio-blk requests and CoW overlay headers (`blk.rs`), virtio-net and vsock
+  packets (`net_vsock.rs`), MMIO register writes on every transport (`mmio.rs`),
+  and restore of saved device and UART state (`restore.rs`).
+- `crates/vmm-snapshot/tests/robustness.rs`: device-state blob, snapshot
+  validation and diff application.
+- `../proto/tests/robustness.rs`: the chunk-integrity manifest (also the
+  live-snapshot sidecar) and PTY frames.
+
+They run with the normal `cargo test` (about 30 s for all three in a debug
+build). `PROPTEST_CASES=<n>` sets every property to `n` cases, including the
+slow ones whose defaults are deliberately low, so use a release build:
+
+```sh
+cd vmm
+# About 3 minutes on an arm64 Mac:
+PROPTEST_CASES=3000 cargo test --release -p vmm-devices -p vmm-snapshot --test robustness
+cd ../proto && PROPTEST_CASES=50000 cargo test --release --test robustness   # seconds
+```
+
+Known failures in `findings.rs` are `#[ignore]`d and also need an opt-in,
+because the KVM CI job runs every ignored test:
+
+```sh
+cd vmm
+TARIT_ROBUSTNESS_FINDINGS=1 RUST_BACKTRACE=1 \
+  cargo test -p vmm-devices --test robustness findings -- --ignored
+```
+
+A failing property prints its shrunk input. Add it to `findings.rs` before
+excluding it from the property.
+
 ## Current limits
 
 - Running guests requires x86_64 Linux with KVM. macOS is useful for development and non-KVM checks only.
