@@ -99,6 +99,25 @@ pub(crate) fn exec_rpc_timeout(timeout_ms: u64, request_timeout_ms: u64) -> Dura
         .max(PEER_RPC_TIMEOUT)
 }
 
+/// Time a synchronous caller still needs after the forwarded wait ends, to
+/// record and return the execution.
+const SYNC_EXEC_REPLY_MARGIN: Duration = Duration::from_secs(5);
+
+/// The forwarded wait for synchronous `/v1/execute`: as for async exec, but it
+/// ends just before the caller's own deadline (`remaining` from now), so the
+/// caller still receives the execution record, marked `Failed` if no result
+/// arrived, rather than a timeout. Never shorter than the ordinary RPC
+/// deadline.
+pub(crate) fn sync_exec_rpc_timeout(
+    timeout_ms: u64,
+    request_timeout_ms: u64,
+    remaining: Duration,
+) -> Duration {
+    exec_rpc_timeout(timeout_ms, request_timeout_ms)
+        .min(remaining.saturating_sub(SYNC_EXEC_REPLY_MARGIN))
+        .max(PEER_RPC_TIMEOUT)
+}
+
 #[derive(Serialize)]
 struct RemoteExecRequest {
     command: String,
@@ -1525,6 +1544,20 @@ mod tests {
         );
         // A short forwarder deadline never waits less than before.
         assert_eq!(exec_rpc_timeout(5_000, 30_000), PEER_RPC_TIMEOUT);
+        // Synchronous exec stops just before the caller's deadline...
+        assert_eq!(
+            sync_exec_rpc_timeout(30_000, 180_000, Duration::from_secs(170)),
+            Duration::from_secs(165)
+        );
+        // ...unless that is shorter than before, or longer than async would wait.
+        assert_eq!(
+            sync_exec_rpc_timeout(5_000, 30_000, Duration::from_secs(29)),
+            PEER_RPC_TIMEOUT
+        );
+        assert_eq!(
+            sync_exec_rpc_timeout(1_000, 180_000, Duration::from_secs(3600)),
+            exec_rpc_timeout(1_000, 180_000)
+        );
     }
 
     #[test]
