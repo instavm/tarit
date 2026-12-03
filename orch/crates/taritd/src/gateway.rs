@@ -475,8 +475,11 @@ impl GatewayHandler {
             Ok(Some(record)) => {
                 if let Some(tenants) = &self.tenant_sessions {
                     let Some(slot) = tenants.try_acquire(&record.owner_key) else {
-                        tracing::info!(user, peer = ?self.peer_addr, "SSH gateway auth rejected: tenant at its session limit");
-                        return Ok(server::Auth::reject());
+                        // End the connection rather than reject the key, so a
+                        // refused login does not keep holding an
+                        // unauthenticated slot for further attempts.
+                        tracing::info!(user, peer = ?self.peer_addr, "SSH gateway login closed: tenant at its session limit");
+                        return Err(russh::Error::Disconnect);
                     };
                     self._tenant_slot = Some(slot);
                 }
@@ -1359,7 +1362,8 @@ mod tests {
         runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let admission = SshAdmission::new(8, 4, 1, std::time::Duration::from_secs(10));
+            // One unauthenticated slot: a refused login must give it back at once.
+            let admission = SshAdmission::new(8, 1, 1, std::time::Duration::from_secs(10));
             let server = tokio::spawn(async move {
                 serve_ssh(
                     test_host_config(),
@@ -1370,8 +1374,38 @@ mod tests {
                 .await
             });
             let first = try_login(address, vm_a, &key_a).await.expect("first login");
-            assert!(try_login(address, vm_a, &key_a).await.is_none());
-            assert!(try_login(address, vm_b, &key_b).await.is_some());
+            // Over its tenant's limit: the server ends the connection.
+            let mut refused = russh::client::connect(
+                Arc::new(russh::client::Config::default()),
+                address,
+                AcceptAnyHostKey,
+            )
+            .await
+            .unwrap();
+            let outcome = refused
+                .authenticate_publickey(
+                    vm_a.to_string(),
+                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_a.clone()), None),
+                )
+                .await;
+            assert!(!outcome.is_ok_and(|auth| auth.success()));
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !refused.is_closed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("refused login was left open");
+            // The refused client's handle is still alive, yet the only
+            // unauthenticated slot is free for another tenant.
+            let other_logged_in = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while try_login(address, vm_b, &key_b).await.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(other_logged_in.is_ok(), "another tenant could not log in");
+            drop(refused);
             first
                 .disconnect(russh::Disconnect::ByApplication, "done", "")
                 .await
