@@ -283,6 +283,12 @@ fn readopt_vm_volume_configs(
     let mut volumes = Vec::with_capacity(attachments.len());
     for attachment in attachments {
         let volume = store.get_volume(owner, attachment.volume_id)?;
+        // Only a local block volume has a local device to limit. Reopening a
+        // network volume here would also mount it, and an unresponsive server
+        // could then hold up the readoption of every VM on this host.
+        if volume.provider != "local_block" {
+            continue;
+        }
         let target = volume_provider::placement_target(config, &volume)?;
         anyhow::ensure!(
             volume.generation == attachment.volume_generation

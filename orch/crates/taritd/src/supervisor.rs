@@ -4846,14 +4846,26 @@ impl VmmSupervisor {
                 record.id
             ))
         })?;
-        let plan = self.readopted_cgroup_limit_plan(record, volumes)?;
-        apply_and_verify_cgroup_limits(&path, &plan).map_err(|error| {
-            OrchError::Internal(format!(
-                "reapply cgroup limits for adopted VM {} in {}: {error}",
-                record.id,
-                path.display()
-            ))
-        })
+        let apply = |volumes: &[VmDataVolumeConfig]| {
+            let plan = self.readopted_cgroup_limit_plan(record, volumes)?;
+            apply_and_verify_cgroup_limits(&path, &plan).map_err(|error| {
+                OrchError::Internal(format!(
+                    "reapply cgroup limits for adopted VM {} in {}: {error}",
+                    record.id,
+                    path.display()
+                ))
+            })
+        };
+        match apply(volumes) {
+            // Limiting the attached volumes is an addition: when it cannot be
+            // done, keep the VM with the rootfs and overlay limits alone.
+            Err(error) if !volumes.is_empty() => {
+                tracing::warn!(vm = %record.id, %error,
+                    "re-adopting VM without attached-volume I/O limits");
+                apply(&[])
+            }
+            result => result,
+        }
     }
 
     /// The VMM creates this child and applies the VM's exact CPU, memory and PID
