@@ -664,6 +664,20 @@ async fn run_server(
         store.upsert_host(&host).ok();
     }
 
+    // Checkpoints and WAL resets fsync. Keep them off this connection, which
+    // every request shares behind one mutex (see tarit_store::WalKeeper).
+    let wal_keeper = match tarit_store::WalKeeper::open(&config.db_path) {
+        Ok(keeper) => {
+            store
+                .set_wal_autocheckpoint(0)
+                .context("hand store checkpoints to the WAL keeper")?;
+            Some(keeper)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "WAL keeper unavailable; store commits checkpoint themselves");
+            None
+        }
+    };
     let store = Arc::new(Mutex::new(store));
 
     // Write-behind store: an in-memory VM cache is the read source of truth, and a
@@ -896,6 +910,7 @@ async fn run_server(
     let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
+    let wal_keeper = spawn_wal_keeper(wal_keeper, Arc::clone(&state.store), shutdown_rx.clone());
 
     let shutdown_signal_task = spawn_shutdown_signal(shutdown.clone(), shutdown_rx.clone());
     let worker_tasks = BackgroundTasks::new(
@@ -910,6 +925,7 @@ async fn run_server(
             Some(idle_reaper),
             Some(egress_refresher),
             Some(artifact_repair),
+            Some(wal_keeper),
             Some(shutdown_signal_task),
         ],
         warm_pool,
@@ -1153,6 +1169,59 @@ fn spawn_artifact_gc(
                 Ok(_) => {}
                 Err(error) => tracing::error!(%error, "periodic owned-artifact sweep failed"),
             }
+        }
+    })
+}
+
+/// How often the WAL keeper looks for new frames to checkpoint.
+const WAL_KEEPER_TICK: Duration = Duration::from_secs(1);
+/// How long the WAL must stop growing before the keeper starts it over.
+const WAL_KEEPER_QUIET: Duration = Duration::from_secs(5);
+/// The keeper leaves a shorter WAL alone; it is reused rather than reset.
+const WAL_RESET_AFTER_BYTES: u64 = 16 << 20;
+
+/// Checkpoint the store's WAL in the background. If the keeper fails, hand
+/// checkpoints back to the store connection so the WAL cannot grow unbounded.
+fn spawn_wal_keeper(
+    keeper: Option<tarit_store::WalKeeper>,
+    store: Arc<Mutex<Store>>,
+    shutdown_rx: watch::Receiver<Option<&'static str>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(mut keeper) = keeper else {
+            return;
+        };
+        let mut interval = tokio::time::interval(WAL_KEEPER_TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let failure = loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown_rx.clone()) => return,
+                _ = interval.tick() => {}
+            }
+            let ticked = tokio::task::spawn_blocking(move || {
+                let result = keeper.tick(WAL_KEEPER_QUIET, WAL_RESET_AFTER_BYTES);
+                (keeper, result)
+            })
+            .await;
+            match ticked {
+                Ok((returned, Ok(_))) => keeper = returned,
+                Ok((_, Err(error))) => break error.to_string(),
+                Err(error) => break error.to_string(),
+            }
+        };
+        tracing::error!(error = %failure, "WAL keeper failed; store commits checkpoint themselves again");
+        // SQLite's default.
+        let restored = store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())
+            .and_then(|store| {
+                store
+                    .set_wal_autocheckpoint(1000)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = restored {
+            tracing::error!(%error, "could not hand checkpoints back to the store connection");
         }
     })
 }

@@ -14,6 +14,9 @@ use tarit_types::{
 };
 use uuid::Uuid;
 
+mod wal;
+pub use wal::{WalKeeper, WalKeeperTick};
+
 /// Cluster roster entry for one orchestrator host.
 #[derive(Debug, Clone)]
 pub struct HostRecord {
@@ -718,6 +721,14 @@ impl Store {
             params![Timestamp::now().to_rfc3339()],
         )?;
         Ok(Self { conn })
+    }
+
+    /// Set how many WAL pages a commit on this connection may leave before it
+    /// checkpoints itself; 0 turns that off. taritd sets 0 and checkpoints
+    /// from a [`WalKeeper`] instead.
+    pub fn set_wal_autocheckpoint(&self, pages: u32) -> Result<(), StoreError> {
+        self.conn.pragma_update(None, "wal_autocheckpoint", pages)?;
+        Ok(())
     }
 
     /// Run `writes` inside one write transaction, so a group of independent
