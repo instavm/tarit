@@ -2,8 +2,9 @@
 //!
 //! Uses `tokio-postgres` + `deadpool-postgres` (both MIT OR Apache-2.0).
 
-use deadpool_postgres::{Config as PoolConfig, Pool, Runtime};
+use deadpool_postgres::{Config as PoolConfig, Manager, ManagerConfig, Pool, Runtime};
 use rustls::{ClientConfig, RootCertStore};
+use std::time::Duration;
 use tarit_store::{HostRecord, SnapshotRecord, VolumeTransition};
 use tarit_types::Timestamp;
 use tarit_types::{
@@ -60,6 +61,99 @@ pub enum FleetError {
 /// Tries of the startup schema migration when PostgreSQL picks it as a
 /// deadlock victim.
 const SCHEMA_MIGRATION_ATTEMPTS: u64 = 5;
+
+/// How long a caller waits for a pooled connection, and how long opening or
+/// checking one may take. Without these a pool whose database is gone waits
+/// forever and every request that needs the fleet store hangs with it.
+const POOL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Defaults for connections whose URL does not set its own. A database host
+/// that stops answering is detected by keepalives on an idle connection and
+/// by the TCP user timeout on a connection with a query in flight, instead of
+/// after the kernel's retransmission limit (about 15 minutes on Linux).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_USER_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEPALIVES_IDLE: Duration = Duration::from_secs(10);
+const KEEPALIVES_INTERVAL: Duration = Duration::from_secs(2);
+const KEEPALIVES_RETRIES: u32 = 3;
+/// tokio-postgres's own `keepalives_idle` default, which a URL may not change.
+const DEFAULT_KEEPALIVES_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+
+impl FleetError {
+    /// The fleet store could not be reached or stopped answering, as opposed
+    /// to rejecting the request. Callers report this as a temporary outage.
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Pool(deadpool_postgres::PoolError::Backend(error)) | Self::Postgres(error) => {
+                postgres_error_is_unavailable(error)
+            }
+            Self::Pool(
+                deadpool_postgres::PoolError::Timeout(_) | deadpool_postgres::PoolError::Closed,
+            ) => true,
+            _ => false,
+        }
+    }
+}
+
+fn postgres_error_is_unavailable(error: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::SqlState;
+    if error.is_closed() {
+        return true;
+    }
+    if let Some(code) = error.code() {
+        // Class 08 is connection exceptions; the rest mean the server is
+        // shutting down, restarting or full.
+        return code.code().starts_with("08")
+            || [
+                SqlState::ADMIN_SHUTDOWN,
+                SqlState::CRASH_SHUTDOWN,
+                SqlState::CANNOT_CONNECT_NOW,
+                SqlState::TOO_MANY_CONNECTIONS,
+            ]
+            .contains(code);
+    }
+    // Connect failures, timeouts and broken sockets carry an I/O error.
+    std::error::Error::source(error).is_some_and(|source| source.is::<std::io::Error>())
+}
+
+/// Parse `database_url` and fill in the connection timeouts it leaves unset.
+fn fleet_pg_config(database_url: &str) -> Result<tokio_postgres::Config, FleetError> {
+    let mut cfg = PoolConfig::new();
+    cfg.url = Some(database_url.to_string());
+    let mut pg = cfg
+        .get_pg_config()
+        .map_err(|e| FleetError::Config(e.to_string()))?;
+    if pg.get_connect_timeout().is_none() {
+        pg.connect_timeout(CONNECT_TIMEOUT);
+    }
+    if pg.get_tcp_user_timeout().is_none() {
+        pg.tcp_user_timeout(TCP_USER_TIMEOUT);
+    }
+    if pg.get_keepalives() && pg.get_keepalives_idle() == DEFAULT_KEEPALIVES_IDLE {
+        pg.keepalives_idle(KEEPALIVES_IDLE);
+    }
+    if pg.get_keepalives_interval().is_none() {
+        pg.keepalives_interval(KEEPALIVES_INTERVAL);
+    }
+    if pg.get_keepalives_retries().is_none() {
+        pg.keepalives_retries(KEEPALIVES_RETRIES);
+    }
+    Ok(pg)
+}
+
+fn fleet_pool(database_url: &str) -> Result<Pool, FleetError> {
+    let manager = Manager::from_config(
+        fleet_pg_config(database_url)?,
+        make_rustls_connector()?,
+        ManagerConfig::default(),
+    );
+    Pool::builder(manager)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(POOL_TIMEOUT))
+        .create_timeout(Some(POOL_TIMEOUT))
+        .recycle_timeout(Some(POOL_TIMEOUT))
+        .build()
+        .map_err(|e| FleetError::Config(e.to_string()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotLocation {
@@ -136,12 +230,7 @@ impl PostgresFleet {
                     .into(),
             ));
         }
-        let mut cfg = PoolConfig::new();
-        cfg.url = Some(database_url.to_string());
-        let tls = make_rustls_connector()?;
-        let pool = cfg
-            .create_pool(Some(Runtime::Tokio1), tls)
-            .map_err(|e| FleetError::Config(e.to_string()))?;
+        let pool = fleet_pool(database_url)?;
         // Nodes that start together contend here: the advisory lock below
         // orders the migrations, but a node that has finished migrating already
         // writes rows while the next one's ALTER TABLE ... IF NOT EXISTS waits
@@ -4008,6 +4097,78 @@ mod tests {
     // PostgreSQL DDL can deadlock even though test rows use unique UUIDs, so
     // serialize only these external-DB cases.
     static POSTGRES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn connection_timeouts_default_but_the_url_wins() {
+        let pg = fleet_pg_config("postgres://u:p@db.example/tarit").unwrap();
+        assert_eq!(pg.get_connect_timeout(), Some(&CONNECT_TIMEOUT));
+        assert_eq!(pg.get_tcp_user_timeout(), Some(&TCP_USER_TIMEOUT));
+        assert_eq!(pg.get_keepalives_idle(), KEEPALIVES_IDLE);
+        assert_eq!(pg.get_keepalives_interval(), Some(KEEPALIVES_INTERVAL));
+        assert_eq!(pg.get_keepalives_retries(), Some(KEEPALIVES_RETRIES));
+
+        let pg = fleet_pg_config(
+            "postgres://u:p@db.example/tarit?connect_timeout=30&tcp_user_timeout=60&keepalives_idle=120&keepalives_interval=9&keepalives_retries=7",
+        )
+        .unwrap();
+        assert_eq!(pg.get_connect_timeout(), Some(&Duration::from_secs(30)));
+        assert_eq!(pg.get_tcp_user_timeout(), Some(&Duration::from_secs(60)));
+        assert_eq!(pg.get_keepalives_idle(), Duration::from_secs(120));
+        assert_eq!(pg.get_keepalives_interval(), Some(Duration::from_secs(9)));
+        assert_eq!(pg.get_keepalives_retries(), Some(7));
+    }
+
+    #[test]
+    fn only_outages_read_as_unavailable() {
+        assert!(FleetError::Pool(deadpool_postgres::PoolError::Timeout(
+            deadpool_postgres::TimeoutType::Wait
+        ))
+        .is_unavailable());
+        assert!(FleetError::Pool(deadpool_postgres::PoolError::Closed).is_unavailable());
+        assert!(!FleetError::NotFound.is_unavailable());
+        assert!(!FleetError::Conflict("taken".into()).is_unavailable());
+        assert!(!FleetError::Config("bad".into()).is_unavailable());
+    }
+
+    #[tokio::test]
+    async fn a_refused_database_is_unavailable() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let url = format!("postgres://u:p@127.0.0.1:{port}/tarit?sslmode=disable");
+        let error = PostgresFleet::connect_with_replication_policy(&url, 1, 1)
+            .await
+            .err()
+            .expect("nothing listens on the port");
+        assert!(error.is_unavailable(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_database_that_never_answers_fails_within_the_pool_timeout() {
+        // Accepts connections and reads nothing: a paused or wedged server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let url = format!("postgres://u:p@127.0.0.1:{port}/tarit?sslmode=disable");
+        let started = std::time::Instant::now();
+        let error = PostgresFleet::connect_with_replication_policy(&url, 1, 1)
+            .await
+            .err()
+            .expect("a silent server cannot complete startup");
+        assert!(error.is_unavailable(), "{error:?}");
+        assert!(
+            started.elapsed() < POOL_TIMEOUT + Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        held.abort();
+    }
 
     fn postgres_test_database_url() -> Option<String> {
         let url = std::env::var("TARIT_TEST_DATABASE_URL")
