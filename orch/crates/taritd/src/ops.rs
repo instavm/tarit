@@ -4009,7 +4009,7 @@ pub(crate) async fn rollback_local(
     run_supervised_lifecycle(state, id, move |task| async move {
         rollback_local_owned(&worker_state, id, &tenant, snapshot_id, &task).await
     })
-    .await
+    .await?
 }
 
 async fn rollback_local_owned(
@@ -4018,7 +4018,7 @@ async fn rollback_local_owned(
     tenant: &str,
     snapshot_id: Uuid,
     task: &OwnedTaskControl,
-) -> Result<VmRecord, OrchError> {
+) -> Result<Result<VmRecord, OrchError>, OrchError> {
     // Held across the stop and the start, so every request for the VM waits
     // and then finds it running from the snapshot. The task holds it until
     // its registry entry is removed, so a queued wake cannot collide with it.
@@ -4032,12 +4032,17 @@ async fn rollback_local_owned(
         )));
     }
     crate::api::ensure_vm_ancestry_owner(tenant, &hibernated)?;
-    restore_hibernated_vm(state, hibernated, tenant.to_owned(), false, task)
-        .await
-        .inspect_err(|error| {
-            tracing::warn!(vm = %id, %snapshot_id, %error,
-                "rolled-back VM did not start; it is hibernated on the snapshot");
-        })
+    // As for a wake, a start that fails or is cancelled (DELETE, shutdown)
+    // leaves the VM hibernated on the snapshot. That is the request's result,
+    // not a failure of the worker that DELETE or shutdown waits for.
+    Ok(
+        restore_hibernated_vm(state, hibernated, tenant.to_owned(), false, task)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(vm = %id, %snapshot_id, %error,
+                    "rolled-back VM did not start; it is hibernated on the snapshot");
+            }),
+    )
 }
 
 /// The first half of a rollback: stop the running VM and leave it hibernated
