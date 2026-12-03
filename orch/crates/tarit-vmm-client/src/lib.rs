@@ -765,8 +765,41 @@ impl VmmClient {
         rows: u16,
         shell: Option<String>,
     ) -> Result<UnixStream, VmmError> {
-        let mut stream = self.connect()?;
+        Self::attach_pty_on(self.connect()?, cols, rows, shell)
+    }
+
+    /// Open a fresh UDS connection and send nothing on it yet. A caller that
+    /// must check something once connected does so before passing it to
+    /// `attach_pty_on` or `attach_agent_on`, so a refused attach sends nothing.
+    pub fn connect_attach(&self) -> Result<UnixStream, VmmError> {
+        self.connect()
+    }
+
+    /// Send the `AttachPty` request on a connection from `connect_attach`.
+    pub fn attach_pty_on(
+        mut stream: UnixStream,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+    ) -> Result<UnixStream, VmmError> {
         let body = serde_json::to_vec(&ApiRequest::AttachPty { cols, rows, shell })?;
+        write_api_frame(&mut stream, &body)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        Ok(stream)
+    }
+
+    /// Open a guest agent session. This opens a fresh UDS connection, sends
+    /// one `AttachAgent` request frame, then returns the stream: from here on
+    /// it is a byte relay to the guest agent, and the caller speaks
+    /// `tarit_proto::agent` over it.
+    pub fn attach_agent(&self) -> Result<UnixStream, VmmError> {
+        Self::attach_agent_on(self.connect()?)
+    }
+
+    /// Send the `AttachAgent` request on a connection from `connect_attach`.
+    pub fn attach_agent_on(mut stream: UnixStream) -> Result<UnixStream, VmmError> {
+        let body = serde_json::to_vec(&ApiRequest::AttachAgent)?;
         write_api_frame(&mut stream, &body)?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
