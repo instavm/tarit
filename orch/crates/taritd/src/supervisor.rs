@@ -6699,6 +6699,42 @@ impl VmmSupervisor {
         // It is cancelled with the boot, and every failure cleanup below (and
         // inside spawn_server_for_boot_with_writer) cancels and joins it first,
         // so jail/overlay removal never races a live writer.
+        //
+        // Reserve the copy's space first, as jail staging does: a refill burst
+        // otherwise starts every copy at once on a nearly full disk, and the
+        // copies and the guests already running all hit ENOSPC together. The
+        // reservation lasts until this restore returns, after which a written
+        // copy counts as used space.
+        let _seed_reservation = match &overlay {
+            RestoreOverlay::None => None,
+            RestoreOverlay::Seeded(source) => {
+                let destination = runtime
+                    .host_overlay
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(self.overlay_path_for(id)));
+                // The copy keeps the source's sparseness: count allocated blocks.
+                let bytes = std::fs::metadata(source)
+                    .map_or(0, |metadata| metadata.blocks().saturating_mul(512));
+                let reserved = self.disk_pressure.reserve_growth(
+                    "restore disk upper",
+                    [PathGrowth {
+                        path: destination,
+                        bytes,
+                        inodes: 1,
+                    }],
+                );
+                match reserved {
+                    Ok(reservation) => Some(reservation),
+                    Err(error) => {
+                        return Err(self.cleanup_boot_failure_without_process(
+                            id,
+                            &ticket.control,
+                            error,
+                        ));
+                    }
+                }
+            }
+        };
         let mut seeding = match &overlay {
             RestoreOverlay::None => None,
             RestoreOverlay::Seeded(source) => {
