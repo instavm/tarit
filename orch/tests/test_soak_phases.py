@@ -14,6 +14,7 @@ import random
 import sys
 import tempfile
 import types
+import urllib.error
 import unittest
 from unittest import mock
 
@@ -438,6 +439,57 @@ class SandboxModelTests(unittest.TestCase):
             self.assertEqual(ops._request_through_busy(lambda: next(answers), "op"), (200, b"{}"))
             real = iter([(409, b"VM is not running"), (200, b"")])
             self.assertEqual(ops._request_through_busy(lambda: next(real), "op")[0], 409)
+
+    def test_only_the_lifecycle_503_of_get_vm_is_retried(self) -> None:
+        vm = "/v1/vms/1d227ca4-a901-4fbb-aa1e-53df64f3a27b"
+        pending = b'{"error":"service unavailable"}'
+        self.assertTrue(ops.is_lifecycle_pending("GET", vm, 503, pending))
+        # Any other route, method, status or body is not this answer.
+        self.assertFalse(ops.is_lifecycle_pending("POST", vm, 503, pending))
+        self.assertFalse(ops.is_lifecycle_pending("GET", vm + "/files/stat", 503, pending))
+        self.assertFalse(ops.is_lifecycle_pending("GET", "/v1/vms/not-a-uuid", 503, pending))
+        self.assertFalse(ops.is_lifecycle_pending("GET", vm, 500, pending))
+        self.assertFalse(ops.is_lifecycle_pending("GET", vm, 503, b'{"error":"owner unavailable"}'))
+        self.assertFalse(ops.is_lifecycle_pending("GET", vm, 503, b"service unavailable"))
+
+        def check(method, path):
+            return lambda code, body: ops.is_lifecycle_pending(method, path, code, body)
+
+        retries: dict = {}
+        with mock.patch.object(ops.time, "sleep", lambda seconds: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            answers = iter([(503, pending), (503, pending), (200, b"{}")])
+            self.assertEqual(ops._request_through_busy(lambda: next(answers), "get",
+                                                       pending=check("GET", vm), retries=retries),
+                             (200, b"{}"))
+            self.assertEqual(retries, {"lifecycle_pending": 2})
+            # Not retried on another route: the first 503 is the answer.
+            other = iter([(503, pending), (200, b"{}")])
+            self.assertEqual(ops._request_through_busy(lambda: next(other), "stat",
+                                                       pending=check("GET", vm + "/files/stat")),
+                             (503, pending))
+            different = iter([(503, b'{"error":"x"}'), (200, b"{}")])
+            self.assertEqual(ops._request_through_busy(lambda: next(different), "get",
+                                                       pending=check("GET", vm))[0], 503)
+            # Past its bound the 503 is returned for the caller to fail on.
+            clock = iter(range(0, 1000, 20))
+            with mock.patch.object(ops.time, "monotonic", lambda: next(clock)):
+                forever = ops._request_through_busy(lambda: (503, pending), "get",
+                                                    pending=check("GET", vm))
+            self.assertEqual(forever, (503, pending))
+
+    def test_http_fails_a_lifecycle_503_that_outlasts_its_bound(self) -> None:
+        vm = "1d227ca4-a901-4fbb-aa1e-53df64f3a27b"
+        ctx = types.SimpleNamespace(base_url="http://taritd", api_key="k", operations=0)
+        error = urllib.error.HTTPError("http://taritd", 503, "x", {}, io.BytesIO(b""))
+        error.read = lambda: b'{"error":"service unavailable"}'
+        clock = iter(range(0, 1000, 20))
+        with mock.patch.object(ops.urllib.request, "urlopen", side_effect=error), \
+                mock.patch.object(ops.time, "sleep", lambda seconds: None), \
+                mock.patch.object(ops.time, "monotonic", lambda: next(clock)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(AssertionError, "got 503"):
+                ops._http(ctx, "GET", f"/v1/vms/{vm}")
 
     def test_action_choice_is_deterministic_and_feasible(self) -> None:
         state = ops.State(max_vms=3, max_snapshots=2, max_bytes=1 << 20, probe_every=5)

@@ -42,7 +42,25 @@ class PhaseInterface(unittest.TestCase):
     def test_optional_actions_need_their_fixture(self):
         for name, (_, weight, needs) in phase.ACTIONS.items():
             self.assertGreater(weight, 0, name)
-            self.assertIn(needs, (None,) + tuple(sorted(phase.OPTIONAL)), name)
+            fixes = tuple(f"fix{number}" for number in sorted(phase.PENDING_FIXES))
+            self.assertIn(needs, (None,) + tuple(sorted(phase.OPTIONAL)) + fixes, name)
+
+    def test_disconnected_wakes_need_219_declared(self):
+        self.assertEqual(phase.ACTIONS["wake_disconnect"][2], "fix219")
+        self.assertNotIn("fix219", phase.Fixtures().available())
+        self.assertIn("fix219", phase.Fixtures(fixes=frozenset({219})).available())
+
+    def test_pending_fixes_parse_and_skip_with_a_message(self):
+        self.assertEqual(phase.parse_fixes(""), frozenset())
+        self.assertEqual(phase.parse_fixes("216, #219"), frozenset({216, 219}))
+        with self.assertRaises(ValueError):
+            phase.parse_fixes("218")
+        st = phase.PhaseState(fx=phase.Fixtures(fixes=frozenset({216})), run_tag="t")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(phase._has_fix(st, 216, "L", "replay"))
+            self.assertFalse(phase._has_fix(st, 219, "L", "dropped failing wake"))
+        self.assertIn("SKIP dropped failing wake: needs #219", out.getvalue())
+        self.assertEqual(st.stats, {"skipped_needs_219": 1})
 
 
 class Tokens(unittest.TestCase):
@@ -222,7 +240,7 @@ class BusyRetry(unittest.TestCase):
         self.assertFalse(phase.is_busy_conflict(503, self.BUSY))
         self.assertFalse(phase.is_busy_conflict(409, {"error": "fork child X failed; use a new child id"}))
 
-    def run_with(self, answers, budget_s=30.0):
+    def run_with(self, answers, budget_s=30.0, method="DELETE", path="/v1/vms/1"):
         calls = []
 
         def fake_once(ctx, method, path, body=None, timeout=180):
@@ -236,7 +254,7 @@ class BusyRetry(unittest.TestCase):
         phase._api_once, phase.time.sleep = fake_once, lambda _: None
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                result = phase.request_through_busy(Ctx(), "DELETE", "/v1/vms/1", budget_s=budget_s)
+                result = phase.request_through_busy(Ctx(), method, path, budget_s=budget_s)
         finally:
             phase._api_once, phase.time.sleep = original, sleep
         return result, calls
@@ -253,6 +271,43 @@ class BusyRetry(unittest.TestCase):
     def test_retries_are_bounded(self):
         result, calls = self.run_with([(409, self.BUSY)], budget_s=0.0)
         self.assertEqual((result[0], len(calls)), (409, 1))
+
+
+class LifecyclePendingRetry(unittest.TestCase):
+    VM = "/v1/vms/1d227ca4-a901-4fbb-aa1e-53df64f3a27b"
+    PENDING = (503, {"error": "service unavailable"})
+    run_with = BusyRetry.run_with
+
+    def test_only_the_get_vm_503_is_pending(self):
+        self.assertTrue(phase.is_lifecycle_pending("GET", self.VM, *self.PENDING))
+        self.assertFalse(phase.is_lifecycle_pending("POST", self.VM + "/resume", *self.PENDING))
+        self.assertFalse(phase.is_lifecycle_pending("GET", self.VM + "/status", *self.PENDING))
+        self.assertFalse(phase.is_lifecycle_pending("DELETE", self.VM, *self.PENDING))
+        self.assertFalse(phase.is_lifecycle_pending("GET", self.VM, 503, {"error": "other"}))
+        self.assertFalse(phase.is_lifecycle_pending("GET", self.VM, 503, "service unavailable"))
+        self.assertFalse(phase.is_lifecycle_pending("GET", self.VM, 500, self.PENDING[1]))
+
+    def test_get_vm_retries_the_pending_503(self):
+        result, calls = self.run_with([self.PENDING, self.PENDING, (200, {"status": "hibernated"})],
+                                      method="GET", path=self.VM)
+        self.assertEqual((result, len(calls)), ((200, {"status": "hibernated"}), 3))
+
+    def test_other_503s_are_returned_at_once(self):
+        result, calls = self.run_with([self.PENDING, (200, {})], method="POST",
+                                      path=self.VM + "/fork")
+        self.assertEqual((result, len(calls)), (self.PENDING, 1))
+        other = (503, {"error": "fork child X is not available"})
+        result, calls = self.run_with([other, (200, {})], method="GET", path=self.VM)
+        self.assertEqual((result, len(calls)), (other, 1))
+
+    def test_pending_retries_are_bounded(self):
+        original = phase.LIFECYCLE_PENDING_RETRY_S
+        phase.LIFECYCLE_PENDING_RETRY_S = 0.0
+        try:
+            result, calls = self.run_with([self.PENDING], method="GET", path=self.VM)
+        finally:
+            phase.LIFECYCLE_PENDING_RETRY_S = original
+        self.assertEqual((result, len(calls)), (self.PENDING, 1))
 
 
 class WebSocket(unittest.TestCase):

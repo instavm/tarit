@@ -208,6 +208,7 @@ class State:
     checks: int = 0
     probe_cursor: int = 0
     actions: dict[str, int] = field(default_factory=dict)
+    retries: dict[str, int] = field(default_factory=dict)
 
 
 def content(seed: int, size: int) -> bytes:
@@ -235,6 +236,18 @@ def _url(ctx, path: str, query: dict | None = None) -> str:
 BUSY_MARKER = b"is busy with another operation"
 BUSY_RETRY_SECONDS = 30.0
 
+# GET /v1/vms/{id} answers 503 while the VM is hibernating or its lifecycle is
+# being reconciled, because the stored record is not trustworthy mid-transition
+# (taritd ops::get_local; orch/docs/API.md, "Lifecycle transition"). Idle
+# hibernation runs in the background, so a status poll can land in it. The
+# public body is the generic one below; on a single host nothing else makes
+# this route answer it. Retry it briefly. A 503 on any other route, with any
+# other body, or one that outlasts this bound still fails.
+VM_RECORD_PATH = re.compile(r"/v1/vms/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+LIFECYCLE_PENDING_BODY = {"error": "service unavailable"}
+LIFECYCLE_PENDING_RETRY_SECONDS = 30.0
+
 
 def is_busy(status: int, payload: bytes) -> bool:
     """taritd's documented transient conflict: another operation holds the VM's
@@ -242,20 +255,49 @@ def is_busy(status: int, payload: bytes) -> bool:
     return status == 409 and BUSY_MARKER in payload
 
 
-def _request_through_busy(send, what: str, seconds: float = BUSY_RETRY_SECONDS):
-    """Call send() -> (status, payload) again while it answers the busy 409.
+def is_lifecycle_pending(method: str, path: str, status: int, payload: bytes) -> bool:
+    """The documented 503 of GET /v1/vms/{id} during a lifecycle transition."""
+    if method != "GET" or status != 503 or not VM_RECORD_PATH.fullmatch(path):
+        return False
+    try:
+        return json.loads(payload) == LIFECYCLE_PENDING_BODY
+    except ValueError:
+        return False
 
-    Local stand-in for lifecycle_state_machine's request_through_busy (branch
-    fix/soak-busy); same contract, so the two can be swapped.
+
+def _request_through_busy(send, what: str, seconds: float = BUSY_RETRY_SECONDS,
+                          pending=None, retries: dict | None = None):
+    """Call send() -> (status, payload) again while it answers the busy 409,
+    or, when pending(status, payload) is given and true, the lifecycle 503.
+
+    Each kind has its own bound (BUSY_RETRY_SECONDS, LIFECYCLE_PENDING_RETRY_SECONDS);
+    once it is spent the last answer is returned for the caller to judge.
+    Retries are counted by kind in ``retries`` when given.
+
+    lifecycle_state_machine.Gate.request_through_busy is not a drop-in
+    replacement: it raises on any status the caller did not expect and decodes
+    JSON, while this one returns every answer (raw bytes, also for a streamed
+    exec) to the caller.
     """
-    deadline = time.monotonic() + seconds
+    started = time.monotonic()
     attempt = 0
     while True:
         status, payload = send()
-        if not is_busy(status, payload) or time.monotonic() >= deadline:
+        if is_busy(status, payload):
+            kind, bound = "busy", seconds
+        elif pending is not None and pending(status, payload):
+            kind, bound = "lifecycle_pending", LIFECYCLE_PENDING_RETRY_SECONDS
+        else:
+            return status, payload
+        if time.monotonic() - started >= bound:
             return status, payload
         attempt += 1
-        _note(f"{what}: VM busy with another operation, retry {attempt}")
+        if retries is not None:
+            retries[kind] = retries.get(kind, 0) + 1
+        if kind == "busy":
+            _note(f"{what}: VM busy with another operation, retry {attempt}")
+        else:
+            _note(f"{what}: 503 during a lifecycle transition, retry {attempt}")
         time.sleep(min(0.1 * 2 ** min(attempt, 4), 1.0))
 
 
@@ -278,7 +320,11 @@ def _http(ctx, method: str, path: str, *, query: dict | None = None,
         except urllib.error.HTTPError as error:
             return error.code, error.read()
 
-    status, payload = _request_through_busy(send, f"{method} {path}")
+    state = getattr(ctx, STATE_ATTR, None)
+    status, payload = _request_through_busy(
+        send, f"{method} {path}",
+        pending=lambda code, body: is_lifecycle_pending(method, path, code, body),
+        retries=state.retries if state is not None else None)
     allowed = {expected} if isinstance(expected, int) else set(expected)
     if status not in allowed:
         shown = path + ("?" + urllib.parse.urlencode(query) if query else "")
@@ -1788,6 +1834,7 @@ def teardown(ctx) -> None:
         except AssertionError as error:
             errors.append(str(error))
     _note(f"teardown: actions {dict(sorted(state.actions.items()))}")
+    _note(f"teardown: transient retries {dict(sorted(state.retries.items()))}")
     if errors:
         raise AssertionError(f"{PHASE} teardown:\n  " + "\n  ".join(errors))
 

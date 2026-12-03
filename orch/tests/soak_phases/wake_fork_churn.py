@@ -67,12 +67,24 @@ fill ``--max-vms`` minus one slot, wake a hibernated VM into the last slot
 (must succeed), and require that one more create is refused with 429. A
 leaked reservation makes the wake or a filler create fail.
 
-Assertions that need a fix not in PR #206's branch:
+Assertions that need a fix not on main yet. They run only when the taritd
+under test is declared to carry it (--with-fix N, or TARIT_SOAK_WITH_FIXES=216,219);
+otherwise the phase logs "SKIP ... needs #N" and counts skipped_needs_N in its
+stats. Declare a fix only for a build that has it: without #219 a dropped wake
+leaks its capacity reservation and breaks every later capacity probe, so the
+sub-part cannot be probed safely. Make these the default once the PRs merge.
   NEEDS #216 (fix/fu-failed-fork-id): replay of a failed fork child id answers
-      409 "use a new child id" (before #216: 503 forever).
+      409 "use a new child id" (before #216: 503 forever). Without it the
+      replays are skipped; the failed child is still checked as a clean,
+      deletable error VM and the "bound to source" replay still runs.
   NEEDS #219 (fix/fu-share-wake-detach): a wake whose caller disconnected
       finishes (Running) or rolls back and releases its reservation, so the VM
-      settles without another request and the next wake succeeds.
+      settles without another request and the next wake succeeds. Without it
+      wake_disconnect is never chosen and wake_failure never drops a wake.
+
+GET /v1/vms/{id} may answer 503 {"error": "service unavailable"} while a VM
+is hibernating or being reconciled (orch/docs/API.md, "Lifecycle transition");
+the phase retries that one answer for at most LIFECYCLE_PENDING_RETRY_S.
 
 Fixtures (optional sub-parts). REQUIRES is empty; the phase uses what exists:
   ssh            --ssh-port/--ssh-key (env TARIT_SOAK_SSH_PORT, TARIT_SOAK_SSH_KEY,
@@ -150,7 +162,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 TESTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if TESTS_DIR not in sys.path:
@@ -184,6 +196,22 @@ VCPUS = 1
 SETTLE_TIMEOUT_S = 120.0
 BUSY_MARKER = "is busy with another operation"
 BUSY_RETRY_S = 30.0
+# GET /v1/vms/{id} answers 503 while the VM is hibernating or its lifecycle is
+# being reconciled (taritd ops::get_local; orch/docs/API.md, "Lifecycle
+# transition"), with the generic body below; on a single host nothing else
+# makes this route answer it. Retried for at most this long; a 503 on another
+# route, with another body, or past the bound is returned to the caller.
+VM_RECORD_PATH = re.compile(r"/v1/vms/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+LIFECYCLE_PENDING_BODY = {"error": "service unavailable"}
+LIFECYCLE_PENDING_RETRY_S = 30.0
+# Fixes this phase asserts that are not on main yet. Their sub-parts run only
+# when the taritd under test is declared to carry them (--with-fix /
+# TARIT_SOAK_WITH_FIXES=216,219); otherwise they are skipped and counted.
+PENDING_FIXES = {
+    216: "fix/fu-failed-fork-id: a failed fork child id is released, replay answers 409",
+    219: "fix/fu-share-wake-detach: a wake whose caller disconnected still finishes",
+}
 WAKE_START_TIMEOUT_S = 60.0
 
 REACH_FN = r'''reach() {
@@ -453,6 +481,25 @@ def is_busy_conflict(status: int, body) -> bool:
     return status == 409 and BUSY_MARKER in text
 
 
+def is_lifecycle_pending(method: str, path: str, status: int, body) -> bool:
+    """The documented 503 of GET /v1/vms/{id} during a lifecycle transition."""
+    return (method == "GET" and status == 503 and VM_RECORD_PATH.fullmatch(path) is not None
+            and body == LIFECYCLE_PENDING_BODY)
+
+
+def parse_fixes(text: str) -> FrozenSet[int]:
+    """'216,#219' -> {216, 219}; every number must be a known pending fix."""
+    fixes = set()
+    for item in text.replace(" ", "").split(","):
+        if not item:
+            continue
+        number = int(item.lstrip("#"))
+        if number not in PENDING_FIXES:
+            raise ValueError(f"unknown fix #{number}; known: {sorted(PENDING_FIXES)}")
+        fixes.add(number)
+    return frozenset(fixes)
+
+
 def fork_replay_says_new_id(status: int, body) -> bool:
     text = body if isinstance(body, str) else json.dumps(body)
     return status == 409 and "use a new child id" in text
@@ -488,6 +535,7 @@ class Fixtures:
     repair_delay_s: int = 2
     pool_size: int = 2
     capacity_every: int = 5
+    fixes: FrozenSet[int] = frozenset()
 
     def available(self) -> Set[str]:
         out = set()
@@ -502,6 +550,7 @@ class Fixtures:
             out.add("net")
         if self.required_hook:
             out.add("required_hook")
+        out.update(f"fix{number}" for number in self.fixes)
         return out
 
     @classmethod
@@ -516,6 +565,7 @@ class Fixtures:
             net=env.get("TARIT_SOAK_NET") == "1",
             net_probe=env.get("TARIT_SOAK_NET_PROBE", "1.1.1.1:443"),
             required_hook=env.get("TARIT_SOAK_REQUIRED_HOOK") == "1",
+            fixes=parse_fixes(env.get("TARIT_SOAK_WITH_FIXES", "")),
         )
 
 
@@ -553,6 +603,17 @@ def _log(message: str) -> None:
     print(f"[{PHASE}] {message}", flush=True)
 
 
+def _has_fix(st: PhaseState, number: int, label: str, what: str) -> bool:
+    """True when the taritd under test is declared to carry fix #number;
+    otherwise log and count the skipped sub-part."""
+    if number in st.fx.fixes:
+        return True
+    st.count(f"skipped_needs_{number}")
+    _log(f"{label}: SKIP {what}: needs #{number} ({PENDING_FIXES[number]}), "
+         f"not declared (TARIT_SOAK_WITH_FIXES / --with-fix)")
+    return False
+
+
 # --------------------------------------------------------------------------
 # HTTP, websocket and process helpers bound to the Gate client
 # --------------------------------------------------------------------------
@@ -576,19 +637,32 @@ def _api_once(ctx: Gate, method: str, path: str, body: object = None, timeout: f
 def request_through_busy(ctx: Gate, method: str, path: str, body: object = None,
                          timeout: float = 180, budget_s: float = BUSY_RETRY_S):
     """Retry only taritd's documented busy 409 ("VM ... is busy with another
-    operation", orch/README.md), for at most ``budget_s``, logging each retry.
-    Every other answer, including any other 409, is returned at once.
+    operation", orch/README.md), for at most ``budget_s``, and the lifecycle
+    503 of GET /v1/vms/{id}, for at most LIFECYCLE_PENDING_RETRY_S, logging
+    and counting each retry. Every other answer, including any other 409 or
+    503, is returned at once.
 
-    Local stand-in for the shared helper of the same name coming to
-    lifecycle_state_machine.py in fix/soak-busy; swap when that lands."""
-    deadline = time.monotonic() + budget_s
+    lifecycle_state_machine.Gate.request_through_busy is not a drop-in
+    replacement: it raises on a status the caller did not list, while this
+    phase's callers judge every answer themselves."""
+    started = time.monotonic()
     attempt = 0
     while True:
         status, row = _api_once(ctx, method, path, body, timeout)
-        if not is_busy_conflict(status, row) or time.monotonic() >= deadline:
+        if is_busy_conflict(status, row):
+            kind, bound = "busy", budget_s
+        elif is_lifecycle_pending(method, path, status, row):
+            kind, bound = "lifecycle_pending", LIFECYCLE_PENDING_RETRY_S
+        else:
+            return status, row
+        if time.monotonic() - started >= bound:
             return status, row
         attempt += 1
-        _log(f"busy 409 on {method} {path}; retry {attempt}")
+        st = getattr(ctx, "wake_fork_churn_state", None)
+        if st is not None:
+            st.count(f"retry_{kind}")
+        _log(f"{'busy 409' if kind == 'busy' else 'lifecycle 503'} on {method} {path}; "
+             f"retry {attempt}")
         time.sleep(min(0.1 * attempt, 1.0))
 
 
@@ -1205,7 +1279,7 @@ def _act_wake_failure(ctx: Gate, st: PhaseState, rng: random.Random, label: str)
     # of this image will fail its repair.
     _hibernate_now(ctx, vm_id, label)
     st.pool.remove(vm_id)
-    if rng.random() < 0.5:
+    if rng.random() < 0.5 and _has_fix(st, 219, label, "dropped failing wake"):
         path = rng.choice(_paths(st))
         _disconnect_mid_wake(ctx, st, rng, vm_id, path, label)
         # NEEDS #219: a dropped failing wake rolls back on its own.
@@ -1304,7 +1378,8 @@ def _act_fork_churn(ctx: Gate, st: PhaseState, rng: random.Random, label: str) -
         if _read_repairs(ctx, st, source) != source_repairs:
             raise AssertionError(f"{label}: fork ran the repair hook in its source {source}")
         # NEEDS #216: the failed id is released for a new one, not 503 forever.
-        for attempt in ("before delete", "again"):
+        replay = _has_fix(st, 216, label, "replay of a failed fork child id")
+        for attempt in ("before delete", "again") if replay else ():
             status, row = _fork(ctx, source, child)
             if not fork_replay_says_new_id(status, row):
                 raise AssertionError(f"{label} (NEEDS #216): replay of failed child {child} "
@@ -1319,10 +1394,11 @@ def _act_fork_churn(ctx: Gate, st: PhaseState, rng: random.Random, label: str) -
                 raise AssertionError(f"{label}: failed child {child} replayed from another source "
                                      f"answered {status}: {row}")
         _assert_clean_error(ctx, st, child, label)
-        status, row = _fork(ctx, source, child)
-        if not fork_replay_says_new_id(status, row):
-            raise AssertionError(f"{label} (NEEDS #216): replay of deleted failed child {child} "
-                                 f"answered {status}: {row}")
+        if replay:
+            status, row = _fork(ctx, source, child)
+            if not fork_replay_says_new_id(status, row):
+                raise AssertionError(f"{label} (NEEDS #216): replay of deleted failed child "
+                                     f"{child} answered {status}: {row}")
         st.count("fork_failed")
         child = str(uuid.uuid4())
         st.created.add(child)
@@ -1532,10 +1608,11 @@ def _act_hook_required(ctx: Gate, st: PhaseState, rng: random.Random, label: str
         ctx.assert_proof(vm_id, st.tokens[vm_id])
         child_status, child_row = _api(ctx, "GET", f"/v1/vms/{child}")
         if child_status == 200:
-            status, row = _fork(ctx, vm_id, child)
-            if not fork_replay_says_new_id(status, row):
-                raise AssertionError(f"{label} (NEEDS #216): replay of failed child {child} "
-                                     f"answered {status}: {row}")
+            if _has_fix(st, 216, label, "replay of a failed fork child id"):
+                status, row = _fork(ctx, vm_id, child)
+                if not fork_replay_says_new_id(status, row):
+                    raise AssertionError(f"{label} (NEEDS #216): replay of failed child {child} "
+                                         f"answered {status}: {row}")
             _assert_clean_error(ctx, st, child, label)
         elif child_status == 404:
             st.created.discard(child)
@@ -1580,7 +1657,7 @@ def _act_net_gate(ctx: Gate, st: PhaseState, rng: random.Random, label: str) -> 
 
 ACTIONS = {
     "wake_via_path": (_act_wake_via_path, 3, None),
-    "wake_disconnect": (_act_wake_disconnect, 3, None),
+    "wake_disconnect": (_act_wake_disconnect, 3, "fix219"),
     "wake_failure": (_act_wake_failure, 1, None),
     "concurrent_attach": (_act_concurrent_attach, 2, None),
     "fork_churn": (_act_fork_churn, 3, None),
@@ -1664,6 +1741,10 @@ def setup(ctx: Gate) -> None:
             st.ssh_key_id = str(row["id"])
     _log(f"run={st.run_tag} fixtures={sorted(fx.available())} pool={fx.pool_size} "
          f"max_vms={ctx.max_vms}")
+    for number, fix in sorted(PENDING_FIXES.items()):
+        if number not in fx.fixes:
+            _log(f"SKIP the parts that need #{number} ({fix}): not declared; set "
+                 f"TARIT_SOAK_WITH_FIXES / --with-fix {number} on a build that has it")
     _refill_pool(ctx, st)
     # Mid-wake proofs rely on finding a VM's VMM by its id; make sure that
     # works here rather than letting those proofs pass vacuously.
@@ -1799,6 +1880,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--repair-delay", type=int, default=2)
     parser.add_argument("--pool-size", type=int, default=2)
     parser.add_argument("--capacity-every", type=int, default=5)
+    parser.add_argument("--with-fix", action="append", default=[], metavar="N",
+                        help="taritd carries pending fix #N (216, 219); runs the sub-parts "
+                             "that need it (default: $TARIT_SOAK_WITH_FIXES)")
     args = parser.parse_args(argv)
     if args.seed is not None:
         seeds = [args.seed]
@@ -1812,6 +1896,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         net_probe=args.net_probe, required_hook=args.required_hook,
         repair_delay_s=args.repair_delay, pool_size=args.pool_size,
         capacity_every=args.capacity_every,
+        fixes=parse_fixes(",".join(args.with_fix)
+                          or os.environ.get("TARIT_SOAK_WITH_FIXES", "")),
     )
     for seed in seeds:
         ctx = Gate(args.base_url, args.api_key, args.database, args.vmm,
