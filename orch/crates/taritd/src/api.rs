@@ -1464,7 +1464,7 @@ pub(crate) fn volume_fleet_err(error: tarit_fleet::FleetError) -> OrchError {
     match error {
         tarit_fleet::FleetError::NotFound => OrchError::NotFound("volume not found".into()),
         tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
-        other => OrchError::Internal(format!("fleet volume operation: {other}")),
+        other => crate::cluster::fleet_error("fleet volume operation", other),
     }
 }
 
@@ -2417,7 +2417,7 @@ async fn resolve_snapshot_locator_for(
         if let Some(snapshot) = fleet
             .get_snapshot_location(snapshot_id)
             .await
-            .map_err(|error| OrchError::Internal(format!("fleet snapshot lookup: {error}")))?
+            .map_err(|error| crate::cluster::fleet_error("fleet snapshot lookup", error))?
         {
             if snapshot.owner_key != tenant {
                 return Err(OrchError::NotFound("snapshot not found".into()).into());
@@ -2594,7 +2594,7 @@ async fn tenant_active_vm_count(state: &AppState, tenant: &str) -> Result<usize,
         return fleet
             .count_active_vms_for_owner(tenant)
             .await
-            .map_err(|e| OrchError::Internal(format!("fleet tenant quota count: {e}")));
+            .map_err(|e| crate::cluster::fleet_error("fleet tenant quota count", e));
     }
     Ok(tenant_active_vm_count_local(state, tenant))
 }
@@ -2635,7 +2635,7 @@ async fn list_vms(
         let vms = fleet
             .list_vms(owner_filter)
             .await
-            .map_err(|error| OrchError::Internal(format!("fleet VM list: {error}")))?;
+            .map_err(|error| crate::cluster::fleet_error("fleet VM list", error))?;
         return Ok(Json(
             vms.into_iter()
                 .filter(|vm| vm.status != VmStatus::Stopped)
@@ -2933,6 +2933,7 @@ async fn resume_vm(
 ) -> Result<Json<PublicVmRecord>, ApiError> {
     let owner = cluster::resolve_owner(&state, id).await;
     let vm = match owner {
+        Err(error) if cluster::is_fleet_outage(&error) => return Err(error.into()),
         Err(OrchError::Unavailable(_)) => {
             ops::recover_hibernated_on_stale_owner(&state, id, &identity).await?
         }
@@ -3972,7 +3973,7 @@ async fn get_execution(
         let global = fleet
             .get_execution(id)
             .await
-            .map_err(|error| OrchError::Internal(format!("fleet execution lookup: {error}")))?
+            .map_err(|error| crate::cluster::fleet_error("fleet execution lookup", error))?
             .ok_or_else(|| OrchError::NotFound(format!("execution {id} not found")))?;
         if !identity.is_admin() && global.owner_key != identity.tenant {
             return Err(OrchError::Forbidden("execution belongs to another tenant".into()).into());
@@ -4617,7 +4618,7 @@ async fn cluster_status(
         fleet
             .list_hosts_with_clock()
             .await
-            .map_err(|e| OrchError::Internal(format!("fleet list_hosts: {e}")))?
+            .map_err(|e| crate::cluster::fleet_error("fleet list_hosts", e))?
     } else {
         let store = state
             .store

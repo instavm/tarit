@@ -377,7 +377,7 @@ async fn internal_localize_artifact(
             tarit_fleet::FleetError::NotFound => {
                 tarit_types::OrchError::NotFound("artifact not found".into())
             }
-            error => tarit_types::OrchError::Internal(format!("fleet artifact: {error}")),
+            error => crate::cluster::fleet_error("fleet artifact", error),
         })?;
     ops::localize_branch_artifact(&state, &artifact, identity, true).await?;
     Ok(StatusCode::NO_CONTENT)

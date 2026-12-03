@@ -98,23 +98,68 @@ pub(crate) fn vm_not_found(state: &AppState, id: Uuid) -> OrchError {
     OrchError::NotFound(format!("vm {id} not found in {registry}"))
 }
 
+/// Start of the message of every error that means the fleet store is out of
+/// reach, so callers can tell an outage from an owner that is gone.
+const FLEET_OUTAGE: &str = "fleet store unavailable";
+
+/// Longest a request waits for one fleet ownership lookup. Socket timeouts
+/// in the pool catch a database host that is gone, but not a server that
+/// accepts and acknowledges traffic without answering (paused or wedged).
+pub(crate) const FLEET_LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Map a fleet store error for an API response: an unreachable or silent
+/// store is a temporary outage (503), anything else an internal error.
+pub(crate) fn fleet_error(context: &str, error: tarit_fleet::FleetError) -> OrchError {
+    if error.is_unavailable() {
+        OrchError::Unavailable(format!("{FLEET_OUTAGE}: {context}: {error}"))
+    } else {
+        OrchError::Internal(format!("{context}: {error}"))
+    }
+}
+
+/// Run one fleet lookup within [`FLEET_LOOKUP_DEADLINE`]. The outer error is
+/// the deadline; the inner result is the lookup's own.
+pub(crate) async fn fleet_lookup<T>(
+    context: &str,
+    lookup: impl std::future::Future<Output = Result<T, tarit_fleet::FleetError>>,
+) -> Result<Result<T, tarit_fleet::FleetError>, OrchError> {
+    fleet_lookup_within(FLEET_LOOKUP_DEADLINE, context, lookup).await
+}
+
+async fn fleet_lookup_within<T>(
+    deadline: std::time::Duration,
+    context: &str,
+    lookup: impl std::future::Future<Output = Result<T, tarit_fleet::FleetError>>,
+) -> Result<Result<T, tarit_fleet::FleetError>, OrchError> {
+    tokio::time::timeout(deadline, lookup).await.map_err(|_| {
+        OrchError::Unavailable(format!(
+            "{FLEET_OUTAGE}: {context}: no answer within {} ms",
+            deadline.as_millis()
+        ))
+    })
+}
+
+/// Whether `error` came from the fleet store being out of reach.
+pub(crate) fn is_fleet_outage(error: &OrchError) -> bool {
+    matches!(error, OrchError::Unavailable(message) if message.starts_with(FLEET_OUTAGE))
+}
+
 /// Resolve the owner of `id`. In cluster mode the fleet ownership map is
-/// authoritative and unavailable authority fails closed. Single-host mode
+/// authoritative and unavailable authority fails closed: an unreachable fleet
+/// store answers 503 within [`FLEET_LOOKUP_DEADLINE`]. Single-host mode
 /// falls back to the local store so the node still answers for VMs it owns.
 pub async fn resolve_owner(state: &AppState, id: Uuid) -> Result<Owner, OrchError> {
     if let Some(fleet) = &state.fleet {
-        let host_id = fleet
-            .get_vm_host(id)
-            .await
-            .map_err(|error| OrchError::Internal(format!("fleet get_vm_host: {error}")))?
+        let host_id = fleet_lookup("fleet get_vm_host", fleet.get_vm_host(id))
+            .await?
+            .map_err(|error| fleet_error("fleet get_vm_host", error))?
             .ok_or_else(|| vm_not_found(state, id))?;
         if host_id == state.config.host_id {
             return Ok(Owner::Local);
         }
-        let (now, host) = fleet
-            .get_host_with_clock(&host_id)
-            .await
-            .map_err(|error| OrchError::Internal(format!("fleet get_host: {error}")))?
+        let (now, host) = fleet_lookup("fleet get_host", fleet.get_host_with_clock(&host_id))
+            .await?
+            .map_err(|error| fleet_error("fleet get_host", error))?
             .ok_or_else(|| {
                 OrchError::Unavailable(format!("owner host {host_id} is not registered"))
             })?;
@@ -238,7 +283,7 @@ pub async fn peer_rpc(state: &AppState, host_id: &str) -> Result<Option<PeerTarg
         Ok(None) => Err(OrchError::NotFound(format!(
             "snapshot owner host {host_id} not registered in fleet"
         ))),
-        Err(e) => Err(OrchError::Internal(format!("fleet get_host: {e}"))),
+        Err(e) => Err(fleet_error("fleet get_host", e)),
     }
 }
 
@@ -263,7 +308,7 @@ pub async fn record_ownership_required(state: &AppState, vm: &VmRecord) -> Resul
         fleet
             .upsert_vm(vm)
             .await
-            .map_err(|e| OrchError::Internal(format!("fleet upsert_vm: {e}")))?;
+            .map_err(|e| fleet_error("fleet upsert_vm", e))?;
     }
     Ok(())
 }
@@ -290,7 +335,7 @@ pub async fn clear_ownership(state: &AppState, id: Uuid) -> Result<(), OrchError
         fleet
             .delete_vm(&record)
             .await
-            .map_err(|e| OrchError::Internal(format!("fleet delete_vm: {e}")))?;
+            .map_err(|e| fleet_error("fleet delete_vm", e))?;
     }
     Ok(())
 }
@@ -298,6 +343,43 @@ pub async fn clear_ownership(state: &AppState, id: Uuid) -> Result<(), OrchError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_silent_fleet_store_is_a_bounded_outage() {
+        let error = fleet_lookup_within(
+            std::time::Duration::from_millis(20),
+            "fleet get_vm_host",
+            std::future::pending::<Result<(), tarit_fleet::FleetError>>(),
+        )
+        .await
+        .expect_err("a lookup that never answers must hit the deadline");
+        assert_eq!(error.http_status(), 503);
+        assert!(is_fleet_outage(&error), "{error}");
+
+        let answered = fleet_lookup_within(
+            std::time::Duration::from_secs(5),
+            "fleet get_vm_host",
+            async { Ok::<_, tarit_fleet::FleetError>(7) },
+        )
+        .await
+        .expect("an answer within the deadline passes through");
+        assert_eq!(answered.unwrap(), 7);
+    }
+
+    #[test]
+    fn only_an_unreachable_fleet_store_reads_as_an_outage() {
+        let rejected = fleet_error(
+            "fleet get_vm_host",
+            tarit_fleet::FleetError::Config("bad row".into()),
+        );
+        assert_eq!(rejected.http_status(), 500);
+        assert!(!is_fleet_outage(&rejected));
+        // A VM's owner being down is Unavailable too, but not a store outage:
+        // stale-owner recovery must still run for it.
+        assert!(!is_fleet_outage(&OrchError::Unavailable(
+            "owner host node-b is not registered".into()
+        )));
+    }
 
     fn host(last_heartbeat: tarit_types::Timestamp, healthy: bool) -> HostRecord {
         HostRecord {

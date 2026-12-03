@@ -634,7 +634,7 @@ async fn ssh_vm_owner(state: &AppState, vm_id: Uuid) -> Result<Option<String>, O
             let fleet = state.fleet.as_ref().ok_or_else(not_found)?;
             fleet.get_vm(vm_id).await.map_err(|error| match error {
                 tarit_fleet::FleetError::NotFound => not_found(),
-                other => OrchError::Internal(format!("read fleet VM owner: {other}")),
+                other => crate::cluster::fleet_error("read fleet VM owner", other),
             })?
         }
         Err(error) => return Err(error),

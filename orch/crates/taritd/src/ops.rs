@@ -3291,10 +3291,12 @@ pub async fn recover_hibernated_on_stale_owner(
         .fleet
         .as_ref()
         .ok_or_else(|| OrchError::Unavailable("fleet recovery is not configured".into()))?;
-    let fleet_vm = fleet.get_vm(id).await.map_err(|error| match error {
-        tarit_fleet::FleetError::NotFound => OrchError::NotFound(format!("vm {id} not found")),
-        other => OrchError::Internal(format!("read fleet VM for recovery: {other}")),
-    })?;
+    let fleet_vm = crate::cluster::fleet_lookup("read fleet VM for recovery", fleet.get_vm(id))
+        .await?
+        .map_err(|error| match error {
+            tarit_fleet::FleetError::NotFound => OrchError::NotFound(format!("vm {id} not found")),
+            other => crate::cluster::fleet_error("read fleet VM for recovery", other),
+        })?;
     if fleet_vm.owner_key.as_deref() != Some(identity.tenant.as_str()) {
         return Err(OrchError::Forbidden("VM belongs to another tenant".into()));
     }
@@ -3308,24 +3310,28 @@ pub async fn recover_hibernated_on_stale_owner(
         .owner_key
         .clone()
         .ok_or_else(|| OrchError::Internal(format!("hibernated VM {id} has no tenant owner")))?;
-    let durable = fleet
-        .get_hibernation(&owner_key, id)
-        .await
-        .map_err(|error| match error {
-            tarit_fleet::FleetError::NotFound => {
-                OrchError::Unavailable("durable hibernation binding is missing".into())
-            }
-            other => OrchError::Internal(format!("read durable hibernation: {other}")),
-        })?;
-    let artifact = fleet
-        .get_artifact(&owner_key, durable.artifact_id)
-        .await
-        .map_err(|error| match error {
-            tarit_fleet::FleetError::NotFound => {
-                OrchError::Unavailable("hibernation artifact is missing".into())
-            }
-            other => OrchError::Internal(format!("read hibernation artifact: {other}")),
-        })?;
+    let durable = crate::cluster::fleet_lookup(
+        "read durable hibernation",
+        fleet.get_hibernation(&owner_key, id),
+    )
+    .await?
+    .map_err(|error| match error {
+        tarit_fleet::FleetError::NotFound => {
+            OrchError::Unavailable("durable hibernation binding is missing".into())
+        }
+        other => crate::cluster::fleet_error("read durable hibernation", other),
+    })?;
+    let artifact = crate::cluster::fleet_lookup(
+        "read hibernation artifact",
+        fleet.get_artifact(&owner_key, durable.artifact_id),
+    )
+    .await?
+    .map_err(|error| match error {
+        tarit_fleet::FleetError::NotFound => {
+            OrchError::Unavailable("hibernation artifact is missing".into())
+        }
+        other => crate::cluster::fleet_error("read hibernation artifact", other),
+    })?;
     if artifact.source_vm_id != Some(id)
         || artifact.status != ArtifactStatus::Available
         || !matches!(
@@ -3435,6 +3441,8 @@ pub async fn resolve_owner_for_activation(
             Ok(cluster::Owner::Local)
         }
         Ok(owner) => Ok(owner),
+        // Recovery reads the same store; with it out of reach, say so now.
+        Err(error) if cluster::is_fleet_outage(&error) => Err(error),
         Err(OrchError::Unavailable(_)) => {
             recover_hibernated_on_stale_owner(state, id, identity).await?;
             Ok(cluster::Owner::Local)
@@ -4587,7 +4595,7 @@ async fn verify_snapshot_artifact_ready(
                 tarit_fleet::FleetError::NotFound => OrchError::Unavailable(
                     "snapshot artifact is absent from the fleet index".into(),
                 ),
-                error => OrchError::Internal(format!("read fleet artifact: {error}")),
+                error => crate::cluster::fleet_error("read fleet artifact", error),
             })?;
         if global.status != ArtifactStatus::Available
             || (!allow_degraded_fleet
