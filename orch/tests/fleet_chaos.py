@@ -18,6 +18,10 @@ binaries and guest assets as a regular user:
         --kernel /tmp/vmlinux.microvm --rootfs /tmp/vsock-rootfs.ext4 \
         --vmm-agent vmm/guest/agent/vmm-agent --oci-image ubuntu:24.04
 
+Use a dedicated host. Every taritd start contains the Tarit TAP devices it
+finds on the host, so the test refuses to start while any Tarit TAP, nft
+table or taritd or VMM process is present, and takes a host-wide lock.
+
 The hibernate scenarios need --oci-image: in fleet mode only a VM booted
 from an admitted image can hibernate. orch/docs/RESILIENCE.md lists every
 scenario and its checks.
@@ -30,6 +34,7 @@ transport security. Guest memory is bounded by --nodes x --vms-per-node x
 of the host's available memory.
 """
 import argparse
+import fcntl
 import json
 import os
 import random
@@ -51,6 +56,8 @@ DETECT_LIMIT_S = 25
 LEADER_LIMIT_S = 50
 RECOVER_LIMIT_S = 30
 IMAGE_NAME = "chaos-image"
+LOCK_PATH = "/run/lock/tarit-fleet-chaos.lock"
+TAP_PREFIX = "insta"  # taritd's TAP names (net.rs)
 ALL_SCENARIOS = [
     "taritd_sigkill", "node_freeze", "pg_stop", "pg_blackhole", "leader_kill",
     "vmm_kill", "restart_keeps_vms", "hibernate_failover", "deleted_vm_stays_deleted",
@@ -129,7 +136,11 @@ class PgProxy:
 class Fleet:
     def __init__(self, a):
         self.a = a
-        self.run = os.path.abspath(a.work_dir)
+        # A private work directory: setup creates it and teardown removes it,
+        # so a run never deletes a directory it did not create.
+        self.run = os.path.abspath(a.work_dir or os.path.join(
+            "/var/tmp", f"tarit-fleet-chaos-{os.getpid()}-{secrets.token_hex(4)}"))
+        self.lock_file = None
         # Nodes run a private copy, so --upgrade-vmm can replace it in place.
         self.vmm_bin = f"{self.run}/vmm"
         self.out = os.path.abspath(a.out_dir)
@@ -217,6 +228,8 @@ class Fleet:
         return [i for i in range(self.n) if self.alive(i)]
 
     def psql(self, query):
+        """The query's output, "" when it returns no row, or None when psql
+        failed. Callers must not read None as "no row"."""
         if self.pg_container:
             cmd = f"docker exec {self.pg_container} psql -U tarit -d tarit -qAtc \"{query}\""
         else:
@@ -250,6 +263,8 @@ class Fleet:
             TARIT_IMAGES_DIR=f"{nd}/images", TARIT_VMM_BIN=self.vmm_bin,
             TARIT_KERNEL=os.path.abspath(self.a.kernel), TARIT_ROOTFS=f"{self.run}/rootfs.ext4",
             TARIT_CONFIG=f"{nd}/none.toml", TARIT_WARM_POOL="0",
+            # Networking stays off whatever the caller's environment says.
+            TARIT_ENABLE_NET="0",
             TARIT_MAX_VMS=str(self.a.vms_per_node + 2),
             TARIT_MAX_MEMORY_MIB=str((self.a.vms_per_node + 2) * self.a.memory_mib),
             TARIT_ADMISSION_TIMEOUT_MS="10000",
@@ -364,7 +379,8 @@ class Fleet:
             for i in self.live_nodes():
                 if not self.marker_ok(i, vm):
                     bad.append(f"{vm[:8]} via {self.hosts[i]}")
-        self.check(scenario, "every VM answers through every node with its data", not bad, bad or "")
+        self.check(scenario, "every VM answers through every node with its data",
+                   self.vms and not bad, bad or ("no VMs" if not self.vms else ""))
         dup = {vm[:8]: len(self.vmm_pids(vm=vm)) for vm in self.vms if len(self.vmm_pids(vm=vm)) != 1}
         self.check(scenario, "exactly one VMM process per VM", not dup, dup or "")
 
@@ -419,12 +435,12 @@ class Fleet:
                    len(self.vmm_pids(node=i)) == before, f"{before} -> {len(self.vmm_pids(node=i))}")
         codes = {v[:8]: self.exec_vm(other, v)[1] for v in victims}
         self.check(sc, "VMs on the dead node answer 503 through peers",
-                   all(c == 503 for c in codes.values()), codes)
+                   codes and all(c == 503 for c in codes.values()), codes)
         self.start_node(i)
         self.wait(self.all_healthy, 90)
         rec = {v[:8]: self.first_ok(v) for v in victims}
         self.check(sc, f"restarted node serves its VMs again within {RECOVER_LIMIT_S}s",
-                   all(r is not None for r in rec.values()), rec)
+                   rec and all(r is not None for r in rec.values()), rec)
         self.fault = None
 
     def sc_node_freeze(self, sc, secs=45):
@@ -440,7 +456,7 @@ class Fleet:
         vm = self.create_vm(other, marker=False, track=False)
         owner = self.fleet_owner(vm) if vm else None
         self.check(sc, "a create during the freeze lands on a live node",
-                   vm is not None and owner != self.hosts[i], owner)
+                   vm is not None and owner not in (None, "", self.hosts[i]), owner)
         if vm:
             self.req(other, "DELETE", f"/v1/vms/{vm}")
         time.sleep(max(0, secs - (time.monotonic() - start)))
@@ -448,9 +464,10 @@ class Fleet:
         self.wait(self.all_healthy, 90)
         owners = {v[:8]: self.fleet_owner(v) for v in victims}
         self.check(sc, "the thawed node still owns its VMs",
-                   all(o == self.hosts[i] for o in owners.values()), owners)
+                   owners and all(o == self.hosts[i] for o in owners.values()), owners)
         rec = {v[:8]: self.first_ok(v) for v in victims}
-        self.check(sc, "the thawed node serves its VMs again", all(r is not None for r in rec.values()), rec)
+        self.check(sc, "the thawed node serves its VMs again",
+                   rec and all(r is not None for r in rec.values()), rec)
         self.fault = None
 
     def pg_down(self, how):
@@ -496,7 +513,7 @@ class Fleet:
         # it must refuse before running anything.
         legacy = {v[:8]: self.exec_vm(o, v, timeout=30) for v, o in sample}
         self.check(sc, "/v1/execute answers 503 without the fleet store",
-                   all(r[1] == 503 for r in legacy.values()),
+                   legacy and all(r[1] == 503 for r in legacy.values()),
                    {k: (r[1], round(r[3], 1)) for k, r in legacy.items()})
         timed = {f"{k} vm_exec": r[3] for k, r in local.items()}
         timed.update({f"{k} execute": r[3] for k, r in legacy.items()})
@@ -634,6 +651,7 @@ class Fleet:
                        sorted(set(exes.values()), key=str))
         for i in range(self.n):
             victims = [v for v, o in self.vms.items() if o == i]
+            pids = {v: sorted(self.vmm_pids(vm=v)) for v in victims}
             self.fault = i
             # TARIT_REAP_ON_SHUTDOWN is read at startup, so restart once with it off.
             self.kill_node(i, signal.SIGKILL)
@@ -649,9 +667,19 @@ class Fleet:
             self.wait(self.all_healthy, 90)
             rec = {v[:8]: self.first_ok(v) for v in victims}
             self.check(sc, f"{self.hosts[i]}: every VM answers after the restart",
-                       all(r is not None for r in rec.values()), rec)
+                       rec and all(r is not None for r in rec.values()), rec)
             lost = [v[:8] for v in victims if not self.marker_ok(i, v)]
-            self.check(sc, f"{self.hosts[i]}: VM data survived the restart", not lost, lost or "")
+            self.check(sc, f"{self.hosts[i]}: VM data survived the restart", victims and not lost, lost or "")
+            # Re-adoption keeps each VM in the process it ran in. A VM that was
+            # restarted or restored would also answer, with a new PID.
+            after = {v: sorted(self.vmm_pids(vm=v)) for v in victims}
+            moved = {v[:8]: (pids[v], after[v]) for v in victims if len(pids[v]) != 1 or after[v] != pids[v]}
+            self.check(sc, f"{self.hosts[i]}: every VM still runs in the VMM process it ran in before",
+                       victims and not moved, moved or "")
+            if self.a.upgrade_vmm:
+                exes = {v[:8]: self.vmm_exe(after[v][0]) if after[v] else None for v in victims}
+                self.check(sc, f"{self.hosts[i]}: those VMMs still run the replaced binary",
+                           exes and all(e and e.endswith(" (deleted)") for e in exes.values()), exes)
             self.fault = None
         if self.a.upgrade_vmm:
             vm = self.create_vm(0, marker=False, track=False)
@@ -720,7 +748,8 @@ class Fleet:
         self.start_node(a)
         self.wait(lambda: self.alive(a) and self.healthy(b) == self.n, 90)
         row = self.fleet_owner(vm)
-        self.check(sc, "a deleted VM does not reappear when the old owner restarts", not row, row or "")
+        self.check(sc, "a deleted VM does not reappear when the old owner restarts",
+                   row == "", "the fleet query failed" if row is None else row)
         codes = {self.hosts[i]: self.req(i, "GET", f"/v1/vms/{vm}")[0] for i in self.live_nodes()}
         self.check(sc, "every node answers 404 for the deleted VM", all(c == 404 for c in codes.values()), codes)
         self.fault = None
@@ -744,8 +773,9 @@ class Fleet:
                        vm is not None and owner not in (None, host), owner)
             if vm:
                 self.req(i, "DELETE", f"/v1/vms/{vm}")
+            mine = [v for v, o in self.vms.items() if o == i]
             self.check(sc, "VMs on the cordoned node keep answering",
-                       all(self.marker_ok(i, v) for v, o in self.vms.items() if o == i))
+                       mine and all(self.marker_ok(i, v) for v in mine))
             r = self.node_cli("drain", host, "--timeout-secs", "6", "--poll-secs", "1")
             self.check(sc, "drain times out while the node still runs VMs",
                        r.returncode != 0 and "still has" in r.stderr, (r.stdout + r.stderr).strip()[-200:])
@@ -770,6 +800,33 @@ class Fleet:
     def preflight(self):
         if os.geteuid() != 0:
             sys.exit("run as root (taritd needs KVM and per-VM cgroups)")
+        self.lock_file = open(LOCK_PATH, "w")
+        try:
+            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit(f"another fleet chaos run holds {LOCK_PATH}")
+        if os.path.lexists(self.run):
+            sys.exit(f"{self.run} exists; give --work-dir a path that does not exist yet")
+        taps = []
+        for line in self.sh("ip -o link show").stdout.splitlines():
+            fields = line.split(":")
+            if len(fields) > 1 and fields[1].strip().startswith(TAP_PREFIX):
+                taps.append(fields[1].strip().split("@")[0])
+        if taps:
+            sys.exit(f"Tarit TAP devices exist ({', '.join(taps[:5])}); taritd would contain them. "
+                     "Run on a host without other Tarit VMs")
+        if self.sh("nft list table ip taritd_nat").returncode == 0:
+            sys.exit("nft table ip taritd_nat exists; another taritd with networking runs or ran here")
+        others = []
+        for line in self.sh("ps -eo pid=,args=").stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            prog = os.path.basename(parts[1])
+            if prog == "taritd" or (prog == "vmm" and len(parts) > 2 and parts[2] == "serve"):
+                others.append(f"{parts[0]} {prog}")
+        if others:
+            sys.exit(f"taritd or VMM processes already run here ({', '.join(others[:5])}); use an idle host")
         for p in (self.a.taritd, self.a.vmm, self.a.kernel, self.a.rootfs):
             if not os.path.exists(p):
                 sys.exit(f"missing {p}")
@@ -783,7 +840,6 @@ class Fleet:
                      "lower --nodes, --vms-per-node or --memory-mib")
 
     def setup(self):
-        shutil.rmtree(self.run, ignore_errors=True)
         os.makedirs(self.run)
         os.makedirs(self.out, exist_ok=True)
         shutil.copy2(self.a.vmm, self.vmm_bin)
@@ -807,6 +863,9 @@ class Fleet:
         for i in range(self.n):
             for _ in range(self.a.vms_per_node):
                 self.create_vm(i)
+        want = self.n * self.a.vms_per_node
+        if len(self.vms) != want:
+            raise RuntimeError(f"created {len(self.vms)} of {want} VMs")
         self.verify_all("setup")
 
     def build_image(self):
@@ -846,7 +905,7 @@ class Fleet:
                 shutil.copy(src, f"{self.out}/taritd-node{i + 1}.log")
         if self.pg_container:
             self.sh(f"docker rm -f {self.pg_container}")
-        if not self.a.keep:
+        if not self.a.keep and os.path.isdir(self.run):
             for p in self.vmm_pids():
                 os.kill(p, signal.SIGKILL)
             shutil.rmtree(self.run, ignore_errors=True)
@@ -910,7 +969,8 @@ def parse():
     p.add_argument("--base-port", type=int, default=19180, help="API ports; peer ports are +100")
     p.add_argument("--scenarios", default=",".join(ALL_SCENARIOS),
                    help=f"comma-separated subset of: {', '.join(ALL_SCENARIOS)}")
-    p.add_argument("--work-dir", default="/var/tmp/tarit-fleet-chaos")
+    p.add_argument("--work-dir", help="must not exist; created and removed by the run "
+                   "(default: a new directory under /var/tmp)")
     p.add_argument("--out-dir", default="./fleet-chaos-results")
     p.add_argument("--keep", action="store_true", help="keep the work directory")
     a = p.parse_args()
