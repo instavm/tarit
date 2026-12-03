@@ -2623,85 +2623,23 @@ pub async fn exec_local(
     timeout_ms: u64,
     gate_deadline: Option<tokio::time::Instant>,
 ) -> Result<(i32, String, String, u64), OrchError> {
-    exec_local_impl(
-        state,
-        tenant,
-        expected_vm,
-        command,
-        timeout_ms,
-        gate_deadline,
-        None,
-    )
-    .await
-}
-
-/// A peer-forwarded exec: the caller waits only `exec_rpc_timeout`, so the
-/// command waits for the gate until `gate_deadline` and must not start after
-/// `start_deadline`.
-pub(crate) async fn exec_local_with_admission_deadline(
-    state: &AppState,
-    tenant: &str,
-    expected_vm: &VmRecord,
-    command: String,
-    timeout_ms: u64,
-    gate_deadline: tokio::time::Instant,
-    start_deadline: tokio::time::Instant,
-) -> Result<(i32, String, String, u64), OrchError> {
-    exec_local_impl(
-        state,
-        tenant,
-        expected_vm,
-        command,
-        timeout_ms,
-        Some(gate_deadline),
-        Some(start_deadline),
-    )
-    .await
-}
-
-fn check_exec_admission(deadline: Option<tokio::time::Instant>) -> Result<(), OrchError> {
-    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-        return Err(OrchError::Conflict(
-            "peer exec admission deadline exceeded".into(),
-        ));
-    }
-    Ok(())
-}
-
-async fn exec_local_impl(
-    state: &AppState,
-    tenant: &str,
-    expected_vm: &VmRecord,
-    command: String,
-    timeout_ms: u64,
-    gate_deadline: Option<tokio::time::Instant>,
-    admission_deadline: Option<tokio::time::Instant>,
-) -> Result<(i32, String, String, u64), OrchError> {
     let vm_id = expected_vm.id;
     // In use from before the wake until the command ends, so an idle
     // timeout cannot hibernate the VM under a queued or running command.
     let _in_use = state.activity.begin(vm_id);
-    // Activation may commit lifecycle transitions: let it finish, then refuse
-    // to launch a command if the caller's admission budget has elapsed.
     ensure_active_local_checked(state, vm_id, tenant, |current| {
         ensure_vm_incarnation(expected_vm, current)
     })
     .await?;
-    check_exec_admission(admission_deadline)?;
     let gate = state.supervisor.operation_gate(vm_id)?;
     let operation = lock_operation_gate(gate, vm_id, gate_deadline).await?;
-    check_exec_admission(admission_deadline)?;
     let current = ensure_vm_status(state, vm_id, "exec", &[VmStatus::Running])?;
     ensure_vm_incarnation(expected_vm, &current)?;
     let sup = Arc::clone(&state.supervisor);
     let execution = sup.begin_execution(vm_id, operation)?;
-    tokio::task::spawn_blocking(move || {
-        // A saturated blocking pool must not turn queueing into a late command.
-        check_exec_admission(admission_deadline)?;
-        sup.exec_vm(vm_id, &command, timeout_ms, &execution)
-    })
-    .await
-    .map_err(|e| OrchError::Internal(format!("join: {e}")))?
+    tokio::task::spawn_blocking(move || sup.exec_vm(vm_id, &command, timeout_ms, &execution))
+        .await
+        .map_err(|e| OrchError::Internal(format!("join: {e}")))?
 }
 
 /// Confirm, after taking a VM's live runtime handle, that its record is
@@ -6420,39 +6358,6 @@ mod tests {
             rollback_plan(VmStatus::Suspended, VmStatus::Running),
             Some(RollbackPlan::Suspend)
         );
-    }
-
-    #[test]
-    fn peer_exec_does_not_start_after_waiting_for_activation() {
-        let (state, _writes) = test_state_with_durable_writer();
-        let id = insert_running_vm(&state);
-        let expected = vm_get(&state, id).unwrap();
-        test_runtime().block_on(async {
-            let activation = activation_gate(&state, id).unwrap();
-            let held = activation.lock_owned().await;
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
-            let release = async {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                drop(held);
-            };
-            let execute = exec_local_with_admission_deadline(
-                &state,
-                "test",
-                &expected,
-                "must not run".into(),
-                1000,
-                deadline,
-                deadline,
-            );
-            let (_, result) = tokio::join!(release, execute);
-            assert!(matches!(result, Err(OrchError::Conflict(message)) if message.contains("admission deadline")));
-            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
-            // A free operation gate can be acquired even after timeout_at's
-            // deadline; the explicit check must still prevent command start.
-            let gate = Arc::new(tokio::sync::Mutex::new(()));
-            let _held = lock_operation_gate(gate, id, Some(deadline)).await.unwrap();
-            assert!(matches!(check_exec_admission(Some(deadline)), Err(OrchError::Conflict(_))));
-        });
     }
 
     #[test]

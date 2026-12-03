@@ -81,35 +81,21 @@ pub struct ShareWebSocketRequest<'a> {
     pub trusted_proto: &'static str,
 }
 
-// The owner waits at most this long for activation and the VM's operation
-// gate, independently of the command's own runtime.
-pub(crate) const EXEC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(120);
-// Total wait of an ordinary peer RPC, and of a forwarded exec from a peer
-// that predates `admission_timeout_ms`.
-pub(crate) const DEFAULT_PEER_RPC_TIMEOUT: Duration = Duration::from_secs(120);
-// A free gate is still taken after its deadline; the command must start
-// within this grace or the owner refuses it.
-pub(crate) const EXEC_START_GRACE: Duration = Duration::from_secs(5);
-// Covers the supervisor's VMM exchange margin (10 s) plus peer verification
-// and response transit.
-const EXEC_RESPONSE_MARGIN: Duration = Duration::from_secs(30);
+// Covers the supervisor's 10 s VMM exchange margin, peer verification and
+// transit, and a wake that outlasts the owner's wait for the operation gate.
+const EXEC_RESPONSE_MARGIN: Duration = Duration::from_secs(60);
 
-/// How long the forwarding node waits for an exec whose owner may queue it
-/// for `admission` before running it for up to `timeout_ms`.
-pub(crate) fn exec_rpc_timeout(timeout_ms: u64, admission: Duration) -> Duration {
-    Duration::from_millis(timeout_ms)
-        + admission.min(EXEC_ADMISSION_TIMEOUT)
-        + EXEC_START_GRACE
-        + EXEC_RESPONSE_MARGIN
+/// How long a forwarded exec can take on its owner. The owner waits for the
+/// VM's operation gate until `request_timeout_ms - timeout_ms` has passed
+/// (`ops::exec_gate_deadline`), then runs the command for up to `timeout_ms`.
+pub(crate) fn exec_rpc_timeout(timeout_ms: u64, request_timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms.max(request_timeout_ms)) + EXEC_RESPONSE_MARGIN
 }
 
 #[derive(Serialize)]
 struct RemoteExecRequest {
     command: String,
     timeout_ms: u64,
-    /// How long the owner may queue the command before starting it. Owners
-    /// without this field fall back to their own bound.
-    admission_timeout_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -190,7 +176,7 @@ impl PeerClient {
         tls: Option<&PeerTlsConfig>,
     ) -> Result<Self, OrchError> {
         let mut http_builder = Client::builder()
-            .timeout(DEFAULT_PEER_RPC_TIMEOUT)
+            .timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(5))
             // SSRF hardening: never follow redirects to an attacker-chosen host.
             .redirect(reqwest::redirect::Policy::none());
@@ -929,28 +915,27 @@ impl PeerClient {
         )
     }
 
+    /// Forward an exec to its owner and wait `wait` for the result: longer
+    /// than ordinary RPCs, so a long command's output is not lost.
     pub fn exec_remote(
         &self,
         target: &PeerTarget,
         vm_id: Uuid,
         command: &str,
         timeout_ms: u64,
-        admission: Duration,
+        wait: Duration,
         identity: &ApiIdentity,
     ) -> Result<(i32, String, String, u64), OrchError> {
-        crate::api::validate_exec_timeout(timeout_ms, None)?;
-        let admission = admission.min(EXEC_ADMISSION_TIMEOUT);
         let body: RemoteExecResponse = self.post_json_with_timeout(
             target,
             &format!("/internal/v1/vms/{vm_id}/exec"),
             &RemoteExecRequest {
                 command: command.to_string(),
                 timeout_ms,
-                admission_timeout_ms: admission.as_millis() as u64,
             },
             Some(identity),
             "exec",
-            Some(exec_rpc_timeout(timeout_ms, admission)),
+            Some(wait),
         )?;
         Ok((body.exit_code, body.stdout, body.stderr, body.duration_ms))
     }
@@ -1502,21 +1487,21 @@ mod tests {
                 Uuid::new_v4(),
                 "echo retained",
                 200,
-                Duration::ZERO,
+                exec_rpc_timeout(200, 1_000),
                 &identity,
             )
             .unwrap();
         assert_eq!(result.1, "retained");
         server.join().unwrap();
-        // The owner's queueing budget is capped, and the wait covers it plus
-        // the start grace and the VMM and transit margin.
+        // The wait covers the owner's gate wait plus the command, whichever
+        // of the request deadline and the command timeout is longer.
         assert_eq!(
-            exec_rpc_timeout(tarit_types::MAX_EXEC_TIMEOUT_MS, Duration::MAX),
-            Duration::from_secs(3600 + 120 + 5 + 30)
+            exec_rpc_timeout(tarit_types::MAX_EXEC_TIMEOUT_MS, 180_000),
+            Duration::from_secs(3600 + 60)
         );
         assert_eq!(
-            exec_rpc_timeout(1_000, Duration::ZERO),
-            Duration::from_secs(1 + 5 + 30)
+            exec_rpc_timeout(1_000, 180_000),
+            Duration::from_secs(180 + 60)
         );
     }
 

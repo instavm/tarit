@@ -3603,7 +3603,7 @@ async fn authorize_vm_action(
 /// Bound an exec budget. A synchronous exec must also fit inside the API
 /// request deadline: past it the client receives a 504, but the handler and
 /// its in-flight permit would otherwise keep running.
-pub(crate) fn validate_exec_timeout(
+fn validate_exec_timeout(
     timeout_ms: u64,
     request_timeout_ms: Option<u64>,
 ) -> Result<(), OrchError> {
@@ -3707,11 +3707,10 @@ async fn execute_async_impl(
                 let peer = Arc::clone(&state2.peer);
                 let cmd = command.clone();
                 let identity = identity.clone();
-                // The owner queues the command no longer than this node would.
-                let admission =
-                    gate_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let wait =
+                    crate::peer::exec_rpc_timeout(timeout_ms, state2.config.api_request_timeout_ms);
                 match tokio::task::spawn_blocking(move || {
-                    peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, admission, &identity)
+                    peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, wait, &identity)
                 })
                 .await
                 {
@@ -3834,11 +3833,10 @@ async fn execute_impl(
             let peer = Arc::clone(&state.peer);
             let cmd = command.clone();
             let identity = identity.clone();
-            // The owner must not start the command after this request's
-            // deadline leaves too little room for it.
-            let admission = gate_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let wait =
+                crate::peer::exec_rpc_timeout(timeout_ms, state.config.api_request_timeout_ms);
             match tokio::task::spawn_blocking(move || {
-                peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, admission, &identity)
+                peer.exec_remote(&rpc, vm_id, &cmd, timeout_ms, wait, &identity)
             })
             .await
             {
@@ -5337,7 +5335,7 @@ pub(crate) mod tests {
         let ordinary = ApiTrafficLimits::new_peer(&state.config);
         let exec = ordinary.clone().with_timeout(crate::peer::exec_rpc_timeout(
             MAX_EXEC_TIMEOUT_MS,
-            crate::peer::EXEC_ADMISSION_TIMEOUT,
+            state.config.api_request_timeout_ms,
         ));
         let ordinary_budget = ordinary.budget(None).unwrap();
         let exec_budget = exec.budget(None).unwrap();
