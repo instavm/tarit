@@ -2264,6 +2264,11 @@ async fn place_on_peer(
 ) -> Result<Option<VmRecord>, ApiError> {
     let candidates = cluster::place_candidates(state, req.vcpus, req.memory_mib).await;
     for rpc in candidates {
+        // An old peer may hand out a warm clone restored without the hook.
+        if let Err(error) = cluster::ensure_peer_repair_policy(state, &rpc).await {
+            tracing::debug!(peer = %rpc, "create: skipping peer: {error}");
+            continue;
+        }
         let peer = Arc::clone(&state.peer);
         let req = req.clone();
         let identity = identity.clone();
@@ -2864,6 +2869,26 @@ async fn suspend_vm(
     Ok(Json(PublicVmRecord::from(vm)))
 }
 
+/// The peer's repair policy, checked only after the peer confirms the caller
+/// may see this VM, so the answer reveals nothing about another tenant's VM.
+async fn ensure_remote_repair_policy(
+    state: &AppState,
+    rpc: &cluster::PeerTarget,
+    id: Uuid,
+    identity: &ApiIdentity,
+) -> Result<(), OrchError> {
+    if !state.config.require_post_fork_hook {
+        return Ok(());
+    }
+    let peer = Arc::clone(&state.peer);
+    let target = rpc.clone();
+    let identity = identity.clone();
+    tokio::task::spawn_blocking(move || peer.get_remote(&target, id, &identity))
+        .await
+        .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+    cluster::ensure_peer_repair_policy(state, rpc).await
+}
+
 async fn hibernate_vm(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
@@ -2876,6 +2901,8 @@ async fn hibernate_vm(
             ops::hibernate_local(&state, id, &identity).await?
         }
         Owner::Remote(rpc) => {
+            // An old peer would save a guest that a strict restore then refuses.
+            ensure_remote_repair_policy(&state, &rpc, id, &identity).await?;
             let peer = Arc::clone(&state.peer);
             let identity = identity.clone();
             tokio::task::spawn_blocking(move || peer.hibernate_remote(&rpc, id, &identity))
@@ -2916,7 +2943,7 @@ async fn resume_vm(
             Err(error) => return Err(error.into()),
         },
         Ok(Owner::Remote(rpc)) => {
-            cluster::ensure_peer_repair_policy(&state, &rpc).await?;
+            ensure_remote_repair_policy(&state, &rpc, id, &identity).await?;
             let peer = Arc::clone(&state.peer);
             let identity = identity.clone();
             tokio::task::spawn_blocking(move || peer.resume_remote(&rpc, id, &identity))
@@ -5184,8 +5211,9 @@ pub(crate) mod tests {
                     }
                 }
             }
-            // The fork can read the old owner's source record, but neither it
-            // nor an explicit wake may send a mutating RPC to that process.
+            // The fork can read the old owner's source record, but neither it,
+            // an explicit wake nor a hibernation may send a mutating RPC to
+            // that process.
             fleet.upsert_vm(&source_vm).await.unwrap();
             front.config.require_post_fork_hook = true;
             let app = router(front.clone());
@@ -5193,6 +5221,10 @@ pub(crate) mod tests {
             for (path, body) in [
                 (format!("/v1/vms/{source_id}/fork"), serde_json::json!({})),
                 (format!("/v1/vms/{source_id}/resume"), serde_json::json!({})),
+                (
+                    format!("/v1/vms/{source_id}/hibernate"),
+                    serde_json::json!({}),
+                ),
                 ("/v1/execute".into(), command.clone()),
                 ("/v1/execute_async".into(), command),
             ] {
