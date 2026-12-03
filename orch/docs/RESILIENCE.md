@@ -212,6 +212,63 @@ plaintext fallback. The gate serializes host-network ownership with the fixed
 `/run/lock/tarit-e2e-shares.lock` lock and uses a private `PGPASSFILE` for its
 bounded PostgreSQL cleanup queries.
 
+### Fleet chaos test
+
+`tests/fleet_chaos.py` runs several taritd nodes on one KVM host against one
+PostgreSQL, starting every node at the same moment against an empty database
+so their schema migrations overlap. It creates real VMs on every node, sends commands to them through
+random nodes in the background, and injects one fault at a time. After each
+fault it restarts anything that stopped, waits for every node to see every
+peer, and checks that every VM still answers through every node with its data
+and that each VM has exactly one VMM process. The exit status is non-zero when
+any check fails.
+
+| Scenario | Fault | Checks |
+|---|---|---|
+| `taritd_sigkill` | SIGKILL one taritd, restart it | peers mark it down within 25 s; its VMMs keep running; its VMs answer 503 through peers; it serves them again after restart |
+| `node_freeze` | SIGSTOP one taritd for 45 s | marked down within 25 s; a create lands on a live node; after SIGCONT it still owns and serves its VMs |
+| `pg_stop` | stop PostgreSQL for 30 s | with `--oci-image`, the node that runs a VM still runs `POST /v1/vms/{id}/exec` in it (that endpoint needs the guest agent image VMs get) and a hibernated VM answers 503 and is not woken; `POST /v1/execute`, which writes a fleet-wide record, answers 503; every answer within 10 s; no taritd exits; all nodes healthy within 60 s of PostgreSQL returning |
+| `pg_blackhole` | `docker pause` PostgreSQL for 30 s (connections hang instead of failing) | same as `pg_stop` |
+| `pg_partition` | cut only the first node off from PostgreSQL (its connections go through a relay the test closes), then restore it. Needs `--oci-image` | the cut-off node still runs commands in its running VMs; the others see it as stale; it answers 503 for its hibernated VM and does not wake it; another node claims and wakes that VM with its data; the VM runs in one VMM throughout; after the cut heals the VM stays on the claiming node and the first node reaches it through that node |
+| `leader_kill` | SIGKILL the autoscaler leader | the lease moves to a survivor within 50 s |
+| `vmm_kill` | SIGKILL one VMM | the VM is reported as failed, not as missing, and can be deleted |
+| `restart_keeps_vms` | each node in turn: SIGTERM with `TARIT_REAP_ON_SHUTDOWN=false`, then start again, optionally with `--upgrade-taritd`, and with `--upgrade-vmm` after replacing the VMM binary by rename | VMMs survive the stop; every VM answers with its data afterwards, in the same VMM process (same PID) it ran in before; with `--upgrade-vmm`, those processes still run the replaced binary and a new VM runs the new one |
+| `hibernate_failover` | hibernate a VM, SIGKILL its owner, wake it through another node, restart the old owner | the VM wakes elsewhere with its data; the old owner starts again; one VMM runs the VM |
+| `deleted_vm_stays_deleted` | as above, then delete the woken VM before the old owner restarts | the VM does not reappear; every node answers 404 |
+| `cordon_drain` | `taritd node cordon` one node, `node drain` it with a short timeout, then `node uncordon` it | a create sent to the cordoned node lands elsewhere; its VMs keep answering; drain exits non-zero while VMs remain; `node ls` shows it cordoned; after uncordon it takes creates again. Skipped when taritd has no `node` command |
+
+Build as a regular user, then run as root:
+
+```sh
+make build
+sudo python3 orch/tests/fleet_chaos.py \
+  --taritd orch/target/release/taritd --vmm vmm/target/release/vmm \
+  --kernel /tmp/vmlinux.microvm --rootfs /tmp/vsock-rootfs.ext4 \
+  --vmm-agent vmm/guest/agent/vmm-agent --oci-image ubuntu:24.04
+```
+
+Run it on a dedicated host. Every taritd start contains the Tarit TAP devices
+it finds, so the test refuses to start while a Tarit TAP device, the
+`taritd_nat` nft table, or a taritd or VMM process exists, and it holds
+`/run/lock/tarit-fleet-chaos.lock` while it runs. Nodes run with networking
+off. The work directory is new for each run (`--work-dir` must not exist) and
+is removed at the end. Setup fails unless every VM was created, so no check
+passes on an empty fleet.
+
+It needs Docker for the throwaway PostgreSQL (or `--database-url` for an empty
+database you provide; the three PostgreSQL scenarios are then skipped). In fleet
+mode a hibernation snapshot must be a replicable artifact, which only a VM
+booted from an admitted image produces, so the two hibernate scenarios need
+`--oci-image` and `--vmm-agent`, plus `skopeo` and `umoci`; without them they are
+skipped. Each node runs in its own zone with `TARIT_ARTIFACT_MIN_REPLICAS=2`
+(the `TARIT_PRODUCTION` default; `--artifact-replicas` changes it): with the
+development default of one copy, a hibernated VM cannot be woken while its
+owner is down. Guest memory is `--nodes` x (`--vms-per-node` + 2) x `--memory-mib`,
+and the run refuses to start if that exceeds half of `MemAvailable`. Select
+scenarios with `--scenarios a,b`. Results go to `--out-dir`: `results.json`
+(every check, plus per-scenario traffic split by whether the request or the VM
+was on the faulted node), `samples.json`, `events.log` and each node's log.
+
 VMM-side validations (`pty-validate.sh`, `restore-clone-validate.sh`,
 `suspend-validate.sh`, `gc-validate.sh`, `cgroup-validate.sh`,
 `livesnap-gate.sh`) live in the VMM workspace under `vmm/ci/`.
