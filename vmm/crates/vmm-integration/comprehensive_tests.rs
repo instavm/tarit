@@ -801,11 +801,13 @@ fn perf_gates_comprehensive() {
         snapshot_times.push(snap_ms);
         flushed_eprintln!("iter {i}: snapshot done — {snap_ms}ms ({snap_path})");
 
-        // One process owns one VM: stop the source before restoring into the
-        // same controller. Teardown is not part of the restore measurement.
-        controller.stop().expect("stop source before restore");
+        // One controller owns one VM: restore into a second, empty controller.
+        // The source stays up until after the measurement (stopping it would
+        // delete the disk overlay the restore seeds from), and its teardown
+        // is not part of the restore measurement.
+        let restored = VmmController::new();
         let t2 = Instant::now();
-        controller
+        restored
             .restore(
                 &snap_path,
                 Some(
@@ -816,7 +818,7 @@ fn perf_gates_comprehensive() {
             )
             .expect("restore");
         assert_guest_exec(
-            &controller,
+            &restored,
             "bash -c 'echo perf-restore-ok'",
             "perf-restore-ok",
         );
@@ -825,6 +827,7 @@ fn perf_gates_comprehensive() {
         flushed_eprintln!("iter {i}: restore done — {restore_ms}ms");
 
         flushed_eprintln!("iter {i}: stopping VM");
+        restored.stop().ok();
         controller.stop().ok();
         let _ = std::fs::remove_file(&snap_path);
         flushed_eprintln!("iter {i}: cleanup done");
@@ -998,9 +1001,11 @@ fn snapshot_tampering_rejected() {
     std::fs::write(&tampered_path, &snap_bytes).unwrap();
 
     // Restore into an empty controller so the refusal can only come from the
-    // tampered file, not from the source still occupying the VM slot.
-    controller.stop().expect("stop source before restore");
-    let error = controller
+    // tampered file, not from the source still occupying the VM slot. The
+    // source keeps running: stopping it would delete the disk overlay the
+    // control restore below seeds its private upper from.
+    let restored = VmmController::new();
+    let error = restored
         .restore(&tampered_path, None)
         .expect_err("restore of tampered snapshot must fail");
     assert!(
@@ -1008,11 +1013,11 @@ fn snapshot_tampering_rejected() {
         "tampered restore was refused for another reason: {error}"
     );
     assert!(
-        controller.status().is_err(),
+        restored.status().is_err(),
         "a rejected restore must not publish a VM"
     );
-    // The untampered snapshot restores into the same controller.
-    controller
+    // The untampered snapshot restores into the same, still empty, controller.
+    restored
         .restore(
             &snap_path,
             Some(
@@ -1023,12 +1028,13 @@ fn snapshot_tampering_rejected() {
         )
         .expect("restore of the untampered snapshot");
     assert_guest_exec(
-        &controller,
+        &restored,
         "bash -c 'echo tamper-control-ok'",
         "tamper-control-ok",
     );
     eprintln!("snapshot tampering: PASS (corrupted snapshot rejected)");
 
+    restored.stop().ok();
     controller.stop().ok();
     let _ = std::fs::remove_file(&snap_path);
     let _ = std::fs::remove_file(&tampered_path);

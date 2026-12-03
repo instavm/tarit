@@ -93,8 +93,10 @@ fn comprehensive_all_features_and_edge_cases() {
     }
 
     // === 3. Restore ===
-    // One process owns one VM: a restore into the running controller is
-    // refused, so stop the source and restore into the emptied controller.
+    // One controller owns one VM: a restore into the running controller is
+    // refused, so restore into a second, empty controller. The source keeps
+    // running until then: stopping it would delete the disk overlay the
+    // restore seeds its private upper from.
     eprintln!("=== 3. Restore ===");
     let occupied = controller.restore(&snap_path, None);
     check!(
@@ -103,8 +105,8 @@ fn comprehensive_all_features_and_edge_cases() {
             .as_ref()
             .is_err_and(|error| error.to_string().contains("VM already exists"))
     );
-    check!("stop source before restore", controller.stop().is_ok());
-    let restore_result = controller.restore(
+    let restored = VmmController::new();
+    let restore_result = restored.restore(
         &snap_path,
         Some(
             private_overlay_path("comprehensive-restore")
@@ -114,11 +116,12 @@ fn comprehensive_all_features_and_edge_cases() {
     );
     check!("restore succeeded", restore_result.is_ok());
     assert_guest_exec(
-        &controller,
+        &restored,
         "bash -c 'echo comprehensive-restore-ok'",
         "comprehensive-restore-ok",
     );
     check!("guest command after restore", true);
+    check!("stop restored VM", restored.stop().is_ok());
 
     // === 4. Clone Fan-Out ===
     eprintln!("=== 4. Clone Fan-Out ===");
