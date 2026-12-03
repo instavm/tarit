@@ -975,11 +975,12 @@ Create:
 ```
 
 `name` is 1 to 128 characters from `A-Z a-z 0-9 . _ -`. `size_bytes` is at
-least 1 MiB and at most the provider's limit (the schema allows up to 1 TiB).
-`local_block` is the default provider and the only one in the published
-schema. A node configured with a shared block provider
-(`TARIT_SHARED_BLOCK_PROVIDER`) also accepts that provider's name; any other
-name is refused with `422`.
+least 1 MiB and at most the provider's limit: 1 TiB for `local_block`, and
+`TARIT_SHARED_BLOCK_MAX_BYTES` (1 TiB by default) for `nfs_v4_1_block`.
+`local_block` is the default provider. A node configured with the shared block
+provider (`TARIT_SHARED_BLOCK_PROVIDER=nfs_v4_1_block`) also accepts
+`nfs_v4_1_block`; a provider the node is not configured for is refused with
+`422`.
 
 Response `201` (or `200` for an identical replay with the same `id`):
 

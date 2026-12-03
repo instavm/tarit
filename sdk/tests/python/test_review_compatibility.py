@@ -6,10 +6,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
 import httpx
-from tarit_sdk.api.default import exec_vm, get_health, list_snapshots
+from tarit_sdk.api.default import create_volume, exec_vm, get_health, list_snapshots
 from tarit_sdk.client import Client
 from tarit_sdk.errors import UnexpectedStatus
 from tarit_sdk.high_level import TaritClient, TaritDeadlineExceeded
+from tarit_sdk.models import CreateVolumeRequest, Volume
 from tarit_sdk.models.exec_request import ExecRequest
 from tarit_sdk.models.exec_result import ExecResult
 
@@ -27,6 +28,37 @@ class CompatibilityTests(unittest.TestCase):
             with self.assertRaises(UnexpectedStatus) as raised:
                 list_snapshots.sync(client=client)
             self.assertEqual(raised.exception.status_code, 503)
+
+    def test_create_and_decode_nfs_volume(self):
+        request = CreateVolumeRequest(name="data", size_bytes=1048576, provider="nfs_v4_1_block")
+        record = {
+            **request.to_dict(),
+            "id": str(uuid4()),
+            "storage_class": "block",
+            "status": "available",
+            "capabilities": {
+                "read_only_many": True,
+                "read_write_once": True,
+                "read_write_many": False,
+                "snapshots": False,
+                "clones": False,
+            },
+            "generation": 1,
+            "revision": 1,
+            "created_at": "2026-11-22T00:00:00Z",
+            "updated_at": "2026-11-22T00:00:00Z",
+        }
+
+        def handler(http_request):
+            self.assertEqual(http_request.url.path, "/v1/volumes")
+            self.assertEqual(json.loads(http_request.content), request.to_dict())
+            return httpx.Response(201, json=record)
+
+        with httpx.Client(base_url="http://tarit.test", transport=httpx.MockTransport(handler)) as http:
+            client = Client(base_url="http://tarit.test").set_httpx_client(http)
+            result = create_volume.sync(client=client, body=request)
+            self.assertIsInstance(result, Volume)
+            self.assertEqual(result.provider, "nfs_v4_1_block")
 
     def test_generated_exec_reads_buffered_and_streamed_responses(self):
         events = (
