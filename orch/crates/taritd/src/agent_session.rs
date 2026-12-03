@@ -750,11 +750,13 @@ mod tests {
         let server = std::thread::spawn(move || {
             use std::io::Read;
             let (mut connected, _) = listener.accept().unwrap();
-            cache.write().unwrap().get_mut(&id).unwrap().owner_key = Some("tenant-b".into());
-            let _ = rebound_tx.send(());
+            // Before the rebound is signalled: the client then drops its end,
+            // and macOS rejects socket options on a socket whose peer has gone.
             connected
                 .set_read_timeout(Some(std::time::Duration::from_secs(1)))
                 .unwrap();
+            cache.write().unwrap().get_mut(&id).unwrap().owner_key = Some("tenant-b".into());
+            let _ = rebound_tx.send(());
             let mut received = [0_u8; 64];
             connected.read(&mut received).unwrap_or(0)
         });
