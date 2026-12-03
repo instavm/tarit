@@ -1517,10 +1517,18 @@ async fn create_volume(
         updated_at: now,
     };
     let (fleet_persisted, existed) = if let Some(fleet) = &state.fleet {
-        let existed = fleet.get_volume(&identity.tenant, id).await.is_ok();
-        let persisted = fleet
-            .insert_volume(&desired)
-            .await
+        // Only a missing row means the volume is new; a store that cannot be
+        // read must not turn into "absent".
+        let existed =
+            match cluster::fleet_lookup("fleet get_volume", fleet.get_volume(&identity.tenant, id))
+                .await?
+            {
+                Ok(_) => true,
+                Err(tarit_fleet::FleetError::NotFound) => false,
+                Err(error) => return Err(volume_fleet_err(error).into()),
+            };
+        let persisted = cluster::fleet_lookup("fleet insert_volume", fleet.insert_volume(&desired))
+            .await?
             .map_err(volume_fleet_err)?;
         (Some(persisted), existed)
     } else {
@@ -1554,8 +1562,9 @@ async fn create_volume(
             let authoritative = if persisted.status == VolumeStatus::Available {
                 persisted
             } else if let Some(fleet) = &state.fleet {
-                fleet
-                    .transition_volume(
+                cluster::fleet_lookup(
+                    "fleet transition_volume",
+                    fleet.transition_volume(
                         &identity.tenant,
                         id,
                         VolumeTransition {
@@ -1565,9 +1574,10 @@ async fn create_volume(
                             last_error: None,
                             updated_at: Timestamp::now(),
                         },
-                    )
-                    .await
-                    .map_err(volume_fleet_err)?
+                    ),
+                )
+                .await?
+                .map_err(volume_fleet_err)?
             } else {
                 state
                     .store
@@ -1610,8 +1620,9 @@ async fn create_volume(
             let safe_error = error.to_string();
             if persisted.status != VolumeStatus::Error {
                 if let Some(fleet) = &state.fleet {
-                    if let Err(transition_error) = fleet
-                        .transition_volume(
+                    let transition = cluster::fleet_lookup(
+                        "fleet transition_volume",
+                        fleet.transition_volume(
                             &identity.tenant,
                             id,
                             VolumeTransition {
@@ -1621,9 +1632,11 @@ async fn create_volume(
                                 last_error: Some(&safe_error),
                                 updated_at: Timestamp::now(),
                             },
-                        )
-                        .await
-                    {
+                        ),
+                    )
+                    .await
+                    .and_then(|result| result.map_err(volume_fleet_err));
+                    if let Err(transition_error) = transition {
                         tracing::error!(volume_id = %id, %transition_error,
                             "failed to persist fleet volume provider error");
                     }
@@ -4977,6 +4990,21 @@ pub(crate) mod tests {
     };
     use std::time::Duration;
     use tarit_store::Store;
+    #[test]
+    fn a_volume_store_outage_is_503_and_rejections_keep_their_status() {
+        let outage = volume_fleet_err(test_runtime().block_on(cluster::refused_fleet_error()));
+        assert_eq!(outage.http_status(), 503, "{outage}");
+        assert!(cluster::is_fleet_outage(&outage), "{outage}");
+        assert_eq!(
+            volume_fleet_err(tarit_fleet::FleetError::NotFound).http_status(),
+            404
+        );
+        assert_eq!(
+            volume_fleet_err(tarit_fleet::FleetError::Conflict("busy".into())).http_status(),
+            409
+        );
+    }
+
     use tower::ServiceExt;
 
     pub(crate) static API_POSTGRES_TEST_LOCK: Mutex<()> = Mutex::new(());
