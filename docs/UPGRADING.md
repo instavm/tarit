@@ -81,20 +81,30 @@ This applies when you start `vmm serve` yourself (see
 - New VMs started after the swap use the new binary. Old ones end on the old
   binary; nothing else is needed for them.
 
-**Move a running VM onto the new binary** (only when compatible):
+**Move a running VM onto the new binary** (only when compatible). The guest
+is stopped from step 1 until the restore in step 5 completes. It must stay
+stopped: anything it did after the snapshot (a disk write it acknowledged, a
+packet it answered) would be missing from the restored VM.
 
-1. Through the old process's socket, take a full snapshot with disks:
-   `{"op":"snapshot","diff":false,"capture_disks":true}`
-   (or `vmm --socket <sock> snapshot`). The VM is paused while it is
-   written. The reply names the file: `{"status":"snapshot","path":...}`.
-2. Check it with the new binary: `vmm snapshot-verify <path>`.
-3. Start a `vmm serve` from the new binary and send `restore` with
+1. Pause it through the old process's socket: `vmm --socket <sock> pause`
+   (`{"op":"pause"}`).
+2. Take a full snapshot with disks: `vmm --socket <sock> snapshot`, which
+   captures disks by default and releases the files to you. Over the raw
+   socket, send `{"op":"snapshot","diff":false,"capture_disks":true}` and then
+   `release_scratch` for each file it names; files left unreleased are VMM
+   scratch and get removed. A VM you paused stays paused.
+3. Check it with the new binary: `vmm snapshot-verify <path>`. If it fails,
+   resume the old process (`vmm --socket <sock> resume`) and stop here.
+4. Stop the old process. This frees the TAP device, which a second process
+   cannot open while the first holds it. Keep the TAP itself (create it
+   persistent) and the disk files.
+5. Start a `vmm serve` from the new binary and send `restore` with
    `snapshot_path`, the network binding (`net`, required when the VM has a
-   NIC) and any inherited volume descriptors (`volumes`).
-4. Stop the old process once the restored VM answers.
+   NIC) and any inherited volume descriptors (`volumes`). If the restore
+   fails, restore the same snapshot with the old binary instead.
 
 What carries over: guest RAM, vCPU and device state, and captured disks. What
-does not: the TAP device (you pass it again in `restore.net`), and open vsock
+does not: the TAP binding (you pass it again in `restore.net`), and open vsock
 streams, which the restored guest sees reset, so in-flight exec and PTY
 sessions end and clients reconnect.
 
@@ -110,12 +120,21 @@ in [vmm/guest/agent/README.md](../vmm/guest/agent/README.md).
 Set these once per node. The production setup in
 [PRODUCTION.md](PRODUCTION.md) already does.
 
-- `TARIT_REAP_ON_SHUTDOWN=false`. It is the default with `TARIT_PRODUCTION=1`.
-  With `true`, stopping taritd stops every VM on the node.
+- `TARIT_REAP_ON_SHUTDOWN=false`. It is the default with `TARIT_PRODUCTION=1`
+  from 0.2.0. With `true`, stopping taritd stops every VM on the node.
+  taritd reads it when it starts, so changing it does not change a taritd
+  that is already running. Before 0.2.0 the default was `true` in every
+  mode: unless the running taritd was started with `false`, its next stop,
+  including the restart into the new release, stops every VM on the node.
+  Drain the node before that first restart, or do it when losing those VMs is
+  acceptable.
 - Run taritd with the unit in `orch/deploy/systemd/taritd.service`
   (`KillMode=process`), so systemd stops only taritd.
 - Set `TARIT_VM_CGROUP_PARENT` (for example `/sys/fs/cgroup/tarit`) so VMMs
-  live outside the taritd unit's cgroup.
+  live outside the taritd unit's cgroup. Set or change it only while the node
+  runs no VMs: re-adoption requires each VMM to be in
+  `<parent>/tarit-<id>`, and a VMM that is not is stopped and its VM marked
+  `error`.
 - Keep `TARIT_SOCKET_DIR`, `TARIT_DB`, `TARIT_NET_STATE` and
   `TARIT_VM_JAIL_BASE` on persistent storage at the same paths. Re-adoption
   reads them.
@@ -165,7 +184,10 @@ compatible way. One node at a time:
 4. Move to the next node.
 
 Nodes of the old and new release share PostgreSQL during the rollout: schema
-changes are additive and old nodes ignore new columns. Peer requests carry a
+changes are additive and old nodes ignore new columns. One consequence: nodes
+older than 0.2.0 do not read cordons, so they still place new VMs on a
+cordoned node. Upgrade them before relying on a cordon, or keep creates away
+from them. Peer requests carry a
 protocol version, and nodes refuse a version they do not speak; the upgrade
 notes say when that changes, and then the rollout should be quick.
 
@@ -221,9 +243,11 @@ upgrade.
 
 A rollback is a downgrade, and older binaries may not read state the newer one
 wrote (network state v3, newer nftables rules, newer snapshots). Roll back only
-a drained node: cordon and drain it, stop taritd once with
-`TARIT_REAP_ON_SHUTDOWN=true` so its warm-pool VMs stop too, install the older
-binaries, start, uncordon.
+a drained node: cordon and drain it (without `--keep-hibernated`), install the
+older binaries, restart taritd with reaping off as usual, uncordon. Warm-pool
+VMs are stopped when taritd starts. Do not stop taritd with reaping on to
+clear the node: a wake or restore can still land on a cordoned node after
+`drain` returns, and that stop would end it.
 Keep the previous binaries until the new release has run for a while.
 
 ## Not available yet

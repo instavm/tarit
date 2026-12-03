@@ -78,7 +78,7 @@ namespace and must derive the tenant ID from its own authenticated customer.
 | `TARIT_PRODUCTION` | bool | `false` | Enforce the strict production configuration gates, including per-VM PID and network namespaces. This does not by itself satisfy every release gate in `PRODUCTION_READINESS.md`. |
 | `TARIT_IMAGE_REQUIRE_SIGNATURE` | bool | `false` | Require registered OCI images to have been verified with the currently configured cosign public key. `TARIT_PRODUCTION=1` requires this setting. Non-admin production creates must name a registered image and cannot fall back to the raw node default rootfs. |
 | `TARIT_IMAGE_COSIGN_KEY` | path | unset | Trusted cosign public key used at image admission. The key is hashed into the immutable image record; rotating the configured key fences images admitted by the old policy until they are explicitly readmitted or the old key is restored. |
-| `TARIT_REAP_ON_SHUTDOWN` | bool | `false` with `TARIT_PRODUCTION=1`, else `true` | On SIGTERM or SIGINT, stop local `vmm serve` children after HTTP drain. When `false`, VMs keep running while taritd is stopped and are re-adopted when it starts; this is how a restart or upgrade keeps VMs (see `docs/UPGRADING.md`). |
+| `TARIT_REAP_ON_SHUTDOWN` | bool | `false` with `TARIT_PRODUCTION=1`, else `true` | On SIGTERM or SIGINT, stop local `vmm serve` children after HTTP drain. When `false`, VMs keep running while taritd is stopped and are re-adopted when it starts; this is how a restart or upgrade keeps VMs (see `docs/UPGRADING.md`). Read at start: a taritd started with `true` (the default in every mode before 0.2.0) still stops its VMs on its next stop. |
 | `TARIT_RDS_CA_FILE` | path | unset | Extra CA bundle for PostgreSQL TLS. This is read by the fleet connector, not by `Config::from_env()`. Empty string is ignored. |
 | `TARIT_ARTIFACT_MIN_REPLICAS` | positive u64 | `1` development, `2` production | Minimum verified available physical copies before a fleet artifact is `ready`. PostgreSQL recomputes existing rows at startup; callers cannot self-declare readiness. |
 | `TARIT_ARTIFACT_MIN_FAILURE_DOMAINS` | positive u64 | `1` development, `2` production | Minimum distinct replica failure-domain labels required for readiness. Must not exceed `TARIT_ARTIFACT_MIN_REPLICAS`. |
@@ -162,7 +162,7 @@ launch and transfers that queue descriptor to the jailed VMM.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
-| `TARIT_VM_CGROUP_PARENT` | absolute path | unset | Dedicated cgroup v2 parent for one `tarit-<vm_id>` child per VM. When set, taritd applies CPU, memory, and PID limits to cold boots, restores, and recovered VMs. |
+| `TARIT_VM_CGROUP_PARENT` | absolute path | unset | Dedicated cgroup v2 parent for one `tarit-<vm_id>` child per VM. When set, taritd applies CPU, memory, and PID limits to cold boots, restores, and recovered VMs. Set or change it only on a node with no running VMs: a VMM outside `<parent>/tarit-<vm_id>` is not re-adopted and is stopped. |
 | `TARIT_VM_CGROUP_PIDS_MAX` | positive u64 | `1024` | Per-VM `pids.max`. Used only with `TARIT_VM_CGROUP_PARENT`. |
 | `TARIT_VM_IO_READ_BPS_MAX` | positive u64 | unset | Per-VM block read bandwidth limit in bytes per second. |
 | `TARIT_VM_IO_WRITE_BPS_MAX` | positive u64 | unset | Per-VM block write bandwidth limit in bytes per second. |

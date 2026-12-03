@@ -109,11 +109,13 @@ sudo systemctl enable --now taritd
 ```
 
 The unit creates the VM cgroup parent `/sys/fs/cgroup/tarit` before each
-start; if you change `TARIT_VM_CGROUP_PARENT`, change the unit to match. It
-uses `KillMode=process`, and production mode defaults
-`TARIT_REAP_ON_SHUTDOWN` to `false`, so `systemctl restart taritd` leaves VMs
-running and taritd re-adopts them when it starts. To stop a node's VMs, drain
-it first ([UPGRADING.md](UPGRADING.md)).
+start; if you change `TARIT_VM_CGROUP_PARENT`, change the unit to match, and
+change it only while the node runs no VMs. It uses `KillMode=process`, and
+production mode defaults `TARIT_REAP_ON_SHUTDOWN` to `false`, so
+`systemctl restart taritd` leaves VMs running and taritd re-adopts them when
+it starts. The setting is read at start: a taritd started with reaping on
+(the default before 0.2.0) still ends its VMs on its next stop, so drain a
+node before its first restart into 0.2.0 ([UPGRADING.md](UPGRADING.md)).
 
 taritd logs to the journal (`journalctl -u taritd`). VMM processes inherit its
 stdout and stderr, so their output goes to the same journal.
