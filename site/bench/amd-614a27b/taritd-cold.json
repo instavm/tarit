@@ -1,0 +1,335 @@
+{
+  "version": "1.1",
+  "timestamp": "2026-12-02T20:43:12.496Z",
+  "environment": {
+    "node": "n/a",
+    "platform": "linux",
+    "arch": "x86_64"
+  },
+  "config": {
+    "iterations": 100,
+    "timeoutMs": 60000,
+    "startupPath": "cold",
+    "maxP99Ms": 5000,
+    "minSuccessPercent": 100.0
+  },
+  "results": [
+    {
+      "provider": "instavm",
+      "mode": "sequential",
+      "iterations": [
+        {
+          "ttiMs": 123
+        },
+        {
+          "ttiMs": 111
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 118
+        },
+        {
+          "ttiMs": 108
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 111
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 108
+        },
+        {
+          "ttiMs": 113
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 120
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 111
+        },
+        {
+          "ttiMs": 111
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 111
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 111
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 112
+        },
+        {
+          "ttiMs": 113
+        },
+        {
+          "ttiMs": 111
+        },
+        {
+          "ttiMs": 111
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 111
+        },
+        {
+          "ttiMs": 114
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 109
+        },
+        {
+          "ttiMs": 110
+        },
+        {
+          "ttiMs": 109
+        }
+      ],
+      "summary": {
+        "ttiMs": {
+          "median": 110,
+          "p95": 113,
+          "p99": 120,
+          "min": 108,
+          "max": 123
+        }
+      },
+      "compositeScore": 98.88,
+      "successRate": 1.0
+    }
+  ]
+}

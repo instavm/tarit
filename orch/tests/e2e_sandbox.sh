@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Real-KVM check of the sandbox API: starts a throwaway single-node taritd and
+# runs tests/sandbox_e2e.py against it through the Python SDK.
+#
+# Stages: exec, files, checkpoints (snapshot tree and rollback), fork (one and
+# several), hibernate, idle (hibernate when unused), and with networking, egress
+# by host name.
+#
+# Build first, as your own user (never under sudo):
+#   make build && sudo make guest
+#
+# Then, as root:
+#   TARIT_KERNEL=guest-assets/vmlinux TARIT_ROOTFS=guest-assets/rootfs.ext4 \
+#     orch/tests/e2e_sandbox.sh
+#
+# Arguments are passed to sandbox_e2e.py, for example `--only exec,files`.
+#
+# Settings:
+#   TARITD_BIN, TARIT_VMM_BIN    binaries; the release builds in this checkout
+#   TARIT_TEST_GUEST_AGENT_BIN   agent installed into the staged rootfs; the one
+#                                built in this checkout. Set it empty to use the
+#                                rootfs as it is.
+#   TARIT_TEST_ENABLE_NET=1      per-VM networking and the egress stage. Needs
+#                                ip, nft, outbound access and TARIT_TEST_UPLINK
+#                                (default: the interface of the default route).
+#   TARIT_TEST_SOCKET_ROOT       where the run directory is made (default /tmp).
+#                                Snapshots are written there: allow a few GiB.
+#   TARIT_TEST_KEEP_DIR=1        keep the run directory, taritd log included.
+#   SANDBOX_E2E_PORT             API port; a free one when unset.
+#   SANDBOX_E2E_PYTHON           interpreter that can import httpx, attrs and
+#                                websockets. Otherwise python3 if it can, else uv.
+set -Eeuo pipefail
+
+ROOT="${ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
+TARITD="${TARITD_BIN:-$ROOT/orch/target/release/taritd}"
+VMM="${TARIT_VMM_BIN:-$ROOT/vmm/target/release/vmm}"
+KERNEL="${TARIT_KERNEL:?set TARIT_KERNEL to a KVM guest kernel}"
+ROOTFS="${TARIT_ROOTFS:?set TARIT_ROOTFS to an ext4 rootfs with the guest agent as init}"
+GUEST_AGENT_BIN="${TARIT_TEST_GUEST_AGENT_BIN-$ROOT/vmm/guest/agent/vmm-agent}"
+SOCKET_ROOT="${TARIT_TEST_SOCKET_ROOT:-/tmp}"
+ENABLE_NET="${TARIT_TEST_ENABLE_NET:-0}"
+PORT="${SANDBOX_E2E_PORT:-}"
+KEY="sandbox-e2e-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+for required in cp curl python3 setsid od; do
+  command -v "$required" >/dev/null || fail "missing $required"
+done
+[ "$(id -u)" -eq 0 ] || fail "run as root: staging the rootfs and KVM need it"
+[ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] || fail "/dev/kvm is unavailable"
+[ -x "$TARITD" ] || fail "taritd not found at $TARITD; run 'make build' as your own user"
+[ -x "$VMM" ] || fail "vmm not found at $VMM; run 'make build' as your own user"
+[ -r "$KERNEL" ] || fail "kernel not readable: $KERNEL"
+[ -r "$ROOTFS" ] || fail "rootfs not readable: $ROOTFS"
+[ -z "$GUEST_AGENT_BIN" ] || [ -x "$GUEST_AGENT_BIN" ] ||
+  fail "guest agent not found at $GUEST_AGENT_BIN; run 'make build', or set TARIT_TEST_GUEST_AGENT_BIN= to use the rootfs as it is"
+
+UPLINK="${TARIT_TEST_UPLINK:-}"
+if [ "$ENABLE_NET" = 1 ]; then
+  for required in ip nft; do
+    command -v "$required" >/dev/null || fail "TARIT_TEST_ENABLE_NET=1 needs $required"
+  done
+  if [ -z "$UPLINK" ]; then
+    UPLINK=$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+  fi
+  [ -n "$UPLINK" ] || fail "no default route; set TARIT_TEST_UPLINK"
+fi
+
+if [ -z "$PORT" ]; then
+  PORT=$(python3 - <<'PY'
+import socket
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    print(listener.getsockname()[1])
+PY
+)
+fi
+BASE_URL="http://127.0.0.1:$PORT"
+
+DIR=$(mktemp -d "$SOCKET_ROOT/tarit-sandbox-e2e.XXXXXX")
+chmod 700 "$DIR"
+mkdir -m 700 "$DIR/sockets" "$DIR/runtime"
+ROOTFS_MOUNT=""
+TARITD_PID=""
+STATUS=1
+
+cleanup() {
+  if [ -n "$ROOTFS_MOUNT" ] && mountpoint -q "$ROOTFS_MOUNT"; then
+    umount "$ROOTFS_MOUNT" || true
+  fi
+  if [ -n "$TARITD_PID" ] && kill -0 -- "-$TARITD_PID" 2>/dev/null; then
+    kill -TERM -- "-$TARITD_PID" 2>/dev/null || true
+    for _ in $(seq 1 100); do
+      kill -0 -- "-$TARITD_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL -- "-$TARITD_PID" 2>/dev/null || true
+  fi
+  [ -z "$TARITD_PID" ] || wait "$TARITD_PID" 2>/dev/null || true
+  if [ "$STATUS" -ne 0 ] && [ -f "$DIR/taritd.log" ]; then
+    echo "--- last lines of $DIR/taritd.log" >&2
+    tail -80 "$DIR/taritd.log" >&2
+  fi
+  if [ "${TARIT_TEST_KEEP_DIR:-0}" = 1 ]; then
+    echo "kept run directory $DIR" >&2
+  else
+    find "$DIR" -depth -delete 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "== stage rootfs"
+STAGED_ROOTFS="$DIR/rootfs.ext4"
+cp --reflink=auto --sparse=always -- "$ROOTFS" "$STAGED_ROOTFS"
+if [ -n "$GUEST_AGENT_BIN" ]; then
+  # The exec and file endpoints need the agent from the same build as the VMM.
+  for required in e2fsck install mount mountpoint umount; do
+    command -v "$required" >/dev/null || fail "missing $required"
+  done
+  ROOTFS_MOUNT="$DIR/rootfs-mount"
+  mkdir -m 700 "$ROOTFS_MOUNT"
+  mount -o loop,rw "$STAGED_ROOTFS" "$ROOTFS_MOUNT"
+  install -D -m 0755 "$GUEST_AGENT_BIN" "$ROOTFS_MOUNT/usr/sbin/vmm-agent"
+  sync -f "$ROOTFS_MOUNT/usr/sbin/vmm-agent"
+  umount "$ROOTFS_MOUNT"
+  ROOTFS_MOUNT=""
+  e2fsck -pf "$STAGED_ROOTFS" >/dev/null || [ $? -le 1 ] || fail "staged rootfs did not pass e2fsck"
+  echo "   installed $GUEST_AGENT_BIN as /usr/sbin/vmm-agent"
+else
+  echo "   using the rootfs as it is"
+fi
+chmod 0444 "$STAGED_ROOTFS"
+
+echo "== start taritd on $BASE_URL (net=$ENABLE_NET${UPLINK:+ uplink=$UPLINK})"
+SERVER_ENV=(
+  "TARIT_API_KEY=$KEY"
+  "TARIT_LISTEN=127.0.0.1:$PORT"
+  "TARIT_VMM_BIN=$VMM"
+  "TARIT_KERNEL=$KERNEL"
+  "TARIT_ROOTFS=$STAGED_ROOTFS"
+  "TARIT_ROOTFS_READONLY=0"
+  "TARIT_ENABLE_NET=$ENABLE_NET"
+  "TARIT_SOCKET_DIR=$DIR/sockets"
+  "TARIT_DB=$DIR/fleet.db"
+  "TARIT_IMAGES_DIR=$DIR/images"
+  "TARIT_CONFIG=$DIR/none.toml"
+  "TARIT_WARM_POOL=0"
+  "TARIT_MAX_VMS=16"
+  "TARIT_REAP_ON_SHUTDOWN=true"
+  "TARIT_PRODUCTION=0"
+  "RUST_LOG=${RUST_LOG:-taritd=info,vmm_core=info}"
+  "TMPDIR=$DIR/runtime"
+)
+[ -z "$UPLINK" ] || SERVER_ENV+=("TARIT_UPLINK=$UPLINK")
+setsid env "${SERVER_ENV[@]}" "$TARITD" serve >>"$DIR/taritd.log" 2>&1 &
+TARITD_PID=$!
+
+for _ in $(seq 1 120); do
+  curl -fsS --max-time 1 "$BASE_URL/health" >/dev/null 2>&1 && break
+  kill -0 "$TARITD_PID" 2>/dev/null || fail "taritd exited during startup"
+  sleep 0.25
+done
+curl -fsS --max-time 2 "$BASE_URL/health" >/dev/null || fail "taritd did not become healthy"
+
+echo "== run sandbox_e2e.py"
+ARGS=()
+[ "$ENABLE_NET" != 1 ] || ARGS+=(--net)
+ARGS+=("$@")
+export TARIT_URL="$BASE_URL" TARIT_API_KEY="$KEY"
+# Root-owned bytecode in the checkout would get in the way of later builds.
+export PYTHONDONTWRITEBYTECODE=1
+SCRIPT="$ROOT/orch/tests/sandbox_e2e.py"
+PYTHON="${SANDBOX_E2E_PYTHON:-python3}"
+set +e
+if PYTHONPATH="$ROOT/sdk/python" "$PYTHON" -c 'import httpx, attrs, websockets, tarit_sdk.sandbox' 2>/dev/null; then
+  PYTHONPATH="$ROOT/sdk/python" "$PYTHON" "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"}
+  STATUS=$?
+elif command -v uv >/dev/null; then
+  # --no-project: this runs as root and must not leave a lock file or an environment in the checkout.
+  PYTHONPATH="$ROOT/sdk/python" uv run --no-project --python '>=3.11' \
+    --with 'httpx>=0.23.1,<0.29.0' --with 'attrs>=22.2.0' --with 'websockets>=15,<16' python "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"}
+  STATUS=$?
+else
+  echo "FAIL: $PYTHON cannot import httpx, attrs and websockets, and uv is not installed" >&2
+  echo "      install them (pip install httpx attrs websockets) or set SANDBOX_E2E_PYTHON" >&2
+  STATUS=1
+fi
+set -e
+exit "$STATUS"

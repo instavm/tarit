@@ -1,11 +1,16 @@
+mod activity;
+mod agent_session;
 mod api;
 mod audit;
 mod autoscale;
+mod checkpoints;
 mod cli;
 mod cluster;
 mod config;
 mod disk;
+mod egress_names;
 mod gateway;
+mod idle;
 mod image;
 mod internal;
 mod metrics;
@@ -15,6 +20,7 @@ mod ops;
 mod peer;
 mod peer_tls;
 mod pty;
+mod sandbox_api;
 mod scheduler;
 mod share_gateway;
 mod shares;
@@ -27,7 +33,7 @@ mod warmpool;
 use anyhow::Context;
 use api::{router, AppState};
 use clap::Parser;
-use config::{Config, PtyConnectionLimits};
+use config::{AgentLimits, Config, PtyConnectionLimits};
 use peer::PeerClient;
 use scheduler::Scheduler;
 use std::collections::{HashMap, HashSet};
@@ -48,6 +54,9 @@ const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 const STORE_QUEUE_CAPACITY: usize = 8_192;
+/// Heartbeat ticks (5 s each) between sweeps that drop the snapshot locators
+/// of retired nodes, about once a minute.
+const RETIRED_HOST_SNAPSHOT_PURGE_TICKS: u32 = 12;
 
 #[derive(Clone)]
 struct ShutdownCoordinator {
@@ -89,12 +98,15 @@ async fn main() -> anyhow::Result<()> {
     if cli.runs_server() {
         init_tracing();
         raise_open_file_limit();
-        let preflight_taps = net::startup_preflight().context(
-            "contain pre-existing Tarit TAPs before configuration, database, image, or VM discovery",
-        )?;
+        // Refuse an invalid configuration before touching any TAP: a refused
+        // start leaves running guests exactly as a stopped taritd does, with
+        // their installed rules, instead of taking every TAP down.
         let config = Config::from_env().context("load config")?;
         let pty_limits = PtyConnectionLimits::from_env().context("load PTY connection limits")?;
-        run_server(config, preflight_taps, pty_limits).await
+        let agent_limits = AgentLimits::from_env().context("load guest agent limits")?;
+        let preflight_taps = net::startup_preflight()
+            .context("contain pre-existing Tarit TAPs before database, image, or VM discovery")?;
+        run_server(config, preflight_taps, pty_limits, agent_limits).await
     } else {
         cli::run_client(cli).await
     }
@@ -178,7 +190,7 @@ fn reconcile_legacy_creating_records(
             })?;
         record.status = VmStatus::Error;
         record.revision = fenced_revision;
-        record.updated_at = chrono::Utc::now();
+        record.updated_at = tarit_types::Timestamp::now();
         persist_startup_vm_observation(
             store,
             record,
@@ -212,7 +224,7 @@ fn backfill_legacy_runtime_layouts(
                 record.id
             )
         })?;
-        record.updated_at = chrono::Utc::now();
+        record.updated_at = tarit_types::Timestamp::now();
         persist_startup_vm_observation(
             store,
             record,
@@ -231,6 +243,7 @@ async fn run_server(
     mut config: Config,
     preflight_taps: Vec<String>,
     pty_limits: PtyConnectionLimits,
+    agent_limits: AgentLimits,
 ) -> anyhow::Result<()> {
     tracing::info!(
         listen = %config.listen,
@@ -238,6 +251,10 @@ async fn run_server(
         reap_on_shutdown = config.reap_on_shutdown,
         "starting taritd"
     );
+    if let Some(warning) = config::insecure_peer_http_warning(&config) {
+        tracing::warn!("{warning}");
+        eprintln!("WARNING: {warning}");
+    }
 
     // Bind every configured listener before startup begins. Dropping this local
     // releases all sockets if any subsequent setup step fails.
@@ -355,7 +372,7 @@ async fn run_server(
                     );
                 }
             };
-            vm.updated_at = chrono::Utc::now();
+            vm.updated_at = tarit_types::Timestamp::now();
             if recoverable_hibernation.is_some() {
                 vm.runtime_layout = None;
                 vm.socket_path = None;
@@ -366,6 +383,22 @@ async fn run_server(
                 tracing::warn!(vm = %failure.id, reason = %failure.reason,
                     "startup reconciliation fenced an unrecoverable VM record");
             }
+            let confirmed_end = supervisor
+                .runtime_stopped_at(vm.id)
+                .context("recover confirmed runtime death boundary")?;
+            // An unadoptable runtime without a death journal has an unknown
+            // crash tail. Do not charge downtime up to startup observation.
+            let end = match confirmed_end {
+                Some(end) => Some(end),
+                None => store
+                    .get_billing_watermark(vm.id)
+                    .context("read unconfirmed runtime usage tail")?,
+            };
+            if let Some(end) = end {
+                store
+                    .freeze_billing_end(vm.id, end)
+                    .context("freeze recovered runtime usage before terminal publication")?;
+            }
             persist_startup_vm_observation(
                 &store,
                 vm,
@@ -375,6 +408,9 @@ async fn run_server(
                     "persist terminal status for startup-reconciled VM"
                 },
             )?;
+            supervisor
+                .clear_runtime_stopped(vm.id)
+                .context("retire finalized runtime death boundary")?;
         }
         for vm in &persisted_vms {
             if vm.host_id == config.host_id
@@ -473,7 +509,7 @@ async fn run_server(
             free_vcpus: cap.free_vcpus,
             free_memory_mib: cap.free_memory_mib,
             healthy: true,
-            last_heartbeat: chrono::Utc::now(),
+            last_heartbeat: tarit_types::Timestamp::now(),
         };
         store.upsert_host(&host).ok();
     }
@@ -487,7 +523,7 @@ async fn run_server(
         Arc::new(RwLock::new(HashMap::new()));
     {
         let mut c = vm_cache.write().unwrap();
-        let now = chrono::Utc::now();
+        let now = tarit_types::Timestamp::now();
         // Deleted VMs past the cache grace are only kept on disk (see
         // usage::evict_stopped_vms_from_cache).
         for vm in persisted_vms
@@ -606,6 +642,12 @@ async fn run_server(
         lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
         terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
         pty_registry: Arc::new(pty::PtyRegistry::new(pty_limits)),
+        activity: Arc::new(activity::VmActivity::new(agent_limits.sessions_per_vm)),
+        agent_limits,
+        egress_names: Arc::new(egress_names::EgressNames::new(
+            Arc::new(egress_names::DnsLookup::new(&config.guest_dns)),
+            egress_names::EgressDnsLimits::from_env().context("load egress DNS settings")?,
+        )),
         supervisor: Arc::clone(&supervisor),
         scheduler: scheduler.clone(),
         peer: Arc::new(peer),
@@ -710,6 +752,8 @@ async fn run_server(
     );
     let vm_exit_reconciler = spawn_vm_exit_reconciler(state.clone(), shutdown_rx.clone());
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
+    let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
+    let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
@@ -723,6 +767,8 @@ async fn run_server(
             outbox_flusher,
             Some(vm_exit_reconciler),
             Some(artifact_gc),
+            Some(idle_reaper),
+            Some(egress_refresher),
             Some(artifact_repair),
             Some(shutdown_signal_task),
         ],
@@ -882,13 +928,13 @@ fn spawn_artifact_gc(
             };
             if let Some(fleet) = state.fleet.as_ref() {
                 let mut removed_ids = HashSet::new();
-                let minimum_age = chrono::Duration::seconds(
+                let minimum_age = time::SignedDuration::seconds(
                     i64::try_from(state.config.disk_pressure.artifact_min_age_secs)
                         .unwrap_or(i64::MAX),
                 );
                 for snapshot in &snapshots {
                     if snapshot.host_id != state.config.host_id
-                        || chrono::Utc::now() - snapshot.created_at < minimum_age
+                        || tarit_types::Timestamp::now() - snapshot.created_at < minimum_age
                     {
                         continue;
                     }
@@ -1004,7 +1050,7 @@ fn spawn_artifact_repair(
                         &state.config.host_id,
                         state.config.host_session_id,
                         &state.config.zone,
-                        chrono::Utc::now() + chrono::Duration::seconds(30),
+                        tarit_types::Timestamp::now() + time::SignedDuration::seconds(30),
                     )
                     .await
                 {
@@ -1031,7 +1077,7 @@ fn spawn_artifact_repair(
                                 &renew_host,
                                 renew_session,
                                 lease_token,
-                                chrono::Utc::now() + chrono::Duration::seconds(30),
+                                tarit_types::Timestamp::now() + time::SignedDuration::seconds(30),
                             )
                             .await
                         {
@@ -1748,6 +1794,7 @@ fn spawn_fleet_sync(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut ticks_since_purge = 0_u32;
         loop {
             tokio::select! {
                 biased;
@@ -1768,13 +1815,22 @@ fn spawn_fleet_sync(
                 tracing::warn!("fleet heartbeat failed");
                 continue;
             }
-            if let Err(error) = fleet
-                .refresh_artifact_replication_health(
-                    chrono::Utc::now() - chrono::Duration::seconds(15),
-                )
-                .await
-            {
+            if let Err(error) = fleet.refresh_artifact_replication_health().await {
                 tracing::warn!(%error, "fleet artifact health reconciliation failed");
+            }
+            ticks_since_purge += 1;
+            if ticks_since_purge >= RETIRED_HOST_SNAPSHOT_PURGE_TICKS {
+                ticks_since_purge = 0;
+                match fleet.purge_retired_host_snapshots().await {
+                    Ok(0) => {}
+                    Ok(removed) => tracing::info!(
+                        removed,
+                        "dropped snapshot locators of retired (deregistered) nodes"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%error, "retired node snapshot locator cleanup failed")
+                    }
+                }
             }
             match fleet.list_hosts().await {
                 Ok(hosts) => {
@@ -1877,7 +1933,7 @@ mod tests {
 
     #[test]
     fn artifact_gc_uses_persisted_runtime_layout_paths() {
-        let now = chrono::Utc::now();
+        let now = tarit_types::Timestamp::now();
         let persisted_overlay = PathBuf::from("/old-layout/overlays/vm.cow");
         let persisted_jail = PathBuf::from("/old-layout/jails/vm");
         let vm = tarit_types::VmRecord {
@@ -1919,7 +1975,7 @@ mod tests {
         socket_path: PathBuf,
         pid: Option<u32>,
     ) -> tarit_types::VmRecord {
-        let now = chrono::Utc::now();
+        let now = tarit_types::Timestamp::now();
         tarit_types::VmRecord {
             id,
             host_id: config.host_id.clone(),
@@ -2226,9 +2282,14 @@ mod tests {
         config.net_state_path = root.join("net-state.json");
         config.ssh_gateway_host_key_path = root.join("ssh-host");
 
-        let error = run_server(config, Vec::new(), PtyConnectionLimits::default())
-            .await
-            .unwrap_err();
+        let error = run_server(
+            config,
+            Vec::new(),
+            PtyConnectionLimits::default(),
+            AgentLimits::default(),
+        )
+        .await
+        .unwrap_err();
 
         assert!(error
             .to_string()
@@ -2759,9 +2820,12 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
+            async_execution_limits: Default::default(),
             execution_retention_hours: 24,
             max_concurrent_snapshots: 2,
             api_requests_per_second: 10_000,
@@ -2789,6 +2853,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 1_000,
             share_idle_timeout_secs: 1,
+            share_private_forward_headers: None,
         }
     }
 
@@ -2810,6 +2875,9 @@ mod tests {
             lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
             terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
             pty_registry: Arc::new(pty::PtyRegistry::default()),
+            activity: Default::default(),
+            agent_limits: Default::default(),
+            egress_names: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

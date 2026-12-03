@@ -17,6 +17,8 @@ kernel from checksum-pinned source. The loader also supports user-supplied
 ### Build Commands
 
 ```sh
+cd vmm  # from the repository root
+
 # Development build (debug)
 cargo build --workspace
 
@@ -69,7 +71,7 @@ cargo fmt --all -- --check
 
 ### `vmm run` (`start`): Boot a fresh VM
 
-```sh
+```text
 vmm run [--kernel <PATH>] [OPTIONS]
 ```
 
@@ -105,7 +107,7 @@ vmm run --kernel ../guest-assets/vmlinux --initramfs guest/initramfs.cpio.gz \
 
 ### `vmm create`: Boot a VM inside `vmm serve` (via API)
 
-```sh
+```text
 vmm create [--kernel <PATH>] [OPTIONS] [--socket <PATH>]
 ```
 
@@ -128,18 +130,22 @@ Non-interactive commands fail with an install command instead of prompting.
 
 ### `vmm kernel install`: Install the pinned kernel
 
-```sh
+```text
 vmm kernel install [--output <PATH>] [--force]
 ```
 
 The command downloads the version and URL embedded at build time, requires
 HTTPS, verifies the embedded SHA-256, and installs with an atomic rename.
-`TARIT_KERNEL` overrides the default path. `--force` replaces a regular file
+The default cache stores each build under `kernels/<linux-version>/<sha256>/vmlinux`.
+A matching installation at the previous version-only path is still usable offline.
+After upgrading, run `vmm kernel install` as the account that starts the VMM to
+install a changed pin before starting guests non-interactively. An older binary
+can continue using its installed kernel. `TARIT_KERNEL` overrides the default path. `--force` replaces a regular file
 whose checksum is wrong; symlinks and non-regular files are rejected.
 
 ### `vmm serve` (`server`): Start the API server
 
-```sh
+```text
 vmm serve [OPTIONS] [--socket <PATH>]
 ```
 
@@ -170,7 +176,7 @@ require `--cgroup`. `--cgroup-memory-max` accepts bytes or K/M/G/T suffixes.
 
 ### `vmm restore` (`load`): Restore from snapshot
 
-```sh
+```text
 vmm restore --snapshot <PATH> [OPTIONS]
 ```
 
@@ -183,17 +189,17 @@ vmm restore --snapshot <PATH> [OPTIONS]
 
 ### `vmm snapshot` (`snap`): Snapshot a running VM (via API)
 
-```sh
+```text
 vmm snapshot [--diff] [--socket <PATH>]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--diff` | off | Create a diff snapshot |
+| `--diff` | off | Capture changed RAM against a usable parent, or a full snapshot on the first capture. |
 
 ### `vmm snapshot-verify`: Check a full snapshot file offline
 
-```sh
+```text
 vmm snapshot-verify [--record] <PATH>
 ```
 
@@ -221,13 +227,13 @@ failed check exits non-zero and records nothing.
 
 ### `vmm status` (`info`): Show VM status
 
-```sh
+```text
 vmm status [--socket <PATH>]
 ```
 
 ### `vmm exec` (`run-in`): Execute a command in a guest
 
-```sh
+```text
 vmm exec <COMMAND> [--timeout <MS>] [--socket <PATH>]
 ```
 
@@ -238,7 +244,7 @@ vmm exec <COMMAND> [--timeout <MS>] [--socket <PATH>]
 
 ### `vmm attach-pty`: Attach an interactive PTY
 
-```sh
+```text
 vmm attach-pty [--shell <SHELL>] [--socket <PATH>]
 ```
 
@@ -248,13 +254,13 @@ vmm attach-pty [--shell <SHELL>] [--socket <PATH>]
 
 ### `vmm stop` (`kill`): Stop a VM
 
-```sh
+```text
 vmm stop [--socket <PATH>]
 ```
 
 ### `vmm gc`: Remove orphaned VMM scratch files
 
-```sh
+```text
 vmm gc [--dir /tmp] [--max-age <SECS>]
 ```
 
@@ -270,21 +276,21 @@ are preserved.
 
 ### `vmm pause` / `vmm resume`: Pause/resume a VM
 
-```sh
+```text
 vmm pause [--socket <PATH>]
 vmm resume [--socket <PATH>]
 ```
 
 ### `vmm suspend`: Pause and release resident guest RAM
 
-```sh
+```text
 vmm suspend [--socket <PATH>]
 vmm resume [--socket <PATH>]
 ```
 
 ### `vmm update-egress` (`egress`): Update egress policy on a live VM
 
-```sh
+```text
 vmm update-egress --allow <RULE>... [--allow-existing] [--socket <PATH>]
 ```
 
@@ -301,7 +307,7 @@ vmm update-egress --allow 10.0.0.0/8:443/tcp --allow 8.8.8.8/32:53/udp
 
 ### `vmm pull` (`oci-pull`): Pull an OCI image and convert to ext4
 
-```sh
+```text
 vmm pull <IMAGE_REF> --output <PATH> [--size <MIB>] [--auth <PATH>] [--agent <PATH>]
 ```
 
@@ -352,8 +358,11 @@ The API server listens on a Unix domain socket and accepts **length-prefixed JSO
 [4-byte big-endian length][JSON body]
 ```
 
-Each connection handles one request → one response, except `attach_pty`, which
-switches the connection to stream framing.
+Each connection handles one request → one response, except `attach_pty` and
+`attach_agent`, which switch the connection to stream framing. During a guest exec, `status` can
+read the current VM state and uptime. The VMM serializes other framed commands,
+with room for one waiting command. If that queue fills, the next command
+receives an error before it starts.
 
 The maximum accepted frame body is 16 MiB. The server creates a missing socket
 parent directory with mode `0700`, sets the socket node to mode `0600`, and
@@ -436,7 +445,7 @@ Optional fields may be `null` or omitted when using the shared wire types.
 ```json
 { "op": "snapshot", "diff": false }
 ```
-Set `diff` to `true` to request a diff snapshot.
+Set `diff` to `true` to request a diff against a usable parent. A first diff request without a parent produces a full snapshot.
 
 #### `restore`: Restore from a snapshot file
 ```json
@@ -474,6 +483,14 @@ Linux network API. Restore does not require `iproute2` in the guest image.
 ```
 `cols` and `rows` are required. `shell` is optional.
 
+#### `attach_agent`: Open a guest agent session
+```json
+{ "op": "attach_agent" }
+```
+The connection becomes a relay to the guest agent for one command or file
+operation. Sessions run concurrently and do not queue behind `exec`. The frame
+protocol is described under "Agent sessions" in `docs/INTEGRATION.md`.
+
 #### `update_egress`: Update egress policy on a live VM
 ```json
 {
@@ -484,9 +501,11 @@ Linux network API. Restore does not require `iproute2` in the guest image.
 ```
 Rules are `cidr:port/proto`, `cidr:port`, or bare `cidr`. The default protocol
 for `cidr:port` is `tcp`. Bare `cidr` allows any protocol and port.
-`allow_existing` defaults to `false`. When `vmm serve` entered a network
-namespace with `--netns`, the handler applies the rules. Otherwise it validates
-and reports the rule count without applying host-wide rules.
+`allow_existing` defaults to `false`. The handler validates the rules and
+reports the rule count without applying them. When `vmm serve` entered a
+network namespace with `--netns`, it returns an error instead, because the
+VMM's seccomp filters do not let it run `nft`. Apply egress policy through
+`taritd`, which enforces it on the host.
 
 #### `status`: Return VM health and configuration
 ```json
@@ -500,7 +519,7 @@ and exclude boot RAM. `requested_size_mib` grows or shrinks (`0` unplugs all)
 and must be a multiple of `block_size_mib`, at most `total_size_mib`.
 `wait_timeout_ms` (optional, at most 60000) waits until plugged equals
 requested. See `docs/memory-growth.md` at the repository root.
-```json
+```jsonl
 { "op": "memory_hotplug_status" }
 { "op": "set_memory_hotplug", "requested_size_mib": 2048, "wait_timeout_ms": 30000 }
 ```
@@ -521,7 +540,7 @@ All responses are JSON objects with a `status` field:
 | `memory_hotplug` | `total_size_mib`, `block_size_mib`, `plugged_size_mib`, `requested_size_mib`, `boot_memory_mib` | `memory_hotplug_status`, `set_memory_hotplug` |
 | `err` | `msg` | Any non-PTY request |
 
-```json
+```jsonl
 { "status": "ok" }
 { "status": "snapshot", "path": "/tmp/vmm-vm-1.snap" }
 { "status": "restored" }
@@ -540,7 +559,9 @@ Bad JSON returns `{"status":"err","msg":"bad request: ..."}`. A handler panic
 is caught and returned as `{"status":"err","msg":"internal error: ..."}`.
 
 `attach_pty` returns no JSON response. After the request, the connection uses
-the PTY frame protocol described in `docs/ssh-pty.md`.
+the PTY frame protocol described in `docs/ssh-pty.md`. `attach_agent` returns
+no JSON response either; a failure to open the session arrives as one session
+`ERROR` frame.
 
 ### Client Example (Python)
 

@@ -22,8 +22,7 @@ types.
 - **Isolation.** Each sandbox is a KVM guest with its own kernel. The VMM
   runs each thread under its own seccomp profile. With taritd's VM jail
   configured, each VMM also gets its own uid, PID namespace, network
-  namespace and cgroup. See [SECURITY.md](SECURITY.md) for what this does
-  and does not cover.
+  namespace and cgroup. [Security model](SECURITY.md)
 - **Fast creates.** taritd keeps warm pools of VMs restored from a golden
   snapshot, one for each registered image and for each VM shape in use, so
   most creates return in a few milliseconds. An image can carry a command
@@ -33,12 +32,14 @@ types.
   writable disk. A checkpoint after the first pauses the guest only for
   memory changed since the previous one, and still restores on its own.
   Live snapshots keep the guest running until a short final stop.
-- **Fork.** A running VM can be forked. Children share its memory until
-  they write to it, and on a reflink filesystem its disk too.
-- **Images.** Any OCI or Docker image can become a VM root filesystem,
-  without root through a local Docker/Podman engine (`taritd image build`,
-  `vmm pull`). Registry conversion using only skopeo/umoci requires ownership
-  privileges; an explicit registry auth file cannot be forwarded to the engine.
+- **Fork.** Fork a running VM at one RAM, device and disk checkpoint. Each child
+  resumes the captured processes with independent lazy RAM and a private disk
+  overlay. Before admitting requests, taritd waits for guest repair. Workloads
+  with cached keys or PRNG state need a [post-fork hook](vmm/guest/agent/README.md#post-fork-repair).
+- **Images.** Build an ext4 root filesystem from a Linux container image without
+  root through a local Docker or Podman engine (`taritd image build`, `vmm pull`).
+  Converting straight from a registry with skopeo/umoci needs root; an explicit
+  registry auth file cannot be passed to the engine.
 - **Network.** With taritd's networking on, each VM gets its own TAP and
   address, and outbound traffic is denied unless allowed.
 - **Access.** Commands run over vsock; there are also PTYs, an SSH
@@ -78,7 +79,7 @@ The quickstart is layered. Layer 1 gets your code running in a microVM. Layer 2
 adds snapshots, suspend, and restore. Layer 3 runs a managed fleet with the
 orchestrator. Take only the layer you need.
 
-You need a Linux host with KVM (`/dev/kvm`) and a Rust toolchain. Running
+You need a Linux host with KVM (`/dev/kvm`) and a Rust toolchain. The Makefile also requires Python 3 to build the VMM. Running
 microVMs needs root (or membership in the `kvm` group), so the commands use
 `sudo`.
 
@@ -86,7 +87,8 @@ microVMs needs root (or membership in the `kvm` group), so the commands use
 
 ```sh
 git clone https://github.com/instavm/tarit && cd tarit
-sudo make install      # build + install vmm, taritd, and the guest agent
+make build             # compile vmm, taritd, and the guest agent as your regular user
+sudo make install      # copy the prebuilt artifacts into system locations
 sudo make guest        # one-time: fetch a verified guest kernel + pull an Ubuntu rootfs
 ```
 
@@ -102,7 +104,7 @@ sudo vmm serve --socket /tmp/vm.sock &
 sudo vmm --socket /tmp/vm.sock create --kernel guest-assets/vmlinux --rootfs guest-assets/rootfs.ext4
 sleep 12                                             # let the guest boot and dial the agent
 sudo vmm --socket /tmp/vm.sock exec "uname -a"
-sudo vmm --socket /tmp/vm.sock stop
+sudo vmm --socket /tmp/vm.sock stop                  # skip this if continuing to Layer 2
 ```
 
 For a kernel-only install, run `sudo vmm kernel install`. Interactive
@@ -110,12 +112,19 @@ For a kernel-only install, run `sudo vmm kernel install`. Interactive
 `--kernel` is omitted. Non-interactive commands require `--kernel` or a prior
 install.
 
-Only want the hypervisor? `sudo make install-vmm` installs just `vmm`.
+Only want the hypervisor? Run `make vmm` as your regular user, then
+`sudo make install-vmm` to install just `vmm`. Install targets only copy prebuilt
+artifacts and fail with build guidance if an artifact is missing or older than
+the sources it was built from (for example after a `git pull` without `make
+build`); they never run Cargo or the guest compiler under sudo. If you build
+with nondefault VMM features (including `VMM_FEATURES=` for a host-only build),
+pass the same `VMM_FEATURES` to the install target.
 
 ### Layer 2: snapshot, suspend, restore
 
 Drive the same socket to capture and move VM state. A full snapshot writes memory
-plus device state; `--diff` writes only dirty pages. Suspend releases resident
+and device state with the writable disks by default. With a usable parent,
+`--diff` writes the changed RAM pages. Suspend releases resident
 guest RAM; resume brings it back. Restore boots a fresh VMM from a snapshot.
 Snapshots include the architectural and host-advertised KVM paravirtual MSR
 state used by the guest. Restore validates that state against the destination
@@ -170,6 +179,8 @@ Then create and drive VMs over HTTP, and scale to a multi-node cluster:
   [orch/docs/CONFIGURATION.md](orch/docs/CONFIGURATION.md)
 - Architecture and HTTP API: [orch/docs/ARCHITECTURE.md](orch/docs/ARCHITECTURE.md),
   [orch/docs/API.md](orch/docs/API.md)
+- Sandboxes for agents (exec, files, checkpoints, forks, idle sleep, egress):
+  [orch/docs/SANDBOX.md](orch/docs/SANDBOX.md), SDKs in [sdk/README.md](sdk/README.md)
 - Multi-node cluster, failover, autoscaling: [orch/docs/RESILIENCE.md](orch/docs/RESILIENCE.md),
   [orch/docs/AUTOSCALING.md](orch/docs/AUTOSCALING.md)
 - Usage stats and audit trail: [orch/docs/USAGE-AND-AUDIT.md](orch/docs/USAGE-AND-AUDIT.md)
@@ -196,6 +207,8 @@ tested, and consumed on its own. Both depend on `proto/` for the wire types.
   [orch/docs/CONFIGURATION.md](orch/docs/CONFIGURATION.md)
 - Orchestrator architecture + API: [orch/docs/ARCHITECTURE.md](orch/docs/ARCHITECTURE.md),
   [orch/docs/API.md](orch/docs/API.md)
+- Sandboxes for agents, with the SDKs: [orch/docs/SANDBOX.md](orch/docs/SANDBOX.md),
+  [sdk/README.md](sdk/README.md)
 - Resilience and scale (tested scenarios): [orch/docs/RESILIENCE.md](orch/docs/RESILIENCE.md)
 - Usage stats and audit trail: [orch/docs/USAGE-AND-AUDIT.md](orch/docs/USAGE-AND-AUDIT.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -208,7 +221,7 @@ tested, and consumed on its own. Both depend on `proto/` for the wire types.
 
 ## Self-hosting
 
-Self-hosting has been tested on AWS and GCP. Azure support is coming soon.
+Tarit has run on AWS, GCP and Azure hosts with KVM access. [Release status](PRODUCTION_READINESS.md)
 
 ## License
 

@@ -84,7 +84,8 @@ def sync_detailed(
     """Compare-and-swap durable desired egress policy
 
      Persists the policy before applying it. For a hibernated VM it is installed during network
-    provisioning before the resumed guest starts.
+    provisioning before the resumed guest starts. Entries use the grammar described for PATCH
+    /v1/egress/vm/{id}, host names included.
 
     Args:
         id (UUID):
@@ -119,7 +120,8 @@ def sync(
     """Compare-and-swap durable desired egress policy
 
      Persists the policy before applying it. For a hibernated VM it is installed during network
-    provisioning before the resumed guest starts.
+    provisioning before the resumed guest starts. Entries use the grammar described for PATCH
+    /v1/egress/vm/{id}, host names included.
 
     Args:
         id (UUID):
@@ -149,7 +151,8 @@ async def asyncio_detailed(
     """Compare-and-swap durable desired egress policy
 
      Persists the policy before applying it. For a hibernated VM it is installed during network
-    provisioning before the resumed guest starts.
+    provisioning before the resumed guest starts. Entries use the grammar described for PATCH
+    /v1/egress/vm/{id}, host names included.
 
     Args:
         id (UUID):
@@ -182,7 +185,8 @@ async def asyncio(
     """Compare-and-swap durable desired egress policy
 
      Persists the policy before applying it. For a hibernated VM it is installed during network
-    provisioning before the resumed guest starts.
+    provisioning before the resumed guest starts. Entries use the grammar described for PATCH
+    /v1/egress/vm/{id}, host names included.
 
     Args:
         id (UUID):
