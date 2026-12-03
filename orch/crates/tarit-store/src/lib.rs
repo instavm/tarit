@@ -720,6 +720,34 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// Run `writes` inside one write transaction, so a group of independent
+    /// writes costs one commit instead of one each.
+    ///
+    /// `writes` must not open a transaction of its own. A statement that fails
+    /// inside it (a conflict, a constraint) is rolled back alone and the other
+    /// writes still commit, as they would have one by one; the caller sees that
+    /// statement's error. Nothing inside the batch is durable until this
+    /// returns `Ok`: when SQLite abandons the whole transaction (I/O error, full
+    /// disk) or the commit fails, every write in the batch is lost and this
+    /// returns the error.
+    pub fn write_batch<R>(&self, writes: impl FnOnce(&Self) -> R) -> Result<R, StoreError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let out = writes(self);
+        if self.conn.is_autocommit() {
+            return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT),
+                Some("write batch transaction was rolled back".into()),
+            )));
+        }
+        if let Err(error) = self.conn.execute_batch("COMMIT") {
+            if !self.conn.is_autocommit() {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+            return Err(error.into());
+        }
+        Ok(out)
+    }
+
     pub fn insert_vm(&self, vm: &VmRecord) -> Result<(), StoreError> {
         let changed = self.conn.execute(
             "INSERT INTO vms (
@@ -4333,6 +4361,52 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn write_batch_commits_every_write_and_keeps_a_failed_one_alone() {
+        let store = Store::open(":memory:").unwrap();
+        let first = test_vm(Uuid::new_v4(), "owner-a");
+        let second = test_vm(Uuid::new_v4(), "owner-a");
+        let mut other_incarnation = first.clone();
+        other_incarnation.host_id = "host-b".into();
+        other_incarnation.revision = 2;
+        let results = store
+            .write_batch(|s| {
+                [
+                    s.insert_vm(&first),
+                    s.insert_vm(&other_incarnation),
+                    s.insert_vm(&second),
+                ]
+            })
+            .unwrap();
+        assert!(results[0].is_ok());
+        assert!(matches!(results[1], Err(StoreError::Conflict(_))));
+        assert!(results[2].is_ok());
+        assert_eq!(store.get_vm(first.id).unwrap().host_id, "host-a");
+        assert_eq!(store.get_vm(second.id).unwrap().id, second.id);
+        assert!(store.conn.is_autocommit());
+
+        // The connection is usable for ordinary writes and later batches.
+        let third = test_vm(Uuid::new_v4(), "owner-a");
+        store.insert_vm(&third).unwrap();
+        store.write_batch(|_| ()).unwrap();
+    }
+
+    #[test]
+    fn write_batch_reports_a_transaction_the_writes_abandoned() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = test_vm(Uuid::new_v4(), "owner-a");
+        let error = store
+            .write_batch(|s| {
+                s.insert_vm(&vm).unwrap();
+                s.conn.execute_batch("ROLLBACK").unwrap();
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("rolled back"), "{error}");
+        assert!(matches!(store.get_vm(vm.id), Err(StoreError::NotFound)));
+        store.write_batch(|s| s.insert_vm(&vm)).unwrap().unwrap();
+        assert_eq!(store.get_vm(vm.id).unwrap().id, vm.id);
     }
 
     fn test_artifact(owner_key: &str, locator: &str) -> ArtifactRecord {
