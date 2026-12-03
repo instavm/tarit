@@ -57,6 +57,10 @@ pub enum FleetError {
     InvalidShareRow(String),
 }
 
+/// Tries of the startup schema migration when PostgreSQL picks it as a
+/// deadlock victim.
+const SCHEMA_MIGRATION_ATTEMPTS: u64 = 5;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotLocation {
     pub snapshot_id: Uuid,
@@ -138,6 +142,38 @@ impl PostgresFleet {
         let pool = cfg
             .create_pool(Some(Runtime::Tokio1), tls)
             .map_err(|e| FleetError::Config(e.to_string()))?;
+        // Nodes that start together contend here: the advisory lock below
+        // orders the migrations, but a node that has finished migrating already
+        // writes rows while the next one's ALTER TABLE ... IF NOT EXISTS waits
+        // for an exclusive table lock. PostgreSQL resolves that cycle by aborting
+        // one transaction, which is safe to run again from the start.
+        let mut attempt: u64 = 1;
+        loop {
+            match Self::migrate(&pool, min_artifact_replicas, min_artifact_failure_domains).await {
+                Err(FleetError::Postgres(error))
+                    if attempt < SCHEMA_MIGRATION_ATTEMPTS
+                        && error.code()
+                            == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED) =>
+                {
+                    tracing::warn!(attempt, "fleet schema migration deadlocked; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
+                    attempt += 1;
+                }
+                result => break result?,
+            }
+        }
+        Ok(Self {
+            pool,
+            min_artifact_replicas,
+            min_artifact_failure_domains,
+        })
+    }
+
+    async fn migrate(
+        pool: &Pool,
+        min_artifact_replicas: u64,
+        min_artifact_failure_domains: u64,
+    ) -> Result<(), FleetError> {
         let mut client = pool.get().await?;
         let tx = client.transaction().await?;
         // Every node may start concurrently. The transaction-scoped advisory
@@ -207,11 +243,7 @@ impl PostgresFleet {
         )
         .await?;
         tx.commit().await?;
-        Ok(Self {
-            pool,
-            min_artifact_replicas,
-            min_artifact_failure_domains,
-        })
+        Ok(())
     }
 
     pub async fn upsert_host(&self, host: &HostRecord) -> Result<(), FleetError> {
