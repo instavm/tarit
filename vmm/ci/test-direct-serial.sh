@@ -13,6 +13,7 @@ cc -static -O2 -x c -o "$tmp/init" - <<'C'
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <termios.h>
 #include <unistd.h>
 
 int main(void) {
@@ -23,6 +24,10 @@ int main(void) {
     int fd = open("/dev/console", O_RDWR);
     if (fd < 0 || dprintf(fd, "console write from pid %d\n", getpid()) < 0)
         return 4;
+    /* Wait until the UART has sent the line: power-off prints kernel
+       messages straight to the console, which would otherwise land in the
+       middle of a line still queued in the tty and break the exact match. */
+    if (tcdrain(fd) < 0) return 6;
     close(fd);
     reboot(RB_POWER_OFF);
     return 5;
