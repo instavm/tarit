@@ -357,7 +357,20 @@ Status codes:
 | `403` | VM belongs to a different tenant. |
 | `404` | VM not found in fleet or local fallback. |
 | `500` | Internal store or protocol failure. Details are not exposed. |
-| `503` | The owning host is unhealthy, stale, or unavailable. |
+| `503` | The owning host is unhealthy, stale, or unavailable, or the VM is in a [lifecycle transition](#lifecycle-transition). |
+
+#### Lifecycle transition
+
+While the VM is hibernating, or its lifecycle is being reconciled after it
+stopped or after a failed operation, the stored record is not a reliable
+account of the VM, so the request returns `503` with
+`{ "error": "service unavailable" }` and no `Retry-After` header. Nothing has
+changed and the answer is retryable: retry after a short delay, and the record
+is returned once the transition finishes, typically within a second or two.
+Idle hibernation (see [Idle timeout](#idle-timeout-v1vmsididle-policy)) starts
+on its own, so a client polling a VM that has an idle timeout can get this
+answer without having asked for a transition. The body is the same as for
+the other `503` answers and carries no `code`.
 
 ### `GET /v1/vms/{id}/status`
 

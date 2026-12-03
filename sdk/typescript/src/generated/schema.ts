@@ -2250,7 +2250,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Owning host is unhealthy, stale, or unavailable */
+            /** @description Owning host is unhealthy, stale, or unavailable, or the VM is hibernating or its lifecycle is being reconciled. During a lifecycle transition the answer is retryable; retry after a short delay. */
             503: {
                 headers: {
                     [name: string]: unknown;
