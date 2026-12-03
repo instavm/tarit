@@ -82,6 +82,8 @@ impl ExecFrameKind {
 /// Timestamps of one exec on the framed channel. Recorded unconditionally
 /// (a few `Instant::now()` calls) and logged only when the opt-in
 /// [`PERF_DIAG_TARGET`] is enabled; nothing reads them to make a decision.
+/// START and EXIT are host parse times: a delayed guest-to-host path that
+/// delivers both frames together shows up in request->START, not START->EXIT.
 #[derive(Debug, Default)]
 struct ExecTrace {
     request_written: Option<Instant>,
@@ -401,19 +403,20 @@ impl VsockExecChannel {
                             let id = next_connection_id_t.fetch_add(1, Ordering::Relaxed);
                             match prepare_connection(stream, id) {
                                 Ok(connection) => {
-                                    log::debug!(
-                                        target: PERF_DIAG_TARGET,
-                                        "perfdiag connect conn={} proto={}",
-                                        connection.id,
-                                        connection.protocol.diag_label()
-                                    );
                                     log::info!(
                                         "vsock exec: guest agent connected (protocol={:?}, conn={})",
                                         connection.protocol,
                                         connection.id
                                     );
+                                    let (diag_id, diag_proto) =
+                                        (connection.id, connection.protocol.diag_label());
                                     *stream_t.lock().unwrap_or_else(|e| e.into_inner()) = Some(connection);
                                     connected_t.notify_all();
+                                    // Logged after publication so it cannot delay a waiting exec.
+                                    log::debug!(
+                                        target: PERF_DIAG_TARGET,
+                                        "perfdiag connect conn={diag_id} proto={diag_proto}"
+                                    );
                                 }
                                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                                 Err(error) => {
@@ -543,6 +546,9 @@ impl VsockExecChannel {
                 (Err(VsockExecError::Ambiguous(error)), false)
             }
         };
+        if !stream_intact {
+            self.clear_connection(connection_id);
+        }
         if diag {
             let pump = pump_diag_counters().saturating_sub(pump_before);
             log::debug!(
@@ -567,9 +573,6 @@ impl VsockExecChannel {
                 pump.timeout_host_reads,
                 pump.timeout_rx_delivered,
             );
-        }
-        if !stream_intact {
-            self.clear_connection(connection_id);
         }
         Some(result)
     }

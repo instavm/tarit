@@ -3940,11 +3940,12 @@ fn capture_live_state_blob(running: &RunningVm, existing: &[u8]) -> Result<Vec<u
 }
 
 /// Opt-in suspend timing line for the performance gate: which memory path
-/// suspend took and how long the image write, sync, remap and page-cache drop
-/// took. `marks` are: closure start, image write start, image written, image
-/// synced, guest RAM remapped (or UFFD armed). Logged after the cache drop.
+/// suspend took, whether the page-cache drop was applied, and phase times.
+/// `marks` are: closure start, image write start, image written and persisted
+/// (write + first sync + rename), cloned fd synced again, guest RAM remapped
+/// (or UFFD armed). Logged after the cache drop.
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-fn log_suspend_diag(mem: &str, mem_len: u64, marks: [std::time::Instant; 5]) {
+fn log_suspend_diag(mem: &str, mem_len: u64, fadvise_ok: bool, marks: [std::time::Instant; 5]) {
     let target = vmm_devices::virtio::vsock_io_loop::PERF_DIAG_TARGET;
     if !log::log_enabled!(target: target, log::Level::Debug) {
         return;
@@ -3955,8 +3956,8 @@ fn log_suspend_diag(mem: &str, mem_len: u64, marks: [std::time::Instant; 5]) {
     let now = std::time::Instant::now();
     log::debug!(
         target: target,
-        "perfdiag suspend mem={mem} mem_bytes={mem_len} capture_us={} write_us={} sync_us={} \
-         remap_us={} fadvise_us={}",
+        "perfdiag suspend mem={mem} mem_bytes={mem_len} fadvise_ok={fadvise_ok} capture_us={} \
+         write_persist_us={} resync_us={} remap_us={} fadvise_us={}",
         us(marks[0], marks[1]),
         us(marks[1], marks[2]),
         us(marks[2], marks[3]),
@@ -4078,10 +4079,11 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
             Ok(()) => {
                 guest_mem.clear_lazy_page_discard();
                 let diag_mapped = std::time::Instant::now();
-                drop_file_cache(&file, layout.mem_offset, layout.mem_len);
+                let fadvise_ok = drop_file_cache(&file, layout.mem_offset, layout.mem_len);
                 log_suspend_diag(
                     "mapped",
                     layout.mem_len,
+                    fadvise_ok,
                     [
                         diag_start,
                         diag_write_start,
@@ -4125,10 +4127,11 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
             return Err(VmmError::Snapshot(format!("release guest RAM: {e}")));
         }
         let diag_mapped = std::time::Instant::now();
-        drop_file_cache(&file, layout.mem_offset, layout.mem_len);
+        let fadvise_ok = drop_file_cache(&file, layout.mem_offset, layout.mem_len);
         log_suspend_diag(
             "uffd",
             layout.mem_len,
+            fadvise_ok,
             [
                 diag_start,
                 diag_write_start,
@@ -4980,16 +4983,18 @@ fn ranges_overlap(extents: &[(u64, u64)], at: u64, len: u64) -> bool {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-fn drop_file_cache(file: &std::fs::File, offset: u64, len: u64) {
+/// Returns whether the advice was applied; callers other than the opt-in
+/// suspend diagnostic ignore it (failures are already logged here).
+fn drop_file_cache(file: &std::fs::File, offset: u64, len: u64) -> bool {
     use std::os::fd::AsRawFd;
 
     let Ok(offset) = libc::off_t::try_from(offset) else {
         log::warn!("snapshot: cannot fadvise file cache; offset too large");
-        return;
+        return false;
     };
     let Ok(len) = libc::off_t::try_from(len) else {
         log::warn!("snapshot: cannot fadvise file cache; length too large");
-        return;
+        return false;
     };
     // SAFETY: `file.as_raw_fd()` is a valid open fd, and offset/len were checked
     // to fit `off_t`; posix_fadvise does not dereference Rust pointers.
@@ -5001,6 +5006,7 @@ fn drop_file_cache(file: &std::fs::File, offset: u64, len: u64) {
             std::io::Error::from_raw_os_error(rc)
         );
     }
+    rc == 0
 }
 
 #[cfg(any(

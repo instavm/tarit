@@ -241,7 +241,7 @@ def wait_first_exec(sock_path, start_ns, command="true", diag=None):
                 )
             sample = elapsed_ms(start_ns)
             if diag is not None:
-                diag["attempts"] = diag.get("attempts", 0) + 1
+                diag.setdefault("attempt_rpc_ns", []).append(attempt_end - attempt_start)
                 diag["exec_rpc_ns"] = attempt_end - attempt_start
                 diag["exec_reply_ns"] = attempt_end
                 diag["vmm_duration_ms"] = response.get("duration_ms")
@@ -249,7 +249,7 @@ def wait_first_exec(sock_path, start_ns, command="true", diag=None):
         if response["status"] != "err":
             raise InvalidRun(f"exec readiness probe returned {response!r}")
         if diag is not None:
-            diag["attempts"] = diag.get("attempts", 0) + 1
+            diag.setdefault("attempt_rpc_ns", []).append(attempt_end - attempt_start)
             diag["last_err"] = str(response.get("msg", response))
         time.sleep(0.015)
     raise InvalidRun(f"first exec did not succeed within {EXEC_DEADLINE_S}s")
@@ -349,6 +349,16 @@ def create_request(rootfs, overlay):
 # printed rather than raised. VMM_PERF_DIAG=0 turns them off.
 DIAG = os.environ.get("VMM_PERF_DIAG", "1") != "0"
 DIAG_MARK = "perfdiag "
+# env_logger prints "[<time> DEBUG vmm_perf_diag] perfdiag ...".
+DIAG_LOG_LINE = " vmm_perf_diag] perfdiag "
+
+
+def diag_print(text):
+    # A diagnostic line that cannot be printed is dropped, never raised.
+    try:
+        print(text)
+    except (OSError, ValueError):
+        pass
 DIAG_RUST_LOG = "error,vmm_perf_diag=debug"
 
 
@@ -504,6 +514,9 @@ def resume_diag_row(iteration, sample_ms, timing, before, after, pre_records,
         (timing["resume_replied_ns"] - timing["resume_start_ns"]) / 1e6, 1
     )
     attempt = timing["attempt"]
+    attempt_rpc = attempt.get("attempt_rpc_ns", [])
+    if len(attempt_rpc) > 1:
+        row["attempt_rpc_ms"] = ",".join(f"{ns / 1e6:.1f}" for ns in attempt_rpc)
     if "exec_rpc_ns" in attempt:
         row["exec_rpc_ms"] = round(attempt["exec_rpc_ns"] / 1e6, 1)
         row["gap_ms"] = round(
@@ -511,7 +524,7 @@ def resume_diag_row(iteration, sample_ms, timing, before, after, pre_records,
              - timing["resume_replied_ns"]) / 1e6,
             1,
         )
-    row["attempts"] = attempt.get("attempts", 0)
+    row["attempts"] = len(attempt_rpc)
     last_err = attempt.get("last_err")
     row["last_err"] = json.dumps(last_err[:120]) if last_err else "-"
     row["vmm_exec_ms"] = attempt.get("vmm_duration_ms")
@@ -519,12 +532,22 @@ def resume_diag_row(iteration, sample_ms, timing, before, after, pre_records,
     post = last_record(post_records, "exec")
     row["pre"] = exec_route(pre)
     row["post"] = exec_route(post)
-    row["same_conn"] = (
+    both_vsock = (
         pre is not None and post is not None
         and pre.get("transport") == post.get("transport") == "vsock"
-        and pre.get("conn") == post.get("conn")
     )
-    row["post_execs"] = sum(1 for r in post_records if r.get("kind") == "exec")
+    # yes/no only when both commands used vsock; otherwise unknown ("-").
+    row["conn_changed"] = (pre.get("conn") != post.get("conn")) if both_vsock else None
+    post_execs = [r for r in post_records if r.get("kind") == "exec"]
+    row["post_execs"] = len(post_execs)
+    if len(post_execs) > 1:
+        # Every exec record after resume (failed attempts, serial fallback),
+        # so a slow first attempt is not hidden behind a fast retry.
+        row["exec_trail"] = ",".join(
+            f"{r.get('transport', '?')}:{r.get('outcome', r.get('reason', '?'))}"
+            f":{us_to_ms(r.get('req_to_start_us')) or '-'}"
+            for r in post_execs
+        )
     row["connects"] = sum(1 for r in post_records if r.get("kind") == "connect")
     if post is not None and post.get("transport") == "vsock":
         row["outcome"] = post.get("outcome")
@@ -533,14 +556,26 @@ def resume_diag_row(iteration, sample_ms, timing, before, after, pre_records,
         row["req_to_start_ms"] = us_to_ms(post.get("req_to_start_us"))
         row["start_to_exit_ms"] = us_to_ms(post.get("start_to_exit_us"))
         row["vsock_total_ms"] = us_to_ms(post.get("total_us"))
+    vsock_execs = [r for r in post_execs if r.get("transport") == "vsock"]
+    if vsock_execs:
+        if any(r.get("wake") not in (None, "ok") for r in vsock_execs):
+            row["wake"] = "err"
+        # Summed over all vsock exec attempts after resume.
         for key in ("pump_wake", "pump_tx", "pump_timeout", "pump_timeout_reads",
                     "pump_timeout_rx"):
-            row[key] = post.get(key)
+            total = 0
+            for record in vsock_execs:
+                try:
+                    total += int(record.get(key, 0))
+                except (TypeError, ValueError):
+                    pass
+            row[key] = total
     suspend = last_record(timing["suspend_records"], "suspend")
     if suspend is not None:
         row["suspend_mem"] = suspend.get("mem")
-        row["suspend_write_ms"] = us_to_ms(suspend.get("write_us"))
-        row["suspend_sync_ms"] = us_to_ms(suspend.get("sync_us"))
+        row["suspend_fadvise_ok"] = suspend.get("fadvise_ok")
+        row["suspend_write_persist_ms"] = us_to_ms(suspend.get("write_persist_us"))
+        row["suspend_resync_ms"] = us_to_ms(suspend.get("resync_us"))
         row["suspend_fadvise_ms"] = us_to_ms(suspend.get("fadvise_us"))
     for key in ("majflt", "minflt", "read_bytes", "sys_pgmajfault", "dev_reads",
                 "dev_read_sectors", "dev_read_ms"):
@@ -571,9 +606,9 @@ def format_diag_row(row):
 
 
 def print_resume_diag_summary(rows, ceiling):
-    print(f"== resume diagnostics ({len(rows)} iterations; VMM_PERF_DIAG=0 disables) ==")
+    diag_print(f"== resume diagnostics ({len(rows)} iterations; VMM_PERF_DIAG=0 disables) ==")
     if not rows:
-        print("  resume-diag: no rows recorded")
+        diag_print("  resume-diag: no rows recorded")
         return
 
     def numbers(key, subset=rows):
@@ -594,25 +629,27 @@ def print_resume_diag_summary(rows, ceiling):
 
     keys = ("total_ms", "resume_rpc_ms", "exec_rpc_ms", "gap_ms", "req_to_start_ms",
             "start_to_exit_ms", "majflt", "read_kb", "sys_pgmajfault", "dev_reads",
-            "dev_read_kb", "dev_read_ms", "suspend_write_ms", "suspend_sync_ms",
+            "dev_read_kb", "dev_read_ms", "suspend_write_persist_ms", "suspend_resync_ms",
             "suspend_fadvise_ms")
     for key in keys:
-        print(f"  resume-diag-summary {spread(key)}")
+        diag_print(f"  resume-diag-summary {spread(key)}")
     slow = [row for row in rows if isinstance(row.get("total_ms"), int)
             and row["total_ms"] > ceiling]
     fast = [row for row in rows if row not in slow]
     count = len(rows)
-    print(
+    diag_print(
         "  resume-diag-summary "
         f"retried={sum(1 for r in rows if r.get('attempts', 0) > 1)}/{count} "
-        f"not_same_conn={sum(1 for r in rows if not r.get('same_conn'))}/{count} "
-        f"serial_or_unknown={sum(1 for r in rows if not str(r.get('post', '')).startswith('vsock'))}/{count} "
+        f"conn_changed={sum(1 for r in rows if r.get('conn_changed') is True)}/{count} "
+        f"conn_unknown={sum(1 for r in rows if r.get('conn_changed') is None)}/{count} "
+        f"post_not_vsock={sum(1 for r in rows if not str(r.get('post', '')).startswith('vsock'))}/{count} "
         f"guest_connects={sum(r.get('connects', 0) for r in rows)} "
         f"wake_not_ok={sum(1 for r in rows if r.get('wake') not in (None, 'ok'))}/{count} "
-        f"pump_timeout_reads={sum(1 for r in rows if str(r.get('pump_timeout_reads', '0')) not in ('0', 'None', '-'))}/{count} "
-        f"pump_timeout_rx={sum(1 for r in rows if str(r.get('pump_timeout_rx', '0')) not in ('0', 'None', '-'))}/{count} "
+        f"pump_timeout_reads={sum(1 for r in rows if (r.get('pump_timeout_reads') or 0) > 0)}/{count} "
+        f"pump_timeout_rx={sum(1 for r in rows if (r.get('pump_timeout_rx') or 0) > 0)}/{count} "
         f"suspend_mapped={sum(1 for r in rows if r.get('suspend_mem') == 'mapped')} "
-        f"suspend_uffd={sum(1 for r in rows if r.get('suspend_mem') == 'uffd')}"
+        f"suspend_uffd={sum(1 for r in rows if r.get('suspend_mem') == 'uffd')} "
+        f"fadvise_failed={sum(1 for r in rows if r.get('suspend_fadvise_ok') == 'false')}"
     )
     for label, subset in ((f"over_{ceiling}ms", slow), (f"within_{ceiling}ms", fast)):
         detail = " ".join(
@@ -620,7 +657,7 @@ def print_resume_diag_summary(rows, ceiling):
             for key in ("req_to_start_ms", "start_to_exit_ms", "majflt", "read_kb",
                         "dev_read_ms")
         ) if subset else "-"
-        print(f"  resume-diag-summary {label}={len(subset)} {detail}")
+        diag_print(f"  resume-diag-summary {label}={len(subset)} {detail}")
 
 
 samples = {name: [] for name in CEILINGS}
@@ -662,12 +699,12 @@ try:
                 vmm_tmpdir = environment.get("TMPDIR") or "/tmp"
                 backing = scratch_backing(vmm_tmpdir)
                 diag_block_stat = backing.get("block_stat")
-                print(describe_backing("VMM TMPDIR (suspend images)", backing))
+                diag_print(describe_backing("VMM TMPDIR (suspend images)", backing))
                 workdir_backing = scratch_backing(workdir)
                 if workdir_backing.get("dev") != backing.get("dev"):
-                    print(describe_backing("gate workdir (overlays)", workdir_backing))
+                    diag_print(describe_backing("gate workdir (overlays)", workdir_backing))
             except Exception as error:  # diagnostics must never fail the gate
-                print(f"perf-diag: scratch backing unavailable: {error!r}")
+                diag_print(f"perf-diag: scratch backing unavailable: {error!r}")
 
         for iteration in range(1, ITERATIONS + 1):
             golden_overlay = workdir / f"golden-{iteration}.cow"
@@ -870,9 +907,9 @@ try:
                         exec_records,
                     )
                     resume_diag_rows.append(row)
-                    print(format_diag_row(row))
+                    diag_print(format_diag_row(row))
                 except Exception as error:  # never fail the gate on diagnostics
-                    print(f"  resume-diag iter={iteration} unavailable: {error!r}")
+                    diag_print(f"  resume-diag iter={iteration} unavailable: {error!r}")
 
             expect(sock_path, {"op": "stop"}, "ok", "final stop")
             if os.path.lexists(clone_overlay):
@@ -899,7 +936,7 @@ try:
                     resume_diag_rows, CEILINGS["resume -> first exec"]
                 )
             except Exception as error:  # never fail the gate on diagnostics
-                print(f"perf-diag: summary unavailable: {error!r}")
+                diag_print(f"perf-diag: summary unavailable: {error!r}")
         print(
             f"== perf gates (host: {socket.gethostname()}, iterations: {ITERATIONS}) =="
         )
@@ -947,7 +984,7 @@ except InvalidRun as error:
         tail = [
             line
             for line in log_path.read_text(errors="replace").splitlines()
-            if DIAG_MARK not in line
+            if not (DIAG and DIAG_LOG_LINE in line)
         ][-80:]
         if tail:
             print("-- VMM log tail --", file=sys.stderr)
