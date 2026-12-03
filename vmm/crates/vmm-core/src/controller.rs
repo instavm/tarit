@@ -12331,6 +12331,74 @@ mod tests {
         }
     }
 
+    // The single-pass diff writer patches the data CRC into the header after
+    // the payload. With the writer's verified-RAM mark removed, a load must
+    // recompute that CRC from the file and accept it, and must reject the
+    // file once one payload byte changes.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    #[test]
+    fn aligned_diff_crc_holds_without_the_writers_verified_mark() {
+        use std::os::unix::fs::FileExt;
+        use vmm_memory_backend::dirty::DirtyBitmap;
+
+        let dir = private_runtime_dir().unwrap();
+        let pid = std::process::id();
+        let base = dir.join(format!("t-crc-base-{pid}.snap"));
+        let diff = dir.join(format!("t-crc-diff-{pid}.snap"));
+        let s = |p: &std::path::PathBuf| p.to_str().unwrap().to_string();
+        let unmark = |p: &std::path::PathBuf| {
+            let path = std::ffi::CString::new(s(p)).unwrap();
+            // SAFETY: NUL-terminated path and name.
+            unsafe { libc::removexattr(path.as_ptr(), RAM_VERIFIED_XATTR.as_ptr()) };
+            assert_eq!(ram_verified_xattr(p), None);
+        };
+
+        let mib = usize::try_from(crate::config::MIB).expect("MiB fits usize");
+        let page = DIFF_PAGE_BYTES;
+        let mem = vec![0x10u8; mib];
+        write_snapshot_file(&s(&base), b"base", &mem, false).unwrap();
+        let mut next = mem.clone();
+        next[3 * page..4 * page].fill(0x43);
+        next[40 * page..72 * page].fill(0x44);
+        next[200 * page + 7] = 0x45;
+        let mut dirty = DirtyBitmap::new();
+        for pfn in [3u64, 200].into_iter().chain(40..72) {
+            dirty.mark(pfn * page as u64);
+        }
+        write_diff_snapshot_file(&s(&diff), &s(&base), b"next", &next, &dirty).unwrap();
+        unmark(&base);
+        unmark(&diff);
+
+        for mode in [RamLoad::Copy, RamLoad::Map] {
+            let (gm, state, _) = load_snapshot_chain_with(&s(&diff), mode).unwrap();
+            assert_eq!(state, b"next");
+            // SAFETY: `gm` owns `mib` bytes for the duration of the check.
+            let got = unsafe { std::slice::from_raw_parts(gm.as_ptr(), mib) };
+            assert!(got == &next[..], "diff resolved wrong pages");
+        }
+        assert!(
+            ram_verified_xattr(&diff).is_some(),
+            "the load did not verify the diff's data CRC"
+        );
+
+        let file = std::fs::OpenOptions::new().write(true).open(&diff).unwrap();
+        let last = file.metadata().unwrap().len() - 1;
+        file.write_all_at(&[0x99], last).unwrap();
+        drop(file);
+        unmark(&diff);
+        let error = load_snapshot_chain_with(&s(&diff), RamLoad::Copy)
+            .err()
+            .expect("a changed payload byte must fail the data CRC");
+        assert!(
+            error.to_string().contains("CRC"),
+            "unexpected error: {error}"
+        );
+
+        for path in [&base, &diff] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     // Incremental diff-chain round trip. Boot-gated because it uses the
     // GuestMemory-backed snapshot helpers; runs on Linux+KVM (c8i).
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
