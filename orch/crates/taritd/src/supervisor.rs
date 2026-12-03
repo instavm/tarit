@@ -2285,9 +2285,16 @@ fn seed_restore_overlay(
     chunk_size: u64,
     cancellation: &OverlaySeedCancellation,
 ) -> Result<(), OrchError> {
-    copy_private_artifact_owned_checked(source, destination, unsafe { libc::geteuid() }, &|| {
-        cancellation.check()
-    })
+    // The seeded upper is a running VM's scratch disk. A host crash loses the
+    // VM with it, and anything that later captures this upper syncs it first,
+    // so the copy only has to be coherent in the page cache.
+    copy_private_artifact_owned_checked(
+        source,
+        destination,
+        unsafe { libc::geteuid() },
+        CopyDurability::PageCache,
+        &|| cancellation.check(),
+    )
     .map_err(|error| OrchError::Internal(format!("seed private restore disk upper: {error}")))?;
     cancellation
         .check()
@@ -9821,13 +9828,30 @@ fn copy_private_artifact_owned(
     destination_path: &Path,
     expected_uid: u32,
 ) -> std::io::Result<OwnedArtifact> {
-    copy_private_artifact_owned_checked(source_path, destination_path, expected_uid, &|| Ok(()))
+    copy_private_artifact_owned_checked(
+        source_path,
+        destination_path,
+        expected_uid,
+        CopyDurability::Durable,
+        &|| Ok(()),
+    )
+}
+
+/// Whether a private artifact copy must survive a host crash once it returns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CopyDurability {
+    /// Sync the source before reading it, then the copy and its directory.
+    Durable,
+    /// No syncs. Each one forces writeback and, for the directory, a journal
+    /// commit, which a burst of restores pays once per VM.
+    PageCache,
 }
 
 fn copy_private_artifact_owned_checked(
     source_path: &Path,
     destination_path: &Path,
     expected_uid: u32,
+    durability: CopyDurability,
     check: &dyn Fn() -> std::io::Result<()>,
 ) -> std::io::Result<OwnedArtifact> {
     check()?;
@@ -9858,13 +9882,17 @@ fn copy_private_artifact_owned_checked(
     // All block requests are handled synchronously on a vCPU's MMIO exit.
     // Once pause() acknowledges every vCPU, no request remains in flight; this
     // fsync pushes the completed overlay writes before we copy its upper.
-    source.sync_all()?;
+    if durability == CopyDurability::Durable {
+        source.sync_all()?;
+    }
 
     let destination = OwnedArtifact::create_private(destination_path)?;
     let result = (|| {
         copy_artifact_data_checked(&source, &destination._file, before.len(), check)?;
         check()?;
-        destination._file.sync_all()?;
+        if durability == CopyDurability::Durable {
+            destination._file.sync_all()?;
+        }
 
         let after = source.metadata()?;
         let path_metadata = std::fs::symlink_metadata(source_path)?;
@@ -9880,6 +9908,9 @@ fn copy_private_artifact_owned_checked(
                 "{} changed while it was copied",
                 source_path.display()
             )));
+        }
+        if durability == CopyDurability::PageCache {
+            return Ok(());
         }
 
         let parent = destination_path.parent().ok_or_else(|| {
@@ -14690,6 +14721,7 @@ mod tests {
             &source_path,
             &staged,
             unsafe { libc::geteuid() },
+            CopyDurability::Durable,
             &|| {
                 copy_checks.set(copy_checks.get() + 1);
                 if copy_checks.get() >= 2 {
