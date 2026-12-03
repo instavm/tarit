@@ -1077,6 +1077,8 @@ pub mod audit_action {
     pub const RESTORE: &str = "restore";
     pub const ROLLBACK: &str = "rollback";
     pub const EXEC: &str = "exec";
+    pub const SIGNAL_EXEC: &str = "signal_exec";
+    pub const REMOVE_EXEC: &str = "remove_exec";
     pub const READ_FILE: &str = "read_file";
     pub const WRITE_FILE: &str = "write_file";
     pub const DELETE_FILE: &str = "delete_file";

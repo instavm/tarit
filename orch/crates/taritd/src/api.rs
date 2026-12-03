@@ -770,7 +770,22 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/idle-policy",
             get(crate::idle::get_idle_policy).put(crate::idle::put_idle_policy),
         )
-        .route("/v1/vms/{id}/exec", post(crate::sandbox_api::exec_vm))
+        .route(
+            "/v1/vms/{id}/exec",
+            post(crate::sandbox_api::exec_vm).get(crate::tracked_exec::list_commands),
+        )
+        .route(
+            "/v1/vms/{id}/exec/{exec_id}",
+            get(crate::tracked_exec::get_command).delete(crate::tracked_exec::remove_command),
+        )
+        .route(
+            "/v1/vms/{id}/exec/{exec_id}/output",
+            get(crate::tracked_exec::command_output),
+        )
+        .route(
+            "/v1/vms/{id}/exec/{exec_id}/kill",
+            post(crate::tracked_exec::kill_command),
+        )
         .route(
             "/v1/vms/{id}/files",
             get(crate::sandbox_api::read_file)
