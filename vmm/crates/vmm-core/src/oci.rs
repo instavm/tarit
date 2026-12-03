@@ -233,16 +233,16 @@ pub fn pull_and_convert_with_agent(
     let rootfs_dir = workspace.path().join("bundle");
     let staged_output = workspace.path().join("disk.ext4");
 
-    // Admit selected-platform descriptor sizes before downloading layers.
-    // Registry references are pinned to the inspected manifest/list digest.
-    let source = preflight_skopeo_source(image, limits, size_mb, output_dir)?;
+    // Reject a registry image whose declared layers or staging needs already
+    // exceed the budgets, before downloading any layer.
+    preflight_registry_admission(image, limits, size_mb, output_dir)?;
 
     // Step 1: Pull the image via skopeo.
     log::info!("oci: pulling {} via skopeo", image.reference);
     let mut skopeo_cmd = std::process::Command::new("skopeo");
     skopeo_cmd
         .arg("copy")
-        .arg(&source)
+        .arg(&image.reference)
         .arg(format!("oci:{}:default", oci_dir.display()));
     if let Some(ref auth) = image.auth_file {
         skopeo_cmd.arg("--authfile").arg(auth);
@@ -1706,102 +1706,100 @@ fn check_tool(name: &str) -> Result<(), OciError> {
     }
 }
 
+// Only the fields admission uses. Older skopeo (e.g. 1.9 in Debian 12) emits `Layers`
+// without `LayersData`; schema 1 manifests report a layer size of -1.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct SkopeoInspection {
-    name: String,
-    digest: String,
-    layers_data: Vec<SkopeoLayer>,
+    #[serde(default)]
+    layers: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(default)]
+    layers_data: Option<Vec<SkopeoLayer>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct SkopeoLayer {
-    size: u64,
+    size: i64,
 }
 
-fn admitted_skopeo_source(
-    original: &str,
+/// Declared compressed bytes, when every layer declares its size. Errors only
+/// when the declared layers definitely exceed a budget.
+fn registry_layer_admission(
     inspection: &SkopeoInspection,
     limits: OciResourceLimits,
-) -> Result<(String, u64), OciError> {
-    if inspection.layers_data.len() > limits.max_layers {
-        return Err(OciError::ResourceLimit("too many registry layers".into()));
-    }
-    let compressed = inspection.layers_data.iter().try_fold(0u64, |sum, layer| {
-        sum.checked_add(layer.size)
-            .filter(|total| *total <= limits.max_compressed_bytes)
-            .ok_or_else(|| {
-                OciError::ResourceLimit("registry compressed byte budget exceeded".into())
-            })
-    })?;
-    let source = if original.starts_with("docker://") {
-        let digest = inspection
-            .digest
-            .strip_prefix("sha256:")
-            .filter(|digest| {
-                digest.len() == 64
-                    && digest
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            })
-            .ok_or_else(|| {
-                OciError::InvalidLayout("registry inspection has no SHA256 digest".into())
-            })?;
-        validate_registry_name(&inspection.name)?;
-        format!("docker://{}@sha256:{digest}", inspection.name)
-    } else {
-        // Non-registry transports do not share docker reference syntax.
-        original.to_owned()
+) -> Result<Option<u64>, OciError> {
+    let layers = match (&inspection.layers_data, &inspection.layers) {
+        (Some(data), _) => data.len(),
+        (None, Some(layers)) => layers.len(),
+        (None, None) => return Ok(None),
     };
-    Ok((source, compressed))
-}
-
-fn validate_registry_name(name: &str) -> Result<(), OciError> {
-    if name.is_empty()
-        || name.contains('@')
-        || name.chars().any(char::is_whitespace)
-        || name.contains("://")
-        || !name.contains('/')
-        || name
-            .rsplit('/')
-            .next()
-            .is_some_and(|last| last.contains(':'))
-    {
-        return Err(OciError::InvalidLayout(
-            "invalid canonical registry name".into(),
-        ));
+    if layers > limits.max_layers {
+        return Err(OciError::ResourceLimit(format!(
+            "registry image declares {layers} layers; limit is {}",
+            limits.max_layers
+        )));
     }
-    Ok(())
+    let Some(data) = &inspection.layers_data else {
+        return Ok(None);
+    };
+    let mut compressed = 0u64;
+    let mut complete = true;
+    for layer in data {
+        let Ok(size) = u64::try_from(layer.size) else {
+            complete = false;
+            continue;
+        };
+        compressed = compressed.saturating_add(size);
+        if compressed > limits.max_compressed_bytes {
+            return Err(OciError::ResourceLimit(format!(
+                "registry image declares more than {} compressed layer bytes",
+                limits.max_compressed_bytes
+            )));
+        }
+    }
+    Ok(complete.then_some(compressed))
 }
 
-fn preflight_skopeo_source(
+/// Fail fast on a registry image that the post-copy checks would reject anyway.
+/// Anything this check cannot read (an older skopeo, a failed or oversized
+/// inspection, unknown sizes, an unreadable filesystem) leaves the pull to the
+/// existing copy and post-copy checks.
+fn preflight_registry_admission(
     image: &OciImageRef,
     limits: OciResourceLimits,
     size_mb: u64,
     output_dir: &Path,
-) -> Result<String, OciError> {
+) -> Result<(), OciError> {
     if !image.reference.starts_with("docker://") {
-        // Local OCI/dir/archive transports have different inspect metadata and
-        // mutability contracts; preserve their existing conversion behavior.
-        return Ok(image.reference.clone());
+        return Ok(());
     }
     let mut inspect = Command::new("skopeo");
     inspect.args(["inspect", "--no-tags"]).arg(&image.reference);
     if let Some(auth) = &image.auth_file {
         inspect.arg("--authfile").arg(auth);
     }
-    let inspection = read_skopeo_inspection(inspect)?;
-    let (source, compressed) = admitted_skopeo_source(&image.reference, &inspection, limits)?;
-    let disk_bytes = size_mb
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| OciError::ResourceLimit("disk size overflows".into()))?;
-    let required = compressed
-        .checked_add(disk_bytes)
-        .and_then(|bytes| bytes.checked_add(2 * MAX_OCI_JSON_BYTES))
-        .ok_or_else(|| OciError::ResourceLimit("staging capacity overflows".into()))?;
-    require_staging_capacity(output_dir, required)?;
-    Ok(source)
+    let compressed = match read_skopeo_inspection(inspect) {
+        Ok(inspection) => registry_layer_admission(&inspection, limits)?,
+        Err(error) => {
+            log::warn!("oci: registry inspection unavailable, admitting after copy: {error}");
+            None
+        }
+    };
+    let required = size_mb
+        .saturating_mul(1024 * 1024)
+        .saturating_add(compressed.unwrap_or(0))
+        .saturating_add(2 * MAX_OCI_JSON_BYTES);
+    match staging_available_bytes(output_dir) {
+        Ok(available) if available < u128::from(required) => Err(OciError::ResourceLimit(format!(
+            "staging needs at least {required} free bytes; available {available}"
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) => {
+            log::warn!("oci: staging capacity unavailable, admitting after copy: {error}");
+            Ok(())
+        }
+    }
 }
 
 fn read_skopeo_inspection(mut inspect: Command) -> Result<SkopeoInspection, OciError> {
@@ -1834,7 +1832,7 @@ fn read_skopeo_inspection(mut inspect: Command) -> Result<SkopeoInspection, OciE
         .map_err(|error| OciError::InvalidLayout(format!("registry inspection: {error}")))
 }
 
-fn require_staging_capacity(directory: &Path, required: u64) -> Result<(), OciError> {
+fn staging_available_bytes(directory: &Path) -> Result<u128, OciError> {
     let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
         .map_err(|_| OciError::InvalidOutput("NUL in staging path".into()))?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -1844,13 +1842,7 @@ fn require_staging_capacity(directory: &Path, required: u64) -> Result<(), OciEr
     }
     // SAFETY: statvfs succeeded and initialized stat.
     let stat = unsafe { stat.assume_init() };
-    let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
-    if available < u128::from(required) {
-        return Err(OciError::ResourceLimit(format!(
-            "staging needs at least {required} free bytes; available {available}"
-        )));
-    }
-    Ok(())
+    Ok(u128::from(stat.f_bavail) * u128::from(stat.f_frsize))
 }
 
 fn preflight_oci_layout(
@@ -3002,7 +2994,7 @@ mod tests {
     }
 
     #[test]
-    fn non_registry_sources_keep_baseline_path_without_inspection() {
+    fn non_registry_sources_skip_registry_admission() {
         for reference in [
             "oci:/missing/layout:default",
             "dir:/missing/image",
@@ -3012,72 +3004,73 @@ mod tests {
                 reference: reference.into(),
                 auth_file: None,
             };
-            assert_eq!(
-                preflight_skopeo_source(
-                    &image,
-                    test_limits(1, 1),
-                    u64::MAX,
-                    Path::new("/missing/staging")
-                )
-                .unwrap(),
-                reference
-            );
+            preflight_registry_admission(
+                &image,
+                test_limits(1, 1),
+                u64::MAX,
+                Path::new("/missing/staging"),
+            )
+            .unwrap();
         }
     }
 
     #[test]
-    fn registry_admission_pins_digest_and_rejects_declared_budget_before_copy() {
-        let digest = format!("sha256:{}", "a".repeat(64));
-        let mut inspection: SkopeoInspection = serde_json::from_value(serde_json::json!({
-            "Name": "registry.test:5000/team/image", "Digest": digest,
-            "LayersData": [{"Size": 1024}, {"Size": 2048}],
-        }))
-        .unwrap();
+    fn registry_admission_rejects_only_declared_over_budget_layers() {
         let limits = test_limits(64 * 1024, 10);
-        let (source, bytes) =
-            admitted_skopeo_source("docker://image:mutable", &inspection, limits).unwrap();
+        let inspection = |value: serde_json::Value| -> SkopeoInspection {
+            serde_json::from_value(value).unwrap()
+        };
+        let declared = inspection(serde_json::json!({
+            "Name": "registry.test/image", "Digest": "sha256:any",
+            "Layers": ["sha256:a", "sha256:b"],
+            "LayersData": [{"Size": 1024}, {"Size": 2048}],
+        }));
         assert_eq!(
-            source,
-            format!("docker://registry.test:5000/team/image@{digest}")
+            registry_layer_admission(&declared, limits).unwrap(),
+            Some(3072)
         );
-        assert_eq!(bytes, 3072);
-        inspection.layers_data[0].size = limits.max_compressed_bytes;
+        let over_bytes = inspection(serde_json::json!({
+            "LayersData": [{"Size": limits.max_compressed_bytes}, {"Size": 1}],
+        }));
         assert!(matches!(
-            admitted_skopeo_source("docker://image:mutable", &inspection, limits),
+            registry_layer_admission(&over_bytes, limits),
             Err(OciError::ResourceLimit(_))
         ));
-        inspection.layers_data[0].size = u64::MAX;
-        assert!(admitted_skopeo_source("docker://image:mutable", &inspection, limits).is_err());
-        inspection.layers_data = (0..=limits.max_layers)
-            .map(|_| SkopeoLayer { size: 0 })
-            .collect();
-        assert!(admitted_skopeo_source("docker://image:mutable", &inspection, limits).is_err());
-        inspection.layers_data.clear();
-        inspection.digest = "sha256:bad".into();
-        assert!(admitted_skopeo_source("docker://image:mutable", &inspection, limits).is_err());
-        inspection.digest = digest;
-        for name in [
-            "",
-            "image:tag",
-            "registry.test/image@sha256:bad",
-            "https://registry.test/image",
-            "registry.test/a b",
+        let huge = inspection(serde_json::json!({
+            "LayersData": [{"Size": i64::MAX}, {"Size": i64::MAX}],
+        }));
+        assert!(registry_layer_admission(&huge, limits).is_err());
+        let too_many = inspection(serde_json::json!({
+            "Layers": vec!["sha256:a"; limits.max_layers + 1],
+        }));
+        assert!(matches!(
+            registry_layer_admission(&too_many, limits),
+            Err(OciError::ResourceLimit(_))
+        ));
+        // Older skopeo without LayersData, schema 1 sizes (-1) and output
+        // without layers leave admission to the post-copy checks.
+        for unknown in [
+            serde_json::json!({"Layers": ["sha256:a"]}),
+            serde_json::json!({"LayersData": [{"Size": -1}, {"Size": 10}]}),
+            serde_json::json!({"Name": "registry.test/image"}),
         ] {
-            inspection.name = name.into();
-            assert!(
-                admitted_skopeo_source("docker://image:mutable", &inspection, limits).is_err(),
-                "{name}"
+            assert_eq!(
+                registry_layer_admission(&inspection(unknown), limits).unwrap(),
+                None
             );
         }
     }
 
     #[test]
-    fn registry_inspection_output_is_bounded_and_errors_fail_closed() {
+    fn registry_inspection_output_is_bounded() {
         let mut command = Command::new("sh");
-        command.args(["-c", "printf '%s' '{\"Name\":\"registry.test/image\",\"Digest\":\"sha256:bad\",\"LayersData\":[]}'"]);
+        command.args([
+            "-c",
+            "printf '%s' '{\"Name\":\"registry.test/image\",\"LayersData\":[]}'",
+        ]);
         assert!(read_skopeo_inspection(command).is_ok());
         let mut command = Command::new("sh");
-        command.args(["-c", "printf '%s' '{\"Layers\":[]}'"]);
+        command.args(["-c", "printf '%s' '{\"LayersData\":{}}'"]);
         assert!(matches!(
             read_skopeo_inspection(command),
             Err(OciError::InvalidLayout(_))
@@ -3096,14 +3089,10 @@ mod tests {
     }
 
     #[test]
-    fn staging_capacity_is_checked_without_allocating_the_requested_bytes() {
+    fn staging_capacity_is_read_without_allocating() {
         let temp = tempfile::tempdir().unwrap();
-        assert!(require_staging_capacity(temp.path(), 0).is_ok());
-        assert!(matches!(
-            require_staging_capacity(temp.path(), u64::MAX),
-            Err(OciError::ResourceLimit(_))
-        ));
-        assert!(require_staging_capacity(&temp.path().join("missing"), 0).is_err());
+        assert!(staging_available_bytes(temp.path()).unwrap() > 0);
+        assert!(staging_available_bytes(&temp.path().join("missing")).is_err());
     }
 
     fn test_limits(max_expanded_bytes: u64, max_entries: u64) -> OciResourceLimits {
