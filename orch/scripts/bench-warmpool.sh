@@ -30,6 +30,10 @@ N="${N:-100}"                    # iterations (sequential) / concurrency (burst,
 MEM="${MEM:-512}"                # MiB per VM
 VCPUS="${VCPUS:-1}"
 CMD="${CMD:-node -v}"
+# Concurrent warm-pool refills. 4 is taritd's default. Higher fills the pool
+# faster before the run, but the refills of VMs the burst takes then compete with
+# the burst itself for CPU and disk.
+REPLENISH="${REPLENISH:-4}"
 MODE="${MODE:-restore}"          # restore/cold = warm pool refill source; direct = no warm pool
 BENCHMARK_MODE="${BENCHMARK_MODE:-all}"
 RESULTS_DIR="${RESULTS_DIR:-$REPO/bench-results}"
@@ -70,6 +74,10 @@ with socket.socket() as listener:
 PY
 )
 fi
+[[ "$REPLENISH" =~ ^[1-9][0-9]*$ ]] || {
+  echo "REPLENISH must be a positive integer" >&2
+  exit 2
+}
 [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || {
   echo "PORT must be an integer between 1 and 65535" >&2
   exit 2
@@ -128,7 +136,7 @@ cat > "$CFG" <<EOF
 [warm_pool]
 enabled = $ENABLED
 cpu_overcommit = 8.0
-replenish_concurrency = 100
+replenish_concurrency = $REPLENISH
 
 [[warm_pool.class]]
 vcpus = $VCPUS
