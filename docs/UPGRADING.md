@@ -187,12 +187,14 @@ One node at a time:
    ```sh
    taritd node drain node-a --timeout-secs 3600
    ```
-   Running VMs end when users delete them or when they hibernate. `drain`
-   waits only for running VMs; hibernated VMs stay owned by the node and are
-   shown in the `HIBERNATED` column. A hibernated VM holds the device state
-   and guest agent of the pair that captured it, so after an incompatible
-   change the new pair refuses to wake it. Wake or delete such VMs while the
-   old binaries are still installed.
+   It waits for running and hibernated VMs. A hibernated VM holds the device
+   state and guest agent of the pair that captured it, so after an
+   incompatible change the new pair refuses to wake it: its user must wake it
+   and let it end, or delete it, while the old binaries are still installed.
+   Running VMs end when users delete them. A running VM that hibernates
+   becomes a hibernated VM on the same node, so it is still waited for.
+   `--keep-hibernated` stops waiting for hibernated VMs; use it only when the
+   new release can wake them (path A changes).
 3. Install the new binaries and the guest images built with the new agent.
    Regenerate warm pools and golden templates from the new pair.
 4. Restart taritd and check a cold boot, exec, PTY, snapshot and restore.

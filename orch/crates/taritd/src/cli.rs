@@ -90,11 +90,13 @@ pub enum NodeCommand {
     #[command(about = "Allow new VMs on a node again")]
     Uncordon(NodeTargetArgs),
     #[command(
-        about = "Cordon a node and wait until it runs no VMs",
-        long_about = "Cordon a node, then wait until it has no creating, running, paused or \
-                      suspended VMs. It moves nothing: VMs end when their users delete them, \
-                      or hibernate them. Hibernated VMs stay owned by the node and are \
-                      counted separately. Exits non-zero if the timeout passes first."
+        about = "Cordon a node and wait until it holds no VMs",
+        long_about = "Cordon a node, then wait until it has no creating, running, paused, \
+                      suspended or hibernated VMs. It moves nothing: VMs end when their users \
+                      delete them; a hibernated VM ends when it is deleted, or is woken and \
+                      then ends. --keep-hibernated stops waiting for hibernated VMs, for \
+                      upgrades whose new release can still wake them. Exits non-zero if the \
+                      timeout passes first."
     )]
     Drain(NodeDrainArgs),
 }
@@ -138,6 +140,10 @@ pub struct NodeDrainArgs {
     /// Seconds between checks.
     #[arg(long, default_value_t = 5)]
     poll_secs: u64,
+    /// Count the node as drained while hibernated VMs remain. Only safe when
+    /// the next release can still wake them.
+    #[arg(long)]
+    keep_hibernated: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -595,14 +601,15 @@ async fn node(command: NodeCommand, json_output: bool) -> Result<()> {
                     );
                     last = Some((node.active_vms, node.hibernated_vms));
                 }
-                if node.active_vms == 0 {
+                if drained(node.active_vms, node.hibernated_vms, args.keep_hibernated) {
                     println!("{host_id} is drained");
                     return Ok(());
                 }
                 if args.timeout_secs > 0 && started.elapsed().as_secs() >= args.timeout_secs {
                     bail!(
-                        "{host_id} still has {} active VMs after {}s; it stays cordoned",
+                        "{host_id} still has {} active and {} hibernated VMs after {}s; it stays cordoned",
                         node.active_vms,
+                        node.hibernated_vms,
                         args.timeout_secs
                     );
                 }
@@ -610,6 +617,13 @@ async fn node(command: NodeCommand, json_output: bool) -> Result<()> {
             }
         }
     }
+}
+
+/// A node is drained when no VM runs on it and, unless the caller keeps them,
+/// no hibernated VM remains: after an incompatible upgrade the new binaries
+/// cannot wake a VM that the old ones hibernated.
+fn drained(active_vms: u64, hibernated_vms: u64, keep_hibernated: bool) -> bool {
+    active_vms == 0 && (keep_hibernated || hibernated_vms == 0)
 }
 
 fn image(command: ImageCommand, json_output: bool) -> Result<()> {
@@ -1238,6 +1252,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hibernated_vms_keep_a_node_from_draining_unless_kept() {
+        assert!(drained(0, 0, false));
+        assert!(!drained(1, 0, false));
+        assert!(!drained(0, 2, false));
+        assert!(drained(0, 2, true));
+        assert!(!drained(1, 2, true));
+    }
+
+    #[test]
     fn node_commands_parse_and_do_not_run_the_server() {
         let cli = Cli::try_parse_from([
             "taritd",
@@ -1261,6 +1284,7 @@ mod tests {
                 assert_eq!(args.cordon.reason.as_deref(), Some("upgrade"));
                 assert_eq!(args.timeout_secs, 600);
                 assert_eq!(args.poll_secs, 5);
+                assert!(!args.keep_hibernated);
                 assert_eq!(args.cordon.target.database.database_url, "postgres://fleet");
             }
             other => panic!("expected node drain, got {other:?}"),
