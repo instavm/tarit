@@ -1835,17 +1835,22 @@ async fn shutdown_sweep(state: &AppState, reason: &'static str) -> anyhow::Resul
     if !state.config.reap_on_shutdown {
         let waited = state.supervisor.wait_all_owned_tasks().await;
         // The VMMs outlive this process, so each must be durably recorded as
-        // running first; nothing here stops or rolls back a VM.
-        match tokio::time::timeout(
-            PUBLICATION_DRAIN_TIMEOUT,
-            ops::finish_pending_publications(state),
-        )
-        .await
-        {
-            Ok(failures) => {
+        // running first; nothing here stops or rolls back a VM. The work runs
+        // as its own task so a blocking store write cannot hold this deadline.
+        let deadline = tokio::time::Instant::now() + PUBLICATION_DRAIN_TIMEOUT;
+        let drain_state = state.clone();
+        let drain =
+            tokio::spawn(
+                async move { ops::finish_pending_publications(&drain_state, deadline).await },
+            );
+        match tokio::time::timeout_at(deadline, drain).await {
+            Ok(Ok(failures)) => {
                 for failure in failures {
                     tracing::error!(%failure, "shutdown left a VM publication unfinished");
                 }
+            }
+            Ok(Err(error)) => {
+                tracing::error!(%error, "shutdown publication drain task failed");
             }
             Err(_) => tracing::error!(
                 timeout_secs = PUBLICATION_DRAIN_TIMEOUT.as_secs(),
