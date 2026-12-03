@@ -243,6 +243,11 @@ each. Offering only the registered key (`-i ... -o IdentitiesOnly=yes`) avoids
 that; `taritd ssh <id> -i KEY [ssh options] [command]` adds `IdentitiesOnly`
 for you.
 
+Each node accepts at most 256 SSH connections at once, of which at most 32 may
+be still authenticating. A connection must finish its handshake and
+authenticate within 15 seconds of being accepted. Connections over either limit,
+or past that deadline, are closed.
+
 Optional warm-pool TOML shape:
 
 ```toml

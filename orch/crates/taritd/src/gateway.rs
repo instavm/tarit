@@ -14,7 +14,7 @@ use tarit_vmm_client::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::api::{public_operation_error, store_err, AppState};
@@ -52,24 +52,84 @@ pub(crate) async fn run(state: AppState, listener: TcpListener) -> Result<()> {
     );
 
     let mut server = GatewayServer { state };
-    serve_ssh(config, &listener, &mut server)
+    serve_ssh(config, &listener, &mut server, SshAdmission::default())
         .await
         .context("SSH gateway server")
+}
+
+/// Connection limits for the SSH gateway. A connection holds a session slot
+/// for its whole life and an unauthenticated slot until it authenticates,
+/// which it must do within `auth_timeout` of being accepted (identification,
+/// key exchange and the key lookup included). A connection over either limit
+/// is closed at once.
+#[derive(Clone)]
+struct SshAdmission {
+    sessions: Arc<Semaphore>,
+    unauthenticated: Arc<Semaphore>,
+    auth_timeout: std::time::Duration,
+}
+
+impl SshAdmission {
+    fn new(
+        max_sessions: usize,
+        max_unauthenticated: usize,
+        auth_timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            sessions: Arc::new(Semaphore::new(max_sessions)),
+            unauthenticated: Arc::new(Semaphore::new(max_unauthenticated)),
+            auth_timeout,
+        }
+    }
+}
+
+impl Default for SshAdmission {
+    fn default() -> Self {
+        Self::new(256, 32, std::time::Duration::from_secs(15))
+    }
 }
 
 async fn serve_ssh(
     config: Arc<server::Config>,
     listener: &TcpListener,
     server: &mut GatewayServer,
+    admission: SshAdmission,
 ) -> std::io::Result<()> {
     // Closing this sender when the listener task stops also disconnects existing
     // sessions, as russh's convenience server does on shutdown.
     let (shutdown, _) = tokio::sync::watch::channel(());
     loop {
         let (socket, peer) = accept_with_retry(|| listener.accept()).await?;
-        let handler = server.new_client(Some(peer));
+        let Ok(session_permit) = Arc::clone(&admission.sessions).try_acquire_owned() else {
+            tracing::debug!(%peer, "SSH gateway at its session limit; closing connection");
+            continue;
+        };
+        let Ok(auth_permit) = Arc::clone(&admission.unauthenticated).try_acquire_owned() else {
+            tracing::debug!(%peer, "SSH gateway at its unauthenticated limit; closing connection");
+            continue;
+        };
+        // russh runs the session in its own task, so dropping our side does
+        // not end it; a connection that misses the deadline is closed through
+        // a second handle to its socket.
+        let socket = match socket.into_std().and_then(|socket| {
+            let closer = socket.try_clone()?;
+            Ok((tokio::net::TcpStream::from_std(socket)?, closer))
+        }) {
+            Ok(pair) => pair,
+            Err(error) => {
+                tracing::warn!(%error, "SSH gateway could not prepare a connection");
+                continue;
+            }
+        };
+        let (socket, closer) = socket;
+        let (authenticated_tx, authenticated_rx) = oneshot::channel();
+        let mut handler = server.new_client(Some(peer));
+        handler._session_permit = Some(session_permit);
+        handler.auth_permit = Some(auth_permit);
+        handler.authenticated_tx = Some(authenticated_tx);
         let config = Arc::clone(&config);
         let mut shutdown = shutdown.subscribe();
+        let deadline = tokio::time::Instant::now() + admission.auth_timeout;
         tokio::spawn(async move {
             if config.nodelay {
                 if let Err(error) = socket.set_nodelay(true) {
@@ -78,6 +138,10 @@ async fn serve_ssh(
             }
             let session = tokio::select! {
                 _ = shutdown.changed() => return,
+                _ = tokio::time::sleep_until(deadline) => {
+                    tracing::debug!(%peer, "SSH gateway connection did not finish its handshake in time");
+                    return;
+                }
                 result = server::run_stream(config, socket, handler) => match result {
                     Ok(session) => session,
                     Err(error) => {
@@ -87,13 +151,30 @@ async fn serve_ssh(
                 }
             };
             let handle = session.handle();
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    let _ = handle.disconnect(russh::Disconnect::ByApplication, "gateway stopped".into(), "".into()).await;
-                }
-                result = session => {
-                    if let Err(error) = result {
-                        tracing::debug!(%error, "SSH gateway session closed");
+            let mut session = std::pin::pin!(session);
+            let authenticated = tokio::time::timeout_at(deadline, authenticated_rx);
+            let mut authenticated = std::pin::pin!(authenticated);
+            let mut waiting_for_auth = true;
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        let _ = handle.disconnect(russh::Disconnect::ByApplication, "gateway stopped".into(), "".into()).await;
+                        return;
+                    }
+                    result = &mut session => {
+                        if let Err(error) = result {
+                            tracing::debug!(%error, "SSH gateway session closed");
+                        }
+                        return;
+                    }
+                    outcome = &mut authenticated, if waiting_for_auth => {
+                        if matches!(outcome, Ok(Ok(()))) {
+                            waiting_for_auth = false;
+                        } else {
+                            tracing::debug!(%peer, "SSH gateway connection did not authenticate in time");
+                            let _ = closer.shutdown(std::net::Shutdown::Both);
+                            waiting_for_auth = false;
+                        }
                     }
                 }
             }
@@ -183,6 +264,11 @@ struct GatewayHandler {
     peer_addr: Option<SocketAddr>,
     auth: Option<Authenticated>,
     channels: HashMap<ChannelId, ChannelState>,
+    // Held for the connection's life; see `SshAdmission`.
+    _session_permit: Option<OwnedSemaphorePermit>,
+    // Released once the connection authenticates.
+    auth_permit: Option<OwnedSemaphorePermit>,
+    authenticated_tx: Option<oneshot::Sender<()>>,
 }
 
 impl GatewayHandler {
@@ -192,6 +278,9 @@ impl GatewayHandler {
             peer_addr,
             auth: None,
             channels: HashMap::new(),
+            _session_permit: None,
+            auth_permit: None,
+            authenticated_tx: None,
         }
     }
 
@@ -367,6 +456,14 @@ impl Drop for GatewayHandler {
 
 impl server::Handler for GatewayHandler {
     type Error = russh::Error;
+
+    async fn auth_succeeded(&mut self, _session: &mut Session) -> Result<(), Self::Error> {
+        self.auth_permit.take();
+        if let Some(authenticated) = self.authenticated_tx.take() {
+            let _ = authenticated.send(());
+        }
+        Ok(())
+    }
 
     /// Answer every offered key the same way. Whether a key is registered is
     /// looked up only once the client has signed with it (`auth_publickey`),
@@ -942,7 +1039,13 @@ mod tests {
                 })
                 .unwrap();
             let server = tokio::spawn(async move {
-                serve_ssh(config, &listener, &mut GatewayServer { state }).await
+                serve_ssh(
+                    config,
+                    &listener,
+                    &mut GatewayServer { state },
+                    SshAdmission::default(),
+                )
+                .await
             });
             let mut client = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
@@ -985,6 +1088,144 @@ mod tests {
             })
             .await
             .unwrap();
+        });
+    }
+
+    struct AcceptAnyHostKey;
+    impl russh::client::Handler for AcceptAnyHostKey {
+        type Error = russh::Error;
+        async fn check_server_key(
+            &mut self,
+            _: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    fn test_host_config() -> Arc<server::Config> {
+        let key =
+            PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
+        Arc::new(server::Config {
+            keys: vec![key],
+            ..Default::default()
+        })
+    }
+
+    /// Reads the server's identification line, or 0 if it closed the
+    /// connection without one.
+    async fn read_banner(stream: &mut tokio::net::TcpStream) -> usize {
+        let mut banner = [0; 256];
+        tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut banner))
+            .await
+            .expect("server neither answered nor closed")
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn authenticated_connection_frees_its_unauthenticated_slot_but_keeps_its_session() {
+        let state = test_state();
+        let vm_id = Uuid::new_v4();
+        insert_vm_record(&state, vm_id, "tenant-a");
+        let key =
+            PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .insert_ssh_key(&SshKeyRecord {
+                id: Uuid::new_v4(),
+                owner_key: "tenant-a".into(),
+                fingerprint: public_key_fingerprint_sha256(key.public_key()).unwrap(),
+                public_key: key.public_key().to_openssh().unwrap(),
+                key_type: "ssh-ed25519".into(),
+                created_at: Timestamp::now(),
+                is_active: true,
+            })
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let admission = SshAdmission::new(2, 1, std::time::Duration::from_secs(10));
+            let server = tokio::spawn(async move {
+                serve_ssh(
+                    test_host_config(),
+                    &listener,
+                    &mut GatewayServer { state },
+                    admission,
+                )
+                .await
+            });
+            let mut client = russh::client::connect(
+                Arc::new(russh::client::Config::default()),
+                address,
+                AcceptAnyHostKey,
+            )
+            .await
+            .unwrap();
+            let authentication = client
+                .authenticate_publickey(
+                    vm_id.to_string(),
+                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
+                )
+                .await
+                .unwrap();
+            assert!(authentication.success());
+            // The only unauthenticated slot is free again.
+            let mut second = tokio::net::TcpStream::connect(address).await.unwrap();
+            assert!(read_banner(&mut second).await > 0);
+            // Both session slots are taken: the authenticated client and `second`.
+            let mut third = tokio::net::TcpStream::connect(address).await.unwrap();
+            assert_eq!(read_banner(&mut third).await, 0);
+            server.abort();
+            let _ = server.await;
+        });
+    }
+
+    #[test]
+    fn connection_that_does_not_authenticate_in_time_is_closed_and_frees_its_slots() {
+        let state = test_state();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let admission = SshAdmission::new(4, 1, std::time::Duration::from_millis(300));
+            let server = tokio::spawn(async move {
+                serve_ssh(
+                    test_host_config(),
+                    &listener,
+                    &mut GatewayServer { state },
+                    admission,
+                )
+                .await
+            });
+            // Sends nothing after connecting, holding the unauthenticated slot.
+            let mut idle = tokio::net::TcpStream::connect(address).await.unwrap();
+            assert!(read_banner(&mut idle).await > 0);
+            let mut blocked = tokio::net::TcpStream::connect(address).await.unwrap();
+            assert_eq!(read_banner(&mut blocked).await, 0);
+            // The idle connection is closed at its deadline...
+            assert_eq!(read_banner(&mut idle).await, 0);
+            // ...and its slot is free again once its session has ended.
+            let freed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let mut next = tokio::net::TcpStream::connect(address).await.unwrap();
+                    if read_banner(&mut next).await > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(freed.is_ok(), "the timed-out connection kept its slot");
+            server.abort();
+            let _ = server.await;
         });
     }
 
