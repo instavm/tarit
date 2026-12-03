@@ -84,6 +84,9 @@ pub struct ShareWebSocketRequest<'a> {
 // The owner waits at most this long for activation and the VM's operation
 // gate, independently of the command's own runtime.
 pub(crate) const EXEC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(120);
+// Total wait of an ordinary peer RPC, and of a forwarded exec from a peer
+// that predates `admission_timeout_ms`.
+pub(crate) const DEFAULT_PEER_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 // A free gate is still taken after its deadline; the command must start
 // within this grace or the owner refuses it.
 pub(crate) const EXEC_START_GRACE: Duration = Duration::from_secs(5);
@@ -187,7 +190,7 @@ impl PeerClient {
         tls: Option<&PeerTlsConfig>,
     ) -> Result<Self, OrchError> {
         let mut http_builder = Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(DEFAULT_PEER_RPC_TIMEOUT)
             .connect_timeout(Duration::from_secs(5))
             // SSRF hardening: never follow redirects to an attacker-chosen host.
             .redirect(reqwest::redirect::Policy::none());

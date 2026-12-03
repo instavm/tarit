@@ -1037,10 +1037,15 @@ async fn internal_exec(
     // The peer waits only exec_rpc_timeout: queue for at most the budget it
     // sent, and never start the command after that budget (plus a short
     // grace for a gate that was free at its deadline) has elapsed.
+    // An older forwarder sends no budget and waits 120 s in total, so the
+    // command must fit inside that.
     let admission = body
         .admission_timeout_ms
         .map(Duration::from_millis)
-        .unwrap_or(crate::peer::EXEC_ADMISSION_TIMEOUT)
+        .unwrap_or_else(|| {
+            crate::peer::DEFAULT_PEER_RPC_TIMEOUT
+                .saturating_sub(Duration::from_millis(body.timeout_ms))
+        })
         .min(crate::peer::EXEC_ADMISSION_TIMEOUT)
         .min(Duration::from_millis(state.config.api_request_timeout_ms));
     let gate_deadline = tokio::time::Instant::now() + admission;
