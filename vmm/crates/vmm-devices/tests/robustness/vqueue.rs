@@ -219,12 +219,42 @@ pub fn queue_config(rings: &Rings) -> QueueConfig {
 }
 
 /// Whether the queue is usable at all: a valid size and rings in RAM.
-pub fn usable(mem: &GuestMemoryMmap, rings: &Rings) -> bool {
+pub fn usable(mem: &GuestMemoryMmap, rings: &Rings, event_idx: bool) -> bool {
     let size = u64::from(rings.size);
+    let [desc, avail, used] = ring_areas(rings, event_idx);
     is_valid_queue_size(rings.size, MAX_SUPPORTED_QUEUE_SIZE)
         && in_memory(mem, rings.desc, 16 * size)
         && in_memory(mem, rings.avail, 4 + 2 * size)
         && in_memory(mem, rings.used, 4 + 8 * size)
+        // The device runs no queue whose areas overlap (virtio 1.2, 2.7).
+        && !overlaps(desc, avail)
+        && !overlaps(desc, used)
+        && !overlaps(avail, used)
+}
+
+/// The queue's own areas: descriptor table, avail ring and used ring, with
+/// their EVENT_IDX fields.
+fn ring_areas(rings: &Rings, event_idx: bool) -> [(u64, u64); 3] {
+    let size = u64::from(rings.size);
+    let event = if event_idx { 2 } else { 0 };
+    [
+        (rings.desc, size * 16),
+        (rings.avail, 4 + event + size * 2),
+        (rings.used, 4 + event + size * 8),
+    ]
+}
+
+/// Whether two (address, length) ranges share a byte.
+fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.1 > 0 && b.1 > 0 && a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+}
+
+/// Whether a device-writable buffer lies on one of the queue's own areas:
+/// the device rejects such a chain, since filling it would rewrite the rings.
+fn on_rings(rings: &Rings, event_idx: bool, addr: u64, len: u32) -> bool {
+    ring_areas(rings, event_idx)
+        .iter()
+        .any(|&area| overlaps(area, (addr, u64::from(len))))
 }
 
 /// Reference chain walk (virtio 1.x 2.7.5 + this VMM's documented limits):
@@ -232,24 +262,6 @@ pub fn usable(mem: &GuestMemoryMmap, rings: &Rings) -> bool {
 /// size, at most `size` descriptors, readable buffers before writable ones
 /// is NOT required here (the device classifies each one), each buffer in
 /// RAM, and the strict payload limits.
-/// Whether a device-writable buffer lies on one of the queue's own areas
-/// (descriptor table, avail ring, used ring, with their EVENT_IDX fields):
-/// the device rejects such a chain, since filling it would rewrite the rings.
-fn on_rings(rings: &Rings, event_idx: bool, addr: u64, len: u32) -> bool {
-    let size = u64::from(rings.size);
-    let event = if event_idx { 2 } else { 0 };
-    let areas = [
-        (rings.desc, size * 16),
-        (rings.avail, 4 + event + size * 2),
-        (rings.used, 4 + event + size * 8),
-    ];
-    let end = addr.saturating_add(u64::from(len));
-    len > 0
-        && areas
-            .iter()
-            .any(|&(start, area)| area > 0 && addr < start.saturating_add(area) && start < end)
-}
-
 pub fn model_walk(
     mem: &GuestMemoryMmap,
     rings: &Rings,
@@ -343,7 +355,7 @@ fn run(s: &Scenario, api: Api) {
     let delta = avail_idx.wrapping_sub(s.start);
     // A driver has at most a ring's worth outstanding (virtio 1.2, 2.7); the
     // device consumes nothing from a ring whose avail index runs further.
-    let is_usable = usable(&mem, &s.rings) && delta <= s.rings.size;
+    let is_usable = usable(&mem, &s.rings, s.event_idx) && delta <= s.rings.size;
     let mut processor =
         VirtQueueProcessor::new_with_indices(queue_config(&s.rings), s.start, s.start);
     processor.set_event_idx(s.event_idx);
