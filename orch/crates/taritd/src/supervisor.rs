@@ -45,6 +45,10 @@ const GUEST_READY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SOCKET_WAIT_INITIAL: Duration = Duration::from_millis(1);
 const SOCKET_WAIT_MAX: Duration = Duration::from_millis(4);
 const TEARDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Backoff between cleanup retries of a retiring warm VM whose teardown
+/// failed: doubles from the initial delay up to the cap.
+const WARM_CLEANUP_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const WARM_CLEANUP_RETRY_MAX: Duration = Duration::from_secs(300);
 /// Upper bound for VMM ops that copy guest RAM (suspend, snapshot) or fault it
 /// back in (a suspend right after resume). These are silent on the socket for
 /// the whole copy, so they get a generous request deadline instead of the
@@ -141,17 +145,93 @@ fn open_inherited_kvm() -> Result<File, OrchError> {
     Ok(file)
 }
 
-#[cfg(target_os = "linux")]
-fn clear_cloexec_for_child(fd: libc::c_int) -> std::io::Result<()> {
-    let descriptor_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if descriptor_flags < 0
-        || unsafe { libc::fcntl(fd, libc::F_SETFD, descriptor_flags & !libc::FD_CLOEXEC) } < 0
-    {
-        return Err(std::io::Error::last_os_error());
+fn vmm_command(program: &Path, jailed: bool) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    // serve uses env_logger and supports these two device/boot tuning switches.
+    for name in [
+        "RUST_LOG",
+        "VMM_VSOCK_EXEC",
+        "VMM_KERNEL_HUGEPAGES",
+        #[cfg(feature = "test-failpoints")]
+        "TARIT_TEST_UFFD_HANDLER_FAILURE",
+        #[cfg(feature = "test-failpoints")]
+        "TARIT_TEST_UFFD_MAPPING_EVENT",
+        #[cfg(feature = "test-failpoints")]
+        "TARIT_TEST_LIVE_SNAPSHOT_FAIL_PHASE",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
-    Ok(())
+    if jailed {
+        command.env("TMPDIR", "/tmp");
+    } else if let Some(tmp) = std::env::var_os("TMPDIR") {
+        command.env("TMPDIR", tmp);
+    }
+    command
 }
 
+#[cfg(target_os = "linux")]
+fn inherit_vmm_fds(command: &mut Command, keep: Vec<libc::c_int>) {
+    // SAFETY: only syscalls in the forked child. CLOEXEC also preserves Rust's
+    // spawn-error pipe until exec, including when an allowlisted fd is invalid.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            for &fd in &keep {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// The pre-exec sweep needs `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11).
+/// Probe once in taritd so an older or filtered host gets this message rather
+/// than a bare errno from the child.
+#[cfg(target_os = "linux")]
+fn close_range_cloexec_supported() -> Result<(), OrchError> {
+    static PROBE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            // A range above every possible descriptor: checks the flag, changes nothing.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    u32::MAX,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().to_string())
+            }
+        })
+        .clone()
+        .map_err(|error| {
+            OrchError::Internal(format!(
+                "VMM launch requires close_range(CLOSE_RANGE_CLOEXEC), Linux 5.11 or newer, permitted by any syscall filter on taritd: {error}"
+            ))
+        })
+}
+
+/// Best-effort Stop before teardown kills the VMM. Bounded by
+/// `TEARDOWN_STOP_TIMEOUT` so a hung VMM (stopped, wedged) cannot hold a
+/// delete, an idle-warm reclaim or a shutdown sweep for the client's default
+/// request budget per VM.
 fn graceful_stop_vmm(socket_path: &Path) {
     if socket_path.as_os_str().is_empty() || !socket_path.exists() {
         return;
@@ -272,35 +352,65 @@ fn process_parent_pid(pid: u32) -> std::io::Result<u32> {
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug)]
 struct ExpectedExecutable {
+    staged: bool,
     path: PathBuf,
     device: u64,
     inode: u64,
 }
 
+fn configured_vmm_path(configured: &Path) -> std::io::Result<PathBuf> {
+    if configured.as_os_str().as_bytes().contains(&b'/') {
+        Ok(configured.to_path_buf())
+    } else {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|directory| directory.join(configured))
+            .find(|candidate| {
+                std::fs::metadata(candidate)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "configured VMM executable {} was not found in PATH",
+                        configured.display()
+                    ),
+                )
+            })
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 impl ExpectedExecutable {
+    fn for_runtime(configured: &Path, jail: Option<&Path>) -> std::io::Result<Self> {
+        if let Some(root) = jail {
+            let path = root.join(JAIL_VMM_BINARY);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta)
+                    if meta.is_file()
+                        && meta.uid() == unsafe { libc::geteuid() }
+                        && meta.mode() & 0o022 == 0
+                        && meta.nlink() == 1 =>
+                {
+                    return Ok(Self {
+                        path,
+                        device: meta.dev(),
+                        inode: meta.ino(),
+                        staged: true,
+                    });
+                }
+                Ok(_) => return Err(std::io::Error::other("invalid staged VMM executable")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // Pre-copy jail layout.
+                Err(e) => return Err(e),
+            }
+        }
+        Self::resolve(configured)
+    }
+
     fn resolve(configured: &Path) -> std::io::Result<Self> {
-        let resolved = if configured.as_os_str().as_bytes().contains(&b'/') {
-            configured.to_path_buf()
-        } else {
-            std::env::var_os("PATH")
-                .into_iter()
-                .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-                .map(|directory| directory.join(configured))
-                .find(|candidate| {
-                    std::fs::metadata(candidate)
-                        .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
-                })
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!(
-                            "configured VMM executable {} was not found in PATH",
-                            configured.display()
-                        ),
-                    )
-                })?
-        };
+        let resolved = configured_vmm_path(configured)?;
         let metadata = std::fs::metadata(&resolved)?;
         if !metadata.is_file() {
             return Err(std::io::Error::new(
@@ -312,6 +422,7 @@ impl ExpectedExecutable {
             ));
         }
         Ok(Self {
+            staged: false,
             path: std::fs::canonicalize(&resolved).unwrap_or(resolved),
             device: metadata.dev(),
             inode: metadata.ino(),
@@ -397,8 +508,8 @@ fn verified_process_cmdline(
     })?;
     let same_file = process_executable.dev() == executable.device
         && process_executable.ino() == executable.inode;
-    let same_path = if same_file {
-        true
+    let same_path = if same_file || executable.staged {
+        same_file
     } else {
         let link = std::fs::read_link(&executable_path).map_err(|error| {
             ProcessVerificationError::from_io(
@@ -434,7 +545,7 @@ fn verify_live_vmm(
     vmm_bin: &Path,
     allowed_uids: &HashSet<u32>,
 ) -> Result<(), ProcessVerificationError> {
-    let executable = ExpectedExecutable::resolve(vmm_bin).map_err(|error| {
+    let executable = ExpectedExecutable::for_runtime(vmm_bin, jail_root).map_err(|error| {
         ProcessVerificationError::from_io(
             format!("resolve configured VMM executable {}", vmm_bin.display()),
             error,
@@ -535,13 +646,13 @@ fn verify_owned_vmm(
 
     let mut allowed_uids = HashSet::from([unsafe { libc::geteuid() }]);
     allowed_uids.extend(jail_uid);
-    verify_live_vmm(pid, socket_path, Some(jail_root), vmm_bin, &allowed_uids)?;
-    let executable = ExpectedExecutable::resolve(vmm_bin).map_err(|error| {
-        ProcessVerificationError::from_io(
-            format!("resolve configured VMM executable {}", vmm_bin.display()),
-            error,
-        )
-    })?;
+    let executable =
+        ExpectedExecutable::for_runtime(vmm_bin, Some(jail_root)).map_err(|error| {
+            ProcessVerificationError::from_io(
+                format!("resolve configured VMM executable {}", vmm_bin.display()),
+                error,
+            )
+        })?;
     let cmdline = verified_process_cmdline(
         pid,
         Path::new(&format!("/proc/{pid}")),
@@ -843,7 +954,8 @@ pub struct VmSpawnConfig {
     /// Mount the rootfs read-only (shared immutable base). Set from
     /// `Config::rootfs_read_only` so warm VMs and requests agree.
     pub read_only: bool,
-    /// Desired host-enforced egress policy, installed before guest startup.
+    /// Desired host-enforced egress policy, installed before a cold boot
+    /// starts and, for a restore, only after identity repair succeeds.
     pub egress_allowlist: Vec<String>,
     pub egress_allow_existing: bool,
     pub data_volumes: Vec<VmDataVolumeConfig>,
@@ -931,6 +1043,7 @@ struct RunningVm {
     /// must be observed as one transition. The gate is owned by the runtime
     /// entry, so deleting a VM also removes the only registry reference.
     operation_gate: Arc<AsyncMutex<()>>,
+    execution: Arc<Mutex<ExecutionControl>>,
     /// VMM-visible path of the full snapshot this runtime last wrote or was
     /// restored from. Passed as the next snapshot's base so the VMM pauses
     /// only for pages changed since; the VMM verifies it is exactly that
@@ -946,13 +1059,43 @@ impl RunningVm {
             process,
             net,
             operation_gate: Arc::new(AsyncMutex::new(())),
+            execution: Arc::new(Mutex::new(ExecutionControl::default())),
             checkpoint_base: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    fn execution_cancelled_for_delete(&self) -> bool {
+        self.execution
+            .lock()
+            .map(|execution| execution.deleting)
+            .unwrap_or(false)
     }
 
     fn set_checkpoint_base(&self, path: Option<String>) {
         if let Ok(mut base) = self.checkpoint_base.lock() {
             *base = path;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ExecutionControl {
+    deleting: bool,
+    active: Option<Arc<tarit_vmm_client::RequestCancellation>>,
+}
+
+pub(crate) struct ExecutionGuard {
+    // Drop clears the active registration before fields release this gate,
+    // including when the blocking worker unwinds.
+    _operation: tokio::sync::OwnedMutexGuard<()>,
+    control: Arc<Mutex<ExecutionControl>>,
+    cancellation: Arc<tarit_vmm_client::RequestCancellation>,
+}
+
+impl Drop for ExecutionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut control) = self.control.lock() {
+            control.active = None;
         }
     }
 }
@@ -1015,10 +1158,13 @@ impl Drop for NetworkLease {
     }
 }
 
+type RuntimeDeathObservation = (tarit_types::Timestamp, Instant);
+
 #[derive(Debug, Clone)]
 struct ManagedProcess {
     pid: u32,
     handle: ProcessHandle,
+    stopped_at: Arc<Mutex<Option<RuntimeDeathObservation>>>,
 }
 
 /// How the supervisor can terminate a VMM. A freshly spawned VMM is a child of
@@ -1062,6 +1208,7 @@ struct OwnedArtifact {
 
 const JAIL_MARKER_VERSION: u32 = 1;
 const JAIL_BASE_MARKER_VERSION: u32 = 1;
+const JAIL_VMM_BINARY: &str = "vmm";
 const JAIL_SOCKET_PATH: &str = "/run/vmm.sock";
 const JAIL_KERNEL_PATH: &str = "/assets/kernel";
 const JAIL_ROOTFS_PATH: &str = "/assets/rootfs";
@@ -1108,6 +1255,8 @@ struct JailManager {
 impl JailManager {
     fn new(config: crate::config::VmJailConfig) -> Result<Self, OrchError> {
         ensure_private_jail_base(&config.base_dir)?;
+        #[cfg(target_os = "linux")]
+        ensure_exec_capable_jail_base(&config.base_dir)?;
         let mut state = JailLeaseState::default();
         for entry in std::fs::read_dir(&config.base_dir).map_err(|error| {
             OrchError::Internal(format!(
@@ -1379,6 +1528,8 @@ fn ensure_private_jail_base(path: &Path) -> Result<(), OrchError> {
     let mut directory = File::open("/").map_err(|error| {
         OrchError::Internal(format!("open filesystem root for jail base: {error}"))
     })?;
+    let mut shown = PathBuf::from("/");
+    ensure_trusted_jail_ancestor(&directory, &shown)?;
     let components = path
         .components()
         .filter_map(|component| match component {
@@ -1431,6 +1582,10 @@ fn ensure_private_jail_base(path: &Path) -> Result<(), OrchError> {
         // SAFETY: fd is a unique successful openat result and ownership moves
         // into File immediately.
         directory = unsafe { File::from_raw_fd(fd) };
+        shown.push(component);
+        if shown != path {
+            ensure_trusted_jail_ancestor(&directory, &shown)?;
+        }
     }
 
     let metadata = directory.metadata().map_err(|error| {
@@ -1450,6 +1605,55 @@ fn ensure_private_jail_base(path: &Path) -> Result<(), OrchError> {
         )));
     }
     claim_or_validate_jail_base(path, expected_uid)
+}
+
+/// Each jailed VMM runs a private copy staged in its jail, so the jail base
+/// must not be on a `noexec` mount. Refuse at startup instead of failing
+/// every create and wake.
+#[cfg(target_os = "linux")]
+fn ensure_exec_capable_jail_base(path: &Path) -> Result<(), OrchError> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        OrchError::Internal(format!("VM jail base contains NUL: {}", path.display()))
+    })?;
+    // SAFETY: statvfs writes only into the zeroed struct passed to it.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(OrchError::Internal(format!(
+            "inspect VM jail base filesystem {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    if stat.f_flag & libc::ST_NOEXEC != 0 {
+        return Err(OrchError::Internal(format!(
+            "VM jail base {} is on a noexec mount; jailed VMMs execute a verified copy staged in their jail, so choose a base on a filesystem that permits execution",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Every directory above the jail base must be owned by root or taritd's user
+/// and not writable by other users, so no other account can rename the path
+/// that taritd stages into. A sticky directory such as /tmp is accepted: other
+/// users cannot rename entries in it that they do not own.
+fn ensure_trusted_jail_ancestor(directory: &File, shown: &Path) -> Result<(), OrchError> {
+    let metadata = directory.metadata().map_err(|error| {
+        OrchError::Internal(format!(
+            "inspect VM jail base ancestor {}: {error}",
+            shown.display()
+        ))
+    })?;
+    let euid = unsafe { libc::geteuid() };
+    let owned = metadata.uid() == 0 || metadata.uid() == euid;
+    let others_can_rename = metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0;
+    if !owned || others_can_rename {
+        return Err(OrchError::Internal(format!(
+            "VM jail base ancestor {} must be owned by root or uid {euid} and not writable by other users",
+            shown.display()
+        )));
+    }
+    Ok(())
 }
 
 fn validate_jail_base_path(path: &Path) -> Result<(), OrchError> {
@@ -1610,6 +1814,9 @@ fn claim_or_validate_jail_base(path: &Path, expected_uid: u32) -> Result<(), Orc
     }
 }
 
+// Off Linux the mount-table scan is compiled out, which leaves an `if` that
+// clippy (1.100+) reads as a needless bool; the Linux shape is intentional.
+#[cfg_attr(not(target_os = "linux"), allow(clippy::needless_bool))]
 fn is_mount_root(path: &Path, metadata: &std::fs::Metadata) -> Result<bool, OrchError> {
     let parent = path.parent().ok_or_else(|| {
         OrchError::Internal(format!("VM jail base {} has no parent", path.display()))
@@ -1742,6 +1949,8 @@ struct PreparedRuntime {
     guest_snapshot: Option<String>,
     data_volumes: Vec<PreparedBlockAttachment>,
     jail: Option<JailLease>,
+    /// Verified jail directory through which the staged VMM is executed.
+    vmm_directory: Option<File>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1905,13 +2114,21 @@ pub(crate) struct VerifiedSnapshotIntegrity {
     chunk_size: u64,
 }
 
+/// An operator golden: the only VM state taritd hands to more than one tenant.
+///
+/// The type itself is the marker. Its fields are private to this module and
+/// the only constructor is [`VmmSupervisor::create_golden`], which cold-boots
+/// a warm class from an operator-provided rootfs and runs the operator's
+/// prewarm command before any tenant can reach the VM. A tenant snapshot
+/// (`SnapshotRecord`) can never become one, so customer-derived RAM or disk
+/// only restores into its own tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GoldenBundle {
+pub(crate) struct OperatorGolden {
     snapshot_path: String,
     overlay_path: Option<String>,
 }
 
-impl GoldenBundle {
+impl OperatorGolden {
     pub(crate) fn snapshot_path(&self) -> &str {
         &self.snapshot_path
     }
@@ -1938,13 +2155,33 @@ enum RestoreOverlay {
 
 /// A restore's private disk upper being seeded from its snapshot (copied,
 /// handed to the jail's uid, and checked against the snapshot manifest) on
-/// a thread of its own. Dropping it unfinished waits for the thread and
-/// removes whatever it wrote.
+/// a thread of its own. Dropping it unfinished requests cancellation, joins
+/// the writer, and removes its output before runtime/jail cleanup proceeds.
 struct OverlaySeeding {
     destination: PathBuf,
     thread: Option<std::thread::JoinHandle<Result<(), OrchError>>>,
     spawn_error: Option<OrchError>,
     keep: bool,
+    cancellation: Arc<OverlaySeedCancellation>,
+}
+
+struct OverlaySeedCancellation {
+    requested: AtomicBool,
+    boot: Option<Arc<BootControl>>,
+}
+
+impl OverlaySeedCancellation {
+    fn check(&self) -> std::io::Result<()> {
+        if self.requested.load(Ordering::Acquire)
+            || self.boot.as_ref().is_some_and(|boot| boot.is_cancelled())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "restore disk seeding cancelled",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl OverlaySeeding {
@@ -1954,15 +2191,32 @@ impl OverlaySeeding {
         jail_owner: Option<(u32, u32)>,
         integrity: Option<tarit_proto::ArtifactIntegrity>,
         chunk_size: u64,
+        boot: Option<Arc<BootControl>>,
     ) -> Self {
+        let cancellation = Arc::new(OverlaySeedCancellation {
+            requested: AtomicBool::new(false),
+            boot,
+        });
+        let worker_cancellation = Arc::clone(&cancellation);
         let target = destination.clone();
         let spawned = std::thread::Builder::new()
             .name("seed-overlay".into())
             .spawn(move || {
-                seed_restore_overlay(&source, &target, jail_owner, integrity.as_ref(), chunk_size)
+                seed_restore_overlay(
+                    &source,
+                    &target,
+                    jail_owner,
+                    integrity.as_ref(),
+                    chunk_size,
+                    &worker_cancellation,
+                )
             });
         let (thread, spawn_error) = match spawned {
-            Ok(thread) => (Some(thread), None),
+            Ok(thread) => {
+                #[cfg(test)]
+                note_overlay_writer(1);
+                (Some(thread), None)
+            }
             Err(error) => (
                 None,
                 Some(OrchError::Internal(format!(
@@ -1975,6 +2229,7 @@ impl OverlaySeeding {
             thread,
             spawn_error,
             keep: false,
+            cancellation,
         }
     }
 
@@ -1983,7 +2238,12 @@ impl OverlaySeeding {
         if let Some(error) = self.spawn_error.take() {
             return Err(error);
         }
-        let result = match self.thread.take().map(std::thread::JoinHandle::join) {
+        let joined = self.thread.take().map(std::thread::JoinHandle::join);
+        #[cfg(test)]
+        if joined.is_some() {
+            note_overlay_writer(-1);
+        }
+        let result = match joined {
             Some(Ok(result)) => result,
             Some(Err(_)) => Err(OrchError::Internal(
                 "seeding the restore disk upper panicked".into(),
@@ -1999,8 +2259,11 @@ impl OverlaySeeding {
 
 impl Drop for OverlaySeeding {
     fn drop(&mut self) {
+        self.cancellation.requested.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+            #[cfg(test)]
+            note_overlay_writer(-1);
         }
         if !self.keep {
             if let Err(error) = remove_file_if_present(&self.destination) {
@@ -2020,10 +2283,15 @@ fn seed_restore_overlay(
     jail_owner: Option<(u32, u32)>,
     integrity: Option<&tarit_proto::ArtifactIntegrity>,
     chunk_size: u64,
+    cancellation: &OverlaySeedCancellation,
 ) -> Result<(), OrchError> {
-    copy_private_artifact(source, destination).map_err(|error| {
-        OrchError::Internal(format!("seed private restore disk upper: {error}"))
-    })?;
+    copy_private_artifact_owned_checked(source, destination, unsafe { libc::geteuid() }, &|| {
+        cancellation.check()
+    })
+    .map_err(|error| OrchError::Internal(format!("seed private restore disk upper: {error}")))?;
+    cancellation
+        .check()
+        .map_err(|error| OrchError::Internal(error.to_string()))?;
     if let Some((uid, gid)) = jail_owner {
         set_jail_owner_mode(destination, uid, gid, 0o600)?;
     }
@@ -2031,14 +2299,21 @@ fn seed_restore_overlay(
         let artifact = OwnedArtifact::capture(destination).map_err(|error| {
             OrchError::Internal(format!("capture seeded restore disk upper: {error}"))
         })?;
-        verify_file_artifact_integrity(
+        verify_file_artifact_integrity_checked(
             &artifact._file,
             integrity,
             chunk_size,
             "seeded restore disk",
+            &|| {
+                cancellation
+                    .check()
+                    .map_err(|error| OrchError::Internal(error.to_string()))
+            },
         )?;
     }
-    Ok(())
+    cancellation
+        .check()
+        .map_err(|error| OrchError::Internal(error.to_string()))
 }
 
 impl SnapshotBundle {
@@ -2392,6 +2667,18 @@ fn hash_artifact_range(
     len: u64,
     chunk_size: u64,
 ) -> Result<tarit_proto::ArtifactIntegrity, OrchError> {
+    hash_artifact_range_checked(file, kind, start, len, chunk_size, &|| Ok(()))
+}
+
+fn hash_artifact_range_checked(
+    file: &File,
+    kind: tarit_proto::ArtifactKind,
+    start: u64,
+    len: u64,
+    chunk_size: u64,
+    check: &dyn Fn() -> Result<(), OrchError>,
+) -> Result<tarit_proto::ArtifactIntegrity, OrchError> {
+    check()?;
     #[cfg(test)]
     if kind == tarit_proto::ArtifactKind::Ram {
         TEST_RAM_INTEGRITY_HASH_PASSES.with(|passes| passes.set(passes.get() + 1));
@@ -2408,6 +2695,7 @@ fn hash_artifact_range(
     // is byte-for-byte what reading every chunk would produce.
     let zero_chunk: [u8; 32] = Sha256::digest(vec![0u8; chunk_size as usize]).into();
     while offset < len {
+        check()?;
         let hole_chunks = match next_data_offset(file, start + offset) {
             Some(data) => data.saturating_sub(start + offset) / chunk_size,
             // No data after this offset: the rest of the range is a hole.
@@ -2448,6 +2736,26 @@ fn hash_artifact_range(
 #[cfg(test)]
 thread_local! {
     static TEST_RAM_INTEGRITY_HASH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many unexpected VMM exits were queued when this thread last ran
+    /// a retiring warm cleanup.
+    static TEST_WARM_CLEANUP_SAW_UNEXPECTED_EXITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Restore disk writers started on this thread and not yet joined.
+    static TEST_UNJOINED_OVERLAY_WRITERS: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// Set when boot failure cleanup ran on this thread while one of its
+    /// restore disk writers was still running.
+    static TEST_CLEANUP_RACED_OVERLAY_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn note_overlay_writer(delta: isize) {
+    TEST_UNJOINED_OVERLAY_WRITERS.with(|writers| writers.set(writers.get() + delta));
+}
+
+#[cfg(test)]
+fn note_boot_failure_cleanup() {
+    if TEST_UNJOINED_OVERLAY_WRITERS.with(|writers| writers.get() > 0) {
+        TEST_CLEANUP_RACED_OVERLAY_WRITER.with(|raced| raced.set(true));
+    }
 }
 
 /// Authenticate the durable chunk manifest, validate artifact shapes, and
@@ -2578,7 +2886,20 @@ fn verify_file_artifact_integrity(
     chunk_size: u64,
     what: &str,
 ) -> Result<(), OrchError> {
-    let actual = hash_artifact_range(file, integrity.kind, 0, integrity.len, chunk_size)?;
+    verify_file_artifact_integrity_checked(file, integrity, chunk_size, what, &|| Ok(()))
+}
+
+/// [`verify_file_artifact_integrity`] that stops at `check`'s first error,
+/// polled once per hash window.
+fn verify_file_artifact_integrity_checked(
+    file: &File,
+    integrity: &tarit_proto::ArtifactIntegrity,
+    chunk_size: u64,
+    what: &str,
+    check: &dyn Fn() -> Result<(), OrchError>,
+) -> Result<(), OrchError> {
+    let actual =
+        hash_artifact_range_checked(file, integrity.kind, 0, integrity.len, chunk_size, check)?;
     if actual.chunk_hashes != integrity.chunk_hashes {
         return Err(OrchError::BadRequest(format!(
             "{what} integrity verification failed"
@@ -2622,6 +2943,7 @@ impl ManagedProcess {
         Self {
             pid,
             handle: ProcessHandle::Owned(Arc::new(Mutex::new(child))),
+            stopped_at: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2632,6 +2954,7 @@ impl ManagedProcess {
         Self {
             pid,
             handle: ProcessHandle::Adopted(Arc::new(pidfd)),
+            stopped_at: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2643,11 +2966,24 @@ impl ManagedProcess {
         }
     }
 
+    /// Whether a successful `kill_wait` has confirmed this process dead.
+    fn death_confirmed(&self) -> bool {
+        self.stopped_at
+            .lock()
+            .map(|stopped| stopped.is_some())
+            .unwrap_or(false)
+    }
+
     fn kill_wait(&self) -> Result<(), OrchError> {
         match &self.handle {
             ProcessHandle::Owned(child) => Self::kill_wait_owned(child),
             ProcessHandle::Adopted(pidfd) => self.kill_wait_adopted(pidfd),
-        }
+        }?;
+        self.stopped_at
+            .lock()
+            .map_err(|_| OrchError::Internal("process death boundary poisoned".into()))?
+            .get_or_insert_with(|| (tarit_types::Timestamp::now(), Instant::now()));
+        Ok(())
     }
 
     fn try_exit(&self) -> Result<Option<String>, OrchError> {
@@ -2702,10 +3038,23 @@ impl ManagedProcess {
             }
             return Ok(());
         }
-        child
-            .wait()
-            .map(|_| ())
-            .map_err(|error| OrchError::Internal(format!("wait for VMM exit: {error}")))
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if child
+                .try_wait()
+                .map_err(|error| OrchError::Internal(format!("wait for VMM exit: {error}")))?
+                .is_some()
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(OrchError::Internal(format!(
+                    "VMM {} did not exit after SIGKILL",
+                    child.id()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Terminate a re-adopted VMM through its pidfd. Signalling the pidfd targets
@@ -2802,12 +3151,46 @@ impl ManagedProcess {
     }
 }
 
+/// How a registered boot ended, as seen by everyone waiting on it.
+///
+/// Joiners only care whether the runtime was published. Teardown waiters
+/// (DELETE, stop-all) must also know whether cleanup is still owed: a boot that
+/// failed and released everything it held must never be cleaned up again,
+/// because its VM id may already belong to a newer boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BootCompletion {
+    /// The runtime was published, or the boot succeeded and its owner tore it
+    /// down deliberately. Nothing is owed.
+    Succeeded,
+    /// The boot failed and its owner released everything it held for it. The
+    /// `booting` entry was removed in the same step.
+    FailedCleaned(String),
+    /// The boot failed or its owner was abandoned, and cleanup is still owed.
+    /// The `booting` entry for this exact control stays registered (which also
+    /// blocks a newer boot of the same id) until a retry succeeds.
+    CleanupOwed(String),
+}
+
+impl BootCompletion {
+    fn into_join_result(self) -> Result<(), OrchError> {
+        match self {
+            Self::Succeeded => Ok(()),
+            Self::FailedCleaned(error) | Self::CleanupOwed(error) => {
+                Err(OrchError::Internal(error))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BootControl {
     purpose: SpawnPurpose,
     cancelled: AtomicBool,
     cancellation: (Mutex<bool>, Condvar),
-    completion: (Mutex<Option<Result<(), String>>>, Condvar),
+    completion: (Mutex<Option<BootCompletion>>, Condvar),
+    /// Serializes retried cleanup of this exact boot, so two teardown waiters
+    /// cannot both act on it and neither can act after the entry is released.
+    cleanup: Mutex<()>,
 }
 
 /// Tracks a lifecycle worker independently of the API/refill future that waits
@@ -2819,6 +3202,9 @@ pub(crate) struct OwnedTaskControl {
     terminal_converged: AtomicBool,
     cancellation: (Mutex<bool>, Condvar),
     completion: (Mutex<Option<Result<(), String>>>, Condvar),
+    /// The boot this worker registered, so a worker failure cleans up exactly
+    /// that boot and never whatever later holds the same VM id.
+    boot: Mutex<Option<BootIdentity>>,
 }
 
 impl OwnedTaskControl {
@@ -2828,7 +3214,22 @@ impl OwnedTaskControl {
             terminal_converged: AtomicBool::new(false),
             cancellation: (Mutex::new(false), Condvar::new()),
             completion: (Mutex::new(None), Condvar::new()),
+            boot: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn attach_boot(&self, boot: BootIdentity) {
+        *self
+            .boot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(boot);
+    }
+
+    fn attached_boot(&self) -> Option<BootIdentity> {
+        self.boot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn request_cancellation(&self) {
@@ -2934,6 +3335,7 @@ impl BootControl {
             cancelled: AtomicBool::new(false),
             cancellation: (Mutex::new(false), Condvar::new()),
             completion: (Mutex::new(None), Condvar::new()),
+            cleanup: Mutex::new(()),
         }
     }
 
@@ -2957,17 +3359,46 @@ impl BootControl {
         }
     }
 
+    /// `Ok` means nothing is owed; `Err` means cleanup is still owed.
     fn complete(&self, result: Result<(), OrchError>) {
-        let completion = result.map_err(|error| error.to_string());
-        if let Ok(mut completed) = self.completion.0.lock() {
-            if completed.is_none() {
-                *completed = Some(completion);
-                self.completion.1.notify_all();
-            }
+        self.finish(match result {
+            Ok(()) => BootCompletion::Succeeded,
+            Err(error) => BootCompletion::CleanupOwed(error.to_string()),
+        });
+    }
+
+    /// The boot failed and its owner already released everything it held.
+    fn complete_failed_cleaned(&self, cause: &OrchError) {
+        self.finish(BootCompletion::FailedCleaned(cause.to_string()));
+    }
+
+    fn finish(&self, completion: BootCompletion) {
+        let mut completed = self
+            .completion
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if completed.is_none() {
+            *completed = Some(completion);
+            self.completion.1.notify_all();
         }
     }
 
+    fn outcome(&self) -> Option<BootCompletion> {
+        self.completion
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Joiners: `Ok` only when the runtime was published.
     fn wait_for_completion(&self) -> Result<(), OrchError> {
+        self.wait_for_outcome()?.into_join_result()
+    }
+
+    /// Teardown waiters: how the boot ended, including whether cleanup is owed.
+    fn wait_for_outcome(&self) -> Result<BootCompletion, OrchError> {
         let mut completed = self
             .completion
             .0
@@ -2980,14 +3411,62 @@ impl BootControl {
                 .wait(completed)
                 .map_err(|_| OrchError::Internal("boot completion lock poisoned".into()))?;
         }
-        let completed = completed
-            .as_ref()
-            .ok_or_else(|| OrchError::Internal("boot completion disappeared after wait".into()))?;
-        match completed {
-            Ok(()) => Ok(()),
-            Err(error) => Err(OrchError::Internal(error.clone())),
+        completed
+            .clone()
+            .ok_or_else(|| OrchError::Internal("boot completion disappeared after wait".into()))
+    }
+}
+
+/// Own a just-spawned child until the registry can find it during unwind.
+struct UnregisteredBootProcess(Option<ManagedProcess>);
+
+impl Drop for UnregisteredBootProcess {
+    fn drop(&mut self) {
+        if let Some(process) = self.0.take() {
+            if let Err(error) = process.kill_wait() {
+                tracing::error!(pid = process.pid, %error, "cleanup unregistered boot process");
+            }
         }
     }
+}
+
+/// The sole completion owner travels with the ticket/runtime through every
+/// synchronous and async handoff. An early `?`, panic, or dropped future cannot
+/// strand DELETE/shutdown waiters. Cleanup remains with the registered boot and
+/// existing join/terminal retry paths; a drop never claims runtime publication.
+struct BootCompletionGuard {
+    control: Arc<BootControl>,
+}
+
+impl BootCompletionGuard {
+    fn new(control: &Arc<BootControl>) -> Self {
+        Self {
+            control: Arc::clone(control),
+        }
+    }
+}
+
+impl Drop for BootCompletionGuard {
+    fn drop(&mut self) {
+        if self.control.outcome().is_some() {
+            return;
+        }
+        self.control.request_cancellation();
+        // The owner left without publishing or cleaning up, so cleanup is owed.
+        // Its `booting` entry stays registered for DELETE/stop-all to retry.
+        self.control.finish(BootCompletion::CleanupOwed(
+            "boot owner exited before runtime publication or cleanup completed".into(),
+        ));
+    }
+}
+
+/// The exact boot a ticket belongs to. A caller that hands its ticket to a
+/// worker keeps this, so failure handling after the worker is gone acts only on
+/// that boot and never on a newer boot that reuses the VM id.
+#[derive(Clone, Debug)]
+pub(crate) struct BootIdentity {
+    id: Uuid,
+    control: Arc<BootControl>,
 }
 
 #[derive(Debug, Clone)]
@@ -3001,9 +3480,39 @@ struct BootingVm {
 /// A pre-booted VM held in the warm pool, ready to be assigned instantly.
 #[derive(Debug)]
 struct WarmVm {
+    // Retain cleanup ownership without offering this runtime to new creates.
+    retiring: bool,
+    retirement: WarmRetirement,
     id: Uuid,
     vm: RunningVm,
     spec: VmSpawnConfig,
+}
+
+/// Cleanup state of a retiring warm VM whose teardown failed.
+#[derive(Debug, Default, Clone, Copy)]
+struct WarmRetirement {
+    failed_attempts: u32,
+    /// When the exit scan may retry; `None` means now.
+    next_attempt_at: Option<Instant>,
+    /// Its scheduler reservation was already given back, so a later
+    /// successful cleanup must not release it again.
+    capacity_released: bool,
+}
+
+impl WarmRetirement {
+    fn due(&self, now: Instant) -> bool {
+        match self.next_attempt_at {
+            Some(at) => now >= at,
+            None => true,
+        }
+    }
+}
+
+fn warm_cleanup_retry_delay(failed_attempts: u32) -> Duration {
+    let doublings = failed_attempts.saturating_sub(1).min(16);
+    WARM_CLEANUP_RETRY_INITIAL
+        .saturating_mul(1u32 << doublings)
+        .min(WARM_CLEANUP_RETRY_MAX)
 }
 
 /// A warm class added for a shape creates asked for (see
@@ -3057,12 +3566,23 @@ pub(crate) struct BootTicket {
     control: Arc<BootControl>,
     purpose: SpawnPurpose,
     shape: ResourceShape,
+    completion: BootCompletionGuard,
+}
+
+impl BootTicket {
+    pub(crate) fn identity(&self) -> BootIdentity {
+        BootIdentity {
+            id: self.id,
+            control: Arc::clone(&self.control),
+        }
+    }
 }
 
 pub(crate) struct BootedVm {
     id: Uuid,
     vm: RunningVm,
     control: Arc<BootControl>,
+    completion: BootCompletionGuard,
 }
 
 /// A lifecycle publisher may retain a fully booted VM when an external
@@ -3135,11 +3655,12 @@ fn shutdown_error() -> OrchError {
 pub struct VmmSupervisor {
     config: Config,
     running: Mutex<HashMap<Uuid, RunningVm>>,
+    runtime_deaths: Mutex<HashMap<Uuid, tarit_types::Timestamp>>,
     /// Authoritative ownership for UUID-scoped runtime artifacts. An id enters
     /// before any jail/overlay can be created and leaves only after teardown
     /// succeeds, so registry-to-registry lifecycle handoffs cannot expose a GC
     /// deletion gap.
-    artifact_owners: Mutex<HashSet<Uuid>>,
+    artifact_owners: Mutex<HashMap<Uuid, Instant>>,
     network_leases: Mutex<HashMap<Uuid, NetworkLeaseState>>,
     booting: Mutex<HashMap<Uuid, BootingVm>>,
     /// Orders VMM spawn registration and lifecycle publication against
@@ -3168,13 +3689,15 @@ pub struct VmmSupervisor {
     #[cfg(test)]
     spawn_attachment_pause: Mutex<Option<SpawnAttachmentPause>>,
     #[cfg(test)]
+    warm_spawn_attempts: AtomicUsize,
+    #[cfg(test)]
     warm_handoff_pause: Mutex<Option<SpawnAttachmentPause>>,
     scheduler: Arc<Scheduler>,
     golden_artifacts: Mutex<Vec<OwnedArtifact>>,
     /// Ready golden snapshot of each restore warm class, by the class's
     /// spawn configuration. Its files live until the class is retired or
     /// taritd shuts down.
-    goldens: Mutex<HashMap<VmSpawnConfig, GoldenBundle>>,
+    goldens: Mutex<HashMap<VmSpawnConfig, OperatorGolden>>,
     /// Warm classes taritd added on its own for VM shapes that creates ask
     /// for, with when each was last asked for.
     learned: Mutex<HashMap<VmSpawnConfig, LearnedClass>>,
@@ -3320,6 +3843,14 @@ impl VmmSupervisor {
     ) -> Result<Self, OrchError> {
         std::fs::create_dir_all(&config.socket_dir)
             .map_err(|error| OrchError::Internal(format!("create runtime directory: {error}")))?;
+        let death_dir = config.socket_dir.join("runtime-deaths");
+        std::fs::create_dir_all(&death_dir)
+            .and_then(|()| {
+                std::fs::set_permissions(&death_dir, std::fs::Permissions::from_mode(0o700))
+            })
+            .map_err(|error| {
+                OrchError::Internal(format!("create runtime death journal: {error}"))
+            })?;
         let overlay_dir = config.socket_dir.join("overlays");
         std::fs::create_dir_all(&overlay_dir)
             .map_err(|error| OrchError::Internal(format!("create overlay directory: {error}")))?;
@@ -3333,7 +3864,7 @@ impl VmmSupervisor {
             |error| OrchError::Internal(format!("protect snapshot artifact directory: {error}")),
         )?;
         let live_vm_ids = live_vm_ids.into_iter().collect::<Vec<_>>();
-        let artifact_owners = live_vm_ids.iter().copied().collect();
+        let artifact_owners = live_vm_ids.iter().map(|id| (*id, Instant::now())).collect();
         let jails = config.vm_jail.clone().map(JailManager::new).transpose()?;
         let mut pressure_roots = vec![config.socket_dir.clone()];
         if let Some(jail) = &config.vm_jail {
@@ -3360,6 +3891,7 @@ impl VmmSupervisor {
                 live_vm_ids.iter().copied(),
                 config.vm_net_quota.clone(),
                 tap_owners,
+                &config.deny_egress_cidrs,
             )?;
             tracing::info!(uplink = provisioner.uplink(), "per-VM networking enabled");
             Some(provisioner)
@@ -3372,6 +3904,7 @@ impl VmmSupervisor {
         Ok(Self {
             config,
             running: Mutex::new(HashMap::new()),
+            runtime_deaths: Mutex::new(HashMap::new()),
             artifact_owners: Mutex::new(artifact_owners),
             network_leases: Mutex::new(HashMap::new()),
             booting: Mutex::new(HashMap::new()),
@@ -3382,6 +3915,8 @@ impl VmmSupervisor {
             owned_tasks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             spawn_attachment_pause: Mutex::new(None),
+            #[cfg(test)]
+            warm_spawn_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             warm_handoff_pause: Mutex::new(None),
             scheduler,
@@ -3397,6 +3932,106 @@ impl VmmSupervisor {
             shutting_down: AtomicBool::new(false),
             admission: Arc::new(VmAdmissionGate::default()),
         })
+    }
+
+    /// The first confirmed process-death boundary survives cleanup failures
+    /// and daemon restart. It is independent of runtime/artifact ownership.
+    pub(crate) fn runtime_stopped_at(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<tarit_types::Timestamp>, OrchError> {
+        if let Some(end) = self
+            .runtime_deaths
+            .lock()
+            .map_err(|_| OrchError::Internal("runtime death registry poisoned".into()))?
+            .get(&id)
+        {
+            return Ok(Some(*end));
+        }
+        let path = self
+            .config
+            .socket_dir
+            .join("runtime-deaths")
+            .join(id.to_string());
+        match std::fs::read_to_string(path) {
+            Ok(value) => value
+                .trim()
+                .parse::<tarit_types::Timestamp>()
+                .map(Some)
+                .map_err(|error| {
+                    OrchError::Internal(format!("read runtime death boundary for {id}: {error}"))
+                }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(OrchError::Internal(format!(
+                "read runtime death journal for {id}: {error}"
+            ))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_runtime_stopped(&self, id: Uuid) -> Result<(), OrchError> {
+        self.record_runtime_stopped_at(id, (tarit_types::Timestamp::now(), Instant::now()))
+    }
+
+    fn record_runtime_stopped_at(
+        &self,
+        id: Uuid,
+        observation: RuntimeDeathObservation,
+    ) -> Result<(), OrchError> {
+        use std::io::Write;
+        // Serialize against UUID reuse. A delayed cleanup retains its original
+        // monotonic death observation and cannot freeze a newer runtime.
+        let owners = self
+            .artifact_owners
+            .lock()
+            .map_err(|_| OrchError::Internal("artifact ownership registry poisoned".into()))?;
+        if owners
+            .get(&id)
+            .is_some_and(|started| observation.1 < *started)
+        {
+            return Ok(());
+        }
+        let observed = self.runtime_stopped_at(id)?.unwrap_or(observation.0);
+        // Retain the first boundary even when the disk is unavailable: the
+        // periodic meter must stop immediately, and a retry persists this value.
+        let mut deaths = self
+            .runtime_deaths
+            .lock()
+            .map_err(|_| OrchError::Internal("runtime death registry poisoned".into()))?;
+        let end = *deaths.entry(id).or_insert(observed);
+        let dir = self.config.socket_dir.join("runtime-deaths");
+        let path = dir.join(id.to_string());
+        let temporary = dir.join(format!(".{id}-{}", Uuid::new_v4()));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temporary)?;
+            file.write_all(end.to_rfc3339().as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, path)?;
+            File::open(&dir)?.sync_all()
+        })();
+        let _ = std::fs::remove_file(temporary);
+        result.map_err(|error| {
+            OrchError::Internal(format!("persist runtime death boundary for {id}: {error}"))
+        })
+    }
+
+    pub(crate) fn clear_runtime_stopped(&self, id: Uuid) -> Result<(), OrchError> {
+        let dir = self.config.socket_dir.join("runtime-deaths");
+        remove_file_if_present(&dir.join(id.to_string()))
+            .and_then(|()| File::open(dir)?.sync_all())
+            .map_err(|error| {
+                OrchError::Internal(format!("clear runtime death boundary for {id}: {error}"))
+            })?;
+        self.runtime_deaths
+            .lock()
+            .map_err(|_| OrchError::Internal("runtime death registry poisoned".into()))?
+            .remove(&id);
+        Ok(())
     }
 
     fn socket_path_for(&self, id: Uuid) -> PathBuf {
@@ -3580,11 +4215,14 @@ impl VmmSupervisor {
             .artifact_owners
             .lock()
             .map_err(|_| OrchError::Internal("artifact ownership registry poisoned".into()))?;
-        if !owners.insert(id) {
+        if owners.contains_key(&id) {
             return Err(OrchError::Conflict(format!(
                 "VM {id} already owns runtime artifacts"
             )));
         }
+        // Reset only after exclusivity is proven, before a new runtime starts.
+        self.clear_runtime_stopped(id)?;
+        owners.insert(id, Instant::now());
         Ok(())
     }
 
@@ -3592,7 +4230,8 @@ impl VmmSupervisor {
         self.artifact_owners
             .lock()
             .map_err(|_| OrchError::Internal("artifact ownership registry poisoned".into()))?
-            .insert(id);
+            .entry(id)
+            .or_insert_with(Instant::now);
         Ok(())
     }
 
@@ -3656,13 +4295,49 @@ impl VmmSupervisor {
                 guest_snapshot: snapshot_path.map(|path| path.display().to_string()),
                 data_volumes,
                 jail: None,
+                vmm_directory: None,
             });
         };
         let lease = jails.lease(id)?;
-        if let Err(error) = prepare_jail_layout(&lease) {
-            let _ = jails.release(id);
-            return Err(error);
-        }
+        // Reserve the VMM, kernel, rootfs and snapshot copies on the jail
+        // filesystem while they are written, so concurrent launches cannot
+        // all pass admission and then exhaust space. Once written, the copies
+        // count as used space. Copies keep sparseness, so count allocated blocks.
+        let allocated = |path: &Path| {
+            std::fs::metadata(path).map_or(0, |metadata| metadata.blocks().saturating_mul(512))
+        };
+        let copies = [
+            configured_vmm_path(&self.config.vmm_bin).ok(),
+            Some(vm_config.kernel_path.clone()),
+            vm_config.rootfs_path.clone(),
+            snapshot_path.map(Path::to_path_buf),
+        ];
+        let copies = copies.iter().flatten();
+        let _staging = match self.disk_pressure.reserve_growth(
+            "VM jail staging",
+            [PathGrowth {
+                path: lease.root.clone(),
+                bytes: copies
+                    .clone()
+                    .fold(0_u64, |sum, path| sum.saturating_add(allocated(path))),
+                inodes: copies.count() as u64,
+            }],
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                let _ = jails.release(id);
+                return Err(error);
+            }
+        };
+        let vmm_directory = match prepare_jail_layout(&lease)
+            .and_then(|()| stage_jail_vmm(&self.config.vmm_bin, &lease.root))
+        {
+            Ok(directory) => directory,
+            Err(error) => {
+                let _ = jails.release(id);
+                return Err(error);
+            }
+        };
         let kernel_host = lease.root.join(JAIL_KERNEL_PATH.trim_start_matches('/'));
         if let Err(error) =
             copy_jail_asset(&vm_config.kernel_path, &kernel_host, lease.uid, lease.gid)
@@ -3721,6 +4396,7 @@ impl VmmSupervisor {
             guest_snapshot,
             data_volumes,
             jail: Some(lease),
+            vmm_directory: Some(vmm_directory),
         })
     }
 
@@ -3792,22 +4468,9 @@ impl VmmSupervisor {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let warm_processes = self
-            .warm
-            .lock()
-            .map(|warm| {
-                warm.iter()
-                    .map(|vm| {
-                        (
-                            vm.id,
-                            vm.vm.process.clone(),
-                            Arc::clone(&vm.vm.operation_gate),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for (id, process, operation_gate) in processes.into_iter().chain(warm_processes) {
+        // User VMs first: their exits are what users and the lifecycle
+        // reconciler wait on, and warm cleanup retries can be slow.
+        for (id, process, operation_gate) in processes {
             match process.try_exit() {
                 Ok(Some(status)) => {
                     self.reconcile_process_exit(id, process.pid, &status, operation_gate);
@@ -3817,6 +4480,48 @@ impl VmmSupervisor {
                     tracing::error!(vm = %id, pid = process.pid, %error, "VMM exit scan failed");
                 }
             }
+        }
+        let now = Instant::now();
+        let warm_processes = self
+            .warm
+            .lock()
+            .map(|warm| {
+                warm.iter()
+                    .map(|entry| {
+                        (
+                            entry.id,
+                            entry.vm.clone(),
+                            entry.retiring,
+                            entry.retirement.due(now),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for (id, vm, retiring, due) in warm_processes {
+            if retiring {
+                // A failed warm cleanup is retried with backoff, never once
+                // per scan.
+                if due {
+                    let _ = self.cleanup_retiring_warm(id, &vm, true);
+                }
+            } else {
+                match vm.process.try_exit() {
+                    Ok(Some(status)) => self.reconcile_process_exit(
+                        id,
+                        vm.pid,
+                        &status,
+                        Arc::clone(&vm.operation_gate),
+                    ),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::error!(vm = %id, pid = vm.pid, %error, "warm VMM exit scan failed")
+                    }
+                }
+            }
+        }
+        if let Some(net) = &self.net {
+            net.retry_pending_cleanup();
         }
     }
 
@@ -3851,10 +4556,12 @@ impl VmmSupervisor {
             })
             .or_else(|| {
                 self.warm.lock().ok().and_then(|mut warm| {
-                    warm.iter()
-                        .position(|vm| vm.id == id && vm.vm.pid == pid)
-                        .and_then(|index| warm.remove(index))
-                        .map(|vm| Location::Warm(vm.vm))
+                    warm.iter_mut()
+                        .find(|vm| vm.id == id && vm.vm.pid == pid)
+                        .map(|entry| {
+                            entry.retiring = true;
+                            Location::Warm(entry.vm.clone())
+                        })
                 })
             });
         drop(gate);
@@ -3863,38 +4570,51 @@ impl VmmSupervisor {
             // Expected teardown removed ownership before signalling the child.
             return;
         };
-        let (vm, user_vm) = match location {
-            Location::Running(vm) => (vm, true),
-            Location::Warm(vm) => (vm, false),
+        let vm = match location {
+            Location::Running(vm) => vm,
+            Location::Warm(vm) => {
+                drop(_operation);
+                tracing::warn!(vm = %id, pid, %status, "warm VMM exited; capacity will be replenished");
+                let _ = self.cleanup_retiring_warm(id, &vm, false);
+                return;
+            }
         };
         let cleanup_error = self.teardown_vm(id, &vm).err().map(|error| {
             tracing::error!(vm = %id, pid, %error, "unexpected VMM exit cleanup incomplete");
             error.to_string()
         });
         self.release_reservation_after_cleanup(id);
-        if user_vm {
-            tracing::error!(vm = %id, pid, %status, "VMM exited unexpectedly");
-            if let Ok(mut exits) = self.unexpected_exits.lock() {
-                exits.push_back(UnexpectedVmmExit {
-                    id,
-                    pid,
-                    status: status.to_string(),
-                    cleanup_error,
-                });
-            }
-        } else {
-            tracing::warn!(vm = %id, pid, %status, "warm VMM exited; capacity will be replenished");
+        tracing::error!(vm = %id, pid, %status, "VMM exited unexpectedly");
+        if let Ok(mut exits) = self.unexpected_exits.lock() {
+            exits.push_back(UnexpectedVmmExit {
+                id,
+                pid,
+                status: status.to_string(),
+                cleanup_error,
+            });
         }
     }
 
-    /// Drain local runtime failures for the durable lifecycle reconciler. The
+    /// Inspect local runtime failures without withdrawing their retry ownership. The
     /// process watcher already removed runtime resources and released capacity;
     /// callers must persist an Error/Stopped observed state for these VM ids.
-    pub(crate) fn take_unexpected_exits(&self) -> Vec<UnexpectedVmmExit> {
+    pub(crate) fn pending_unexpected_exits(&self) -> Vec<UnexpectedVmmExit> {
         self.unexpected_exits
             .lock()
-            .map(|mut exits| exits.drain(..).collect())
+            .map(|exits| exits.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_unexpected_exit_for_test(&self, exit: UnexpectedVmmExit) {
+        self.unexpected_exits.lock().unwrap().push_back(exit);
+    }
+
+    /// Acknowledge only after a retryable lifecycle intent owns this exit.
+    pub(crate) fn acknowledge_unexpected_exit(&self, exit: &UnexpectedVmmExit) {
+        if let Ok(mut exits) = self.unexpected_exits.lock() {
+            exits.retain(|pending| pending != exit);
+        }
     }
 
     /// Build `vmm serve` cgroup arguments from the exact scheduler reservation.
@@ -4181,16 +4901,14 @@ impl VmmSupervisor {
         &self,
         id: Uuid,
         memory_mib: u64,
-        has_overlay: bool,
+        overlay: Option<&Path>,
     ) -> Result<DiskReservation, OrchError> {
         let ram_bytes = memory_mib
             .checked_mul(1024 * 1024)
             .ok_or_else(|| OrchError::BadRequest("snapshot RAM estimate overflow".into()))?;
-        let overlay_bytes = if has_overlay {
-            let path = PathBuf::from(self.overlay_path_for(id));
-            match std::fs::metadata(&path) {
+        let overlay_bytes = if let Some(path) = overlay {
+            match std::fs::metadata(path) {
                 Ok(metadata) => metadata.blocks().saturating_mul(512),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
                 Err(error) => {
                     return Err(OrchError::Internal(format!(
                         "estimate snapshot overlay {}: {error}",
@@ -4230,7 +4948,7 @@ impl VmmSupervisor {
                 inodes: 1,
             },
         ];
-        if has_overlay {
+        if overlay.is_some() {
             growth.push(PathGrowth {
                 path: self.snapshot_overlay_staging_path(),
                 bytes: overlay_bytes,
@@ -4268,10 +4986,10 @@ impl VmmSupervisor {
             .artifact_owners
             .lock()
             .map_err(|_| OrchError::Internal("artifact ownership registry poisoned".into()))?;
-        references.active_vm_ids.extend(owners.iter().copied());
+        references.active_vm_ids.extend(owners.keys().copied());
         references.runtime_paths.extend(
             owners
-                .iter()
+                .keys()
                 .map(|id| PathBuf::from(self.overlay_path_for(*id))),
         );
         // Publication holds this registry while staging names are atomically
@@ -4454,14 +5172,13 @@ impl VmmSupervisor {
             let _ = self.release_artifact_owner(id);
             return Err(error);
         }
+        let completion = BootCompletionGuard::new(&control);
         // Reserve capacity before the durable registration so capacity
         // rejections leave no durable trace: the admission loop retries the
         // same id, and a leftover Error tombstone from a rejected attempt
         // would make the re-registration fail with an incarnation conflict.
         if let Err(error) = self.scheduler.try_reserve(id, shape) {
-            self.complete_booting(id, &control, Ok(()));
-            self.release_artifact_owner(id)?;
-            return Err(match error {
+            let cause = match error {
                 ReservationError::AlreadyReserved => {
                     OrchError::Conflict(format!("VM {id} already has a boot reservation"))
                 }
@@ -4474,11 +5191,14 @@ impl VmmSupervisor {
                     message: format!("{HOST_CAPACITY_EXHAUSTED}: {error:?}"),
                     retry_after_secs: 1,
                 },
-            });
+            };
+            self.complete_cleaned_boot_failure(id, &control, &cause);
+            self.release_artifact_owner(id)?;
+            return Err(cause);
         }
         if let Err(error) = on_registered().await {
             self.scheduler.release(id);
-            self.complete_booting(id, &control, Ok(()));
+            self.complete_cleaned_boot_failure(id, &control, &error);
             self.release_artifact_owner(id)?;
             return Err(error);
         }
@@ -4487,6 +5207,7 @@ impl VmmSupervisor {
             control,
             purpose,
             shape,
+            completion,
         })
     }
 
@@ -4605,12 +5326,15 @@ impl VmmSupervisor {
         tokio::spawn(async move {
             let result = match worker.await {
                 Ok(result) => result,
-                Err(error) => Err(supervisor.cleanup_registered_boot_failure(
-                    id,
-                    OrchError::Internal(format!(
+                Err(error) => {
+                    let cause = OrchError::Internal(format!(
                         "supervisor-owned lifecycle worker failed: {error}"
-                    )),
-                )),
+                    ));
+                    Err(match control.attached_boot() {
+                        Some(boot) => supervisor.cleanup_registered_boot_failure(&boot, cause),
+                        None => cause,
+                    })
+                }
             };
             let completion = match &result {
                 Ok(_) => Ok(()),
@@ -4785,7 +5509,7 @@ impl VmmSupervisor {
     pub(crate) fn has_warm_outside(&self, keep: impl Fn(&VmSpawnConfig) -> bool) -> bool {
         self.warm
             .lock()
-            .map(|warm| warm.iter().any(|vm| !keep(&vm.spec)))
+            .map(|warm| warm.iter().any(|vm| !vm.retiring && !keep(&vm.spec)))
             .unwrap_or(false)
     }
 
@@ -4799,25 +5523,112 @@ impl VmmSupervisor {
             let claims = self.warm_claims.lock().ok()?;
             let restoring = self.owned_tasks.lock().ok()?;
             let index = warm.iter().position(|vm| {
-                !claims.contains(&vm.id) && !restoring.contains_key(&vm.id) && select(&vm.spec)
+                !vm.retiring
+                    && !claims.contains(&vm.id)
+                    && !restoring.contains_key(&vm.id)
+                    && select(&vm.spec)
             })?;
-            warm.remove(index)
+            let vm = warm.get_mut(index)?;
+            vm.retiring = true;
+            Some((vm.id, vm.vm.clone()))
         });
         drop(gate);
-        let Some(warm_vm) = taken else {
+        let Some((id, vm)) = taken else {
             return false;
         };
-        let _ = VmmClient::new(&warm_vm.vm.socket_path).stop();
-        match self.teardown_vm(warm_vm.id, &warm_vm.vm) {
-            Ok(()) => {
-                self.release_reservation_after_cleanup(warm_vm.id);
-                tracing::info!(vm = %warm_vm.id, "stopped an idle warm VM");
-                true
+        self.cleanup_retiring_warm(id, &vm, false).unwrap_or(false)
+    }
+
+    /// Retry failed warm teardown even while its process is still alive. The
+    /// entry stays owned (unclaimable) until every cleanup step succeeds; its
+    /// capacity is given back exactly once, at the latest by that success
+    /// (see [`Self::record_failed_warm_cleanup`] for the earlier cases).
+    /// `backed_off` (the exit scan's retry) skips an entry whose next retry
+    /// is not due yet, checked after the operation gate so a retry queued
+    /// behind a failing attempt does not run straight after it.
+    fn cleanup_retiring_warm(
+        &self,
+        id: Uuid,
+        vm: &RunningVm,
+        backed_off: bool,
+    ) -> Result<bool, OrchError> {
+        let _operation = vm.operation_gate.blocking_lock();
+        #[cfg(test)]
+        TEST_WARM_CLEANUP_SAW_UNEXPECTED_EXITS
+            .with(|seen| seen.set(self.unexpected_exits.lock().map(|exits| exits.len()).ok()));
+        let now = Instant::now();
+        if !self.warm.lock().is_ok_and(|warm| {
+            warm.iter().any(|entry| {
+                entry.id == id
+                    && entry.vm.pid == vm.pid
+                    && entry.retiring
+                    && (!backed_off || entry.retirement.due(now))
+            })
+        }) {
+            return Ok(false);
+        }
+        if !vm.process.death_confirmed() {
+            graceful_stop_vmm(&vm.socket_path);
+        }
+        if let Err(error) = self.teardown_vm(id, vm) {
+            self.record_failed_warm_cleanup(id, vm, &error);
+            return Err(error);
+        }
+        let _gate = self.boot_gate.blocking_write();
+        let removed = self.warm.lock().ok().and_then(|mut warm| {
+            let index = warm
+                .iter()
+                .position(|entry| entry.id == id && entry.vm.pid == vm.pid && entry.retiring)?;
+            warm.remove(index)
+        });
+        let Some(removed) = removed else {
+            return Ok(false);
+        };
+        if !removed.retirement.capacity_released {
+            self.release_reservation_after_cleanup(id);
+        }
+        tracing::info!(vm = %id, "retired warm VM cleaned up");
+        Ok(true)
+    }
+
+    /// Keep both cleanup ownership and capacity until the VMM is confirmed
+    /// dead. Once dead, release capacity even if a non-runtime cleanup step
+    /// failed. The flag set under the warm lock makes release happen once.
+    fn record_failed_warm_cleanup(&self, id: Uuid, vm: &RunningVm, error: &OrchError) {
+        let dead = vm.process.death_confirmed();
+        let now = Instant::now();
+        let mut release = false;
+        let mut attempts = 0;
+        if let Ok(mut warm) = self.warm.lock() {
+            if let Some(entry) = warm
+                .iter_mut()
+                .find(|entry| entry.id == id && entry.vm.pid == vm.pid && entry.retiring)
+            {
+                let retirement = &mut entry.retirement;
+                retirement.failed_attempts = retirement.failed_attempts.saturating_add(1);
+                attempts = retirement.failed_attempts;
+                retirement.next_attempt_at = Some(now + warm_cleanup_retry_delay(attempts));
+                if dead && !retirement.capacity_released {
+                    retirement.capacity_released = true;
+                    release = true;
+                }
             }
-            Err(error) => {
-                // The VMM may still be alive, so its capacity stays reserved.
-                tracing::error!(vm = %warm_vm.id, %error, "idle warm VM teardown incomplete");
-                false
+        }
+        if release {
+            self.release_reservation_after_cleanup(id);
+            tracing::error!(vm = %id, pid = vm.pid, attempts, %error, "warm VMM is dead but its cleanup failed; capacity released, cleanup retained for retry");
+        } else if !dead {
+            tracing::error!(vm = %id, pid = vm.pid, attempts, %error, "warm VMM death could not be confirmed; keeping its capacity reserved; operator intervention may be required");
+        } else {
+            tracing::error!(vm = %id, pid = vm.pid, attempts, %error, "warm VM teardown incomplete; retaining it for retry");
+        }
+    }
+
+    #[cfg(test)]
+    fn make_warm_cleanup_due_for_test(&self, id: Uuid) {
+        for entry in self.warm.lock().unwrap().iter_mut() {
+            if entry.id == id {
+                entry.retirement.next_attempt_at = None;
             }
         }
     }
@@ -4843,7 +5654,11 @@ impl VmmSupervisor {
             .and_then(|booting| booting.get(&ticket.id).cloned())
             .is_some_and(|booting_vm| Arc::ptr_eq(&booting_vm.control, &ticket.control));
         if is_current {
-            self.complete_booting(ticket.id, &ticket.control, Ok(()));
+            self.complete_cleaned_boot_failure(
+                ticket.id,
+                &ticket.control,
+                &OrchError::Internal("boot aborted before VMM startup".into()),
+            );
             let _ = self.release_artifact_owner(ticket.id);
             if ticket.purpose == SpawnPurpose::Refill {
                 self.release_reservation_after_cleanup(ticket.id);
@@ -4877,6 +5692,8 @@ impl VmmSupervisor {
             .lock()
             .map_err(|_| OrchError::Internal("warm lock poisoned".into()))?
             .push_back(WarmVm {
+                retiring: false,
+                retirement: WarmRetirement::default(),
                 id,
                 vm: RunningVm::new(
                     process.pid,
@@ -4908,6 +5725,71 @@ impl VmmSupervisor {
         control.complete(result);
     }
 
+    /// Cleanup success is not boot success: joiners must still observe the
+    /// original failure. Teardown waiters see that nothing is owed, so they
+    /// never re-run id-keyed cleanup against a newer boot of the same id.
+    fn complete_cleaned_boot_failure(
+        &self,
+        id: Uuid,
+        control: &Arc<BootControl>,
+        cause: &OrchError,
+    ) {
+        if let Ok(mut booting) = self.booting.lock() {
+            if booting
+                .get(&id)
+                .is_some_and(|vm| Arc::ptr_eq(&vm.control, control))
+            {
+                booting.remove(&id);
+            }
+        }
+        control.complete_failed_cleaned(cause);
+    }
+
+    /// Retry the cleanup still owed by one exact boot. Acts only while that
+    /// boot's own `booting` entry is registered; while it is, no newer boot of
+    /// the id can register, so id-keyed teardown cannot reach another boot.
+    /// Returns whether this call performed the cleanup (`false` when the boot
+    /// is no longer registered because it was cleaned or published already).
+    fn retry_owed_boot_cleanup(
+        &self,
+        id: Uuid,
+        control: &Arc<BootControl>,
+    ) -> Result<bool, OrchError> {
+        let _cleanup = control
+            .cleanup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let booting_vm = self
+            .booting
+            .lock()
+            .map_err(|_| OrchError::Internal("supervisor booting lock poisoned".into()))?
+            .get(&id)
+            .filter(|booting_vm| Arc::ptr_eq(&booting_vm.control, control))
+            .cloned();
+        let Some(booting_vm) = booting_vm else {
+            return Ok(false);
+        };
+        self.retry_booting_cleanup(id, &booting_vm)?;
+        self.complete_booting(id, control, Ok(()));
+        Ok(true)
+    }
+
+    /// A teardown waiter's half of a cancelled boot: wait for its owner, then
+    /// retry cleanup only if that exact boot still owes it.
+    fn settle_cancelled_boot(&self, id: Uuid, control: &Arc<BootControl>) -> Result<(), OrchError> {
+        match control.wait_for_outcome()? {
+            BootCompletion::Succeeded | BootCompletion::FailedCleaned(_) => Ok(()),
+            BootCompletion::CleanupOwed(completion_error) => self
+                .retry_owed_boot_cleanup(id, control)
+                .map(|_| ())
+                .map_err(|retry_error| {
+                    OrchError::Internal(format!(
+                        "{completion_error}; retrying boot cleanup failed: {retry_error}"
+                    ))
+                }),
+        }
+    }
+
     fn cleanup_boot_failure(
         &self,
         id: Uuid,
@@ -4915,6 +5797,8 @@ impl VmmSupervisor {
         vm: &RunningVm,
         cause: OrchError,
     ) -> OrchError {
+        #[cfg(test)]
+        note_boot_failure_cleanup();
         let mut cleanup_failures = self
             .teardown_vm(id, vm)
             .err()
@@ -4930,7 +5814,7 @@ impl VmmSupervisor {
             }
         }
         if cleanup_failures.is_empty() {
-            self.complete_booting(id, control, Ok(()));
+            self.complete_cleaned_boot_failure(id, control, &cause);
             if control.purpose == SpawnPurpose::Refill {
                 self.release_reservation_after_cleanup(id);
             }
@@ -4957,6 +5841,8 @@ impl VmmSupervisor {
         control: &Arc<BootControl>,
         cause: OrchError,
     ) -> OrchError {
+        #[cfg(test)]
+        note_boot_failure_cleanup();
         let mut cleanup_failures = Vec::new();
         if let Some(net) = &self.net {
             if let Err(error) = net.teardown_vm_id(id) {
@@ -4967,7 +5853,7 @@ impl VmmSupervisor {
             cleanup_failures.push(format!("release staged jail: {error}"));
         }
         if cleanup_failures.is_empty() {
-            self.complete_booting(id, control, Ok(()));
+            self.complete_cleaned_boot_failure(id, control, &cause);
             let _ = self.release_artifact_owner(id);
             if control.purpose == SpawnPurpose::Refill {
                 self.release_reservation_after_cleanup(id);
@@ -4991,46 +5877,41 @@ impl VmmSupervisor {
 
     pub(crate) fn cleanup_boot_join_failure(
         &self,
-        id: Uuid,
+        boot: &BootIdentity,
         context: &str,
         join_error: tokio::task::JoinError,
     ) -> OrchError {
         self.cleanup_registered_boot_failure(
-            id,
+            boot,
             OrchError::Internal(format!("{context}: {join_error}")),
         )
     }
 
-    fn cleanup_registered_boot_failure(&self, id: Uuid, cause: OrchError) -> OrchError {
-        let booting = self
-            .booting
-            .lock()
-            .ok()
-            .and_then(|booting| booting.get(&id).cloned());
-        let Some(booting) = booting else {
+    /// Clean up after a boot whose owner is gone (its worker panicked or was
+    /// dropped). Acts only on that exact boot: a boot that already completed
+    /// its own cleanup, or a newer boot that reuses the id, is never touched.
+    fn cleanup_registered_boot_failure(&self, boot: &BootIdentity, cause: OrchError) -> OrchError {
+        let BootIdentity { id, control } = boot;
+        let id = *id;
+        control.request_cancellation();
+        // The owner is gone, so its completion guard has already fired; this
+        // only covers an owner that somehow left without one.
+        if control.outcome().is_none() {
+            control.complete(Err(OrchError::Internal(cause.to_string())));
+        }
+        if !matches!(control.outcome(), Some(BootCompletion::CleanupOwed(_))) {
             return cause;
-        };
-        booting.control.request_cancellation();
-        match self.retry_booting_cleanup(id, &booting) {
-            Ok(()) => {
-                self.complete_booting(id, &booting.control, Ok(()));
-                if booting.purpose == SpawnPurpose::Refill {
+        }
+        match self.retry_owed_boot_cleanup(id, control) {
+            Ok(cleaned) => {
+                if cleaned && control.purpose == SpawnPurpose::Refill {
                     self.release_reservation_after_cleanup(id);
                 }
                 cause
             }
-            Err(cleanup_error) => {
-                self.complete_booting(
-                    id,
-                    &booting.control,
-                    Err(OrchError::Internal(format!(
-                        "{cause}; cleanup retained resources: {cleanup_error}"
-                    ))),
-                );
-                OrchError::Internal(format!(
-                    "{cause}; cleanup retained booting VM {id} for retry: {cleanup_error}"
-                ))
-            }
+            Err(cleanup_error) => OrchError::Internal(format!(
+                "{cause}; cleanup retained booting VM {id} for retry: {cleanup_error}"
+            )),
         }
     }
 
@@ -5056,7 +5937,12 @@ impl VmmSupervisor {
         F: FnOnce(u32, PathBuf) -> Fut + Send,
         Fut: std::future::Future<Output = Result<T, PublicationFailure>> + Send,
     {
-        let BootedVm { id, vm, control } = booted;
+        let BootedVm {
+            id,
+            vm,
+            control,
+            completion: _completion,
+        } = booted;
         let pid = vm.pid;
         let socket_path = vm.socket_path.clone();
         let gate = self.boot_gate.read().await;
@@ -5135,7 +6021,12 @@ impl VmmSupervisor {
         booted: BootedVm,
         spec: VmSpawnConfig,
     ) -> Result<(), OrchError> {
-        let BootedVm { id, vm, control } = booted;
+        let BootedVm {
+            id,
+            vm,
+            control,
+            completion: _completion,
+        } = booted;
         let gate = self.boot_gate.read().await;
         let mut warm = match self.warm.lock() {
             Ok(warm) => warm,
@@ -5173,7 +6064,13 @@ impl VmmSupervisor {
             return Err(self.cleanup_boot_failure(id, &control, &vm, self.shutdown_error()));
         }
         booting.remove(&id);
-        warm.push_back(WarmVm { id, vm, spec });
+        warm.push_back(WarmVm {
+            retiring: false,
+            retirement: WarmRetirement::default(),
+            id,
+            vm,
+            spec,
+        });
         control.complete(Ok(()));
         drop(booting);
         drop(warm);
@@ -5249,29 +6146,10 @@ impl VmmSupervisor {
         &self,
         booting: Vec<(Uuid, BootingVm)>,
     ) -> Vec<(Uuid, SpawnPurpose, Result<(), OrchError>)> {
-        let outcomes = wait_for_booting_tasks(
-            booting
-                .iter()
-                .map(|(_, booting_vm)| Arc::clone(&booting_vm.control)),
-        );
         booting
             .into_iter()
-            .zip(outcomes)
-            .map(|((id, booting_vm), outcome)| {
-                let outcome = match outcome {
-                    Ok(()) => Ok(()),
-                    Err(completion_error) => {
-                        self.retry_booting_cleanup(id, &booting_vm)
-                            .map_err(|retry_error| {
-                                OrchError::Internal(format!(
-                                "{completion_error}; retrying boot cleanup failed: {retry_error}"
-                            ))
-                            })
-                    }
-                };
-                if outcome.is_ok() {
-                    self.complete_booting(id, &booting_vm.control, Ok(()));
-                }
+            .map(|(id, booting_vm)| {
+                let outcome = self.settle_cancelled_boot(id, &booting_vm.control);
                 (id, booting_vm.purpose, outcome)
             })
             .collect()
@@ -5300,6 +6178,16 @@ impl VmmSupervisor {
                 failures.push(format!("teardown retained network allocation: {error}"));
             }
         }
+        if booting_vm.process.is_none() {
+            if let Err(error) = self.release_jail(id) {
+                failures.push(format!("release staged jail: {error}"));
+            }
+            if failures.is_empty() {
+                if let Err(error) = self.release_artifact_owner(id) {
+                    failures.push(format!("release boot artifact ownership: {error}"));
+                }
+            }
+        }
         if failures.is_empty() {
             Ok(())
         } else {
@@ -5313,34 +6201,101 @@ impl VmmSupervisor {
         runtime: &PreparedRuntime,
         net_alloc: Option<NetAlloc>,
     ) -> Result<RunningVm, OrchError> {
+        self.spawn_server_for_boot_with_writer(ticket, runtime, net_alloc, &mut None)
+    }
+
+    /// `overlay_writer` is a restore's disk seeding, still running alongside
+    /// the spawn. Every failure cleanup below cancels and joins it first, so
+    /// jail/overlay removal never races a live writer.
+    fn spawn_server_for_boot_with_writer(
+        &self,
+        ticket: &BootTicket,
+        runtime: &PreparedRuntime,
+        net_alloc: Option<NetAlloc>,
+        overlay_writer: &mut Option<OverlaySeeding>,
+    ) -> Result<RunningVm, OrchError> {
         let id = ticket.id;
         let socket_path = runtime.host_socket.clone();
         let _ = std::fs::remove_file(&socket_path);
-        let cgroup_args = self.cgroup_args(id, ticket.shape, runtime)?;
+        // Every failure before the child exists cleans up and completes this
+        // exact boot here, so callers never need an id-keyed cleanup.
+        let cgroup_args = match self.cgroup_args(id, ticket.shape, runtime) {
+            Ok(args) => args,
+            Err(error) => {
+                drop(overlay_writer.take());
+                return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
+            }
+        };
         let boot_gate = self.boot_gate.blocking_read();
-        let can_start = !self.is_shutting_down()
-            && !ticket.control.is_cancelled()
-            && self
-                .booting
-                .lock()
-                .map_err(|_| OrchError::Internal("supervisor booting lock poisoned".into()))?
-                .get(&id)
-                .is_some_and(|booting_vm| Arc::ptr_eq(&booting_vm.control, &ticket.control));
-        if !can_start {
+        // The poisoned guard is dropped inside `map_err`, so nothing below
+        // re-locks `booting` while this thread still holds it.
+        let registered = self
+            .booting
+            .lock()
+            .map_err(|_| OrchError::Internal("supervisor booting lock poisoned".into()))
+            .map(|booting| {
+                booting
+                    .get(&id)
+                    .is_some_and(|booting_vm| Arc::ptr_eq(&booting_vm.control, &ticket.control))
+            });
+        let registered = match registered {
+            Ok(registered) => registered,
+            Err(error) => {
+                // The completion guard reports the failure; DELETE/stop-all own
+                // the retry once the registry is usable again.
+                drop(boot_gate);
+                return Err(error);
+            }
+        };
+        if !registered {
+            // Not this boot's registration any more: id-keyed cleanup here could
+            // reach a newer boot. The completion guard reports the failure.
             drop(boot_gate);
+            return Err(OrchError::Conflict(format!(
+                "boot registration changed for VM {id}"
+            )));
+        }
+        if self.is_shutting_down() || ticket.control.is_cancelled() {
+            drop(boot_gate);
+            drop(overlay_writer.take());
             return Err(self.cleanup_boot_failure_without_process(
                 id,
                 &ticket.control,
                 self.shutdown_error(),
             ));
         }
-        let mut command = Command::new(&self.config.vmm_bin);
+        #[cfg(target_os = "linux")]
+        if let Err(error) = close_range_cloexec_supported() {
+            drop(boot_gate);
+            drop(overlay_writer.take());
+            return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
+        }
+        let program = match (&runtime.jail, &runtime.vmm_directory) {
+            (Some(_), Some(directory)) => Ok(staged_vmm_program(directory)),
+            (Some(_), None) => Err(std::io::Error::other("jailed VMM was not staged")),
+            (None, _) => configured_vmm_path(&self.config.vmm_bin),
+        };
+        let mut command = match program {
+            Ok(program) => vmm_command(&program, runtime.jail.is_some()),
+            Err(error) => {
+                drop(boot_gate);
+                drop(overlay_writer.take());
+                return Err(self.cleanup_boot_failure_without_process(
+                    id,
+                    &ticket.control,
+                    OrchError::Internal(format!("resolve VMM executable: {error}")),
+                ));
+            }
+        };
         command
             .arg("serve")
             .arg("--socket")
             .arg(&runtime.socket_argument)
             .args(&cgroup_args);
         if let Some(jail) = &runtime.jail {
+            // Keep argv[0] the staged path that process checks and operators see.
+            #[cfg(target_os = "linux")]
+            command.arg0(jail.root.join(JAIL_VMM_BINARY));
             command
                 .arg("--jail")
                 .arg(&jail.root)
@@ -5349,11 +6304,6 @@ impl VmmSupervisor {
                 .arg("--gid")
                 .arg(jail.gid.to_string())
                 .arg("--seccomp");
-            // `std::env::temp_dir()` caches the inherited TMPDIR. Once the VMM
-            // has chrooted, a host-absolute value is both unreachable and an
-            // information leak. prepare_jail_layout owns `/tmp` to the exact
-            // jail identity, so force every VMM scratch path into that tree.
-            command.env("TMPDIR", "/tmp").env_remove("XDG_RUNTIME_DIR");
             if let Some(jail_config) = &self.config.vm_jail {
                 if jail_config.pid_namespace {
                     command.arg("--pid-namespace");
@@ -5372,6 +6322,7 @@ impl VmmSupervisor {
             Ok(fd) => fd,
             Err(error) => {
                 drop(boot_gate);
+                drop(overlay_writer.take());
                 return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
             }
         };
@@ -5381,6 +6332,7 @@ impl VmmSupervisor {
                 Ok(file) => Some(file),
                 Err(error) => {
                     drop(boot_gate);
+                    drop(overlay_writer.take());
                     return Err(self.cleanup_boot_failure_without_process(
                         id,
                         &ticket.control,
@@ -5392,43 +6344,23 @@ impl VmmSupervisor {
             None
         };
         #[cfg(target_os = "linux")]
-        if let Some(file) = &inherited_kvm {
-            let raw_fd = file.as_raw_fd();
-            command.env("VMM_KVM_FD", raw_fd.to_string());
-            // SAFETY: this runs only in the VMM child and clears CLOEXEC on the
-            // exact `/dev/kvm` descriptor opened and verified above.
-            unsafe {
-                command.pre_exec(move || clear_cloexec_for_child(raw_fd));
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if let (Some(allocation), Some(fd)) = (&net_alloc, &inherited_tap) {
-            let raw_fd = fd.as_raw_fd();
-            command.env("VMM_TAP_FDS", format!("{}={raw_fd}", allocation.tap));
-            // SAFETY: this runs after fork in the VMM child. It changes only
-            // the explicitly inherited TAP descriptor before exec.
-            unsafe {
-                command.pre_exec(move || clear_cloexec_for_child(raw_fd));
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if !runtime.data_volumes.is_empty() {
-            let raw_fds = runtime
+        {
+            let mut keep = runtime
                 .data_volumes
                 .iter()
-                .map(|volume| volume.file.as_raw_fd())
+                .map(|v| v.file.as_raw_fd())
                 .collect::<Vec<_>>();
-            // SAFETY: this executes in the VMM child after fork. It changes
-            // only the verified volume descriptors retained by PreparedRuntime
-            // so they survive exec without exposing provider paths to the jail.
-            unsafe {
-                command.pre_exec(move || {
-                    for raw_fd in &raw_fds {
-                        clear_cloexec_for_child(*raw_fd)?;
-                    }
-                    Ok(())
-                });
+            if let Some(file) = &inherited_kvm {
+                let fd = file.as_raw_fd();
+                command.env("VMM_KVM_FD", fd.to_string());
+                keep.push(fd);
             }
+            if let (Some(allocation), Some(tap)) = (&net_alloc, &inherited_tap) {
+                let fd = tap.as_raw_fd();
+                command.env("VMM_TAP_FDS", format!("{}={fd}", allocation.tap));
+                keep.push(fd);
+            }
+            inherit_vmm_fds(&mut command, keep);
         }
         let child = match command
             .stdin(Stdio::null())
@@ -5442,6 +6374,7 @@ impl VmmSupervisor {
             Ok(child) => child,
             Err(error) => {
                 drop(boot_gate);
+                drop(overlay_writer.take());
                 return Err(self.cleanup_boot_failure_without_process(
                     id,
                     &ticket.control,
@@ -5451,35 +6384,45 @@ impl VmmSupervisor {
         };
 
         let process = ManagedProcess::new(child);
+        let mut unregistered = UnregisteredBootProcess(Some(process.clone()));
         let pid = process.pid;
         // Attach cleanup ownership before observing cancellation. A cancelled
         // boot must remain retryable if its first teardown attempt fails.
         #[cfg(test)]
         self.wait_after_spawn_before_registry_attachment();
+        let mut registration_lost = false;
         let attached = self
             .booting
             .lock()
             .map_err(|_| OrchError::Internal("supervisor booting lock poisoned".into()))
-            .and_then(|mut booting| {
-                let booting_vm = booting.get_mut(&id).ok_or_else(|| {
-                    OrchError::Internal(format!("boot registration disappeared for VM {id}"))
-                })?;
-                if !Arc::ptr_eq(&booting_vm.control, &ticket.control) {
-                    return Err(OrchError::Conflict(format!(
-                        "boot registration changed for VM {id}"
-                    )));
+            .and_then(|mut booting| match booting.get_mut(&id) {
+                Some(booting_vm) if Arc::ptr_eq(&booting_vm.control, &ticket.control) => {
+                    booting_vm.socket_path = socket_path.clone();
+                    booting_vm.process = Some(process.clone());
+                    if ticket.control.is_cancelled() || self.is_shutting_down() {
+                        Err(self.shutdown_error())
+                    } else {
+                        Ok(())
+                    }
                 }
-                booting_vm.socket_path = socket_path.clone();
-                booting_vm.process = Some(process.clone());
-                if ticket.control.is_cancelled() || self.is_shutting_down() {
-                    Err(self.shutdown_error())
-                } else {
-                    Ok(())
+                _ => {
+                    registration_lost = true;
+                    Err(OrchError::Conflict(format!(
+                        "boot registration changed for VM {id}"
+                    )))
                 }
             });
         drop(boot_gate);
+        if registration_lost {
+            // This boot no longer owns the id, so id-keyed teardown could reach
+            // a newer boot. `unregistered` kills only this child on return.
+            return Err(attached.expect_err("lost registration is an error"));
+        }
+        // From here either the registry or the explicit failure cleanup owns it.
+        unregistered.0 = None;
         let vm = RunningVm::new(pid, socket_path, process, net_alloc);
         if let Err(error) = attached {
+            drop(overlay_writer.take());
             return Err(self.cleanup_boot_failure(id, &ticket.control, &vm, error));
         }
         Ok(vm)
@@ -5496,19 +6439,16 @@ impl VmmSupervisor {
         let runtime = match self.prepare_runtime(id, vm_config, None) {
             Ok(runtime) => runtime,
             Err(error) => {
-                self.complete_booting(id, &ticket.control, Ok(()));
-                let _ = self.release_artifact_owner(id);
-                if ticket.purpose == SpawnPurpose::Refill {
-                    self.release_reservation_after_cleanup(id);
-                }
-                return Err(error);
+                return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
             }
         };
         let net_alloc = match &self.net {
             Some(provisioner) => {
                 match provisioner.provision_with_owner_and_policy(
                     id,
-                    self.jail_identity(id)?,
+                    self.jail_identity(id).map_err(|error| {
+                        self.cleanup_boot_failure_without_process(id, &ticket.control, error)
+                    })?,
                     &vm_config.egress_allowlist,
                     vm_config.egress_allow_existing,
                 ) {
@@ -5580,6 +6520,7 @@ impl VmmSupervisor {
             id,
             vm,
             control: ticket.control,
+            completion: ticket.completion,
         })
     }
 
@@ -5669,12 +6610,7 @@ impl VmmSupervisor {
         let runtime = match self.prepare_runtime(id, vm_config, Some(Path::new(snapshot_path))) {
             Ok(runtime) => runtime,
             Err(error) => {
-                self.complete_booting(id, &ticket.control, Ok(()));
-                let _ = self.release_artifact_owner(id);
-                if ticket.purpose == SpawnPurpose::Refill {
-                    self.release_reservation_after_cleanup(id);
-                }
-                return Err(error);
+                return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
             }
         };
         let (memory_integrity, overlay_integrity, integrity_chunk_size) = match integrity {
@@ -5710,10 +6646,11 @@ impl VmmSupervisor {
             }
             None => (None, None, 0),
         };
-        // Seeding and verifying the private disk upper needs nothing from the
-        // VMM, so it runs while the network is provisioned and the VMM process
-        // starts. Its result is taken below, where the seeding used to run;
-        // every earlier return joins it and removes what it wrote.
+        // Seeding the private disk upper needs nothing from the VMM, so it
+        // overlaps network provisioning, the VMM spawn and socket readiness.
+        // It is cancelled with the boot, and every failure cleanup below (and
+        // inside spawn_server_for_boot_with_writer) cancels and joins it first,
+        // so jail/overlay removal never races a live writer.
         let mut seeding = match &overlay {
             RestoreOverlay::None => None,
             RestoreOverlay::Seeded(source) => {
@@ -5727,19 +6664,29 @@ impl VmmSupervisor {
                     runtime.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
                     overlay_integrity.clone(),
                     integrity_chunk_size,
+                    Some(Arc::clone(&ticket.control)),
                 ))
             }
         };
         let net_alloc = match &self.net {
             Some(provisioner) => {
-                match provisioner.provision_with_owner_and_policy(
-                    id,
-                    self.jail_identity(id)?,
-                    &vm_config.egress_allowlist,
-                    vm_config.egress_allow_existing,
-                ) {
+                let owner = match self.jail_identity(id) {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        drop(seeding.take());
+                        return Err(self.cleanup_boot_failure_without_process(
+                            id,
+                            &ticket.control,
+                            error,
+                        ));
+                    }
+                };
+                // The guest runs before its repair is acknowledged, so it
+                // starts with no egress, as a fork child does.
+                match provisioner.provision_with_owner_and_policy(id, owner, &[], false) {
                     Ok(allocation) => Some(allocation),
                     Err(error) => {
+                        drop(seeding.take());
                         return Err(self.cleanup_boot_failure_without_process(
                             id,
                             &ticket.control,
@@ -5750,20 +6697,24 @@ impl VmmSupervisor {
             }
             None => None,
         };
-        let base_vm = self.spawn_server_for_boot(&ticket, &runtime, net_alloc)?;
+        let base_vm =
+            self.spawn_server_for_boot_with_writer(&ticket, &runtime, net_alloc, &mut seeding)?;
         if let Err(error) =
             self.wait_for_socket_or_cancellation(&base_vm.socket_path, &ticket.control)
         {
+            drop(seeding.take());
             return Err(self.cleanup_boot_failure(id, &ticket.control, &base_vm, error));
         }
         // Same readiness boundary as boot_vm: restore-based refills must run at
         // refill CPU weight or warm replenishment competes with leased VMs.
         if ticket.purpose == SpawnPurpose::Refill {
             if let Err(error) = self.configure_refill_cgroup(id, base_vm.pid) {
+                drop(seeding.take());
                 return Err(self.cleanup_boot_failure(id, &ticket.control, &base_vm, error));
             }
         }
         if !boot_can_publish(&ticket.control, self.is_shutting_down()) {
+            drop(seeding.take());
             return Err(self.cleanup_boot_failure(
                 id,
                 &ticket.control,
@@ -5805,7 +6756,7 @@ impl VmmSupervisor {
         let client = VmmClient::new(&vm.socket_path).with_request_timeout(LIFECYCLE_OP_TIMEOUT);
         let restore_path = runtime.guest_snapshot.as_deref().unwrap_or(snapshot_path);
         let volume_override = runtime_volume_configs(&runtime.data_volumes);
-        if let Err(e) = client.restore_with_memory_target(
+        if let Err(e) = client.restore_with_repair_policy(
             restore_path,
             overlay.clone(),
             Some(net_override),
@@ -5813,6 +6764,11 @@ impl VmmSupervisor {
             tarit_vmm_client::RestoreMemoryPolicy::Auto,
             memory_integrity,
             vm_config.target_memory_mib,
+            Some(if self.config.require_post_fork_hook {
+                tarit_proto::CloneRepairPolicy::RequireHook
+            } else {
+                tarit_proto::CloneRepairPolicy::Identity
+            }),
         ) {
             return Err(self.cleanup_boot_failure(
                 id,
@@ -5827,11 +6783,30 @@ impl VmmSupervisor {
         // The restored snapshot stays in place while the VM runs (in the jail
         // when jailed), so the first checkpoint can use it as its base.
         vm.set_checkpoint_base(Some(restore_path.to_string()));
-        self.require_restored_guest_ready_and_network(BootedVm {
+        let booted = self.require_restored_guest_ready_and_network(BootedVm {
             id,
             vm,
             control: ticket.control,
-        })
+            completion: ticket.completion,
+        })?;
+        // Repair is acknowledged and the guest network verified: only now
+        // may a wake regain its saved egress. A failure tears the restore
+        // down, leaving the VM to its caller's retry, like a failed repair.
+        if let (Some((allowlist, allow_existing)), Some(provisioner), Some(allocation)) = (
+            egress_after_repair(vm_config),
+            self.net.as_ref(),
+            booted.vm.net.as_ref(),
+        ) {
+            if let Err(error) = provisioner.apply_egress(allocation, allowlist, allow_existing) {
+                return Err(self.cleanup_boot_failure(
+                    booted.id,
+                    &booted.control,
+                    &booted.vm,
+                    error,
+                ));
+            }
+        }
+        Ok(booted)
     }
 
     pub(crate) fn restore_vm(
@@ -5890,6 +6865,7 @@ impl VmmSupervisor {
         )
         .map_err(|error| match error {
             ReadinessWaitError::Cancelled(error) => error,
+            ReadinessWaitError::Incompatible(error) => OrchError::Vmm(error),
             ReadinessWaitError::TimedOut(last) => OrchError::Vmm(format!(
                 "guest agent never became ready at {}: {last}",
                 socket.display()
@@ -5898,6 +6874,8 @@ impl VmmSupervisor {
     }
 
     pub(crate) async fn spawn_warm(self: Arc<Self>, class: WarmClass) -> Result<(), OrchError> {
+        #[cfg(test)]
+        self.warm_spawn_attempts.fetch_add(1, Ordering::Relaxed);
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
         self.run_owned_task(id, SpawnPurpose::Refill, move |task| async move {
@@ -5921,6 +6899,8 @@ impl VmmSupervisor {
                 || async { Ok(()) },
             )
             .await?;
+        let boot = ticket.identity();
+        task.attach_boot(boot.clone());
         if task.is_cancelled() {
             self.abort_unstarted_boot(&ticket).await;
             task.mark_terminal_converged();
@@ -5939,7 +6919,7 @@ impl VmmSupervisor {
                 return Err(error);
             }
             Err(error) => {
-                return Err(self.cleanup_boot_join_failure(id, "warm boot task", error));
+                return Err(self.cleanup_boot_join_failure(&boot, "warm boot task", error));
             }
         };
         if task.is_cancelled() {
@@ -5987,7 +6967,7 @@ impl VmmSupervisor {
     pub(crate) async fn create_golden(
         self: Arc<Self>,
         class: WarmClass,
-    ) -> Result<GoldenBundle, OrchError> {
+    ) -> Result<OperatorGolden, OrchError> {
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
         self.run_owned_task(id, SpawnPurpose::Refill, move |task| async move {
@@ -6001,7 +6981,7 @@ impl VmmSupervisor {
         id: Uuid,
         class: WarmClass,
         task: &OwnedTaskControl,
-    ) -> Result<GoldenBundle, OrchError> {
+    ) -> Result<OperatorGolden, OrchError> {
         let spec = VmSpawnConfig::from_warm_class(&self.config, &class);
         let ticket = self
             .begin_boot_with_registration(
@@ -6011,6 +6991,8 @@ impl VmmSupervisor {
                 || async { Ok(()) },
             )
             .await?;
+        let boot = ticket.identity();
+        task.attach_boot(boot.clone());
         if task.is_cancelled() {
             self.abort_unstarted_boot(&ticket).await;
             task.mark_terminal_converged();
@@ -6029,7 +7011,7 @@ impl VmmSupervisor {
                 return Err(error);
             }
             Err(error) => {
-                return Err(self.cleanup_boot_join_failure(id, "golden boot task", error));
+                return Err(self.cleanup_boot_join_failure(&boot, "golden boot task", error));
             }
         };
         if task.is_cancelled() {
@@ -6097,13 +7079,18 @@ impl VmmSupervisor {
         if let Some(error) = prewarm_error {
             return Err(self.cleanup_boot_failure(id, &booted.control, &booted.vm, error));
         }
-        let _reservation =
-            match self.reserve_snapshot_space(id, spec.memory_mib, spec.rootfs_path.is_some()) {
-                Ok(reservation) => reservation,
-                Err(error) => {
-                    return Err(self.cleanup_boot_failure(id, &booted.control, &booted.vm, error));
-                }
-            };
+        let _reservation = match self.reserve_snapshot_space(
+            id,
+            spec.memory_mib,
+            self.overlay_path_for_config(id, &spec)
+                .as_deref()
+                .map(Path::new),
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                return Err(self.cleanup_boot_failure(id, &booted.control, &booted.vm, error));
+            }
+        };
         let socket_path = booted.vm.socket_path.clone();
         // The golden stays paused from here until it is torn down, so its
         // disk upper cannot change between the RAM snapshot and the copy.
@@ -6225,7 +7212,7 @@ impl VmmSupervisor {
             return Err(self.discard_booted_vm(booted));
         }
         self.finish_booted_vm(id, booted.control, &booted.vm)?;
-        Ok(GoldenBundle {
+        Ok(OperatorGolden {
             snapshot_path: durable_snapshot_path.display().to_string(),
             overlay_path,
         })
@@ -6235,7 +7222,7 @@ impl VmmSupervisor {
     pub(crate) async fn spawn_warm_restore(
         self: Arc<Self>,
         class: WarmClass,
-        bundle: GoldenBundle,
+        bundle: OperatorGolden,
     ) -> Result<(), OrchError> {
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
@@ -6251,7 +7238,7 @@ impl VmmSupervisor {
         self: Arc<Self>,
         id: Uuid,
         class: WarmClass,
-        bundle: GoldenBundle,
+        bundle: OperatorGolden,
         task: &OwnedTaskControl,
     ) -> Result<(), OrchError> {
         let spec = VmSpawnConfig::from_warm_class(&self.config, &class);
@@ -6263,6 +7250,8 @@ impl VmmSupervisor {
                 || async { Ok(()) },
             )
             .await?;
+        let boot = ticket.identity();
+        task.attach_boot(boot.clone());
         if task.is_cancelled() {
             self.abort_unstarted_boot(&ticket).await;
             task.mark_terminal_converged();
@@ -6285,7 +7274,7 @@ impl VmmSupervisor {
                 return Err(error);
             }
             Err(error) => {
-                return Err(self.cleanup_boot_join_failure(id, "warm restore task", error));
+                return Err(self.cleanup_boot_join_failure(&boot, "warm restore task", error));
             }
         };
         if task.is_cancelled() {
@@ -6340,7 +7329,8 @@ impl VmmSupervisor {
                 .lock()
                 .map_err(|_| OrchError::Internal("owned task lock poisoned".into()))?;
             let Some(warm_vm) = warm.iter().find(|warm_vm| {
-                &warm_vm.spec == want
+                !warm_vm.retiring
+                    && &warm_vm.spec == want
                     && !claims.contains(&warm_vm.id)
                     && !restoring.contains_key(&warm_vm.id)
             }) else {
@@ -6407,19 +7397,19 @@ impl VmmSupervisor {
     pub fn warm_count(&self, want: &VmSpawnConfig) -> usize {
         self.warm
             .lock()
-            .map(|w| w.iter().filter(|x| &x.spec == want).count())
+            .map(|w| w.iter().filter(|x| !x.retiring && &x.spec == want).count())
             .unwrap_or(0)
     }
 
     /// Make a warm class's golden snapshot available for on-demand restores.
-    pub(crate) fn publish_golden(&self, spec: VmSpawnConfig, bundle: GoldenBundle) {
+    pub(crate) fn publish_golden(&self, spec: VmSpawnConfig, bundle: OperatorGolden) {
         if let Ok(mut goldens) = self.goldens.lock() {
             goldens.insert(spec, bundle);
         }
     }
 
     /// The ready golden snapshot for a warm class's spawn configuration.
-    pub(crate) fn golden(&self, spec: &VmSpawnConfig) -> Option<GoldenBundle> {
+    pub(crate) fn golden(&self, spec: &VmSpawnConfig) -> Option<OperatorGolden> {
         self.goldens.lock().ok()?.get(spec).cloned()
     }
 
@@ -6722,12 +7712,26 @@ impl VmmSupervisor {
         let jail_uid = self.jail_identity(id)?.map(|(uid, _)| uid);
         let mut allowed_uids = HashSet::from([unsafe { libc::geteuid() }]);
         allowed_uids.extend(jail_uid);
-        let executable = ExpectedExecutable::resolve(&self.config.vmm_bin).map_err(|error| {
-            OrchError::Internal(format!(
-                "resolve configured VMM executable {} during VMM recovery: {error}",
-                self.config.vmm_bin.display()
-            ))
-        })?;
+        let executable =
+            ExpectedExecutable::for_runtime(&self.config.vmm_bin, jail_root.as_deref()).map_err(
+                |error| {
+                    OrchError::Internal(format!(
+                        "resolve configured VMM executable {} during VMM recovery: {error}",
+                        self.config.vmm_bin.display()
+                    ))
+                },
+            )?;
+        let legacy = if executable.staged {
+            Some(
+                ExpectedExecutable::resolve(&self.config.vmm_bin).map_err(|error| {
+                    OrchError::Internal(format!(
+                        "resolve legacy VMM executable during recovery: {error}"
+                    ))
+                })?,
+            )
+        } else {
+            None
+        };
         let mut cgroup_pids = HashSet::new();
         if let Some(cgroup) = self.exact_vm_cgroup_path(id) {
             let procs = cgroup.join("cgroup.procs");
@@ -6754,8 +7758,11 @@ impl VmmSupervisor {
         let processes = proc_pid_entries(Path::new("/proc"))
             .map_err(|error| OrchError::Internal(format!("scan /proc for owned VMMs: {error}")))?;
         for (pid, proc_dir) in processes {
-            let cmdline = match verified_process_cmdline(pid, &proc_dir, &executable, &allowed_uids)
-            {
+            let verify = |exe| verified_process_cmdline(pid, &proc_dir, exe, &allowed_uids);
+            let cmdline = match verify(&executable).or_else(|error| match legacy.as_ref() {
+                Some(exe) if matches!(error, ProcessVerificationError::Rejected(_)) => verify(exe),
+                _ => Err(error),
+            }) {
                 Ok(cmdline) => cmdline,
                 Err(error) => {
                     tracing::debug!(
@@ -7377,7 +8384,7 @@ impl VmmSupervisor {
         };
         record.status = observed;
         record.revision = revision;
-        record.updated_at = chrono::Utc::now();
+        record.updated_at = tarit_types::Timestamp::now();
         Ok(())
     }
 
@@ -7449,6 +8456,57 @@ impl VmmSupervisor {
             .ok_or_else(|| OrchError::NotFound(format!("vm {id} not running")))
     }
 
+    /// Called with this runtime's operation gate held, before spawning exec.
+    pub(crate) fn begin_execution(
+        &self,
+        id: Uuid,
+        operation: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<ExecutionGuard, OrchError> {
+        let control = self
+            .running
+            .lock()
+            .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))?
+            .get(&id)
+            .map(|vm| Arc::clone(&vm.execution))
+            .ok_or_else(|| OrchError::NotFound(format!("vm {id} not running")))?;
+        let mut execution = control
+            .lock()
+            .map_err(|_| OrchError::Internal("execution lock poisoned".into()))?;
+        if execution.deleting {
+            return Err(OrchError::Conflict(format!("VM {id} is being deleted")));
+        }
+        let cancellation = Arc::new(tarit_vmm_client::RequestCancellation::default());
+        execution.active = Some(Arc::clone(&cancellation));
+        drop(execution);
+        Ok(ExecutionGuard {
+            _operation: operation,
+            control,
+            cancellation,
+        })
+    }
+
+    /// Only exec may be interrupted. Lifecycle mutations retain their gate
+    /// through publication/rollback and must never be cancelled here.
+    pub(crate) fn cancel_execution_for_delete(&self, id: Uuid) -> Result<bool, OrchError> {
+        let running = self
+            .running
+            .lock()
+            .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))?;
+        let Some(vm) = running.get(&id) else {
+            return Ok(false);
+        };
+        let mut execution = vm
+            .execution
+            .lock()
+            .map_err(|_| OrchError::Internal("execution lock poisoned".into()))?;
+        let Some(cancellation) = execution.active.clone() else {
+            return Ok(false);
+        };
+        execution.deleting = true;
+        cancellation.cancel();
+        Ok(true)
+    }
+
     pub fn stop_vm(&self, id: Uuid) -> Result<(), OrchError> {
         let booting = {
             let _gate = self.boot_gate.blocking_write();
@@ -7486,14 +8544,15 @@ impl VmmSupervisor {
                     .warm
                     .lock()
                     .map_err(|_| OrchError::Internal("warm lock poisoned".into()))?;
-                warm.iter()
-                    .position(|warm_vm| warm_vm.id == id)
-                    .and_then(|index| warm.remove(index))
+                warm.iter_mut()
+                    .find(|warm_vm| warm_vm.id == id)
+                    .map(|entry| {
+                        entry.retiring = true;
+                        entry.vm.clone()
+                    })
             };
             if let Some(warm) = warm {
-                let client = VmmClient::new(&warm.vm.socket_path);
-                let _ = client.stop();
-                return self.teardown_vm(id, &warm.vm);
+                return self.cleanup_retiring_warm(id, &warm, false).map(|_| ());
             }
             if let Some(net) = &self.net {
                 net.teardown_vm_id(id)?;
@@ -7503,8 +8562,9 @@ impl VmmSupervisor {
             return Ok(());
         };
 
-        let client = VmmClient::new(&running.socket_path);
-        let _ = client.stop();
+        if !running.execution_cancelled_for_delete() {
+            graceful_stop_vmm(&running.socket_path);
+        }
         if let Err(error) = self.teardown_vm(id, &running) {
             self.running
                 .lock()
@@ -7520,19 +8580,7 @@ impl VmmSupervisor {
     }
 
     fn finish_cancelled_boot(&self, id: Uuid, booting_vm: BootingVm) -> Result<(), OrchError> {
-        match booting_vm.control.wait_for_completion() {
-            Ok(()) => Ok(()),
-            Err(completion_error) => {
-                self.retry_booting_cleanup(id, &booting_vm)
-                    .map_err(|retry_error| {
-                        OrchError::Internal(format!(
-                            "{completion_error}; retrying boot cleanup failed: {retry_error}"
-                        ))
-                    })
-            }
-        }?;
-        self.complete_booting(id, &booting_vm.control, Ok(()));
-        Ok(())
+        self.settle_cancelled_boot(id, &booting_vm.control)
     }
 
     pub fn pause_vm(&self, id: Uuid) -> Result<(), OrchError> {
@@ -7609,6 +8657,7 @@ impl VmmSupervisor {
         )
         .map_err(|error| match error {
             ReadinessWaitError::Cancelled(error) => error,
+            ReadinessWaitError::Incompatible(error) => OrchError::Vmm(error),
             ReadinessWaitError::TimedOut(last) => {
                 OrchError::Vmm(format!("guest did not become ready after resume: {last}"))
             }
@@ -7623,6 +8672,15 @@ impl VmmSupervisor {
             .get(&id)
             .and_then(|vm| vm.net.clone())
             .ok_or_else(|| OrchError::Conflict(format!("vm {id} has no active network")))
+    }
+
+    /// Whether traffic is being proxied to the VM right now: every share
+    /// request and tunnel holds a network lease for as long as it lasts.
+    pub(crate) fn network_lease_active(&self, id: Uuid) -> bool {
+        self.network_leases
+            .lock()
+            .map(|leases| leases.get(&id).is_some_and(|lease| lease.active > 0))
+            .unwrap_or(true)
     }
 
     pub(crate) fn acquire_network_lease(
@@ -7693,18 +8751,20 @@ impl VmmSupervisor {
             .map_err(|error| OrchError::Vmm(format!("get balloon: {error}")))
     }
 
-    pub fn exec_vm(
+    pub(crate) fn exec_vm(
         &self,
         id: Uuid,
         command: &str,
         timeout_ms: u64,
+        execution: &ExecutionGuard,
     ) -> Result<(i32, String, String, u64), OrchError> {
         // The guest is allowed to run for the full `timeout_ms`; the transport
         // deadline must outlive it or long commands fail with a spurious
         // socket timeout (EAGAIN) while the guest is still working.
         let client = self
             .client_for(id)?
-            .with_request_timeout(Duration::from_millis(timeout_ms) + EXEC_OP_MARGIN);
+            .with_request_timeout(Duration::from_millis(timeout_ms) + EXEC_OP_MARGIN)
+            .with_cancellation(Arc::clone(&execution.cancellation));
         // An exec request is not replay-safe: a lost response may mean the
         // guest accepted and ran the command. Send it exactly once and surface
         // an ambiguous transport failure to the caller. Readiness retries use
@@ -7723,7 +8783,7 @@ impl VmmSupervisor {
     ) -> Result<SnapshotBundle, OrchError> {
         let started = Instant::now();
         let has_overlay = overlay_path.is_some();
-        let _reservation = self.reserve_snapshot_space(id, memory_mib, has_overlay)?;
+        let _reservation = self.reserve_snapshot_space(id, memory_mib, overlay_path.as_deref())?;
         let client = self.lifecycle_client_for(id)?;
         let expected_uid = self
             .jail_identity(id)?
@@ -7903,9 +8963,10 @@ impl VmmSupervisor {
         &self,
         id: Uuid,
         memory_mib: u64,
-        expects_overlay: bool,
+        overlay: Option<&Path>,
     ) -> Result<SnapshotBundle, OrchError> {
-        let _reservation = self.reserve_snapshot_space(id, memory_mib, expects_overlay)?;
+        let expects_overlay = overlay.is_some();
+        let _reservation = self.reserve_snapshot_space(id, memory_mib, overlay)?;
         let client = self.lifecycle_client_for(id)?;
         let (
             scratch_ram_vmm_path,
@@ -8042,6 +9103,13 @@ impl VmmSupervisor {
         })
     }
 
+    /// The address rules currently installed for a running VM, as the
+    /// network layer recorded them. `None` without provisioned networking.
+    pub(crate) fn applied_egress(&self, id: Uuid) -> Option<Vec<String>> {
+        let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
+        self.net.as_ref()?.applied_egress(&alloc)
+    }
+
     pub fn update_egress(
         &self,
         id: Uuid,
@@ -8072,17 +9140,49 @@ impl VmmSupervisor {
         provisioner.apply_egress(&alloc, &allowlist, allow_existing)
     }
 
+    /// `still_authorised` runs after the live runtime is looked up and again
+    /// once its socket is connected, before the attach request is sent. The
+    /// socket path is derived from the VM id, so a runtime started for another
+    /// record in between would answer the connect; that record is registered
+    /// before its socket exists, so the second check sees it and the
+    /// connection is closed with nothing sent on it.
     pub fn attach_pty(
         &self,
         id: Uuid,
         cols: u16,
         rows: u16,
         shell: Option<String>,
+        still_authorised: impl Fn() -> Result<(), OrchError>,
+    ) -> Result<UnixStream, OrchError> {
+        let stream = self.connect_authorised_attach(id, still_authorised)?;
+        VmmClient::attach_pty_on(stream, cols, rows, shell)
+            .map_err(|e| OrchError::Vmm(e.to_string()))
+    }
+
+    /// Open a guest agent session on a running VM. The returned stream is a
+    /// relay to the agent; see `tarit_proto::agent` for what to send on it.
+    /// `still_authorised` is checked as for `attach_pty`.
+    pub fn attach_agent(
+        &self,
+        id: Uuid,
+        still_authorised: impl Fn() -> Result<(), OrchError>,
+    ) -> Result<UnixStream, OrchError> {
+        let stream = self.connect_authorised_attach(id, still_authorised)?;
+        VmmClient::attach_agent_on(stream).map_err(|e| OrchError::Vmm(e.to_string()))
+    }
+
+    fn connect_authorised_attach(
+        &self,
+        id: Uuid,
+        still_authorised: impl Fn() -> Result<(), OrchError>,
     ) -> Result<UnixStream, OrchError> {
         let client = self.client_for(id)?;
-        client
-            .attach_pty(cols, rows, shell)
-            .map_err(|e| OrchError::Vmm(e.to_string()))
+        still_authorised()?;
+        let stream = client
+            .connect_attach()
+            .map_err(|e| OrchError::Vmm(e.to_string()))?;
+        still_authorised()?;
+        Ok(stream)
     }
 
     pub fn is_running(&self, id: Uuid) -> bool {
@@ -8190,16 +9290,14 @@ impl VmmSupervisor {
         }
         let mut retained_running = Vec::new();
         for (id, vm) in running {
-            let client = VmmClient::new(&vm.socket_path);
-            let _ = client.stop();
+            graceful_stop_vmm(&vm.socket_path);
             if !transitions.running(id, self.teardown_vm(id, &vm)) {
                 retained_running.push((id, vm));
             }
         }
         let mut retained_warm = Vec::new();
         for warm_vm in warm {
-            let client = VmmClient::new(&warm_vm.vm.socket_path);
-            let _ = client.stop();
+            graceful_stop_vmm(&warm_vm.vm.socket_path);
             if !transitions.warm(warm_vm.id, self.teardown_vm(warm_vm.id, &warm_vm.vm)) {
                 retained_warm.push(warm_vm);
             }
@@ -8230,7 +9328,12 @@ impl VmmSupervisor {
 
     fn teardown_vm(&self, id: Uuid, vm: &RunningVm) -> Result<(), OrchError> {
         let mut failures = Vec::new();
-        graceful_stop_vmm(&vm.socket_path);
+        // The VMM RPC loop is synchronous: while guest exec runs it cannot
+        // answer Stop, even after its client socket closes. DELETE has already
+        // fenced exec and awaited the host worker; kill/reap directly here.
+        if !vm.execution_cancelled_for_delete() {
+            graceful_stop_vmm(&vm.socket_path);
+        }
         let process_exited = match vm.process.kill_wait() {
             Ok(()) => true,
             Err(error) => {
@@ -8238,6 +9341,17 @@ impl VmmSupervisor {
                 false
             }
         };
+        if process_exited {
+            let observation = vm
+                .process
+                .stopped_at
+                .lock()
+                .map_err(|_| OrchError::Internal("process death boundary poisoned".into()))?
+                .expect("successful kill_wait records process death");
+            if let Err(error) = self.record_runtime_stopped_at(id, observation) {
+                failures.push(error.to_string());
+            }
+        }
         if let Err(error) = remove_file_if_present(&vm.socket_path) {
             failures.push(format!("remove VMM socket: {error}"));
         }
@@ -8271,7 +9385,7 @@ impl VmmSupervisor {
         if let (Some(p), Some(a)) = (&self.net, &vm.net) {
             match self.defer_network_teardown(id, a.clone()) {
                 Ok(Some(allocation)) => {
-                    if let Err(error) = p.teardown(&allocation) {
+                    if let Err(error) = p.teardown_or_defer(&allocation) {
                         failures.push(format!("teardown network allocation: {error}"));
                     }
                 }
@@ -8323,7 +9437,7 @@ impl VmmSupervisor {
         };
         if let Some(allocation) = teardown {
             if let Some(provisioner) = &self.net {
-                if let Err(error) = provisioner.teardown(&allocation) {
+                if let Err(error) = provisioner.teardown_or_defer(&allocation) {
                     tracing::error!(%id, %error, "failed deferred network teardown");
                     return;
                 }
@@ -8344,15 +9458,6 @@ impl VmmSupervisor {
             leases.remove(&id);
         }
     }
-}
-
-fn wait_for_booting_tasks(
-    controls: impl IntoIterator<Item = Arc<BootControl>>,
-) -> Vec<Result<(), OrchError>> {
-    controls
-        .into_iter()
-        .map(|control| control.wait_for_completion())
-        .collect()
 }
 
 fn boot_can_publish(control: &BootControl, shutting_down: bool) -> bool {
@@ -8403,6 +9508,115 @@ fn prepare_jail_layout(lease: &JailLease) -> Result<(), OrchError> {
         lease,
     )?;
     Ok(())
+}
+
+fn stage_jail_vmm(configured: &Path, root: &Path) -> Result<File, OrchError> {
+    let source = configured_vmm_path(configured)
+        .map_err(|e| OrchError::Internal(format!("resolve VMM executable: {e}")))?;
+    let digest = |path: &Path| {
+        crate::image::sha256_regular_file(path).map_err(|e| {
+            OrchError::Internal(format!("hash VMM executable {}: {e}", path.display()))
+        })
+    };
+    let stat = |path: &Path| {
+        std::fs::symlink_metadata(path).map_err(|e| {
+            OrchError::Internal(format!("stat VMM executable {}: {e}", path.display()))
+        })
+    };
+    // A link such as /usr/local/bin/vmm -> a versioned release is staged from
+    // its target when root (or taritd's user) owns the link and the target and
+    // no one else can write the target.
+    let link = stat(&source)?;
+    let source = if link.file_type().is_symlink() {
+        let trusted = |uid: u32| uid == 0 || uid == unsafe { libc::geteuid() };
+        let target = std::fs::canonicalize(&source).map_err(|e| {
+            OrchError::Internal(format!("resolve VMM link {}: {e}", source.display()))
+        })?;
+        let meta = stat(&target)?;
+        if !trusted(link.uid()) || !trusted(meta.uid()) || meta.mode() & 0o022 != 0 {
+            return Err(OrchError::Internal(format!(
+                "configured VMM link {} and its target must be owned by root and not writable by others",
+                source.display()
+            )));
+        }
+        target
+    } else {
+        source
+    };
+    if std::fs::symlink_metadata(&source)
+        .map_err(|e| OrchError::Internal(format!("stat VMM executable {}: {e}", source.display())))?
+        .mode()
+        & 0o111
+        == 0
+    {
+        return Err(OrchError::Internal(format!(
+            "configured VMM {} is not executable",
+            source.display()
+        )));
+    }
+    let expected = digest(&source)?;
+    let destination = root.join(JAIL_VMM_BINARY);
+    // The jail identity must never be able to modify the image executed before privilege drop.
+    let euid = unsafe { libc::geteuid() };
+    copy_jail_asset(&source, &destination, euid, unsafe { libc::getegid() })?;
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
+        .map_err(|e| OrchError::Internal(format!("chmod staged VMM executable: {e}")))?;
+    // Verify the copy through descriptors and return its directory. The launch
+    // executes `vmm` through this descriptor, so a later change to the path
+    // above the jail cannot substitute another file.
+    let invalid = |what: &str| OrchError::Internal(format!("staged VMM {what} is not private"));
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+        .map_err(|e| OrchError::Internal(format!("open VM jail {}: {e}", root.display())))?;
+    let meta = directory
+        .metadata()
+        .map_err(|e| OrchError::Internal(format!("inspect VM jail: {e}")))?;
+    if meta.uid() != euid || meta.mode() & 0o022 != 0 {
+        return Err(invalid("directory"));
+    }
+    let name = std::ffi::CString::new(JAIL_VMM_BINARY).expect("constant has no NUL");
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(OrchError::Internal(format!(
+            "open staged VMM executable: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: openat returned a new descriptor owned only here.
+    let staged = unsafe { File::from_raw_fd(fd) };
+    let meta = staged
+        .metadata()
+        .map_err(|e| OrchError::Internal(format!("inspect staged VMM executable: {e}")))?;
+    if !meta.is_file() || meta.uid() != euid || meta.mode() & 0o022 != 0 || meta.nlink() != 1 {
+        return Err(invalid("executable"));
+    }
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut &staged, &mut hasher)
+        .map_err(|e| OrchError::Internal(format!("hash staged VMM executable: {e}")))?;
+    if format!("sha256:{:x}", hasher.finalize()) != expected {
+        return Err(OrchError::Internal(
+            "staged VMM executable SHA-256 mismatch".into(),
+        ));
+    }
+    Ok(directory)
+}
+
+/// Program path that executes the staged `vmm` through its verified jail
+/// directory descriptor. Path resolution happens at exec in the child, which
+/// shares the parent's descriptors; the name keeps the process name `vmm`.
+fn staged_vmm_program(directory: &File) -> PathBuf {
+    PathBuf::from(format!(
+        "/proc/self/fd/{}/{JAIL_VMM_BINARY}",
+        directory.as_raw_fd()
+    ))
 }
 
 fn copy_jail_asset(
@@ -8535,6 +9749,7 @@ fn stage_jail_device(
 /// Copy an orchestrator-owned artifact without following either leaf path.
 /// The destination is created exclusively at mode 0600, then both it and its
 /// parent directory are synced before the path can be persisted.
+#[cfg(test)]
 fn copy_private_artifact(
     source_path: &Path,
     destination_path: &Path,
@@ -8565,6 +9780,16 @@ fn copy_private_artifact_owned(
     destination_path: &Path,
     expected_uid: u32,
 ) -> std::io::Result<OwnedArtifact> {
+    copy_private_artifact_owned_checked(source_path, destination_path, expected_uid, &|| Ok(()))
+}
+
+fn copy_private_artifact_owned_checked(
+    source_path: &Path,
+    destination_path: &Path,
+    expected_uid: u32,
+    check: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<OwnedArtifact> {
+    check()?;
     let mut source_options = OpenOptions::new();
     source_options
         .read(true)
@@ -8596,7 +9821,8 @@ fn copy_private_artifact_owned(
 
     let destination = OwnedArtifact::create_private(destination_path)?;
     let result = (|| {
-        copy_artifact_data(&source, &destination._file, before.len())?;
+        copy_artifact_data_checked(&source, &destination._file, before.len(), check)?;
+        check()?;
         destination._file.sync_all()?;
 
         let after = source.metadata()?;
@@ -8699,8 +9925,18 @@ pub(crate) fn directory_supports_reflink(_dir: &Path) -> Option<bool> {
     None
 }
 
-#[cfg(target_os = "linux")]
 fn copy_artifact_data(source: &File, destination: &File, source_len: u64) -> std::io::Result<()> {
+    copy_artifact_data_checked(source, destination, source_len, &|| Ok(()))
+}
+
+#[cfg(target_os = "linux")]
+fn copy_artifact_data_checked(
+    source: &File,
+    destination: &File,
+    source_len: u64,
+    check: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    check()?;
     use std::os::fd::AsRawFd;
 
     // FICLONE is the fastest safe path on XFS/btrfs and compatible filesystems:
@@ -8718,6 +9954,18 @@ fn copy_artifact_data(source: &File, destination: &File, source_len: u64) -> std
         _ => return Err(clone_error),
     }
 
+    copy_artifact_data_fallback_checked(source, destination, source_len, check)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_artifact_data_fallback_checked(
+    source: &File,
+    destination: &File,
+    source_len: u64,
+    check: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
     // Reflink is optional. The fallback copies only allocated extents, keeping
     // a large CoW file sparse instead of reading and allocating its virtual
     // data region. SEEK_DATA/SEEK_HOLE failure is fatal: silently using a dense
@@ -8726,6 +9974,7 @@ fn copy_artifact_data(source: &File, destination: &File, source_len: u64) -> std
     let mut cursor = 0u64;
     let mut buffer = vec![0u8; COPY_CHUNK];
     while cursor < source_len {
+        check()?;
         let data = unsafe {
             libc::lseek(
                 source.as_raw_fd(),
@@ -8767,6 +10016,7 @@ fn copy_artifact_data(source: &File, destination: &File, source_len: u64) -> std
         }
         let mut offset = data;
         while offset < extent_end {
+            check()?;
             let amount = usize::try_from((extent_end - offset).min(COPY_CHUNK as u64))
                 .expect("bounded copy length fits usize");
             source.read_exact_at(&mut buffer[..amount], offset)?;
@@ -8779,11 +10029,27 @@ fn copy_artifact_data(source: &File, destination: &File, source_len: u64) -> std
 }
 
 #[cfg(not(target_os = "linux"))]
-fn copy_artifact_data(source: &File, destination: &File, source_len: u64) -> std::io::Result<()> {
+fn copy_artifact_data_checked(
+    source: &File,
+    destination: &File,
+    source_len: u64,
+    check: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    copy_artifact_data_fallback_checked(source, destination, source_len, check)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy_artifact_data_fallback_checked(
+    source: &File,
+    destination: &File,
+    source_len: u64,
+    check: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     const COPY_CHUNK: usize = 1024 * 1024;
     let mut buffer = vec![0u8; COPY_CHUNK];
     let mut offset = 0u64;
     while offset < source_len {
+        check()?;
         let amount = usize::try_from((source_len - offset).min(COPY_CHUNK as u64))
             .expect("bounded copy length fits usize");
         source.read_exact_at(&mut buffer[..amount], offset)?;
@@ -8932,6 +10198,7 @@ fn readiness_poll_sleep(remaining: Duration) -> Duration {
 #[derive(Debug)]
 enum ReadinessWaitError {
     Cancelled(OrchError),
+    Incompatible(String),
     TimedOut(String),
 }
 
@@ -8957,6 +10224,9 @@ where
             Ok(true) => return Ok(()),
             Ok(false) => {
                 last = "guest agent readiness probe did not succeed".to_string();
+            }
+            Err(error) if error.contains("AGENT_TRANSPORT_INCOMPATIBLE:") => {
+                return Err(ReadinessWaitError::Incompatible(error));
             }
             Err(error) => last = error,
         }
@@ -9589,6 +10859,16 @@ fn runtime_volume_configs(volumes: &[PreparedBlockAttachment]) -> Vec<VolumeConf
         .collect()
 }
 
+/// The saved egress a restore installs once repair is acknowledged, or `None`
+/// for the deny-all policy every restore starts in. Forks, snapshot and branch
+/// restores and warm clones carry no policy here, so they stay deny-all.
+fn egress_after_repair(vm_config: &VmSpawnConfig) -> Option<(&[String], bool)> {
+    (!vm_config.egress_allowlist.is_empty() || vm_config.egress_allow_existing).then_some((
+        vm_config.egress_allowlist.as_slice(),
+        vm_config.egress_allow_existing,
+    ))
+}
+
 fn net_config_for_allocation(allocation: &NetAlloc) -> NetConfig {
     NetConfig {
         tap: allocation.tap.clone(),
@@ -9625,6 +10905,21 @@ mod tests {
     use std::thread;
     use tarit_volume::BlockVolumeProvider;
 
+    #[test]
+    fn incompatible_guest_transport_is_not_retried_until_boot_timeout() {
+        let mut probes = 0;
+        let result = wait_for_guest_ready(
+            Duration::from_secs(60),
+            || Ok(()),
+            |_| {
+                probes += 1;
+                Err("AGENT_TRANSPORT_INCOMPATIBLE: rebuild guest agent".into())
+            },
+        );
+        assert!(matches!(result, Err(ReadinessWaitError::Incompatible(_))));
+        assert_eq!(probes, 1);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_busy_vmm_becomes_a_retryable_overload_not_an_internal_error() {
@@ -9643,35 +10938,154 @@ mod tests {
         assert_eq!(failed.http_status(), 500);
     }
 
+    #[test]
+    fn vmm_child_environment_is_allowlisted() {
+        const SECRET: &str = "TARIT_TEST_SENTINEL_SECRET";
+        if std::env::var_os(SECRET).is_none() {
+            // Isolate the simulated daemon environment from parallel tests.
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "supervisor::tests::vmm_child_environment_is_allowlisted",
+                ])
+                .env_clear()
+                .env(SECRET, "sentinel")
+                .env("RUST_LOG", "warn")
+                .env("TMPDIR", "/daemon/tmp")
+                .env("VMM_KVM_FD", "999")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        for (jailed, tmp) in [(true, "/tmp"), (false, "/daemon/tmp")] {
+            let output = vmm_command(Path::new("/usr/bin/env"), jailed)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let env = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>();
+            assert!(env.contains(&"RUST_LOG=warn"));
+            assert!(env.contains(&format!("TMPDIR={tmp}").as_str()));
+            assert_eq!(env.len(), 2, "unexpected environment names in VMM child");
+        }
+    }
+
+    #[test]
+    fn staged_vmm_has_verified_contents_and_a_private_inode() {
+        let root = std::env::temp_dir().join(format!("vmm-copy-{}", Uuid::new_v4()));
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        for jail in [&a, &b] {
+            std::fs::set_permissions(jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let source = root.join("configured");
+        std::fs::write(&source, b"configured VMM").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut inodes = HashSet::from([std::fs::metadata(&source).unwrap().ino()]);
+        for jail in [&a, &b] {
+            stage_jail_vmm(&source, jail).unwrap();
+            let staged = jail.join(JAIL_VMM_BINARY);
+            let meta = std::fs::metadata(&staged).unwrap();
+            assert!(inodes.insert(meta.ino()));
+            assert_eq!(meta.mode() & 0o777, 0o555);
+            assert_eq!(std::fs::read(&staged).unwrap(), b"configured VMM");
+            assert_eq!(
+                ExpectedExecutable::for_runtime(&source, Some(jail))
+                    .unwrap()
+                    .inode,
+                meta.ino()
+            );
+            assert!(stage_jail_vmm(&source, jail).is_err());
+        }
+        // An installed link to a release is staged from its target.
+        let link = root.join("symlink");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let c = root.join("c");
+        std::fs::create_dir(&c).unwrap();
+        std::fs::set_permissions(&c, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stage_jail_vmm(&link, &c).unwrap();
+        assert_eq!(
+            std::fs::read(c.join(JAIL_VMM_BINARY)).unwrap(),
+            b"configured VMM"
+        );
+        // A link whose target others can write is refused.
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(stage_jail_vmm(&link, &root).is_err());
+        assert!(!root.join(JAIL_VMM_BINARY).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn tap_descriptor_becomes_inheritable_only_in_the_vmm_child() {
-        let mut pipe_fds = [-1; 2];
+    fn staged_vmm_executes_through_its_verified_directory() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/vmm-exec-{}", Uuid::new_v4()));
+        let jail = root.join("jail");
+        std::fs::create_dir_all(&jail).unwrap();
+        std::fs::set_permissions(&jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell = std::fs::canonicalize(configured_vmm_path(Path::new("sh")).unwrap()).unwrap();
+        let directory = stage_jail_vmm(&shell, &jail).unwrap();
+        // Another file at the jail path after verification must not be run.
+        std::fs::rename(&jail, root.join("moved")).unwrap();
+        std::fs::create_dir(&jail).unwrap();
+        let other = jail.join(JAIL_VMM_BINARY);
+        std::fs::write(&other, b"#!/bin/sh\nexit 9\n").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = Command::new(staged_vmm_program(&directory))
+            .arg0("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn close_range_probe_changes_no_descriptor() {
+        let file = File::open("/dev/null").unwrap();
+        let fd = file.as_raw_fd();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        // Hosts running these tests are 5.11+, as the descriptor sweep requires.
+        close_range_cloexec_supported().unwrap();
         assert_eq!(
-            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
             0
         );
-        // SAFETY: pipe2 returned two new owned descriptors.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-        let raw_fd = read_fd.as_raw_fd();
+    }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_allowlisted_descriptors_survive_vmm_exec() {
+        let allowed = File::open("/dev/null").unwrap();
+        let unexpected = File::open("/dev/null").unwrap();
+        let keep = allowed.as_raw_fd();
+        let deny = unexpected.as_raw_fd();
         let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(format!("test -e /proc/self/fd/{raw_fd}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // SAFETY: the closure changes only the test descriptor after fork.
+        command.arg("-c").arg(format!(
+            "test -e /proc/self/fd/{keep} && test ! -e /proc/self/fd/{deny}"
+        ));
+        // Simulate an accidental inheritable fd without exposing it to parallel tests.
         unsafe {
-            command.pre_exec(move || clear_cloexec_for_child(raw_fd));
+            command.pre_exec(move || {
+                if libc::fcntl(deny, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
+        inherit_vmm_fds(&mut command, vec![keep]);
         assert!(command.status().unwrap().success());
-
-        let parent_flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFD) };
-        assert_ne!(parent_flags & libc::FD_CLOEXEC, 0);
-        drop(write_fd);
+        assert_ne!(
+            unsafe { libc::fcntl(keep, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -9909,9 +11323,12 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
+            async_execution_limits: Default::default(),
             execution_retention_hours: 24,
             max_concurrent_snapshots: 2,
             api_requests_per_second: 10_000,
@@ -9939,6 +11356,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 1_000,
             share_idle_timeout_secs: 1,
+            share_private_forward_headers: None,
         }
     }
 
@@ -9956,6 +11374,33 @@ mod tests {
             egress_allow_existing: false,
             data_volumes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_waking_guest_gets_its_saved_egress_only_after_repair() {
+        let mut wake = spawn_config(false, None);
+        wake.egress_allowlist = vec!["1.1.1.1:443/tcp".into()];
+        assert_eq!(
+            egress_after_repair(&wake),
+            Some((wake.egress_allowlist.as_slice(), false))
+        );
+        let mut established_only = spawn_config(false, None);
+        established_only.egress_allow_existing = true;
+        assert_eq!(
+            egress_after_repair(&established_only),
+            Some((&[][..], true))
+        );
+        // Fork, snapshot and branch restores and warm clones carry no saved
+        // policy, so they keep the deny-all state they repair in.
+        assert_eq!(egress_after_repair(&spawn_config(false, None)), None);
+        let warm = WarmClass::learned(1, 256, None, 1, None);
+        assert_eq!(
+            egress_after_repair(&VmSpawnConfig::from_warm_class(
+                &test_supervisor().config,
+                &warm
+            )),
+            None
+        );
     }
 
     #[test]
@@ -10092,6 +11537,27 @@ mod tests {
     }
 
     #[test]
+    fn jail_base_requires_ancestors_other_users_cannot_rename() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/jail-base-ancestor-{}", Uuid::new_v4()));
+        let loose = root.join("loose");
+        let sticky = root.join("sticky");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::create_dir(&sticky).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let error = ensure_private_jail_base(&loose.join("jails")).unwrap_err();
+        assert!(
+            error.to_string().contains(&*loose.to_string_lossy()),
+            "{error}"
+        );
+        assert!(!loose.join("jails").exists());
+        ensure_private_jail_base(&sticky.join("jails")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn jail_base_rejects_existing_non_private_or_unclaimed_directories() {
         let root = std::env::current_dir()
             .unwrap()
@@ -10135,7 +11601,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn spawn_jailed_vmm_standin(jail_root: &Path) -> Child {
         let allowed_uids = HashSet::from([unsafe { libc::geteuid() }]);
-        let mut child = Command::new("sh")
+        let program = ExpectedExecutable::for_runtime(Path::new("sh"), Some(jail_root))
+            .unwrap()
+            .path;
+        let mut child = Command::new(program)
             .arg("-c")
             .arg("read _line")
             .arg("tarit-vmm")
@@ -10189,7 +11658,23 @@ mod tests {
         let supervisor = Arc::new(VmmSupervisor::new(config));
         let id = Uuid::new_v4();
         let lease = supervisor.jails.as_ref().unwrap().lease(id).unwrap();
+        let shell = std::fs::canonicalize(configured_vmm_path(Path::new("sh")).unwrap()).unwrap();
+        stage_jail_vmm(&shell, &lease.root).unwrap();
         let mut child = spawn_jailed_vmm_standin(&lease.root);
+        let wrong_jail = root.join("other-jail");
+        std::fs::create_dir(&wrong_jail).unwrap();
+        std::fs::set_permissions(&wrong_jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stage_jail_vmm(&shell, &wrong_jail).unwrap();
+        let expected = ExpectedExecutable::for_runtime(&shell, Some(&wrong_jail)).unwrap();
+        assert!(matches!(
+            verified_process_cmdline(
+                child.id(),
+                &PathBuf::from(format!("/proc/{}", child.id())),
+                &expected,
+                &HashSet::from([unsafe { libc::geteuid() }])
+            ),
+            Err(ProcessVerificationError::Rejected(_))
+        ));
 
         let warnings = test_runtime()
             .block_on(supervisor.readopt_running_vms(&mut [], &HashMap::new()))
@@ -10391,9 +11876,12 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
+            async_execution_limits: Default::default(),
             execution_retention_hours: 24,
             max_concurrent_snapshots: 2,
             api_requests_per_second: 10_000,
@@ -10421,12 +11909,13 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 1_000,
             share_idle_timeout_secs: 1,
+            share_private_forward_headers: None,
         };
         Arc::new(VmmSupervisor::new(config))
     }
 
     fn restart_record(supervisor: &VmmSupervisor, id: Uuid, socket_path: &Path) -> VmRecord {
-        let now = chrono::Utc::now();
+        let now = tarit_types::Timestamp::now();
         let runtime_layout =
             supervisor.runtime_layout_for_config(id, &spawn_config(true, Some("/rootfs".into())));
         VmRecord {
@@ -10449,6 +11938,79 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn failed_cleanup_preserves_confirmed_death_across_restart_and_retry() {
+        let root = PathBuf::from(format!("target/death-journal-{}", Uuid::new_v4()));
+        let config = supervisor_config(&root);
+        let supervisor = VmmSupervisor::new(config.clone());
+        let id = Uuid::new_v4();
+        supervisor.register_artifact_owner(id).unwrap();
+        let socket = root.join("not-a-socket");
+        std::fs::create_dir_all(&socket).unwrap(); // Inject cleanup failure after kill.
+        let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
+        supervisor.running.lock().unwrap().insert(
+            id,
+            RunningVm::new(process.pid, socket.clone(), process.clone(), None),
+        );
+        let db_path = root.join("billing.sqlite");
+        let store = tarit_store::Store::open(&db_path).unwrap();
+        let mut record = restart_record(&supervisor, id, &socket);
+        record.updated_at = tarit_types::Timestamp::now() - time::SignedDuration::hours(1);
+        store.insert_vm(&record).unwrap();
+        drop(store);
+        assert!(supervisor.stop_vm(id).is_err());
+        assert!(process.try_exit().unwrap().is_some());
+        assert!(supervisor.is_running(id)); // Retained strictly for cleanup retry.
+        let end = supervisor.runtime_stopped_at(id).unwrap().unwrap();
+        let restarted = VmmSupervisor::new(config);
+        assert_eq!(restarted.runtime_stopped_at(id).unwrap(), Some(end));
+        // Startup imports the journal before changing the durable live status.
+        // The store's inactive transition settles the tail at death, not restart.
+        let reopened = tarit_store::Store::open(&db_path).unwrap();
+        reopened
+            .freeze_billing_end(id, restarted.runtime_stopped_at(id).unwrap().unwrap())
+            .unwrap();
+        let mut hibernated = record.clone();
+        hibernated.status = VmStatus::Hibernated;
+        hibernated.revision += 1;
+        hibernated.updated_at = tarit_types::Timestamp::now();
+        reopened.update_vm(&hibernated).unwrap();
+        let events = reopened.list_unsent_usage(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].window_end, end);
+        assert_eq!(reopened.get_billing_watermark(id).unwrap(), None);
+        drop(reopened);
+        std::fs::remove_dir(socket).unwrap();
+        supervisor.stop_vm(id).unwrap();
+        assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), Some(end));
+        let old_observation = process.stopped_at.lock().unwrap().unwrap();
+        supervisor.register_artifact_owner(id).unwrap();
+        supervisor
+            .record_runtime_stopped_at(id, old_observation)
+            .unwrap();
+        assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), None);
+        assert_eq!(restarted.runtime_stopped_at(id).unwrap(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn death_journal_write_failure_keeps_first_boundary_in_memory_for_retry() {
+        let root = PathBuf::from(format!("target/death-journal-failure-{}", Uuid::new_v4()));
+        let supervisor = VmmSupervisor::new(supervisor_config(&root));
+        let id = Uuid::new_v4();
+        let dir = supervisor.config.socket_dir.join("runtime-deaths");
+        std::fs::remove_dir(&dir).unwrap();
+        // ENOENT on the atomic temp write simulates an unavailable journal.
+        assert!(supervisor.record_runtime_stopped(id).is_err());
+        let end = supervisor.runtime_stopped_at(id).unwrap().unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        supervisor.record_runtime_stopped(id).unwrap();
+        assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), Some(end));
+        let restarted = VmmSupervisor::new(supervisor.config.clone());
+        assert_eq!(restarted.runtime_stopped_at(id).unwrap(), Some(end));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -10756,6 +12318,85 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A hung VMM (for example SIGSTOPped) keeps its socket and listen
+    /// backlog, so connect succeeds and the request is accepted, but no reply
+    /// ever comes. Returns the socket, a release signal, and the server thread
+    /// that reports how many connections it held.
+    #[cfg(target_os = "linux")]
+    fn hung_vmm_socket() -> (PathBuf, mpsc::Sender<()>, thread::JoinHandle<usize>) {
+        let socket_path = PathBuf::from(format!(
+            "target/taritd-hung-stop-{}.sock",
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind hung VMM socket");
+        listener
+            .set_nonblocking(true)
+            .expect("make hung VMM socket nonblocking");
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut held = Vec::new();
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if release_rx.try_recv().is_ok() {
+                            return held.len();
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("hung VMM accept failed: {error}"),
+                }
+            }
+        });
+        (socket_path, release_tx, server)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn teardown_stops_are_bounded_when_the_vmm_never_answers() {
+        // Every teardown path must give up within TEARDOWN_STOP_TIMEOUT per
+        // Stop instead of the VMM client's 30 s default request budget. Each
+        // path sends at most two Stops: its own and teardown_vm's.
+        let bound = TEARDOWN_STOP_TIMEOUT * 2 + Duration::from_secs(5);
+        let supervisor = test_supervisor();
+
+        let (delete_socket, release_delete, delete_server) = hung_vmm_socket();
+        let deleted = Uuid::new_v4();
+        supervisor.install_test_control_runtime(deleted, delete_socket.clone());
+        let started = Instant::now();
+        supervisor.stop_vm(deleted).unwrap();
+        let delete_elapsed = started.elapsed();
+        release_delete.send(()).unwrap();
+        let delete_stops = delete_server.join().unwrap();
+
+        let (shutdown_socket, release_shutdown, shutdown_server) = hung_vmm_socket();
+        let shut_down = Uuid::new_v4();
+        supervisor.install_test_control_runtime(shut_down, shutdown_socket.clone());
+        let started = Instant::now();
+        let summary = supervisor.stop_all().unwrap();
+        let shutdown_elapsed = started.elapsed();
+        release_shutdown.send(()).unwrap();
+        let shutdown_stops = shutdown_server.join().unwrap();
+
+        let _ = std::fs::remove_file(&delete_socket);
+        let _ = std::fs::remove_file(&shutdown_socket);
+        assert!(
+            delete_elapsed < bound,
+            "delete of a hung VMM took {delete_elapsed:?}"
+        );
+        assert!(
+            shutdown_elapsed < bound,
+            "shutdown of a hung VMM took {shutdown_elapsed:?}"
+        );
+        assert!(delete_stops >= 1, "delete sent no Stop to the hung VMM");
+        assert!(shutdown_stops >= 1, "shutdown sent no Stop to the hung VMM");
+        assert!(!supervisor.is_running(deleted));
+        assert!(!supervisor.is_running(shut_down));
+        assert!(summary.running_ids.contains(&shut_down));
+    }
+
     #[test]
     fn teardown_vm_stops_vmm_before_killing_process() {
         let root = PathBuf::from(format!(
@@ -10788,6 +12429,11 @@ mod tests {
             loop {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // macOS hands out accepted sockets in the listener's
+                        // nonblocking mode; the request may not be there yet.
+                        stream
+                            .set_nonblocking(false)
+                            .expect("make accepted test VMM stream blocking");
                         let mut length = [0; 4];
                         stream.read_exact(&mut length).expect("read request length");
                         let mut body = vec![0; u32::from_be_bytes(length) as usize];
@@ -10939,6 +12585,47 @@ mod tests {
         closer.join().unwrap();
         assert!(closed.load(Ordering::Acquire));
         assert!(matches!(gate.enter(), Err(OrchError::Overloaded { .. })));
+    }
+
+    #[test]
+    fn snapshot_reservation_accounts_for_the_actual_restored_overlay() {
+        let root = PathBuf::from(format!(
+            "target/restored-overlay-reservation-{}",
+            Uuid::new_v4()
+        ));
+        let supervisor = VmmSupervisor::new(supervisor_config(&root));
+        let id = Uuid::new_v4();
+        let restored = PathBuf::from(
+            supervisor.restore_overlay_path_for_snapshot(id, &root.join("source.snap")),
+        );
+        std::fs::create_dir_all(restored.parent().unwrap()).unwrap();
+        std::fs::write(&restored, vec![0x5a; 1024 * 1024]).unwrap();
+        assert!(!Path::new(&supervisor.overlay_path_for(id)).exists());
+        let allocated = std::fs::metadata(&restored).unwrap().blocks() * 512;
+        assert!(allocated > 0);
+        let baseline = supervisor.reserve_snapshot_space(id, 1, None).unwrap();
+        let base_bytes = supervisor.refresh_disk_pressure().unwrap().reserved_bytes;
+        drop(baseline);
+        let reservation = supervisor
+            .reserve_snapshot_space(id, 1, Some(&restored))
+            .unwrap();
+        let reserved = supervisor.refresh_disk_pressure().unwrap().reserved_bytes;
+        assert!(
+            reserved >= base_bytes + allocated,
+            "restored disk copy and integrity data must add to RAM reservation"
+        );
+        drop(reservation);
+        assert_eq!(
+            supervisor.refresh_disk_pressure().unwrap().reserved_bytes,
+            0
+        );
+        std::fs::remove_file(&restored).unwrap();
+        assert!(
+            supervisor
+                .reserve_snapshot_space(id, 1, Some(&restored))
+                .is_err(),
+            "missing expected overlay must not silently reserve zero bytes"
+        );
     }
 
     #[test]
@@ -11378,7 +13065,7 @@ mod tests {
 
         assert!(matches!(failure, ReadoptFailure::Unadoptable(_)));
         assert_ne!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
-        assert!(!supervisor.artifact_owners.lock().unwrap().contains(&id));
+        assert!(!supervisor.artifact_owners.lock().unwrap().contains_key(&id));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -11515,6 +13202,357 @@ mod tests {
         task.join().unwrap();
     }
 
+    fn assert_boot_failed_for_all_waiters(control: &Arc<BootControl>) {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..3 {
+            let control = Arc::clone(control);
+            let tx = tx.clone();
+            thread::spawn(move || tx.send(control.wait_for_completion()).unwrap());
+        }
+        for _ in 0..3 {
+            assert!(rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("boot waiter hung")
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn early_cgroup_failure_completes_cold_and_restore_boots_and_releases_refills() {
+        for restore in [false, true] {
+            let mut supervisor = test_supervisor();
+            Arc::get_mut(&mut supervisor)
+                .unwrap()
+                .config
+                .vm_cgroup_parent = Some("target/test-cgroup".into());
+            let id = Uuid::new_v4();
+            let mut ticket = test_runtime()
+                .block_on(supervisor.begin_boot_with_registration(
+                    id,
+                    SpawnPurpose::Refill,
+                    ResourceShape::new(1, 256),
+                    || async { Ok(()) },
+                ))
+                .unwrap();
+            let control = Arc::clone(&ticket.control);
+            // Exercise the real checked-limit early return before child spawn.
+            ticket.shape.memory_mib = u64::MAX;
+            let shape = ticket.shape;
+            let mut cfg = spawn_config(false, Some(supervisor.config.rootfs.clone()));
+            cfg.memory_mib = u64::MAX;
+            let result = if restore {
+                supervisor.spawn_and_restore(
+                    ticket,
+                    "unused-snapshot",
+                    RestoreOverlay::None,
+                    &cfg,
+                    shape,
+                    None,
+                )
+            } else {
+                supervisor.boot_vm(ticket, &cfg)
+            };
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("memory cgroup limit overflow"));
+            assert_boot_failed_for_all_waiters(&control);
+            // Cleaned here, so a later DELETE/stop-all owes nothing.
+            assert!(matches!(
+                control.outcome(),
+                Some(BootCompletion::FailedCleaned(_))
+            ));
+            assert!(!supervisor.has_retained_boot(id));
+            assert!(!supervisor.scheduler.is_reserved(id));
+            assert!(!supervisor.artifact_owners.lock().unwrap().contains_key(&id));
+            supervisor.stop_all().unwrap();
+        }
+    }
+
+    /// The restore disk writer overlaps network provisioning and the VMM
+    /// spawn. A failure inside the spawn step must cancel and join it before
+    /// any cleanup removes the jail/overlay it is writing into.
+    #[test]
+    fn restore_failure_inside_vmm_spawn_joins_overlay_writer_before_cleanup() {
+        let mut supervisor = test_supervisor();
+        Arc::get_mut(&mut supervisor)
+            .unwrap()
+            .config
+            .vm_cgroup_parent = Some("target/test-cgroup".into());
+        let dir = PathBuf::from(format!("target/overlay-spawn-fail-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source");
+        std::fs::write(&source, vec![7u8; 4 * 1024 * 1024]).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let id = Uuid::new_v4();
+        let mut ticket = test_runtime()
+            .block_on(supervisor.begin_boot_with_registration(
+                id,
+                SpawnPurpose::Refill,
+                ResourceShape::new(1, 256),
+                || async { Ok(()) },
+            ))
+            .unwrap();
+        // The checked-limit failure happens inside the VMM spawn step, after
+        // the writer has started.
+        ticket.shape.memory_mib = u64::MAX;
+        let shape = ticket.shape;
+        let mut cfg = spawn_config(false, Some(supervisor.config.rootfs.clone()));
+        cfg.memory_mib = u64::MAX;
+        TEST_UNJOINED_OVERLAY_WRITERS.with(|writers| writers.set(0));
+        TEST_CLEANUP_RACED_OVERLAY_WRITER.with(|raced| raced.set(false));
+        let error = supervisor
+            .spawn_and_restore(
+                ticket,
+                "unused-snapshot",
+                RestoreOverlay::Seeded(source.clone()),
+                &cfg,
+                shape,
+                None,
+            )
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("memory cgroup limit overflow"),
+            "{error}"
+        );
+        assert!(
+            !TEST_CLEANUP_RACED_OVERLAY_WRITER.with(|raced| raced.get()),
+            "boot cleanup ran while the restore disk writer was still live"
+        );
+        assert_eq!(
+            TEST_UNJOINED_OVERLAY_WRITERS.with(|writers| writers.get()),
+            0
+        );
+        assert!(!PathBuf::from(supervisor.overlay_path_for(id)).exists());
+        assert!(!supervisor.has_retained_boot(id));
+        assert!(!supervisor.scheduler.is_reserved(id));
+        supervisor.stop_all().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_registration_unblocks_stop_all_and_retains_no_artifacts() {
+        let supervisor = test_supervisor();
+        let id = Uuid::new_v4();
+        let runtime = test_runtime();
+        let mut registration = Box::pin(supervisor.begin_boot_with_registration(
+            id,
+            SpawnPurpose::Live,
+            ResourceShape::new(1, 1),
+            std::future::pending::<Result<(), OrchError>>,
+        ));
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut registration => panic!("registration unexpectedly finished"),
+                _ = std::future::ready(()) => {}
+            }
+        });
+        let control = Arc::clone(&supervisor.booting.lock().unwrap().get(&id).unwrap().control);
+        assert!(control.completion.0.lock().unwrap().is_none());
+        drop(registration);
+        assert_boot_failed_for_all_waiters(&control);
+        let stopped = supervisor.stop_all().unwrap();
+        assert_eq!(stopped.booting_ids, vec![id]);
+        assert!(!supervisor.has_retained_boot(id));
+        assert!(!supervisor.artifact_owners.lock().unwrap().contains_key(&id));
+        // Live capacity belongs to the durable terminal transition owner.
+        supervisor.release_reservation_after_terminal(id).unwrap();
+        assert!(!supervisor.scheduler.is_reserved(id));
+    }
+
+    #[test]
+    fn panicked_boot_owner_and_unregistered_child_unblock_cleanup() {
+        let supervisor = test_supervisor();
+        let id = Uuid::new_v4();
+        let ticket = test_runtime()
+            .block_on(supervisor.begin_boot_with_registration(
+                id,
+                SpawnPurpose::Refill,
+                ResourceShape::new(1, 1),
+                || async { Ok(()) },
+            ))
+            .unwrap();
+        let control = Arc::clone(&ticket.control);
+        let boot = ticket.identity();
+        let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = process.pid;
+        let worker = thread::spawn(move || {
+            let _ticket = ticket;
+            let _unregistered = UnregisteredBootProcess(Some(process));
+            panic!("injected pre-attachment panic");
+        });
+        assert!(worker.join().is_err());
+        assert_boot_failed_for_all_waiters(&control);
+        assert_ne!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+        supervisor
+            .cleanup_registered_boot_failure(&boot, OrchError::Internal("worker panicked".into()));
+        assert!(!supervisor.has_retained_boot(id));
+        assert!(!supervisor.scheduler.is_reserved(id));
+        assert!(!supervisor.artifact_owners.lock().unwrap().contains_key(&id));
+        supervisor.stop_all().unwrap();
+    }
+
+    /// A DELETE or stop-all that captured a boot before it ended must never
+    /// clean up a newer boot that reuses the same VM id: neither after a fully
+    /// cleaned failure (nothing is owed) nor after another waiter already paid
+    /// the cleanup that was owed.
+    #[test]
+    fn stale_teardown_waiter_never_cleans_a_newer_boot_of_the_same_id() {
+        for owed in [false, true] {
+            let supervisor = test_supervisor();
+            let id = Uuid::new_v4();
+            let runtime = test_runtime();
+            let first = runtime
+                .block_on(supervisor.begin_boot_with_registration(
+                    id,
+                    SpawnPurpose::Live,
+                    ResourceShape::new(1, 1),
+                    || async { Ok(()) },
+                ))
+                .unwrap();
+            // What stop_vm/stop_all hold while they wait for the boot to end.
+            let stale = supervisor
+                .booting
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .unwrap();
+            if owed {
+                // The owner leaves without cleaning up; one waiter pays.
+                drop(first);
+                assert!(matches!(
+                    stale.control.outcome(),
+                    Some(BootCompletion::CleanupOwed(_))
+                ));
+                supervisor.stop_vm(id).unwrap();
+            } else {
+                runtime.block_on(supervisor.abort_unstarted_boot(&first));
+                assert!(matches!(
+                    stale.control.outcome(),
+                    Some(BootCompletion::FailedCleaned(_))
+                ));
+                drop(first);
+            }
+            assert!(!supervisor.has_retained_boot(id));
+            supervisor.release_reservation_after_terminal(id).unwrap();
+
+            let second = runtime
+                .block_on(supervisor.begin_boot_with_registration(
+                    id,
+                    SpawnPurpose::Live,
+                    ResourceShape::new(1, 1),
+                    || async { Ok(()) },
+                ))
+                .unwrap();
+            supervisor.finish_cancelled_boot(id, stale.clone()).unwrap();
+            supervisor.cleanup_registered_boot_failure(
+                &BootIdentity {
+                    id,
+                    control: Arc::clone(&stale.control),
+                },
+                OrchError::Internal("stale worker failure".into()),
+            );
+
+            let current = supervisor
+                .booting
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .unwrap();
+            assert!(Arc::ptr_eq(&current.control, &second.control));
+            assert!(!second.control.is_cancelled(), "newer boot was cancelled");
+            assert!(
+                second.control.outcome().is_none(),
+                "newer boot was completed"
+            );
+            assert!(
+                supervisor.artifact_owners.lock().unwrap().contains_key(&id),
+                "newer boot lost its artifact ownership (owed={owed})"
+            );
+            assert!(supervisor.scheduler.is_reserved(id));
+            runtime.block_on(supervisor.abort_unstarted_boot(&second));
+            supervisor.release_reservation_after_terminal(id).unwrap();
+        }
+    }
+
+    /// Two teardown waiters on one boot that owes cleanup: exactly one retries,
+    /// and the other only observes that nothing is owed any more.
+    #[test]
+    fn owed_boot_cleanup_runs_once_for_concurrent_waiters() {
+        let supervisor = test_supervisor();
+        let id = Uuid::new_v4();
+        let ticket = test_runtime()
+            .block_on(supervisor.begin_boot_with_registration(
+                id,
+                SpawnPurpose::Live,
+                ResourceShape::new(1, 1),
+                || async { Ok(()) },
+            ))
+            .unwrap();
+        let control = Arc::clone(&ticket.control);
+        drop(ticket);
+        let cleaned = thread::scope(|scope| {
+            let workers = (0..4)
+                .map(|_| scope.spawn(|| supervisor.retry_owed_boot_cleanup(id, &control).unwrap()))
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|cleaned| *cleaned)
+                .count()
+        });
+        assert_eq!(cleaned, 1);
+        assert!(!supervisor.has_retained_boot(id));
+        supervisor.release_reservation_after_terminal(id).unwrap();
+    }
+
+    #[test]
+    fn dropped_publication_errors_waiters_and_stop_all_reaps_attached_child() {
+        let supervisor = test_supervisor();
+        let id = Uuid::new_v4();
+        supervisor.reserve_existing_for_test(id);
+        let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = process.pid;
+        let socket = supervisor.socket_path_for(id);
+        let control = supervisor
+            .track_booting(id, socket.clone(), process.clone(), SpawnPurpose::Live)
+            .unwrap();
+        let booted = BootedVm {
+            id,
+            vm: RunningVm::new(pid, socket, process, None),
+            completion: BootCompletionGuard::new(&control),
+            control: Arc::clone(&control),
+        };
+        let runtime = test_runtime();
+        let mut publication = Box::pin(supervisor.publish_running_with(booted, |_, _| {
+            std::future::pending::<Result<(), PublicationFailure>>()
+        }));
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut publication => panic!("publication unexpectedly finished"),
+                _ = std::future::ready(()) => {}
+            }
+        });
+        assert!(
+            control.completion.0.lock().unwrap().is_none(),
+            "success must wait for registration"
+        );
+        assert!(!supervisor.is_running(id));
+        drop(publication);
+        assert_boot_failed_for_all_waiters(&control);
+        supervisor.stop_all().unwrap();
+        assert_ne!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+        assert!(!supervisor.has_retained_boot(id));
+        supervisor.release_reservation_after_terminal(id).unwrap();
+        assert!(!supervisor.scheduler.is_reserved(id));
+    }
+
     #[test]
     fn cancellation_between_spawn_and_registry_attachment_waits_for_cleanup() {
         let supervisor = test_supervisor();
@@ -11553,7 +13591,7 @@ mod tests {
             done_rx.recv().unwrap().is_err(),
             "the attached cancelled process must be cleaned before completion"
         );
-        assert!(control.wait_for_completion().is_ok());
+        assert!(control.wait_for_completion().is_err());
         assert!(!supervisor.has_retained_boot(id));
         worker.join().unwrap();
     }
@@ -11773,7 +13811,7 @@ mod tests {
 
     #[test]
     fn golden_bundle_restores_from_its_captured_disk_upper() {
-        let (snapshot, overlay) = GoldenBundle {
+        let (snapshot, overlay) = OperatorGolden {
             snapshot_path: "golden.ram".into(),
             overlay_path: Some("golden.cow".into()),
         }
@@ -11838,7 +13876,7 @@ mod tests {
             caller_supervisor
                 .spawn_warm_restore(
                     class,
-                    GoldenBundle {
+                    OperatorGolden {
                         snapshot_path: "golden.snap".into(),
                         overlay_path: Some("golden.cow".into()),
                     },
@@ -11955,6 +13993,8 @@ mod tests {
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.complete_booting(id, &ticket.control, Ok(()));
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            retiring: false,
+            retirement: WarmRetirement::default(),
             id,
             vm: RunningVm::new(
                 process.pid,
@@ -12134,6 +14174,8 @@ mod tests {
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.complete_booting(id, &ticket.control, Ok(()));
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            retiring: false,
+            retirement: WarmRetirement::default(),
             id,
             vm: RunningVm::new(
                 process.pid,
@@ -12191,6 +14233,8 @@ mod tests {
         let second = spawn_config(false, Some(PathBuf::from("/images/b.ext4")));
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            retiring: false,
+            retirement: WarmRetirement::default(),
             id,
             vm: RunningVm::new(process.pid, PathBuf::from("exact-warm.sock"), process, None),
             spec: first.clone(),
@@ -12224,6 +14268,8 @@ mod tests {
                 .unwrap();
             let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
             supervisor.warm.lock().unwrap().push_back(WarmVm {
+                retiring: false,
+                retirement: WarmRetirement::default(),
                 id,
                 vm: RunningVm::new(
                     process.pid,
@@ -12251,6 +14297,245 @@ mod tests {
         supervisor.warm_claims.lock().unwrap().remove(&claimed);
         assert!(supervisor.reclaim_idle_warm());
         assert_eq!(supervisor.warm_count(&spec), 0);
+    }
+
+    #[test]
+    fn failed_warm_reclaim_retains_unclaimable_owner_and_retries_cleanup() {
+        for mode in ["reclaim", "exit", "stop"] {
+            let supervisor = test_supervisor();
+            let spec = spawn_config(false, Some(PathBuf::from("/images/a.ext4")));
+            let id = Uuid::new_v4();
+            supervisor
+                .scheduler
+                .try_reserve(id, ResourceShape::new(1, 1))
+                .unwrap();
+            let socket =
+                PathBuf::from(format!("target/taritd-supervisor-test/failed-reclaim-{id}"));
+            // A directory at the socket path makes unlink fail after the process
+            // stops. This exercises actual teardown rather than a mock result.
+            std::fs::create_dir_all(&socket).unwrap();
+            let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
+            if mode == "exit" {
+                process.kill_wait().unwrap();
+            }
+            supervisor.warm.lock().unwrap().push_back(WarmVm {
+                retiring: false,
+                retirement: WarmRetirement::default(),
+                id,
+                vm: RunningVm::new(process.pid, socket.clone(), process, None),
+                spec: spec.clone(),
+            });
+            match mode {
+                "reclaim" => assert!(!supervisor.reclaim_idle_warm()),
+                "stop" => assert!(supervisor.stop_vm(id).is_err()),
+                "exit" => supervisor.scan_for_exited_processes(),
+                _ => unreachable!(),
+            }
+            // Teardown confirmed the VMM dead before a later step failed, so
+            // its capacity is back at once; only the entry is retained.
+            assert!(
+                !supervisor.scheduler.is_reserved(id),
+                "{mode}: a dead warm VMM kept its capacity"
+            );
+            assert_eq!(supervisor.warm_count(&spec), 0);
+            assert!(!supervisor.has_warm_outside(|_| false));
+            assert!(supervisor.warm.lock().unwrap()[0].retiring);
+            let outcome = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(supervisor.take_warm_with_publication(
+                    &spec,
+                    &OwnedTaskControl::new(),
+                    |_| async { Ok(()) },
+                    |_, _, _| async { Ok::<(), PublicationFailure>(()) },
+                ))
+                .unwrap();
+            assert!(matches!(outcome, WarmClaimOutcome::NoMatch));
+            // Backed off: the next scan does not retry yet.
+            supervisor.scan_for_exited_processes();
+            assert_eq!(
+                supervisor.warm.lock().unwrap()[0]
+                    .retirement
+                    .failed_attempts,
+                1,
+                "{mode}: retried without backoff"
+            );
+            supervisor.make_warm_cleanup_due_for_test(id);
+            supervisor.scan_for_exited_processes();
+            assert_eq!(supervisor.warm.lock().unwrap().len(), 1);
+            assert_eq!(
+                supervisor.warm.lock().unwrap()[0]
+                    .retirement
+                    .failed_attempts,
+                2
+            );
+            assert!(!supervisor.scheduler.is_reserved(id));
+            std::fs::remove_dir(&socket).unwrap();
+            supervisor.make_warm_cleanup_due_for_test(id);
+            supervisor.scan_for_exited_processes();
+            assert!(supervisor.warm.lock().unwrap().is_empty());
+            assert!(!supervisor.scheduler.is_reserved(id));
+            supervisor.scan_for_exited_processes(); // Idempotent after successful retry.
+            assert!(supervisor.pending_unexpected_exits().is_empty());
+        }
+    }
+
+    /// Failed attempts do not establish that resources can be reused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unconfirmed_warm_vmm_keeps_capacity_after_repeated_cleanup_failures() {
+        let supervisor = test_supervisor();
+        let spec = spawn_config(false, Some(PathBuf::from("/images/a.ext4")));
+        let id = Uuid::new_v4();
+        supervisor
+            .scheduler
+            .try_reserve(id, ResourceShape::new(1, 1))
+            .unwrap();
+        // Not a pidfd: SIGKILL through it fails, so teardown can never
+        // confirm this "VMM" dead. No real process is signalled.
+        let not_a_pidfd: OwnedFd = File::open("/dev/null").unwrap().into();
+        let process = ManagedProcess::adopted(u32::MAX - 7, not_a_pidfd);
+        supervisor.warm.lock().unwrap().push_back(WarmVm {
+            retiring: false,
+            retirement: WarmRetirement::default(),
+            id,
+            vm: RunningVm::new(
+                process.pid,
+                PathBuf::from(format!(
+                    "target/taritd-supervisor-test/unconfirmed-{id}.sock"
+                )),
+                process,
+                None,
+            ),
+            spec,
+        });
+        assert!(!supervisor.reclaim_idle_warm());
+        for attempt in 1..=8 {
+            if attempt > 1 {
+                supervisor.make_warm_cleanup_due_for_test(id);
+                supervisor.scan_for_exited_processes();
+            }
+            let retirement = supervisor.warm.lock().unwrap()[0].retirement;
+            assert_eq!(retirement.failed_attempts, attempt);
+            assert!(!retirement.capacity_released, "attempt {attempt}");
+            assert!(supervisor.scheduler.is_reserved(id), "attempt {attempt}");
+        }
+        assert_eq!(supervisor.scheduler.usage().vm_count, 1);
+        supervisor.warm.lock().unwrap().clear();
+    }
+
+    /// One exit scan reconciles user VM exits before it spends time on
+    /// retrying failed warm cleanup.
+    #[test]
+    fn exit_scan_detects_user_vm_exits_before_retrying_warm_cleanup() {
+        let supervisor = test_supervisor();
+        let warm_id = Uuid::new_v4();
+        supervisor
+            .scheduler
+            .try_reserve(warm_id, ResourceShape::new(1, 1))
+            .unwrap();
+        let socket = PathBuf::from(format!(
+            "target/taritd-supervisor-test/scan-order-{warm_id}"
+        ));
+        // A directory at the socket path keeps the warm cleanup failing.
+        std::fs::create_dir_all(&socket).unwrap();
+        let warm_process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
+        supervisor.warm.lock().unwrap().push_back(WarmVm {
+            retiring: true,
+            retirement: WarmRetirement::default(),
+            id: warm_id,
+            vm: RunningVm::new(warm_process.pid, socket.clone(), warm_process, None),
+            spec: spawn_config(false, Some(PathBuf::from("/images/a.ext4"))),
+        });
+        let user_id = Uuid::new_v4();
+        supervisor.reserve_existing_for_test(user_id);
+        let user_process = ManagedProcess::new(Command::new("true").spawn().unwrap());
+        user_process.owned_child().lock().unwrap().wait().unwrap();
+        supervisor.running.lock().unwrap().insert(
+            user_id,
+            RunningVm::new(user_process.pid, PathBuf::new(), user_process.clone(), None),
+        );
+        TEST_WARM_CLEANUP_SAW_UNEXPECTED_EXITS.with(|seen| seen.set(None));
+        supervisor.scan_for_exited_processes();
+        assert_eq!(
+            TEST_WARM_CLEANUP_SAW_UNEXPECTED_EXITS.with(|seen| seen.get()),
+            Some(1),
+            "warm cleanup retry ran before the user VM exit was reconciled"
+        );
+        let exits = supervisor.pending_unexpected_exits();
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].id, user_id);
+        std::fs::remove_dir(&socket).unwrap();
+        supervisor.make_warm_cleanup_due_for_test(warm_id);
+        supervisor.scan_for_exited_processes();
+        assert!(supervisor.warm.lock().unwrap().is_empty());
+        assert!(!supervisor.scheduler.is_reserved(warm_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capacity_failure_refill_burst_is_bounded_and_shutdown_interrupts_idle() {
+        let template = test_supervisor();
+        let mut config = template.config.clone();
+        config.warm_pool.enabled = true;
+        config.warm_pool.replenish_concurrency = 2;
+        config.warm_pool.classes = vec![WarmClass::learned(
+            1,
+            256,
+            Some("rootfs".into()),
+            1000,
+            None,
+        )];
+        config.warm_pool.classes[0].restore = false;
+        let supervisor = Arc::new(VmmSupervisor::new(config.clone()));
+        // Fill the actual host placement ledger, so every attempt fails before
+        // launching a VMM. A huge target must not turn this into 1000 attempts.
+        for _ in 0..config.max_vms {
+            supervisor
+                .scheduler
+                .try_reserve(Uuid::new_v4(), ResourceShape::new(1, 256))
+                .unwrap();
+        }
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
+        let replenisher = crate::warmpool::spawn_replenisher(
+            Arc::clone(&supervisor),
+            config,
+            Arc::clone(&supervisor.scheduler),
+            shutdown_rx,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while supervisor.warm_spawn_attempts.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Sample early in the idle interval, relative to the first completed
+        // batch. A loaded runner may oversleep past the idle interval, so the
+        // count is only checked when the sample really was early.
+        let batch_done = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let attempts = supervisor.warm_spawn_attempts.load(Ordering::Relaxed);
+        if batch_done.elapsed() < Duration::from_millis(120) {
+            assert_eq!(attempts, 2);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while supervisor.warm_spawn_attempts.load(Ordering::Relaxed) < 4 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        shutdown_tx.send(Some("test")).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            replenisher.quiesce(Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(supervisor.warm_spawn_attempts.load(Ordering::Relaxed), 4);
+        assert!(supervisor.warm.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -12290,6 +14575,142 @@ mod tests {
     }
 
     #[test]
+    fn overlay_copy_and_hash_stop_at_cancellation_checkpoints() {
+        let dir = PathBuf::from(format!("target/overlay-cancel-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("source");
+        let destination_path = dir.join("destination");
+        let bytes = vec![7u8; 4 * 1024 * 1024];
+        std::fs::write(&source_path, &bytes).unwrap();
+        std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let source = File::open(&source_path).unwrap();
+        let destination = File::create(&destination_path).unwrap();
+        // Force the real fallback, including on reflink-capable Linux filesystems.
+        let checks = std::cell::Cell::new(0);
+        let error =
+            copy_artifact_data_fallback_checked(&source, &destination, bytes.len() as u64, &|| {
+                checks.set(checks.get() + 1);
+                if destination.metadata()?.len() >= 1024 * 1024 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "injected cancellation",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(destination.metadata().unwrap().len(), 1024 * 1024);
+        assert!(checks.get() >= 2);
+        let hash_checks = std::cell::Cell::new(0);
+        let error = hash_artifact_range_checked(
+            &source,
+            tarit_proto::ArtifactKind::Overlay,
+            0,
+            bytes.len() as u64,
+            64 * 1024,
+            &|| {
+                hash_checks.set(hash_checks.get() + 1);
+                if hash_checks.get() == 3 {
+                    Err(OrchError::Internal("injected hash cancellation".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("injected hash cancellation"));
+        assert_eq!(hash_checks.get(), 3, "stopped after the first hash window");
+        // Actual private-copy ownership compensation also removes its new inode.
+        let staged = dir.join("staged");
+        let copy_checks = std::cell::Cell::new(0);
+        assert!(copy_private_artifact_owned_checked(
+            &source_path,
+            &staged,
+            unsafe { libc::geteuid() },
+            &|| {
+                copy_checks.set(copy_checks.get() + 1);
+                if copy_checks.get() >= 2 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "cancel",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        )
+        .is_err());
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&source_path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dropping_overlay_writer_joins_before_jail_directory_cleanup() {
+        let dir = PathBuf::from(format!("target/overlay-join-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("disk.cow");
+        let cancellation = Arc::new(OverlaySeedCancellation {
+            requested: AtomicBool::new(false),
+            boot: None,
+        });
+        let worker_cancellation = Arc::clone(&cancellation);
+        let target = destination.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = Arc::clone(&stopped);
+        let thread = thread::spawn(move || {
+            std::fs::write(target, b"partial disk").unwrap();
+            started_tx.send(()).unwrap();
+            while worker_cancellation.check().is_ok() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            worker_stopped.store(true, Ordering::Release);
+            Err(OrchError::Internal("cancelled".into()))
+        });
+        let seeding = OverlaySeeding {
+            destination: destination.clone(),
+            thread: Some(thread),
+            spawn_error: None,
+            keep: false,
+            cancellation,
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(seeding);
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(!destination.exists());
+        std::fs::remove_dir(dir).expect("joined writer removed before jail release");
+    }
+
+    #[test]
+    fn lifecycle_cancellation_interrupts_overlay_seeding_and_removes_destination() {
+        let dir = PathBuf::from(format!("target/overlay-boot-cancel-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source");
+        let destination = dir.join("disk.cow");
+        std::fs::write(&source, b"private disk").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let boot = Arc::new(BootControl::new(SpawnPurpose::Refill));
+        boot.request_cancellation();
+        let error = OverlaySeeding::start(
+            source.clone(),
+            destination.clone(),
+            None,
+            None,
+            0,
+            Some(boot),
+        )
+        .finish()
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(source).unwrap(), b"private disk");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn overlay_seeding_keeps_a_verified_upper_and_cleans_up_otherwise() {
         let dir = std::env::current_dir()
             .unwrap()
@@ -12315,6 +14736,7 @@ mod tests {
             None,
             Some(manifest.clone()),
             chunk,
+            None,
         );
         seeding.finish().unwrap();
         assert_eq!(std::fs::read(&kept).unwrap(), vec![7u8; 128 * 1024]);
@@ -12327,6 +14749,7 @@ mod tests {
             None,
             None,
             chunk,
+            None,
         ));
         assert!(!dropped.exists());
 
@@ -12334,7 +14757,7 @@ mod tests {
         let mut wrong = manifest;
         wrong.chunk_hashes[1] = [0u8; 32];
         let damaged = dir.join("damaged.cow");
-        let error = OverlaySeeding::start(source, damaged.clone(), None, Some(wrong), chunk)
+        let error = OverlaySeeding::start(source, damaged.clone(), None, Some(wrong), chunk, None)
             .finish()
             .unwrap_err();
         assert!(error.to_string().contains("integrity"), "{error}");
@@ -12350,7 +14773,7 @@ mod tests {
         let class = WarmClass::learned(1, 256, Some(PathBuf::from("/images/node")), 4, None);
         assert!(!supervisor.set_learned_prewarm(&spec, Some("node -e 0".into())));
         assert!(supervisor.learn_warm_class(spec.clone(), class, 4));
-        let bundle = |name: &str| GoldenBundle {
+        let bundle = |name: &str| OperatorGolden {
             snapshot_path: format!("target/never-created/{name}.snap"),
             overlay_path: None,
         };
@@ -12395,7 +14818,7 @@ mod tests {
             let spec = spawn_config(false, Some(PathBuf::from(format!("/images/{name}"))));
             supervisor.publish_golden(
                 spec.clone(),
-                GoldenBundle {
+                OperatorGolden {
                     snapshot_path: snapshot.display().to_string(),
                     overlay_path: Some(overlay.display().to_string()),
                 },
@@ -12421,6 +14844,8 @@ mod tests {
         let id = Uuid::new_v4();
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            retiring: false,
+            retirement: WarmRetirement::default(),
             id,
             vm: RunningVm::new(
                 process.pid,
@@ -12543,6 +14968,7 @@ mod tests {
                 BootedVm {
                     id,
                     vm,
+                    completion: BootCompletionGuard::new(&worker_control),
                     control: worker_control,
                 },
                 move |_, _| async move {
@@ -12589,6 +15015,7 @@ mod tests {
                         process,
                         None,
                     ),
+                    completion: BootCompletionGuard::new(&worker_control),
                     control: worker_control,
                 },
                 |_, _| async { Ok(()) },
@@ -12743,7 +15170,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let exit = loop {
             supervisor.scan_for_exited_processes();
-            if let Some(exit) = supervisor.take_unexpected_exits().into_iter().next() {
+            if let Some(exit) = supervisor.pending_unexpected_exits().into_iter().next() {
                 break exit;
             }
             assert!(Instant::now() < deadline, "exit scan did not reconcile");
@@ -12752,6 +15179,11 @@ mod tests {
         assert_eq!(exit.id, id);
         assert_eq!(exit.pid, pid);
         assert!(exit.status.contains('7'));
+        assert_eq!(supervisor.pending_unexpected_exits(), vec![exit.clone()]);
+        supervisor.scan_for_exited_processes();
+        assert_eq!(supervisor.pending_unexpected_exits(), vec![exit.clone()]);
+        supervisor.acknowledge_unexpected_exit(&exit);
+        assert!(supervisor.pending_unexpected_exits().is_empty());
         assert!(!supervisor.is_running(id));
         assert_eq!(supervisor.scheduler.usage(), Default::default());
     }

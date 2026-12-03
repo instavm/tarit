@@ -1,9 +1,12 @@
 //! Host side of the interactive PTY vsock channel.
 //!
 //! The host initiates one virtio-vsock stream per PTY session to the guest
-//! agent's PTY listener (port 1025). After sending the START stream frame this
+//! agent's PTY listener (port 1022). After sending the START stream frame this
 //! module becomes a byte relay between the API UDS connection and the vsock
 //! stream, waking the virtio-vsock pump after every host→guest write.
+//!
+//! Guest agent sessions (port 1021) use the same relay. The VMM sends nothing
+//! of its own on them: the API client speaks the session protocol end to end.
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 
@@ -17,7 +20,7 @@ use vmm_devices::virtio::vsock::VirtioVsockMmio;
 use vmm_sys_util::eventfd::EventFd;
 
 /// Guest agent vsock port used for interactive PTY sessions.
-pub const VMM_PTY_VSOCK_PORT: u32 = 1025;
+pub const VMM_PTY_VSOCK_PORT: u32 = 1022;
 
 /// Host endpoint for interactive PTY sessions over virtio-vsock.
 pub struct VsockPtyChannel {
@@ -57,6 +60,20 @@ impl VsockPtyChannel {
             .map_err(|e| format!("vsock pty relay: {e}"))
     }
 
+    /// Relay a guest agent session (`tarit_proto::agent`). The host connects
+    /// to the agent's session listener and copies bytes both ways; the caller
+    /// at the other end of `host_stream` speaks the session protocol.
+    pub fn attach_agent(&self, host_stream: UnixStream) -> Result<(), String> {
+        let guest_stream = self
+            .device
+            .connect_guest_stream(tarit_proto::agent::AGENT_SESSION_VSOCK_PORT)
+            .map_err(|e| format!("vsock agent session connect: {e}"))?;
+        self.wake_pump();
+
+        relay_bidirectional(host_stream, guest_stream, self.clone_wake())
+            .map_err(|e| format!("vsock agent session relay: {e}"))
+    }
+
     fn wake_pump(&self) {
         if let Some(evt) = &self.pump_wake {
             let _ = evt.write(1);
@@ -91,9 +108,30 @@ fn spawn_copy_thread(
     writer: UnixStream,
     wake: Option<EventFd>,
 ) -> io::Result<JoinHandle<io::Result<u64>>> {
+    spawn_confined_copy_thread(name, reader, writer, wake, || {
+        vmm_jailer::seccomp::SeccompProfile::helper().install()
+    })
+}
+
+fn spawn_confined_copy_thread(
+    name: &str,
+    reader: UnixStream,
+    writer: UnixStream,
+    wake: Option<EventFd>,
+    confine: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> io::Result<JoinHandle<io::Result<u64>>> {
     std::thread::Builder::new()
         .name(name.into())
-        .spawn(move || copy_stream(reader, writer, wake))
+        .spawn(move || {
+            if let Err(e) = confine() {
+                // The sibling relay holds clones of both sockets. Shut them
+                // down so it and the client see EOF instead of blocking.
+                let _ = reader.shutdown(Shutdown::Both);
+                let _ = writer.shutdown(Shutdown::Both);
+                return Err(io::Error::other(format!("install PTY relay sandbox: {e}")));
+            }
+            copy_stream(reader, writer, wake)
+        })
 }
 
 fn join_copy_thread(handle: JoinHandle<io::Result<u64>>) -> io::Result<()> {
@@ -145,4 +183,47 @@ fn is_shutdown_error(kind: io::ErrorKind) -> bool {
             | io::ErrorKind::NotConnected
             | io::ErrorKind::UnexpectedEof
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn failed_relay_confinement_unblocks_sibling_and_client() {
+        let (mut client, host_stream) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (guest_peer, guest_stream) = UnixStream::pair().unwrap();
+        // Wired as in relay_bidirectional, but the host-to-guest relay cannot
+        // confine itself. Both peers stay open and idle.
+        let failed = spawn_confined_copy_thread(
+            "pty-test-fail",
+            host_stream.try_clone().unwrap(),
+            guest_stream.try_clone().unwrap(),
+            None,
+            || Err("denied".into()),
+        )
+        .unwrap();
+        let sibling =
+            spawn_confined_copy_thread("pty-test-ok", guest_stream, host_stream, None, || Ok(()))
+                .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send((join_copy_thread(failed), join_copy_thread(sibling)));
+        });
+        let (failed, sibling) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("PTY relays hung after a confinement failure");
+        assert!(failed
+            .unwrap_err()
+            .to_string()
+            .contains("install PTY relay sandbox"));
+        sibling.unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).unwrap(), 0, "client must see EOF");
+        drop(guest_peer);
+    }
 }

@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::Utc;
+use ipnet::{IpNet, Ipv4Net};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
+use tarit_types::{OrchError, Timestamp};
 use uuid::Uuid;
 
 /// One warm-pool VM class: a (vcpus, memory) shape kept pre-booted and ready.
@@ -290,6 +291,11 @@ impl Default for AutoscaleConfig {
 pub enum ApiRole {
     Admin,
     User,
+    /// A trusted backend acting for one tenant per request. The key's
+    /// configured tenant is a namespace: each request names a tenant inside it
+    /// in `X-Tarit-On-Behalf-Of` and is then checked exactly like that
+    /// tenant's own non-admin key. It never has admin rights.
+    Service,
 }
 
 impl ApiRole {
@@ -297,6 +303,7 @@ impl ApiRole {
         match self {
             Self::Admin => "admin",
             Self::User => "user",
+            Self::Service => "service",
         }
     }
 }
@@ -308,10 +315,24 @@ impl FromStr for ApiRole {
         match raw.trim().to_ascii_lowercase().as_str() {
             "admin" => Ok(Self::Admin),
             "user" => Ok(Self::User),
-            _ => bail!("API key role must be 'admin' or 'user'"),
+            "service" => Ok(Self::Service),
+            _ => bail!("API key role must be 'admin', 'user' or 'service'"),
         }
     }
 }
+
+/// Request header with which a service key names the tenant it acts for.
+pub const ON_BEHALF_OF_HEADER: &str = "x-tarit-on-behalf-of";
+
+/// Longest tenant id, in bytes, a service key may assert. Configured tenants
+/// are operator-chosen, but an asserted one is client-chosen and ends up in
+/// bounded places: private-share tokens (claims JSON of at most 177 bytes plus
+/// the id, base64url, plus a 43-byte signature, within the 4,096-byte token
+/// limit: up to 2,862 bytes), and fleet PostgreSQL B-tree entries (at most
+/// 2,704 bytes each), such as `(api_key_id, created_at)` with an api_key_id of
+/// `service:<64 hex>/<tenant>` or `(owner_key, name)` with a 128-byte name:
+/// roughly 2,550 bytes. 256 stays an order of magnitude below all of them.
+pub const MAX_ASSERTED_TENANT_LEN: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiIdentity {
@@ -327,6 +348,10 @@ impl ApiIdentity {
     pub fn is_admin(&self) -> bool {
         self.role == ApiRole::Admin
     }
+
+    pub fn is_service(&self) -> bool {
+        self.role == ApiRole::Service
+    }
 }
 
 #[derive(Clone)]
@@ -338,6 +363,10 @@ struct ApiKeyEntry {
 #[derive(Clone, Default)]
 pub struct ApiKeyRegistry {
     entries: Vec<ApiKeyEntry>,
+    /// Whether tenants acting through a service key may use native shells:
+    /// `/v1/execute*`, PTY sessions, SSH key registration and the SSH
+    /// gateway. Env TARIT_SERVICE_SHELL_ACCESS; default false.
+    service_shell_access: bool,
 }
 
 impl fmt::Debug for ApiKeyRegistry {
@@ -359,7 +388,19 @@ impl ApiKeyRegistry {
         if registry.entries.is_empty() {
             bail!("at least one API key must be configured");
         }
+        registry.validate_service_namespaces()?;
         Ok(registry)
+    }
+
+    pub(crate) fn with_service_shell_access(mut self, allowed: bool) -> Self {
+        self.service_shell_access = allowed;
+        self
+    }
+
+    pub(crate) fn tenants(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .map(|entry| entry.identity.tenant.as_str())
     }
 
     pub fn resolve(&self, provided_key: &str) -> Option<ApiIdentity> {
@@ -371,6 +412,135 @@ impl ApiKeyRegistry {
             }
         }
         found
+    }
+
+    /// Resolve the identity a request acts as. Admin and user keys act as
+    /// themselves regardless of the assertion header. A service key must name
+    /// exactly one tenant inside its namespace and then acts as that tenant
+    /// with the service role, the tenant quota, and
+    /// a key id scoped to that tenant for usage and audit.
+    pub fn resolve_acting(
+        &self,
+        provided_key: &str,
+        on_behalf_of: &[&[u8]],
+    ) -> Result<ApiIdentity, OrchError> {
+        let identity = self.resolve(provided_key).ok_or(OrchError::Unauthorized)?;
+        if identity.role != ApiRole::Service {
+            return Ok(identity);
+        }
+        let tenant = match on_behalf_of {
+            [] => {
+                return Err(OrchError::Forbidden(format!(
+                    "a service key must name a tenant in {ON_BEHALF_OF_HEADER}"
+                )))
+            }
+            [value] => std::str::from_utf8(value)
+                .ok()
+                .filter(|tenant| tenant.len() <= MAX_ASSERTED_TENANT_LEN)
+                .filter(|tenant| validate_tenant_id(tenant).is_ok())
+                .ok_or_else(|| {
+                    OrchError::BadRequest(format!("{ON_BEHALF_OF_HEADER} is not a valid tenant id"))
+                })?,
+            _ => {
+                return Err(OrchError::BadRequest(format!(
+                    "{ON_BEHALF_OF_HEADER} must be sent once"
+                )))
+            }
+        };
+        if namespace_member(&identity.tenant, tenant).is_none() {
+            return Err(OrchError::Forbidden(format!(
+                "tenant is outside this service key's namespace '{}.'",
+                identity.tenant
+            )));
+        }
+        // Direct keys for one tenant may have different limits. Delegation
+        // uses the tightest configured tenant quota. An unprovisioned tenant
+        // inherits the service credential's limit.
+        let max_vms = self
+            .entries
+            .iter()
+            .map(|entry| &entry.identity)
+            .filter(|key| key.role == ApiRole::User && key.tenant == tenant)
+            .min_by_key(|key| key.max_vms.unwrap_or(usize::MAX))
+            .map_or(identity.max_vms, |key| key.max_vms);
+        Ok(ApiIdentity {
+            max_vms,
+            api_key_id: format!("service:{}/{tenant}", identity.api_key_id),
+            tenant: tenant.to_string(),
+            ..identity
+        })
+    }
+
+    /// The service namespace a tenant belongs to, if any.
+    pub(crate) fn service_namespace(&self, tenant: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.identity.role == ApiRole::Service)
+            .map(|entry| entry.identity.tenant.as_str())
+            .find(|namespace| namespace_member(namespace, tenant).is_some())
+    }
+
+    /// Refuse native shell entry points (exec, PTY, SSH key registration) to
+    /// a service-asserted identity unless the operator enabled them.
+    pub(crate) fn ensure_native_shell(&self, identity: &ApiIdentity) -> Result<(), OrchError> {
+        if identity.is_service() && !self.service_shell_access {
+            return Err(OrchError::Forbidden(
+                "native exec, PTY and SSH are disabled for service tenants".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `owner`'s VM, attributed to `vm_key_id`, is reached through a
+    /// service key: the owner lies in a service namespace, or the VM was
+    /// created by a service request.
+    pub(crate) fn involves_service(&self, owner: &str, vm_key_id: Option<&str>) -> bool {
+        // The persisted attribution also covers VMs created before service
+        // key removal, or routed to a gateway without the creating key.
+        self.service_namespace(owner).is_some()
+            || vm_key_id.is_some_and(|id| id.starts_with("service:"))
+    }
+
+    /// Whether the SSH gateway may serve a VM owned by `owner`.
+    pub(crate) fn native_shell_allowed_for_owner(
+        &self,
+        owner: &str,
+        vm_key_id: Option<&str>,
+    ) -> bool {
+        // A tenant with its own user key can already exec and open PTYs on
+        // every VM it owns, so its VMs stay reachable unless a service request
+        // created them.
+        self.service_shell_access
+            || !self.involves_service(owner, vm_key_id)
+            || (!vm_key_id.is_some_and(|id| id.starts_with("service:"))
+                && self.entries.iter().any(|entry| {
+                    entry.identity.role == ApiRole::User && entry.identity.tenant == owner
+                }))
+    }
+
+    /// Keep admin tenants and other services outside the delegation boundary.
+    fn validate_service_namespaces(&self) -> Result<()> {
+        for service in self
+            .entries
+            .iter()
+            .filter(|entry| entry.identity.role == ApiRole::Service)
+        {
+            let namespace = service.identity.tenant.as_str();
+            for other in &self.entries {
+                let tenant = other.identity.tenant.as_str();
+                let inside = namespace_member(namespace, tenant).is_some();
+                if other.identity.role == ApiRole::Service {
+                    if inside || namespace_member(tenant, namespace).is_some() {
+                        bail!("service key namespaces '{namespace}' and '{tenant}' must not nest");
+                    }
+                } else if tenant == namespace || (inside && other.identity.is_admin()) {
+                    bail!(
+                        "API key tenant '{tenant}' lies inside service key namespace '{namespace}'"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -740,10 +910,17 @@ pub struct Config {
     /// whenever a restored or forked guest's network is repaired. Egress to
     /// them still needs an allowlist entry like any other destination.
     pub guest_dns: Vec<String>,
+    /// Infrastructure ranges no guest may reach (`TARIT_DENY_EGRESS_CIDRS`):
+    /// the worker VNet, peered networks, management and storage endpoints.
+    /// Every TAP drops them, with the built-in guards, before routing or DNAT
+    /// and whatever the VM's egress allowlist says.
+    pub deny_egress_cidrs: Vec<Ipv4Net>,
     /// Request read-only guest mount semantics (`ro` kernel cmdline). The host
     /// always opens the base image immutably and gives each VM a private CoW
     /// overlay, regardless of this setting. Env TARIT_ROOTFS_READONLY.
     pub rootfs_read_only: bool,
+    /// Fail restore if the guest cannot confirm running its post-fork hook.
+    pub require_post_fork_hook: bool,
     /// Expose raw tenant names and VM ids as labels on the authenticated
     /// `/metrics` endpoint. Off by default: tenant and vm_id labels are replaced
     /// with a stable short hash so scraping cannot enumerate tenant or VM
@@ -752,6 +929,8 @@ pub struct Config {
     pub metrics_expose_tenant_labels: bool,
     /// Public API load-shedding and request envelope limits.
     pub api_max_in_flight: usize,
+    pub(crate) async_execution_limits: AsyncExecutionLimits,
+    /// Per configured tenant, with a separate shared unauthenticated budget.
     pub api_requests_per_second: u64,
     pub api_request_timeout_ms: u64,
     pub api_max_body_bytes: usize,
@@ -809,6 +988,43 @@ pub struct Config {
     pub share_token_ttl_secs: u64,
     pub share_connect_timeout_ms: u64,
     pub share_idle_timeout_secs: u64,
+    /// Client request headers a private share forwards to the guest. `None`
+    /// (TARIT_SHARE_PRIVATE_FORWARD_HEADERS unset) forwards every header except
+    /// the gateway's control set, and also drops `Authorization` and `Cookie`
+    /// when the share's owner or VM involves a service key; `Some` forwards
+    /// exactly the listed headers (still never the control set).
+    pub share_private_forward_headers: Option<std::sync::Arc<[axum::http::HeaderName]>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AsyncExecutionLimits {
+    pub(crate) global: usize,
+    pub(crate) per_tenant: usize,
+    pub(crate) per_vm: usize,
+}
+
+impl Default for AsyncExecutionLimits {
+    fn default() -> Self {
+        Self {
+            global: 128,
+            per_tenant: 32,
+            per_vm: 4,
+        }
+    }
+}
+
+impl AsyncExecutionLimits {
+    fn from_env() -> Result<Self> {
+        let defaults = Self::default();
+        Ok(Self {
+            global: env_permit_limit("TARIT_MAX_ASYNC_EXECUTIONS", defaults.global)?,
+            per_tenant: env_permit_limit(
+                "TARIT_MAX_ASYNC_EXECUTIONS_PER_TENANT",
+                defaults.per_tenant,
+            )?,
+            per_vm: env_permit_limit("TARIT_MAX_ASYNC_EXECUTIONS_PER_VM", defaults.per_vm)?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -859,6 +1075,37 @@ impl PtyConnectionLimits {
             global,
             per_tenant,
             per_vm,
+        })
+    }
+}
+
+/// Bounds on guest agent sessions: commands and file transfers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AgentLimits {
+    /// Commands and file transfers one VM serves at once.
+    pub(crate) sessions_per_vm: usize,
+    /// Largest file one upload may write.
+    pub(crate) file_max_bytes: u64,
+}
+
+impl Default for AgentLimits {
+    fn default() -> Self {
+        Self {
+            sessions_per_vm: 32,
+            file_max_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
+impl AgentLimits {
+    pub(crate) fn from_env() -> Result<Self> {
+        let defaults = Self::default();
+        Ok(Self {
+            sessions_per_vm: env_positive_usize(
+                "TARIT_AGENT_SESSIONS_PER_VM",
+                defaults.sessions_per_vm,
+            )?,
+            file_max_bytes: env_positive_u64("TARIT_FILE_MAX_BYTES", defaults.file_max_bytes)?,
         })
     }
 }
@@ -939,18 +1186,26 @@ impl Config {
             allow_insecure_peer_http,
             production_mode,
         )?;
+        validate_insecure_peer_http_scope(allow_insecure_peer_http, peer_listen, &rpc_addr)?;
 
         let enable_net = env_bool_checked("TARIT_ENABLE_NET", false)?;
         let guest_dns = parse_guest_dns(std::env::var("TARIT_GUEST_DNS").ok().as_deref())?;
         if !guest_dns.is_empty() && !enable_net {
             bail!("TARIT_GUEST_DNS requires TARIT_ENABLE_NET=1");
         }
+        let deny_egress_cidrs =
+            parse_deny_egress_cidrs(std::env::var("TARIT_DENY_EGRESS_CIDRS").ok().as_deref())?;
+        if !deny_egress_cidrs.is_empty() && !enable_net {
+            bail!("TARIT_DENY_EGRESS_CIDRS requires TARIT_ENABLE_NET=1");
+        }
+        validate_guest_dns_not_denied(&guest_dns, &deny_egress_cidrs)?;
 
         let rootfs_read_only = env_bool_checked("TARIT_ROOTFS_READONLY", false)?;
 
         let metrics_expose_tenant_labels =
             env_bool_checked("TARIT_METRICS_EXPOSE_TENANT_LABELS", false)?;
-        let api_max_in_flight = env_positive_usize("TARIT_API_MAX_IN_FLIGHT", 1_024)?;
+        let api_max_in_flight = env_permit_limit("TARIT_API_MAX_IN_FLIGHT", 1_024)?;
+        let async_execution_limits = AsyncExecutionLimits::from_env()?;
         let api_requests_per_second = env_positive_u64("TARIT_API_REQUESTS_PER_SECOND", 5_000)?;
         let api_request_timeout_ms = env_positive_u64("TARIT_API_REQUEST_TIMEOUT_MS", 180_000)?;
         let execution_retention_hours = env::var("TARIT_EXECUTION_RETENTION_HOURS")
@@ -1059,6 +1314,14 @@ impl Config {
             share_connect_timeout_ms_raw.as_deref(),
             share_idle_timeout_secs_raw.as_deref(),
         )?;
+        let share_private_forward_headers = env::var_os("TARIT_SHARE_PRIVATE_FORWARD_HEADERS")
+            .map(|raw| {
+                parse_share_forward_headers(raw.to_str().context(
+                    "TARIT_SHARE_PRIVATE_FORWARD_HEADERS must contain valid header names",
+                )?)
+            })
+            .transpose()?
+            .map(Into::into);
 
         if production_mode {
             if !image_admission_policy.require_signature {
@@ -1070,6 +1333,7 @@ impl Config {
                 &kernel,
                 &rootfs,
                 enable_net,
+                &deny_egress_cidrs,
                 vm_cgroup_parent.as_deref(),
                 vm_jail.as_ref(),
                 &vm_io_quota,
@@ -1105,9 +1369,12 @@ impl Config {
             allow_insecure_peer_http,
             enable_net,
             guest_dns,
+            deny_egress_cidrs,
             rootfs_read_only,
+            require_post_fork_hook: env_bool_checked("TARIT_REQUIRE_POST_FORK_HOOK", false)?,
             metrics_expose_tenant_labels,
             api_max_in_flight,
+            async_execution_limits,
             api_requests_per_second,
             api_request_timeout_ms,
             api_max_body_bytes,
@@ -1135,6 +1402,7 @@ impl Config {
             share_token_ttl_secs,
             share_connect_timeout_ms,
             share_idle_timeout_secs,
+            share_private_forward_headers,
         })
     }
 }
@@ -1169,12 +1437,14 @@ impl fmt::Debug for Config {
             .field("allow_insecure_peer_http", &self.allow_insecure_peer_http)
             .field("enable_net", &self.enable_net)
             .field("guest_dns", &self.guest_dns)
+            .field("deny_egress_cidrs", &self.deny_egress_cidrs)
             .field("rootfs_read_only", &self.rootfs_read_only)
             .field(
                 "metrics_expose_tenant_labels",
                 &self.metrics_expose_tenant_labels,
             )
             .field("api_max_in_flight", &self.api_max_in_flight)
+            .field("async_execution_limits", &self.async_execution_limits)
             .field("max_concurrent_snapshots", &self.max_concurrent_snapshots)
             .field("api_requests_per_second", &self.api_requests_per_second)
             .field("api_request_timeout_ms", &self.api_request_timeout_ms)
@@ -1204,8 +1474,35 @@ impl fmt::Debug for Config {
             .field("share_token_ttl_secs", &self.share_token_ttl_secs)
             .field("share_connect_timeout_ms", &self.share_connect_timeout_ms)
             .field("share_idle_timeout_secs", &self.share_idle_timeout_secs)
+            .field(
+                "share_private_forward_headers",
+                &self.share_private_forward_headers,
+            )
             .finish()
     }
+}
+
+/// Parse a comma-separated header allowlist for private shares. An empty
+/// value forwards no client headers. Headers the gateway always strips or
+/// rebuilds cannot be listed.
+fn parse_share_forward_headers(raw: &str) -> Result<Vec<axum::http::HeaderName>> {
+    let mut names = Vec::new();
+    for item in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
+        let name = axum::http::HeaderName::from_bytes(item.as_bytes()).with_context(|| {
+            format!("TARIT_SHARE_PRIVATE_FORWARD_HEADERS contains an invalid header name '{item}'")
+        })?;
+        if crate::share_gateway::never_forwarded_request_header(&name) {
+            bail!("TARIT_SHARE_PRIVATE_FORWARD_HEADERS cannot forward '{name}'; the share gateway always strips or rebuilds it");
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 type ShareConfig = (
@@ -1312,10 +1609,10 @@ fn parse_positive_share_setting(name: &str, raw: Option<&str>, default: u64) -> 
 fn validate_share_token_ttl(ttl_secs: u64) -> Result<()> {
     let ttl = i64::try_from(ttl_secs)
         .context("TARIT_SHARE_TOKEN_TTL_SECS must fit token timestamp arithmetic")?;
-    let expiry = Utc::now()
-        .timestamp()
+    let expiry = Timestamp::now()
+        .unix_timestamp()
         .checked_add(ttl)
-        .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0));
+        .and_then(|timestamp| Timestamp::from_timestamp(timestamp, 0));
     if expiry.is_none() {
         bail!("TARIT_SHARE_TOKEN_TTL_SECS must fit token timestamp arithmetic");
     }
@@ -1421,6 +1718,68 @@ fn validate_rpc_addr(
     Ok(())
 }
 
+/// Plaintext peer RPC carries exec commands, output and forwarded identities.
+/// When `TARIT_ALLOW_INSECURE_PEER_HTTP=1` is set, both the address the peer
+/// listener binds and the advertised `TARIT_RPC_ADDR` must stay on a loopback
+/// or private network (IPv4 RFC 1918 or IPv6 unique-local), so a cluster
+/// started without `TARIT_PRODUCTION` cannot run its peer traffic in the clear
+/// over a public network. A wildcard bind (`0.0.0.0`, `::`) is refused because
+/// it listens on every interface, including public ones. A DNS name in
+/// `TARIT_RPC_ADDR` is not resolved here (other than `localhost`); the bound
+/// peer listener address is what limits where plaintext is accepted.
+fn validate_insecure_peer_http_scope(
+    allow_insecure_http: bool,
+    peer_listen: Option<SocketAddr>,
+    rpc_addr: &str,
+) -> Result<()> {
+    if !allow_insecure_http {
+        return Ok(());
+    }
+    if let Some(address) = peer_listen {
+        if !is_loopback_or_private_ip(address.ip()) {
+            bail!(
+                "TARIT_ALLOW_INSECURE_PEER_HTTP=1 requires TARIT_PEER_LISTEN to be a loopback or private (RFC 1918 / unique-local) address, got {address}; configure peer mutual TLS instead"
+            );
+        }
+    }
+    let url =
+        reqwest::Url::parse(rpc_addr).context("TARIT_RPC_ADDR must be an absolute HTTP URL")?;
+    let rpc_ip = url
+        .host_str()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|host| host.parse::<std::net::IpAddr>().ok());
+    if let Some(ip) = rpc_ip {
+        if !is_loopback_or_private_ip(ip) {
+            bail!(
+                "TARIT_ALLOW_INSECURE_PEER_HTTP=1 requires TARIT_RPC_ADDR to name a loopback or private (RFC 1918 / unique-local) address, got {rpc_addr}; configure peer mutual TLS instead"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_loopback_or_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        // fc00::/7 is the IPv6 unique-local range (RFC 4193).
+        std::net::IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// The startup warning logged whenever plaintext peer HTTP is permitted.
+pub(crate) fn insecure_peer_http_warning(config: &Config) -> Option<String> {
+    config.allow_insecure_peer_http.then(|| {
+        let listener = config
+            .peer_listen
+            .map(|address| address.to_string())
+            .unwrap_or_else(|| "none".into());
+        format!(
+            "INSECURE: TARIT_ALLOW_INSECURE_PEER_HTTP=1 is set; peer RPC (exec commands, output and forwarded identities) travels as plaintext HTTP (peer listener {listener}, advertised {}). Use only on an isolated development network; configure peer mutual TLS for any real cluster",
+            config.rpc_addr
+        )
+    })
+}
+
 /// Comma-separated IPv4 or IPv6 resolver addresses, at most three (what a
 /// guest's resolv.conf uses).
 fn parse_guest_dns(value: Option<&str>) -> Result<Vec<String>> {
@@ -1445,6 +1804,85 @@ fn parse_guest_dns(value: Option<&str>) -> Result<Vec<String>> {
     Ok(servers)
 }
 
+/// Comma-separated IPv4 networks or addresses that no guest may reach. Guests
+/// have no IPv6 path (each TAP drops every frame that is not ARP or IPv4), so
+/// only IPv4 is accepted. A network with host bits set is rejected rather than
+/// silently widened or narrowed.
+fn parse_deny_egress_cidrs(value: Option<&str>) -> Result<Vec<Ipv4Net>> {
+    const MAX_DENY_EGRESS_CIDRS: usize = 64;
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut cidrs = value
+        .split(',')
+        .map(|entry| {
+            let entry = entry.trim();
+            let cidr = match entry.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(address)) => Ipv4Net::from(address),
+                Ok(std::net::IpAddr::V6(_)) => {
+                    bail!("TARIT_DENY_EGRESS_CIDRS entry {entry:?} is IPv6; guests are IPv4-only")
+                }
+                Err(_) => match entry.parse::<IpNet>() {
+                    Ok(IpNet::V4(cidr)) => cidr,
+                    Ok(IpNet::V6(_)) => bail!(
+                        "TARIT_DENY_EGRESS_CIDRS entry {entry:?} is IPv6; guests are IPv4-only"
+                    ),
+                    Err(_) => {
+                        bail!("TARIT_DENY_EGRESS_CIDRS entry {entry:?} is not an IPv4 CIDR")
+                    }
+                },
+            };
+            if cidr != cidr.trunc() {
+                bail!(
+                    "TARIT_DENY_EGRESS_CIDRS entry {entry:?} has host bits set; write {}",
+                    cidr.trunc()
+                );
+            }
+            if cidr.prefix_len() == 0 {
+                bail!("TARIT_DENY_EGRESS_CIDRS entry {entry:?} would deny every destination");
+            }
+            Ok(cidr)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    cidrs.sort_unstable();
+    cidrs.dedup();
+    if cidrs.len() > MAX_DENY_EGRESS_CIDRS {
+        bail!("TARIT_DENY_EGRESS_CIDRS allows at most {MAX_DENY_EGRESS_CIDRS} entries");
+    }
+    Ok(cidrs)
+}
+
+/// A resolver inside a denied range would leave every guest without DNS (on
+/// Azure the default resolver is the WireServer address).
+fn validate_guest_dns_not_denied(
+    guest_dns: &[String],
+    deny_egress_cidrs: &[Ipv4Net],
+) -> Result<()> {
+    let denied = crate::net::denied_egress_destinations(deny_egress_cidrs);
+    for server in guest_dns {
+        let Ok(std::net::IpAddr::V4(address)) = server.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        if let Some(cidr) = denied.iter().find(|cidr| cidr.contains(&address)) {
+            bail!(
+                "TARIT_GUEST_DNS resolver {server} is inside {cidr}, which guests can never reach; use a resolver outside the denied ranges"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Production workers must name the infrastructure guests may never reach;
+/// the built-in guards alone do not cover the worker's own network.
+fn validate_production_egress_deny(deny_egress_cidrs: &[Ipv4Net]) -> Result<()> {
+    if deny_egress_cidrs.is_empty() {
+        bail!(
+            "TARIT_PRODUCTION requires TARIT_DENY_EGRESS_CIDRS listing the worker network, peered networks and management/storage endpoints that guests must never reach"
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_production_requirements(
     database_url: Option<&str>,
@@ -1452,6 +1890,7 @@ fn validate_production_requirements(
     kernel: &Path,
     rootfs: &Path,
     enable_net: bool,
+    deny_egress_cidrs: &[Ipv4Net],
     vm_cgroup_parent: Option<&str>,
     vm_jail: Option<&VmJailConfig>,
     vm_io_quota: &VmIoQuotaConfig,
@@ -1475,6 +1914,7 @@ fn validate_production_requirements(
     if !enable_net {
         bail!("TARIT_PRODUCTION requires TARIT_ENABLE_NET=1");
     }
+    validate_production_egress_deny(deny_egress_cidrs)?;
     let vm_jail = vm_jail.ok_or_else(|| {
         anyhow::anyhow!(
             "TARIT_PRODUCTION requires TARIT_VM_JAIL_BASE plus TARIT_VM_JAIL_UID_BASE/TARIT_VM_JAIL_GID_BASE"
@@ -1662,6 +2102,72 @@ mod security_tests {
         assert!(validate_peer_listener_config(true, false, false, address, Some(&tls)).is_ok());
         assert!(validate_peer_listener_config(true, false, true, address, Some(&tls)).is_err());
         assert!(validate_peer_listener_config(false, false, true, address, None).is_ok());
+        assert!(validate_peer_listener_config(true, false, true, address, None).is_ok());
+        assert!(validate_peer_listener_config(true, true, true, address, None).is_err());
+        assert!(validate_peer_listener_config(true, true, false, address, None).is_err());
+    }
+
+    #[test]
+    fn insecure_peer_http_is_limited_to_loopback_and_private_addresses() {
+        let listen = |raw: &str| Some(raw.parse::<SocketAddr>().unwrap());
+        // Without the flag nothing is restricted here (TLS rules apply elsewhere).
+        assert!(validate_insecure_peer_http_scope(
+            false,
+            listen("203.0.113.7:9443"),
+            "https://203.0.113.7:9443"
+        )
+        .is_ok());
+        for (peer, rpc) in [
+            ("127.0.0.1:9443", "http://127.0.0.1:9443"),
+            ("10.1.2.3:9443", "http://10.1.2.3:9443"),
+            ("172.16.0.9:9443", "http://172.31.255.1:9443"),
+            ("192.168.1.5:9443", "http://192.168.1.5:9443"),
+            ("[::1]:9443", "http://[::1]:9443"),
+            ("[fd12:3456::1]:9443", "http://[fd12:3456::1]:9443"),
+            ("[::ffff:10.0.0.1]:9443", "http://localhost:9443"),
+            ("10.0.0.4:9443", "http://node-a:9443"),
+        ] {
+            assert!(
+                validate_insecure_peer_http_scope(true, listen(peer), rpc).is_ok(),
+                "{peer} / {rpc} is private"
+            );
+        }
+        for (peer, rpc) in [
+            ("203.0.113.7:9443", "http://10.0.0.1:9443"),
+            ("0.0.0.0:9443", "http://10.0.0.1:9443"),
+            ("[::]:9443", "http://10.0.0.1:9443"),
+            ("172.32.0.1:9443", "http://10.0.0.1:9443"),
+            ("169.254.1.1:9443", "http://10.0.0.1:9443"),
+            ("[2001:db8::1]:9443", "http://10.0.0.1:9443"),
+            ("10.0.0.1:9443", "http://198.51.100.4:9443"),
+            ("10.0.0.1:9443", "http://[2001:db8::2]:9443"),
+            ("10.0.0.1:9443", "http://0.0.0.0:9443"),
+        ] {
+            let error = validate_insecure_peer_http_scope(true, listen(peer), rpc)
+                .expect_err(&format!("{peer} / {rpc} must be refused"))
+                .to_string();
+            assert!(
+                error.contains("TARIT_ALLOW_INSECURE_PEER_HTTP=1 requires"),
+                "{error}"
+            );
+        }
+        // Single-node mode without a peer listener still checks the advertised address.
+        assert!(validate_insecure_peer_http_scope(true, None, "http://127.0.0.1:8080").is_ok());
+        assert!(validate_insecure_peer_http_scope(true, None, "http://8.8.8.8:8080").is_err());
+    }
+
+    #[test]
+    fn insecure_peer_http_logs_a_startup_warning() {
+        let mut config = crate::api::tests::test_state().config.clone();
+        config.allow_insecure_peer_http = true;
+        let warning = insecure_peer_http_warning(&config).expect("flag set must warn");
+        assert!(warning.contains("INSECURE"), "{warning}");
+        assert!(
+            warning.contains("TARIT_ALLOW_INSECURE_PEER_HTTP"),
+            "{warning}"
+        );
+        config.allow_insecure_peer_http = false;
+        assert!(insecure_peer_http_warning(&config).is_none());
     }
 
     #[test]
@@ -1729,7 +2235,8 @@ fn load_api_keys(file_config: Option<&FileConfig>) -> Result<ApiKeyRegistry> {
         bail!("configure at least one API key with TARIT_API_KEY, TARIT_API_KEYS, or [api_keys] in TARIT_CONFIG");
     }
 
-    ApiKeyRegistry::from_plaintext_entries(entries)
+    Ok(ApiKeyRegistry::from_plaintext_entries(entries)?
+        .with_service_shell_access(env_bool_checked("TARIT_SERVICE_SHELL_ACCESS", false)?))
 }
 
 fn parse_api_keys_env(raw: &str) -> Result<Vec<(String, String, ApiRole, usize)>> {
@@ -1930,6 +2437,14 @@ fn quota_from_config(max_vms: usize) -> Option<usize> {
     } else {
         Some(max_vms)
     }
+}
+
+/// The tenant's name below `namespace`, when it is `<namespace>.<name>`.
+fn namespace_member<'a>(namespace: &str, tenant: &'a str) -> Option<&'a str> {
+    tenant
+        .strip_prefix(namespace)?
+        .strip_prefix('.')
+        .filter(|name| !name.is_empty())
 }
 
 fn validate_tenant_id(tenant: &str) -> Result<()> {
@@ -2192,6 +2707,14 @@ fn env_positive_usize(key: &str, default: usize) -> Result<usize> {
     usize::try_from(value).with_context(|| format!("{key} exceeds this platform's size limit"))
 }
 
+fn env_permit_limit(key: &str, default: usize) -> Result<usize> {
+    let limit = env_positive_usize(key, default)?;
+    if limit > tokio::sync::Semaphore::MAX_PERMITS {
+        bail!("{key} exceeds the runtime semaphore capacity");
+    }
+    Ok(limit)
+}
+
 fn env_optional_positive_usize(key: &str) -> Result<Option<usize>> {
     env_optional_positive_u64(key)?
         .map(|value| {
@@ -2415,6 +2938,212 @@ mod tests {
         assert!(registry.resolve("missing").is_none());
     }
 
+    fn service_registry() -> ApiKeyRegistry {
+        let parsed = parse_api_keys_env(
+            "user-key:tenant-a:user:3,admin-key:default:admin,service-key:svc:service:2",
+        )
+        .unwrap();
+        ApiKeyRegistry::from_plaintext_entries(parsed).unwrap()
+    }
+
+    #[test]
+    fn service_key_acts_only_for_a_named_tenant_in_its_namespace() {
+        let registry = service_registry();
+        let service = registry.resolve("service-key").unwrap();
+        assert_eq!(service.role, ApiRole::Service);
+        assert!(!service.is_admin());
+
+        let alice = registry
+            .resolve_acting("service-key", &[b"svc.alice"])
+            .unwrap();
+        assert_eq!(alice.tenant, "svc.alice");
+        assert_eq!(alice.role, ApiRole::Service);
+        assert!(!alice.is_admin());
+        // The service key's quota applies to each tenant it acts for.
+        assert_eq!(alice.max_vms, Some(2));
+        // Usage and audit rows are scoped to the tenant, not shared by the key.
+        let bob = registry
+            .resolve_acting("service-key", &[b"svc.bob"])
+            .unwrap();
+        assert_eq!(
+            alice.api_key_id,
+            format!("service:{}/svc.alice", service.api_key_id)
+        );
+        assert_ne!(alice.api_key_id, bob.api_key_id);
+
+        let refused = |headers: &[&[u8]]| registry.resolve_acting("service-key", headers);
+        assert!(matches!(refused(&[]), Err(OrchError::Forbidden(_))));
+        for outside in [&b"svc"[..], b"svc.", b"svcx.alice", b"tenant-a", b"default"] {
+            assert!(
+                matches!(refused(&[outside]), Err(OrchError::Forbidden(_))),
+                "{}",
+                String::from_utf8_lossy(outside)
+            );
+        }
+        for malformed in [&b"svc.a/b"[..], b"svc.a b", b"", b"svc.\xff"] {
+            assert!(matches!(
+                refused(&[malformed]),
+                Err(OrchError::BadRequest(_))
+            ));
+        }
+        assert!(matches!(
+            refused(&[b"svc.alice", b"svc.alice"]),
+            Err(OrchError::BadRequest(_))
+        ));
+        assert!(matches!(
+            registry.resolve_acting("missing", &[b"svc.alice"]),
+            Err(OrchError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn admin_and_user_keys_always_act_as_themselves() {
+        let registry = service_registry();
+        for key in ["user-key", "admin-key"] {
+            assert_eq!(
+                registry.resolve_acting(key, &[]).unwrap(),
+                registry.resolve(key).unwrap()
+            );
+            assert_eq!(
+                registry.resolve_acting(key, &[b"svc.alice"]).unwrap(),
+                registry.resolve(key).unwrap()
+            );
+        }
+        assert!(matches!(
+            registry.resolve_acting("missing", &[]),
+            Err(OrchError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn asserted_tenant_ids_are_bounded_in_length() {
+        let registry = service_registry();
+        let tenant = |len: usize| format!("svc.{}", "a".repeat(len - "svc.".len()));
+        let longest = tenant(MAX_ASSERTED_TENANT_LEN);
+        let acting = registry
+            .resolve_acting("service-key", &[longest.as_bytes()])
+            .unwrap();
+        assert_eq!(acting.tenant, longest);
+        for too_long in [MAX_ASSERTED_TENANT_LEN + 1, 4096] {
+            assert!(matches!(
+                registry.resolve_acting("service-key", &[tenant(too_long).as_bytes()]),
+                Err(OrchError::BadRequest(_))
+            ));
+        }
+        // Configured tenants and direct keys are not affected by the bound.
+        let configured = format!("{}-user", "t".repeat(MAX_ASSERTED_TENANT_LEN));
+        let registry = ApiKeyRegistry::from_plaintext_entries(vec![(
+            "user-key".into(),
+            configured.clone(),
+            ApiRole::User,
+            0,
+        )])
+        .unwrap();
+        assert_eq!(
+            registry
+                .resolve_acting("user-key", &[longest.as_bytes()])
+                .unwrap()
+                .tenant,
+            configured
+        );
+    }
+
+    #[test]
+    fn service_namespaces_must_not_overlap_other_keys() {
+        for raw in [
+            "user-key:svc:user,service-key:svc:service",
+            "admin-key:svc.ops:admin,service-key:svc:service",
+            "one:svc:service,two:svc.inner:service",
+        ] {
+            let parsed = parse_api_keys_env(raw).unwrap();
+            assert!(
+                ApiKeyRegistry::from_plaintext_entries(parsed).is_err(),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "user-key:svc.alice:user,service-key:svc:service",
+            "user-key:svc-other:user,service-key:svc:service",
+            "one:svc:service,two:svc:service",
+            "one:svc:service,two:other:service",
+        ] {
+            let parsed = parse_api_keys_env(raw).unwrap();
+            assert!(
+                ApiKeyRegistry::from_plaintext_entries(parsed).is_ok(),
+                "{raw}"
+            );
+        }
+        assert!("SERVICE".parse::<ApiRole>().unwrap() == ApiRole::Service);
+        assert!("owner".parse::<ApiRole>().is_err());
+    }
+
+    #[test]
+    fn native_shells_are_off_for_service_tenants_unless_enabled() {
+        let registry = service_registry();
+        let alice = registry
+            .resolve_acting("service-key", &[b"svc.alice"])
+            .unwrap();
+        let user = registry.resolve("user-key").unwrap();
+        let admin = registry.resolve("admin-key").unwrap();
+
+        assert!(matches!(
+            registry.ensure_native_shell(&alice),
+            Err(OrchError::Forbidden(_))
+        ));
+        assert!(registry.ensure_native_shell(&user).is_ok());
+        assert!(registry.ensure_native_shell(&admin).is_ok());
+        assert!(!registry.native_shell_allowed_for_owner("svc.alice", None));
+        assert!(registry.native_shell_allowed_for_owner("tenant-a", None));
+        assert!(registry.native_shell_allowed_for_owner("default", None));
+        assert_eq!(registry.service_namespace("svc.alice"), Some("svc"));
+        assert_eq!(registry.service_namespace("tenant-a"), None);
+
+        let revoked = ApiKeyRegistry::default();
+        assert!(!revoked.native_shell_allowed_for_owner(&alice.tenant, Some(&alice.api_key_id)));
+
+        // A namespace tenant with its own user key keeps SSH to VMs that no
+        // service request created.
+        let direct = ApiKeyRegistry::from_plaintext_entries(
+            parse_api_keys_env("alice-key:svc.alice:user,service-key:svc:service").unwrap(),
+        )
+        .unwrap();
+        let alice_key_id = direct.resolve("alice-key").unwrap().api_key_id;
+        assert!(direct.native_shell_allowed_for_owner("svc.alice", Some(&alice_key_id)));
+        assert!(direct.native_shell_allowed_for_owner("svc.alice", None));
+        assert!(!direct.native_shell_allowed_for_owner("svc.alice", Some(&alice.api_key_id)));
+        assert!(!direct.native_shell_allowed_for_owner("svc.bob", Some(&alice_key_id)));
+        assert!(!direct.native_shell_allowed_for_owner("svc.bob", None));
+        // Shares still treat her as a service tenant.
+        assert!(direct.involves_service("svc.alice", Some(&alice_key_id)));
+
+        let enabled = service_registry().with_service_shell_access(true);
+        assert!(enabled.ensure_native_shell(&alice).is_ok());
+        assert!(enabled.native_shell_allowed_for_owner("svc.alice", None));
+    }
+
+    #[test]
+    fn share_forward_headers_parse_as_a_strict_allowlist() {
+        let names = parse_share_forward_headers(" X-App-Token, authorization ,,x-app-token")
+            .unwrap()
+            .into_iter()
+            .map(|name| name.as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["x-app-token", "authorization"]);
+        assert!(parse_share_forward_headers("").unwrap().is_empty());
+        for refused in [
+            "x-api-key",
+            "x-tarit-share-token",
+            "x-tarit-on-behalf-of",
+            "host",
+            "connection",
+            "proxy-authorization",
+            "x-forwarded-for",
+            "bad header",
+        ] {
+            assert!(parse_share_forward_headers(refused).is_err(), "{refused}");
+        }
+    }
+
     #[test]
     fn api_key_registry_hashes_and_does_not_debug_raw_keys() {
         let registry = ApiKeyRegistry::from_plaintext_entries(vec![(
@@ -2626,5 +3355,79 @@ mod tests {
         assert!(error
             .to_string()
             .contains("TARIT_VM_JAIL_NETWORK_NAMESPACE=1"));
+    }
+
+    #[test]
+    fn deny_egress_cidrs_are_canonical_ipv4_networks() {
+        assert!(parse_deny_egress_cidrs(None).unwrap().is_empty());
+        assert!(parse_deny_egress_cidrs(Some("  ")).unwrap().is_empty());
+        let cidrs = parse_deny_egress_cidrs(Some(
+            "10.1.0.0/16, 192.168.0.0/24 ,10.0.0.4,10.1.0.0/16,10.0.0.4/32",
+        ))
+        .unwrap();
+        assert_eq!(
+            cidrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["10.0.0.4/32", "10.1.0.0/16", "192.168.0.0/24"]
+        );
+
+        for (value, reason) in [
+            ("10.1.2.3/16", "has host bits set; write 10.1.0.0/16"),
+            ("fd00::/8", "is IPv6"),
+            ("::1", "is IPv6"),
+            ("storage.internal", "is not an IPv4 CIDR"),
+            ("10.0.0.0/33", "is not an IPv4 CIDR"),
+            ("0.0.0.0/0", "would deny every destination"),
+            ("10.0.0.0/8,", "is not an IPv4 CIDR"),
+            ("10.0.0.0/8 10.1.0.0/16", "is not an IPv4 CIDR"),
+        ] {
+            let error = parse_deny_egress_cidrs(Some(value))
+                .expect_err("malformed deny list must not be accepted");
+            assert!(error.to_string().contains(reason), "{value:?}: {error}");
+        }
+
+        let list = |count: u32| {
+            (0..count)
+                .map(|index| format!("10.0.{index}.0/24"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert_eq!(parse_deny_egress_cidrs(Some(&list(64))).unwrap().len(), 64);
+        let error = parse_deny_egress_cidrs(Some(&list(65)))
+            .expect_err("an unbounded deny list must not be accepted");
+        assert!(error.to_string().contains("at most 64"));
+    }
+
+    #[test]
+    fn production_refuses_an_empty_infrastructure_deny_list() {
+        let error = validate_production_egress_deny(&[])
+            .expect_err("production must not start without infrastructure deny ranges");
+        assert!(error.to_string().contains("TARIT_DENY_EGRESS_CIDRS"));
+        validate_production_egress_deny(&parse_deny_egress_cidrs(Some("10.1.0.0/16")).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn guest_resolver_inside_a_denied_range_is_rejected() {
+        // The Azure-provided resolver is the WireServer address, which guests
+        // can never reach, with or without an operator list.
+        let error = validate_guest_dns_not_denied(&["168.63.129.16".into()], &[])
+            .expect_err("an unreachable resolver must not be accepted");
+        assert!(error.to_string().contains("168.63.129.16"));
+        let operator = parse_deny_egress_cidrs(Some("10.1.0.0/16")).unwrap();
+        let error =
+            validate_guest_dns_not_denied(&["1.1.1.1".into(), "10.1.0.53".into()], &operator)
+                .expect_err("a resolver inside an operator range must not be accepted");
+        assert!(error.to_string().contains("10.1.0.53"));
+        assert!(error.to_string().contains("10.1.0.0/16"));
+        validate_guest_dns_not_denied(
+            &[
+                "1.1.1.1".into(),
+                "10.2.0.53".into(),
+                "2606:4700:4700::1111".into(),
+            ],
+            &operator,
+        )
+        .unwrap();
+        validate_guest_dns_not_denied(&[], &operator).unwrap();
     }
 }

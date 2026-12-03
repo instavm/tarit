@@ -15,7 +15,13 @@ T = TypeVar("T", bound="PatchVmEgressPolicyBody")
 class PatchVmEgressPolicyBody:
     """
     Attributes:
-        allowlist (list[str]): Egress allow rules, for example "10.0.0.0/8:443/tcp".
+        allowlist (list[str]): Egress allow rules. Each is an IPv4 address or CIDR, or a host name, optionally followed
+            by `:port` and `/tcp` or `/udp` (TCP when only a port is given): `10.0.0.0/8:443/tcp`, `1.1.1.1:53/udp`,
+            `api.github.com:443`.
+
+            A host name is resolved by the server and allows the public IPv4 addresses it resolves to; see `GET
+            /v1/vms/{id}/egress-policy/resolved`. At most 16 host names, no wildcards, and each counts as 12 rules toward
+            the limit of 256.
         allow_existing (bool | Unset):  Default: False.
     """
 

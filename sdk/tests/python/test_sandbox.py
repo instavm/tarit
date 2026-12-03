@@ -1,0 +1,522 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from collections.abc import Callable
+from unittest.mock import patch
+from uuid import UUID
+
+import httpx
+from tarit_sdk.high_level import AsyncTaritClient, TaritApiError, TaritClient
+from tarit_sdk.sandbox import (
+    AsyncSandbox,
+    CommandFailed,
+    Exited,
+    Sandbox,
+    Started,
+    Stderr,
+    Stdout,
+)
+
+VM_ID = UUID("11111111-1111-4111-8111-111111111111")
+CHILD_A = UUID("22222222-2222-4222-8222-222222222222")
+CHILD_B = UUID("33333333-3333-4333-8333-333333333333")
+SNAPSHOT = UUID("44444444-4444-4444-8444-444444444444")
+OLDER = UUID("55555555-5555-4555-8555-555555555555")
+NOW = "2026-08-31T00:00:00Z"
+VM = f"/v1/vms/{VM_ID}"
+
+Handler = Callable[[httpx.Request], httpx.Response]
+
+
+def vm(vm_id: UUID = VM_ID, status: str = "running") -> dict[str, object]:
+    return {
+        "id": str(vm_id),
+        "status": status,
+        "revision": 1,
+        "memory_mib": 512,
+        "vcpus": 1,
+        "created_at": NOW,
+        "updated_at": NOW,
+    }
+
+
+def exec_result(**fields: object) -> dict[str, object]:
+    return {
+        "exit_code": 0,
+        "stdout": "",
+        "stderr": "",
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+        "duration_ms": 3,
+        "pid": 41,
+        "timed_out": False,
+        **fields,
+    }
+
+
+def sse(*events: tuple[str, dict[str, object]]) -> bytes:
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+
+
+class Server:
+    """Records every request and answers from a table of `METHOD path` handlers."""
+
+    def __init__(self, routes: dict[str, Handler]) -> None:
+        self.routes = routes
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        request.read()
+        self.requests.append(request)
+        handler = self.routes.get(f"{request.method} {request.url.path}")
+        if handler is None:
+            return httpx.Response(404, json={"error": f"no route for {request.method} {request.url.path}"})
+        return handler(request)
+
+    def bodies(self, method: str, path: str) -> list[dict[str, object]]:
+        return [
+            json.loads(request.content) if request.content else {}
+            for request in self.requests
+            if request.method == method and request.url.path == path
+        ]
+
+    def client(self) -> TaritClient:
+        return TaritClient("http://tarit.test", "key", transport=httpx.MockTransport(self))
+
+    def async_client(self) -> AsyncTaritClient:
+        return AsyncTaritClient("http://tarit.test", "key", transport=httpx.MockTransport(self))
+
+
+def json_response(status: int, body: object) -> Handler:
+    return lambda _request: httpx.Response(status, json=body)
+
+
+class SandboxLifecycleTests(unittest.TestCase):
+    def test_create_sends_only_what_was_asked_and_deletes_on_exit(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"DELETE {VM}": lambda _request: httpx.Response(204),
+            }
+        )
+        with server.client() as client:
+            with Sandbox.create(
+                memory_mib=512, idle_timeout=300, egress=["pypi.org:443", "1.1.1.1:53/udp"], client=client
+            ) as sandbox:
+                self.assertEqual(sandbox.id, VM_ID)
+            self.assertEqual(
+                server.bodies("POST", "/v1/vms"),
+                [
+                    {
+                        "memory_mib": 512,
+                        "idle_timeout_secs": 300,
+                        "egress": {"allowlist": ["pypi.org:443", "1.1.1.1:53/udp"]},
+                    }
+                ],
+            )
+            self.assertEqual(server.requests[-1].method, "DELETE")
+            self.assertEqual(server.requests[0].headers["X-API-Key"], "key")
+            # The caller's client is still usable: the sandbox did not close it.
+            self.assertFalse(client.raw.get_httpx_client().is_closed)
+
+    def test_a_sandbox_made_without_a_client_reads_the_environment(self) -> None:
+        with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, "TARIT_URL"):
+            Sandbox.create()
+        with (
+            patch.dict(os.environ, {"TARIT_URL": "http://tarit.test"}, clear=True),
+            self.assertRaisesRegex(ValueError, "TARIT_API_KEY"),
+        ):
+            Sandbox.create()
+
+    def test_connect_checks_the_sandbox_exists_and_leaves_it_running_on_exit(self) -> None:
+        server = Server({f"GET {VM}": json_response(200, vm(status="hibernated"))})
+        with server.client() as client:
+            with Sandbox.connect(str(VM_ID), client=client) as sandbox:
+                self.assertEqual(sandbox.status, "hibernated")
+            self.assertTrue(all(request.method == "GET" for request in server.requests))
+
+            missing = Server({})
+            with missing.client() as other:
+                with self.assertRaises(TaritApiError) as raised:
+                    Sandbox.connect(VM_ID, client=other)
+                self.assertEqual(raised.exception.status_code, 404)
+
+    def test_a_failed_create_reports_the_servers_reason(self) -> None:
+        server = Server({"POST /v1/vms": json_response(429, {"error": "no capacity"})})
+        with server.client() as client, self.assertRaises(TaritApiError) as raised:
+            Sandbox.create(client=client)
+        self.assertEqual((raised.exception.status_code, raised.exception.message), (429, "no capacity"))
+
+    def test_hibernate_resume_and_idle_timeout(self) -> None:
+        idle = {"vm_id": str(VM_ID), "idle_timeout_secs": 60, "in_use": False, "idle_secs": 4}
+        server = Server(
+            {
+                f"POST {VM}/hibernate": json_response(200, vm(status="hibernated")),
+                f"POST {VM}/resume": json_response(200, vm()),
+                f"PUT {VM}/idle-policy": json_response(200, idle),
+                f"GET {VM}/idle-policy": json_response(200, {**idle, "idle_timeout_secs": None, "idle_secs": None}),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            self.assertEqual(sandbox.hibernate().status, "hibernated")
+            self.assertEqual(sandbox.resume().status, "running")
+            status = sandbox.set_idle_timeout(60)
+            self.assertEqual((status.timeout, status.in_use, status.idle_for), (60, False, 4))
+            self.assertIsNone(sandbox.idle().timeout)
+            sandbox.set_idle_timeout(None)
+        self.assertEqual(
+            server.bodies("PUT", f"{VM}/idle-policy"), [{"idle_timeout_secs": 60}, {"idle_timeout_secs": None}]
+        )
+
+
+class SandboxCommandTests(unittest.TestCase):
+    def test_run_maps_a_shell_string_and_an_argument_vector(self) -> None:
+        server = Server({f"POST {VM}/exec": json_response(200, exec_result(stdout="hi\n"))})
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            result = sandbox.run("echo hi", env={"A": "1"}, cwd="/work", stdin="in", timeout=2.5)
+            self.assertTrue(result.ok)
+            self.assertEqual((result.stdout, result.exit_code, result.pid), ("hi\n", 0, 41))
+            sandbox.run(["ls", "-l", "a b"], stdin=b"\x00\xff", uid=1000, gid=1000)
+        self.assertEqual(
+            server.bodies("POST", f"{VM}/exec"),
+            [
+                {"command": "echo hi", "env": {"A": "1"}, "cwd": "/work", "stdin": "in", "timeout_ms": 2500},
+                {"argv": ["ls", "-l", "a b"], "stdin_base64": "AP8=", "uid": 1000, "gid": 1000},
+            ],
+        )
+
+    def test_a_failing_command_returns_unless_check_is_set(self) -> None:
+        failed = exec_result(exit_code=2, stderr="no such file\n")
+        server = Server({f"POST {VM}/exec": json_response(200, failed)})
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            self.assertFalse(sandbox.run("cat missing").ok)
+            with self.assertRaises(CommandFailed) as raised:
+                sandbox.run("cat missing", check=True)
+        self.assertEqual(raised.exception.result.exit_code, 2)
+        self.assertIn("exited with status 2: no such file", str(raised.exception))
+
+    def test_a_timed_out_command_is_not_ok(self) -> None:
+        server = Server({f"POST {VM}/exec": json_response(200, exec_result(exit_code=None, timed_out=True))})
+        with server.client() as client, self.assertRaisesRegex(CommandFailed, "timed out"):
+            Sandbox(VM_ID, client).run("sleep 60", timeout=1, check=True)
+
+    def test_stream_yields_events_in_order_and_skips_keep_alives(self) -> None:
+        body = (
+            b": keep-alive\n\n"
+            + sse(("start", {"pid": 7}), ("stdout", {"data": "a\n"}), ("stderr", {"data": "warn"}))
+            + b":\n\n"
+            + sse(("stdout", {"data": "b"}), ("exit", {"exit_code": 3, "timed_out": False, "duration_ms": 12}))
+        )
+        server = Server(
+            {
+                f"POST {VM}/exec": lambda _request: httpx.Response(
+                    200, content=body, headers={"Content-Type": "text/event-stream"}
+                )
+            }
+        )
+        with server.client() as client:
+            events = list(Sandbox(VM_ID, client).stream("make"))
+        self.assertEqual(
+            events,
+            [
+                Started(7),
+                Stdout("a\n"),
+                Stderr("warn"),
+                Stdout("b"),
+                Exited(exit_code=3, timed_out=False, duration_ms=12),
+            ],
+        )
+        request = server.requests[0]
+        self.assertEqual(request.headers["Accept"], "text/event-stream")
+        self.assertEqual(json.loads(request.content), {"command": "make", "stream": True})
+
+    def test_stream_raises_on_an_error_event_a_cut_stream_and_a_refusal(self) -> None:
+        cases: list[tuple[httpx.Response, str]] = [
+            (httpx.Response(200, content=sse(("start", {"pid": 7}), ("error", {"error": "guest agent gone"}))), "gone"),
+            (httpx.Response(200, content=sse(("start", {"pid": 7}), ("stdout", {"data": "x"}))), "before the command"),
+            (httpx.Response(409, json={"error": "VM is not running"}), "not running"),
+        ]
+        for response, message in cases:
+            server = Server({f"POST {VM}/exec": lambda _request, response=response: response})
+            with server.client() as client, self.assertRaisesRegex(TaritApiError, message):
+                list(Sandbox(VM_ID, client).stream("make"))
+
+    def test_spawn_returns_the_process_id(self) -> None:
+        server = Server({f"POST {VM}/exec": json_response(200, exec_result(exit_code=None, pid=99))})
+        with server.client() as client:
+            pid = Sandbox(VM_ID, client).spawn("python3 server.py", log_path="/tmp/server.log", cwd="/srv")
+        self.assertEqual(pid, 99)
+        self.assertEqual(
+            server.bodies("POST", f"{VM}/exec"),
+            [{"command": "python3 server.py", "cwd": "/srv", "background": True, "log_path": "/tmp/server.log"}],
+        )
+
+
+class SandboxFileTests(unittest.TestCase):
+    def test_files_round_trip(self) -> None:
+        entry = {"name": "a.txt", "type": "file", "size": 5, "mode": "0644", "uid": 0, "gid": 0, "modified_at": NOW}
+        stored: dict[str, bytes] = {}
+
+        def write(request: httpx.Request) -> httpx.Response:
+            stored[request.url.params["path"]] = request.content
+            return httpx.Response(200, json={"path": request.url.params["path"], "bytes_written": len(request.content)})
+
+        def read(request: httpx.Request) -> httpx.Response:
+            data = stored.get(request.url.params["path"])
+            if data is None:
+                return httpx.Response(404, json={"error": "no such file"})
+            return httpx.Response(200, content=data)
+
+        def stat(request: httpx.Request) -> httpx.Response:
+            if request.url.params["path"] not in stored:
+                return httpx.Response(404, json={"error": "no such file"})
+            return httpx.Response(200, json={**entry, "name": ""})
+
+        server = Server(
+            {
+                f"PUT {VM}/files": write,
+                f"GET {VM}/files": read,
+                f"DELETE {VM}/files": lambda _request: httpx.Response(204),
+                f"GET {VM}/files/list": json_response(
+                    200, {"path": "/work", "entries": [entry, {**entry, "name": "d", "type": "dir"}]}
+                ),
+                f"GET {VM}/files/stat": stat,
+                f"POST {VM}/files/mkdir": lambda _request: httpx.Response(204),
+                f"POST {VM}/files/move": lambda _request: httpx.Response(204),
+            }
+        )
+        with server.client() as client, tempfile.TemporaryDirectory() as scratch:
+            files = Sandbox(VM_ID, client).files
+            self.assertEqual(files.write("/work/a.txt", "héllo", parents=True, mode="0600"), 6)
+            self.assertEqual(files.read_text("/work/a.txt"), "héllo")
+            self.assertEqual(files.write("/work/b.bin", b"\x00\x01"), 2)
+            self.assertEqual(files.read("/work/b.bin", offset=1, length=1), b"\x00\x01")
+
+            local = os.path.join(scratch, "up.bin")
+            with open(local, "wb") as handle:
+                handle.write(b"x" * 3_000_000)
+            self.assertEqual(files.upload(local, "/work/up.bin"), 3_000_000)
+            self.assertEqual(files.download("/work/up.bin", os.path.join(scratch, "down.bin")), 3_000_000)
+            self.assertEqual(os.path.getsize(os.path.join(scratch, "down.bin")), 3_000_000)
+
+            listing = files.list("/work")
+            self.assertEqual(
+                [(item.path, item.is_dir) for item in listing], [("/work/a.txt", False), ("/work/d", True)]
+            )
+            info = files.stat("/work/a.txt")
+            self.assertEqual((info.path, info.name, info.size, info.mode), ("/work/a.txt", "a.txt", 5, "0644"))
+            self.assertTrue(files.exists("/work/a.txt"))
+            self.assertFalse(files.exists("/work/none"))
+            files.mkdir("/work/deep/er")
+            files.move("/work/a.txt", "/work/c.txt")
+            files.remove("/work", recursive=True)
+            with self.assertRaises(TaritApiError) as raised:
+                files.read("/work/none")
+            self.assertEqual(raised.exception.status_code, 404)
+
+        first = server.requests[0]
+        self.assertEqual(dict(first.url.params), {"path": "/work/a.txt", "mode": "0600", "parents": "true"})
+        ranged = next(request for request in server.requests if request.url.params.get("offset"))
+        self.assertEqual((ranged.url.params["offset"], ranged.url.params["length"]), ("1", "1"))
+        self.assertEqual(server.bodies("POST", f"{VM}/files/mkdir"), [{"path": "/work/deep/er", "parents": True}])
+        self.assertEqual(server.bodies("POST", f"{VM}/files/move"), [{"from": "/work/a.txt", "to": "/work/c.txt"}])
+        removed = next(request for request in server.requests if request.method == "DELETE")
+        self.assertEqual(dict(removed.url.params), {"path": "/work", "recursive": "true"})
+
+
+class SandboxCheckpointTests(unittest.TestCase):
+    def test_checkpoint_list_and_rollback(self) -> None:
+        listing = {
+            "vm_id": str(VM_ID),
+            "head_snapshot_id": str(SNAPSHOT),
+            "snapshots": [
+                {
+                    "snapshot_id": str(SNAPSHOT),
+                    "source_vm_id": str(VM_ID),
+                    "created_at": NOW,
+                    "parent_snapshot_id": str(OLDER),
+                    "name": "clean",
+                    "size_bytes": 4096,
+                },
+                {"snapshot_id": str(OLDER), "source_vm_id": str(VM_ID), "created_at": NOW},
+            ],
+        }
+        server = Server(
+            {
+                f"POST {VM}/snapshot": json_response(
+                    200, {"snapshot_id": str(SNAPSHOT), "parent_snapshot_id": str(OLDER), "name": "clean"}
+                ),
+                f"GET {VM}/snapshots": json_response(200, listing),
+                f"POST {VM}/rollback": json_response(200, vm()),
+                f"DELETE /v1/snapshots/{OLDER}": lambda _request: httpx.Response(204),
+                f"DELETE /v1/snapshots/{SNAPSHOT}": json_response(409, {"error": "snapshot is still referenced"}),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            sandbox.delete_checkpoint(OLDER)
+            with self.assertRaisesRegex(TaritApiError, "HTTP 409: snapshot is still referenced"):
+                sandbox.delete_checkpoint(SNAPSHOT)
+            taken = sandbox.checkpoint("clean")
+            self.assertEqual(
+                (taken.id, taken.parent_id, taken.name, taken.source_vm_id), (SNAPSHOT, OLDER, "clean", VM_ID)
+            )
+            sandbox.checkpoint()
+            items = sandbox.checkpoints()
+            self.assertEqual(
+                [(item.id, item.is_head, item.name) for item in items],
+                [(SNAPSHOT, True, "clean"), (OLDER, False, None)],
+            )
+            head = sandbox.head()
+            assert head is not None
+            self.assertEqual((head.id, head.size_bytes), (SNAPSHOT, 4096))
+            self.assertEqual(sandbox.rollback(taken).status, "running")
+            sandbox.rollback(str(OLDER))
+        self.assertEqual(server.bodies("POST", f"{VM}/snapshot"), [{"name": "clean"}, {}])
+        self.assertEqual(
+            server.bodies("POST", f"{VM}/rollback"), [{"snapshot_id": str(SNAPSHOT)}, {"snapshot_id": str(OLDER)}]
+        )
+
+    def test_fork_one_and_many(self) -> None:
+        one = {"source_vm_id": str(VM_ID), "vm": vm(CHILD_A)}
+        many = {
+            "source_vm_id": str(VM_ID),
+            "vm": vm(CHILD_A),
+            "vms": [vm(CHILD_A), vm(CHILD_B)],
+            "snapshot_id": str(SNAPSHOT),
+        }
+        replies = iter([one, many])
+        server = Server({f"POST {VM}/fork": lambda _request: httpx.Response(200, json=next(replies))})
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            # An older server answers without `vms`.
+            self.assertEqual(sandbox.fork().id, CHILD_A)
+            children = sandbox.fork_many(2, keep_checkpoint=True)
+            self.assertEqual([child.id for child in children], [CHILD_A, CHILD_B])
+            self.assertIs(children[0].client, client)
+            with self.assertRaises(ValueError):
+                sandbox.fork_many(0)
+        self.assertEqual(server.bodies("POST", f"{VM}/fork"), [{}, {"count": 2, "keep_snapshot": True}])
+
+    def test_restore_starts_a_new_sandbox_from_a_checkpoint(self) -> None:
+        server = Server({"POST /v1/restore": json_response(201, vm(CHILD_A))})
+        with server.client() as client:
+            self.assertEqual(Sandbox.restore(SNAPSHOT, client=client).id, CHILD_A)
+        self.assertEqual(server.bodies("POST", "/v1/restore"), [{"snapshot_id": str(SNAPSHOT)}])
+
+
+class SandboxEgressTests(unittest.TestCase):
+    def test_set_egress_retries_a_lost_race_and_returns_the_resolved_view(self) -> None:
+        resolved = {
+            "vm_id": str(VM_ID),
+            "revision": 4,
+            "allow_existing": False,
+            "rules": [
+                {"rule": "pypi.org:443", "kind": "domain", "addresses": ["151.101.0.223"], "resolved_at": NOW},
+                {"rule": "nope.invalid", "kind": "domain", "addresses": [], "error": "no such name"},
+                {"rule": "10.0.0.0/8", "kind": "address"},
+            ],
+            "applied": ["151.101.0.223:443/tcp", "10.0.0.0/8"],
+            "refresh_interval_secs": 30,
+            "hold_secs": 3600,
+        }
+        revisions = iter([2, 3])
+        puts = iter([httpx.Response(409, json={"error": "revision mismatch"}), httpx.Response(200, json={})])
+        server = Server(
+            {
+                f"GET {VM}/egress-policy": lambda _request: httpx.Response(200, json={"revision": next(revisions)}),
+                f"PUT {VM}/egress-policy": lambda _request: next(puts),
+                f"GET {VM}/egress-policy/resolved": json_response(200, resolved),
+            }
+        )
+        with server.client() as client:
+            egress = Sandbox(VM_ID, client).set_egress(["pypi.org:443", "nope.invalid", "10.0.0.0/8"])
+        self.assertEqual([body["expected_revision"] for body in server.bodies("PUT", f"{VM}/egress-policy")], [2, 3])
+        self.assertEqual(egress.allowlist, ["pypi.org:443", "nope.invalid", "10.0.0.0/8"])
+        self.assertEqual(egress.rules[0].addresses, ("151.101.0.223",))
+        self.assertEqual(egress.rules[1].error, "no such name")
+        self.assertEqual(egress.applied, ("151.101.0.223:443/tcp", "10.0.0.0/8"))
+        self.assertEqual((egress.refresh_interval, egress.hold, egress.revision), (30, 3600, 4))
+
+    def test_set_egress_reports_a_refused_policy(self) -> None:
+        server = Server(
+            {
+                f"GET {VM}/egress-policy": json_response(200, {"revision": 1}),
+                f"PUT {VM}/egress-policy": json_response(400, {"error": "wildcards are not supported"}),
+            }
+        )
+        with server.client() as client, self.assertRaisesRegex(TaritApiError, "wildcards"):
+            Sandbox(VM_ID, client).set_egress(["*.example.com"])
+        self.assertEqual(len(server.bodies("PUT", f"{VM}/egress-policy")), 1)
+
+
+class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_async_sandbox_has_the_same_behaviour(self) -> None:
+        body = sse(
+            ("start", {"pid": 7}),
+            ("stdout", {"data": "a"}),
+            ("exit", {"exit_code": 0, "timed_out": False, "duration_ms": 1}),
+        )
+        replies = iter(
+            [
+                httpx.Response(200, json=exec_result(stdout="ok")),
+                httpx.Response(200, content=body, headers={"Content-Type": "text/event-stream"}),
+                httpx.Response(200, json=exec_result(exit_code=None, pid=5)),
+            ]
+        )
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"DELETE {VM}": lambda _request: httpx.Response(204),
+                f"POST {VM}/exec": lambda _request: next(replies),
+                f"PUT {VM}/files": lambda request: httpx.Response(
+                    200, json={"path": "/a", "bytes_written": len(request.content)}
+                ),
+                f"GET {VM}/files": lambda _request: httpx.Response(200, content=b"data"),
+                f"POST {VM}/fork": json_response(
+                    200, {"source_vm_id": str(VM_ID), "vm": vm(CHILD_A), "vms": [vm(CHILD_A), vm(CHILD_B)]}
+                ),
+                f"POST {VM}/snapshot": json_response(200, {"snapshot_id": str(SNAPSHOT)}),
+                f"POST {VM}/rollback": json_response(200, vm()),
+            }
+        )
+        async with (
+            server.async_client() as client,
+            await AsyncSandbox.create(idle_timeout=30, client=client) as sandbox,
+        ):
+            self.assertEqual((await sandbox.run("true", check=True)).stdout, "ok")
+            events = [event async for event in sandbox.stream("true")]
+            self.assertEqual(events, [Started(7), Stdout("a"), Exited(0, False, 1)])
+            self.assertEqual(await sandbox.spawn("sleep 9"), 5)
+            self.assertEqual(await sandbox.files.write("/a", b"data"), 4)
+            self.assertEqual(await sandbox.files.read_text("/a"), "data")
+            children = await sandbox.fork_many(2)
+            self.assertEqual([child.id for child in children], [CHILD_A, CHILD_B])
+            checkpoint = await sandbox.checkpoint()
+            self.assertEqual((await sandbox.rollback(checkpoint)).status, "running")
+        self.assertEqual(server.requests[-1].method, "DELETE")
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"idle_timeout_secs": 30}])
+
+    async def test_gather_runs_commands_concurrently(self) -> None:
+        server = Server(
+            {
+                f"POST {VM}/exec": lambda request: httpx.Response(
+                    200, json=exec_result(stdout=json.loads(request.content)["command"])
+                )
+            }
+        )
+        async with server.async_client() as client:
+            sandbox = AsyncSandbox(VM_ID, client)
+            results = await asyncio.gather(*(sandbox.run(f"job {index}") for index in range(4)))
+        self.assertEqual([result.stdout for result in results], [f"job {index}" for index in range(4)])
+
+
+if __name__ == "__main__":
+    unittest.main()
