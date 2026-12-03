@@ -116,8 +116,8 @@ Set these once per node. The production setup in
   `TARIT_VM_JAIL_BASE` on persistent storage at the same paths. Re-adoption
   reads them.
 
-taritd starts each VMM in its own process group, so a signal to taritd's group
-does not reach VMs. On start it re-adopts each VMM it finds, after checking the
+With reaping off, taritd starts each VMM in its own process group, so a signal
+to taritd's group does not reach VMs. On start it re-adopts each VMM it finds, after checking the
 process, its socket, its cgroup, its network allocation and that it answers;
 the log shows `re-adopted running VM after restart` for each. A VM that fails
 those checks is stopped and marked `error`.

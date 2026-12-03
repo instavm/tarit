@@ -145,13 +145,18 @@ fn open_inherited_kvm() -> Result<File, OrchError> {
     Ok(file)
 }
 
-fn vmm_command(program: &Path, jailed: bool) -> Command {
+fn vmm_command(program: &Path, jailed: bool, outlives_taritd: bool) -> Command {
     let mut command = Command::new(program);
-    // Each VMM leads its own process group, so a signal sent to taritd's group
-    // (Ctrl-C in a terminal, or a supervisor that signals the group) cannot
-    // stop VMs that taritd would otherwise leave running across a restart.
-    // taritd still stops a VMM directly, by pidfd or PID.
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    // When VMs outlive taritd (TARIT_REAP_ON_SHUTDOWN=false), each VMM leads
+    // its own process group, so a signal sent to taritd's group (Ctrl-C in a
+    // terminal, or a script or supervisor that signals the group) cannot stop
+    // VMs taritd means to leave running. When taritd reaps its VMs, they stay
+    // in its group: a group kill after taritd itself is stuck or gone still
+    // stops them, as test harnesses and terminals expect. Either way taritd
+    // stops a VMM directly, by pidfd or PID.
+    if outlives_taritd {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    }
     command.env_clear();
     // serve uses env_logger and supports these two device/boot tuning switches.
     for name in [
@@ -6317,7 +6322,11 @@ impl VmmSupervisor {
             (None, _) => configured_vmm_path(&self.config.vmm_bin),
         };
         let mut command = match program {
-            Ok(program) => vmm_command(&program, runtime.jail.is_some()),
+            Ok(program) => vmm_command(
+                &program,
+                runtime.jail.is_some(),
+                !self.config.reap_on_shutdown,
+            ),
             Err(error) => {
                 drop(boot_gate);
                 drop(overlay_writer.take());
@@ -10980,6 +10989,26 @@ mod tests {
     }
 
     #[test]
+    fn vmms_leave_taritds_process_group_only_when_they_outlive_it() {
+        let own_group = unsafe { libc::getpgrp() };
+        for outlives_taritd in [true, false] {
+            let mut child = vmm_command(Path::new("/bin/sleep"), false, outlives_taritd)
+                .arg("5")
+                .spawn()
+                .unwrap();
+            let pid = child.id() as libc::pid_t;
+            let group = unsafe { libc::getpgid(pid) };
+            child.kill().unwrap();
+            child.wait().unwrap();
+            if outlives_taritd {
+                assert_eq!(group, pid, "a VMM that outlives taritd leads its own group");
+            } else {
+                assert_eq!(group, own_group, "a reaped VMM stays in taritd's group");
+            }
+        }
+    }
+
+    #[test]
     fn vmm_child_environment_is_allowlisted() {
         const SECRET: &str = "TARIT_TEST_SENTINEL_SECRET";
         if std::env::var_os(SECRET).is_none() {
@@ -11000,7 +11029,7 @@ mod tests {
             return;
         }
         for (jailed, tmp) in [(true, "/tmp"), (false, "/daemon/tmp")] {
-            let output = vmm_command(Path::new("/usr/bin/env"), jailed)
+            let output = vmm_command(Path::new("/usr/bin/env"), jailed, false)
                 .output()
                 .unwrap();
             assert!(output.status.success());
