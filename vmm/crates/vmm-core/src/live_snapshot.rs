@@ -343,7 +343,16 @@ pub struct LiveSnapshotOutput {
 /// Copy one contiguous half-open PFN run. Dirty bitmaps are ordered, so a
 /// guest rewriting a large buffer should cost one positioned write per run,
 /// not one syscall and one filesystem extent update per 4 KiB page.
-fn copy_page_run(mem: &GuestMemory, dest: &File, start_pfn: u64, end_pfn: u64) -> Result<u64> {
+///
+/// `reader` is the lazy-RAM reader for the whole pass (see
+/// [`copy_dirty_pages`]); `None` reads through the mapping.
+pub(crate) fn copy_page_run(
+    mem: &GuestMemory,
+    reader: Option<&crate::snapshot_memory::LazySnapshotReader>,
+    dest: &File,
+    start_pfn: u64,
+    end_pfn: u64,
+) -> Result<u64> {
     let pages = end_pfn
         .checked_sub(start_pfn)
         .ok_or_else(|| VmmError::Memory("dirty page run is reversed".into()))?;
@@ -365,11 +374,17 @@ fn copy_page_run(mem: &GuestMemory, dest: &File, start_pfn: u64, end_pfn: u64) -
         .map_err(|_| VmmError::Memory("guest page offset does not fit usize".into()))?;
     let len = usize::try_from(len)
         .map_err(|_| VmmError::Memory("dirty page run length does not fit usize".into()))?;
-    // SAFETY: GuestMemory guarantees this mapping for `size_bytes`; the range
-    // was checked above and the file write does not retain the pointer.
-    let src = unsafe { std::slice::from_raw_parts(mem.as_ptr().add(offset), len) };
-    dest.write_all_at(src, gpa)
-        .map_err(|error| VmmError::Snapshot(format!("write staged RAM at {gpa:#x}: {error}")))?;
+    // SAFETY: the checked range lies inside GuestMemory's live mapping. The
+    // lazy reader below never dereferences its missing pages.
+    let source = unsafe { std::slice::from_raw_parts(mem.as_ptr(), mem.size_bytes as usize) };
+    const CHUNK: usize = 2 * 1024 * 1024;
+    for start in (offset..offset + len).step_by(CHUNK) {
+        let end = (start + CHUNK).min(offset + len);
+        let bytes = crate::snapshot_memory::read_snapshot_bytes(source, reader, start, end)?;
+        dest.write_all_at(&bytes, start as u64).map_err(|error| {
+            VmmError::Snapshot(format!("write staged RAM at {start:#x}: {error}"))
+        })?;
+    }
     Ok(pages)
 }
 
@@ -500,6 +515,12 @@ fn write_lazy_restored_pages(
 
 /// Copy every page named by `dirty` into the staged file.
 fn copy_dirty_pages(mem: &GuestMemory, dest: &File, dirty: &DirtyBitmap) -> Result<u64> {
+    // One page map for the pass, read under the caller's discard fence: a
+    // page cannot leave it before the copy except by a discard, which the
+    // fence excludes. Unreadable (a jail without /proc): `None`, and the
+    // runs are read through the mapping as before.
+    let reader = crate::snapshot_memory::LazySnapshotReader::new(mem);
+    let reader = reader.as_ref();
     let mut copied = 0u64;
     let max_pfn = mem.size_bytes / PAGE_SIZE;
     let mut run_start = None;
@@ -515,7 +536,7 @@ fn copy_dirty_pages(mem: &GuestMemory, dest: &File, dirty: &DirtyBitmap) -> Resu
         match run_start {
             Some(_) if pfn == run_end => run_end += 1,
             Some(start) => {
-                copied += copy_page_run(mem, dest, start, run_end)?;
+                copied += copy_page_run(mem, reader, dest, start, run_end)?;
                 run_start = Some(pfn);
                 run_end = pfn + 1;
             }
@@ -526,7 +547,7 @@ fn copy_dirty_pages(mem: &GuestMemory, dest: &File, dirty: &DirtyBitmap) -> Resu
         }
     }
     if let Some(start) = run_start {
-        copied += copy_page_run(mem, dest, start, run_end)?;
+        copied += copy_page_run(mem, reader, dest, start, run_end)?;
     }
     Ok(copied)
 }

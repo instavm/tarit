@@ -246,6 +246,84 @@ impl LazyPageDiscard {
         Ok(())
     }
 
+    /// Copy snapshot-visible bytes without faulting missing guest pages in.
+    /// `guest` is the live guest RAM this restore serves; resident pages are
+    /// copied from it. `populated` must describe present OR swapped pages
+    /// while discard is excluded by snapshot_fence (or all guest/device
+    /// workers are paused). Resident/swapped pages contain current guest
+    /// writes; missing discarded pages are zero, and other missing pages come
+    /// from the verified source, read only for the integrity chunks that have
+    /// such a page.
+    pub fn read_snapshot_range(
+        &self,
+        guest: &[u8],
+        offset: usize,
+        out: &mut [u8],
+        populated: &[bool],
+    ) -> Result<(), UffdRestoreError> {
+        const PAGE: usize = 4096;
+        if guest.as_ptr() as usize != self.guest_base || guest.len() != self.guest_len {
+            return Err(UffdRestoreError::Uffd(
+                "snapshot read from memory this restore does not serve".into(),
+            ));
+        }
+        let end = offset
+            .checked_add(out.len())
+            .filter(|end| *end <= self.guest_len)
+            .ok_or_else(|| UffdRestoreError::Uffd("snapshot read beyond guest RAM".into()))?;
+        if populated.len() != self.guest_len / PAGE {
+            return Err(UffdRestoreError::Uffd(
+                "snapshot population map length mismatch".into(),
+            ));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        let chunk = self.untouched_chunk();
+        let first_chunk = offset / chunk * chunk;
+        let source_chunks = {
+            let discarded = self
+                .discarded_pages
+                .lock()
+                .map_err(|_| UffdRestoreError::Uffd("discard bitmap lock poisoned".into()))?;
+            (first_chunk..end)
+                .step_by(chunk)
+                .filter(|&at| {
+                    let from = at.max(offset);
+                    let to = (at + chunk).min(end);
+                    (from / PAGE..to.div_ceil(PAGE))
+                        .any(|page| !populated[page] && !discarded[page])
+                })
+                .collect::<Vec<_>>()
+        };
+        out.fill(0);
+        if !source_chunks.is_empty() {
+            let mut bytes = vec![0; chunk.min(self.guest_len)];
+            for at in source_chunks {
+                let chunk_end = (at + chunk).min(self.guest_len);
+                self.read_untouched(at, &mut bytes[..chunk_end - at])?;
+                let from = at.max(offset);
+                let to = chunk_end.min(end);
+                out[from - offset..to - offset].copy_from_slice(&bytes[from - at..to - at]);
+            }
+        }
+        // Never touch a missing page: doing so would allocate a zero page for
+        // a balloon discard and undo the host-memory reclaim.
+        for (page, present) in populated
+            .iter()
+            .enumerate()
+            .take(end.div_ceil(PAGE))
+            .skip(offset / PAGE)
+        {
+            if *present {
+                let from = (page * PAGE).max(offset);
+                let to = ((page + 1) * PAGE).min(end);
+                out[from - offset..to - offset].copy_from_slice(&guest[from..to]);
+            }
+        }
+        Ok(())
+    }
+
     /// Put the snapshot bytes behind untouched guest RAM `offset..offset +
     /// len` into `dest` at `dest_offset` by sharing the snapshot file's
     /// blocks (a reflink) instead of writing them. Each chunk is first

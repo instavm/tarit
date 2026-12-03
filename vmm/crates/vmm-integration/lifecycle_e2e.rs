@@ -43,9 +43,12 @@ fn e2e_boot_snapshot_restore() {
     let snap_size = std::fs::metadata(&snap_path).map(|m| m.len()).unwrap_or(0);
     eprintln!("Snapshot: {snap_ms}ms, {snap_size} bytes");
 
-    // 3. Restore.
+    // 3. Restore. One controller owns one VM: restore into a second, empty
+    // controller. The source keeps running: stopping it would delete the
+    // disk overlay the restore seeds its private upper from.
+    let restored = VmmController::new();
     let t2 = Instant::now();
-    controller
+    restored
         .restore(
             &snap_path,
             Some(
@@ -56,12 +59,40 @@ fn e2e_boot_snapshot_restore() {
         )
         .expect("restore");
     assert_guest_exec(
-        &controller,
+        &restored,
         "bash -c 'echo lifecycle-restore-ok'",
         "lifecycle-restore-ok",
     );
     let restore_ms = t2.elapsed().as_millis();
     eprintln!("Restore: {restore_ms}ms");
+
+    // 3b. A second restore into the occupied controller is refused and leaves
+    // the running guest alone. The proof file is written after the snapshot,
+    // so it survives only if the snapshot was not restored over this guest.
+    assert_guest_exec(
+        &restored,
+        "bash -c 'echo slot-owner > /tmp/restore-slot-proof && sync && echo proof-written'",
+        "proof-written",
+    );
+    let occupied = restored
+        .restore(
+            &snap_path,
+            Some(
+                private_overlay_path("lifecycle-occupied")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        )
+        .expect_err("restore into an occupied controller must be refused");
+    assert!(
+        occupied.to_string().contains("VM already exists"),
+        "unexpected occupied-restore error: {occupied}"
+    );
+    assert_guest_exec(
+        &restored,
+        "bash -c 'cat /tmp/restore-slot-proof'",
+        "slot-owner",
+    );
 
     // 4. Verify the snapshot file is valid (read header + check magic).
     let snap_bytes = std::fs::read(&snap_path).unwrap();
@@ -85,6 +116,7 @@ fn e2e_boot_snapshot_restore() {
     );
 
     // 5. Cleanup.
+    restored.stop().ok();
     controller.stop().ok();
     let _ = std::fs::remove_file(&snap_path);
 
@@ -139,7 +171,10 @@ fn stability_soak_10_cycles() {
         );
         let snap_path = controller.snapshot(false).expect("snapshot");
         retain_snapshot(&controller, &snap_path);
-        controller
+        // Restore into a second controller while the source still owns the
+        // disk overlay the restore seeds from.
+        let restored = VmmController::new();
+        restored
             .restore(
                 &snap_path,
                 Some(
@@ -150,10 +185,11 @@ fn stability_soak_10_cycles() {
             )
             .expect("restore");
         assert_guest_exec(
-            &controller,
+            &restored,
             "bash -c 'echo soak-restore-ok'",
             "soak-restore-ok",
         );
+        restored.stop().ok();
         controller.stop().ok();
         let _ = std::fs::remove_file(&snap_path);
         eprintln!("soak cycle {i}: OK");
