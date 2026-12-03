@@ -2081,21 +2081,11 @@ fn can_set_any_owner() -> bool {
     if unsafe { libc::geteuid() } != 0 {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    {
-        let full = |path: &str| std::fs::read_to_string(path).is_ok_and(|map| maps_every_id(&map));
-        full("/proc/self/uid_map") && full("/proc/self/gid_map")
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // User-namespace ID maps are Linux-specific; root on other Unix hosts
-        // can preserve image owners without /proc/self/{uid,gid}_map.
-        true
-    }
+    let full = |path: &str| std::fs::read_to_string(path).is_ok_and(|map| maps_every_id(&map));
+    full("/proc/self/uid_map") && full("/proc/self/gid_map")
 }
 
 /// A `uid_map`/`gid_map` that maps IDs 0..2^32-1 onto themselves.
-#[cfg(any(target_os = "linux", test))]
 fn maps_every_id(map: &str) -> bool {
     let fields: Vec<&str> = map.split_whitespace().collect();
     fields == ["0", "0", "4294967295"]
