@@ -22,6 +22,10 @@ class Snapshot:
         size_bytes (int | Unset):
         memory_mib (int | Unset):
         vcpus (int | Unset):
+        parent_snapshot_id (UUID | Unset): The snapshot the source VM descended from when this one was taken (the one it
+            was last restored from, rolled back to, or snapshotted at). When that snapshot has been deleted this is its
+            nearest surviving ancestor. Absent for the first snapshot of a VM that was not restored from one.
+        name (str | Unset): The label given when the snapshot was taken.
     """
 
     snapshot_id: UUID
@@ -30,6 +34,8 @@ class Snapshot:
     size_bytes: int | Unset = UNSET
     memory_mib: int | Unset = UNSET
     vcpus: int | Unset = UNSET
+    parent_snapshot_id: UUID | Unset = UNSET
+    name: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         snapshot_id = str(self.snapshot_id)
@@ -43,6 +49,12 @@ class Snapshot:
         memory_mib = self.memory_mib
 
         vcpus = self.vcpus
+
+        parent_snapshot_id: str | Unset = UNSET
+        if not isinstance(self.parent_snapshot_id, Unset):
+            parent_snapshot_id = str(self.parent_snapshot_id)
+
+        name = self.name
 
         field_dict: dict[str, Any] = {}
 
@@ -59,6 +71,10 @@ class Snapshot:
             field_dict["memory_mib"] = memory_mib
         if vcpus is not UNSET:
             field_dict["vcpus"] = vcpus
+        if parent_snapshot_id is not UNSET:
+            field_dict["parent_snapshot_id"] = parent_snapshot_id
+        if name is not UNSET:
+            field_dict["name"] = name
 
         return field_dict
 
@@ -77,6 +93,15 @@ class Snapshot:
 
         vcpus = d.pop("vcpus", UNSET)
 
+        _parent_snapshot_id = d.pop("parent_snapshot_id", UNSET)
+        parent_snapshot_id: UUID | Unset
+        if isinstance(_parent_snapshot_id, Unset):
+            parent_snapshot_id = UNSET
+        else:
+            parent_snapshot_id = UUID(_parent_snapshot_id)
+
+        name = d.pop("name", UNSET)
+
         snapshot = cls(
             snapshot_id=snapshot_id,
             source_vm_id=source_vm_id,
@@ -84,6 +109,8 @@ class Snapshot:
             size_bytes=size_bytes,
             memory_mib=memory_mib,
             vcpus=vcpus,
+            parent_snapshot_id=parent_snapshot_id,
+            name=name,
         )
 
         return snapshot

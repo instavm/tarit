@@ -22,10 +22,18 @@ uvx --from "openapi-python-client==$PYTHON_CLIENT_VERSION" openapi-python-client
   --fail-on-warning
 install -m 0644 "$ROOT/sdk/python-high-level/high_level.py" \
   "$ROOT/sdk/python/tarit_sdk/high_level.py"
+install -m 0644 "$ROOT/sdk/python-high-level/sandbox.py" \
+  "$ROOT/sdk/python/tarit_sdk/sandbox.py"
 install -m 0644 "$ROOT/LICENSE" "$ROOT/sdk/python/LICENSE"
 install -m 0644 "$ROOT/LICENSE" "$ROOT/sdk/typescript/LICENSE"
 uvx --from "ruff==$RUFF_VERSION" ruff check --fix-only "$ROOT/sdk/python"
 uvx --from "ruff==$RUFF_VERSION" ruff format "$ROOT/sdk/python"
+
+# Strict Python callers have historically received UnexpectedStatus on a fleet outage.
+git -C "$ROOT" apply "$ROOT/sdk/python-snapshot-compat.patch"
+# The generator reads every 200 as JSON. A streamed exec answers with
+# text/event-stream, which the spec types as a string.
+git -C "$ROOT" apply "$ROOT/sdk/python-exec-stream.patch"
 
 find "$ROOT/sdk/typescript/src/generated" -mindepth 1 -delete 2>/dev/null || true
 npx --yes \

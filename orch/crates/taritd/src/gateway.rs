@@ -52,10 +52,82 @@ pub(crate) async fn run(state: AppState, listener: TcpListener) -> Result<()> {
     );
 
     let mut server = GatewayServer { state };
-    server
-        .run_on_socket(config, &listener)
+    serve_ssh(config, &listener, &mut server)
         .await
         .context("SSH gateway server")
+}
+
+async fn serve_ssh(
+    config: Arc<server::Config>,
+    listener: &TcpListener,
+    server: &mut GatewayServer,
+) -> std::io::Result<()> {
+    // Closing this sender when the listener task stops also disconnects existing
+    // sessions, as russh's convenience server does on shutdown.
+    let (shutdown, _) = tokio::sync::watch::channel(());
+    loop {
+        let (socket, peer) = accept_with_retry(|| listener.accept()).await?;
+        let handler = server.new_client(Some(peer));
+        let config = Arc::clone(&config);
+        let mut shutdown = shutdown.subscribe();
+        tokio::spawn(async move {
+            if config.nodelay {
+                if let Err(error) = socket.set_nodelay(true) {
+                    tracing::warn!(%error, "SSH TCP_NODELAY failed");
+                }
+            }
+            let session = tokio::select! {
+                _ = shutdown.changed() => return,
+                result = server::run_stream(config, socket, handler) => match result {
+                    Ok(session) => session,
+                    Err(error) => {
+                        tracing::debug!(%error, "SSH gateway connection setup failed");
+                        return;
+                    }
+                }
+            };
+            let handle = session.handle();
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    let _ = handle.disconnect(russh::Disconnect::ByApplication, "gateway stopped".into(), "".into()).await;
+                }
+                result = session => {
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "SSH gateway session closed");
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn accept_with_retry<T, F, Fut>(mut accept: F) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut delay = std::time::Duration::from_millis(100);
+    loop {
+        match accept().await {
+            Ok(connection) => return Ok(connection),
+            Err(error) => {
+                // An invalid listener requires supervisor intervention. Pending
+                // connection errors and temporary resource exhaustion do not.
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EOPNOTSUPP)
+                ) || matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                ) {
+                    return Err(error);
+                }
+                tracing::warn!(%error, ?delay, "SSH accept failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(1));
+            }
+        }
+    }
 }
 
 fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey> {
@@ -223,41 +295,12 @@ impl GatewayHandler {
             }
         }
     }
-}
 
-impl Drop for GatewayHandler {
-    fn drop(&mut self) {
-        for (_, mut state) in self.channels.drain() {
-            if let Some(task) = state.vmm_task.take() {
-                task.abort();
-            }
-        }
-    }
-}
-
-impl server::Handler for GatewayHandler {
-    type Error = russh::Error;
-
-    /// Answer every offered key the same way. Whether a key is registered is
-    /// looked up only once the client has signed with it (`auth_publickey`),
-    /// so an offer, which needs no private key, cannot be used to find out
-    /// which public keys some tenant has registered.
-    async fn auth_publickey_offered(
-        &mut self,
-        user: &str,
-        _key: &PublicKey,
-    ) -> Result<server::Auth, Self::Error> {
-        if parse_target_vm_id(user).is_err() {
-            return Ok(server::Auth::reject());
-        }
-        Ok(server::Auth::Accept)
-    }
-
-    async fn auth_publickey(
+    async fn authorize_verified_key(
         &mut self,
         user: &str,
         key: &PublicKey,
-    ) -> Result<server::Auth, Self::Error> {
+    ) -> Result<server::Auth, russh::Error> {
         let vm_id = match parse_target_vm_id(user) {
             Ok(vm_id) => vm_id,
             Err(msg) => {
@@ -310,14 +353,50 @@ impl server::Handler for GatewayHandler {
             }
         }
     }
+}
+
+impl Drop for GatewayHandler {
+    fn drop(&mut self) {
+        for (_, mut state) in self.channels.drain() {
+            if let Some(task) = state.vmm_task.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+impl server::Handler for GatewayHandler {
+    type Error = russh::Error;
+
+    /// Answer every offered key the same way. Whether a key is registered is
+    /// looked up only once the client has signed with it (`auth_publickey`),
+    /// so an offer, which needs no private key, cannot be used to find out
+    /// which public keys some tenant has registered.
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        _key: server::PublicKeyOffer<'_>,
+    ) -> Result<server::Auth, Self::Error> {
+        Ok(auth_publickey_offer(user))
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<server::Auth, Self::Error> {
+        self.authorize_verified_key(user, key.public_key).await
+    }
 
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.channels.insert(channel.id(), ChannelState::default());
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -446,6 +525,16 @@ impl Default for ChannelState {
     }
 }
 
+// Only the username influences an unsigned offer; tenant-key lookup occurs
+// only once russh verifies possession of the private key.
+fn auth_publickey_offer(user: &str) -> server::Auth {
+    if parse_target_vm_id(user).is_ok() {
+        server::Auth::Accept
+    } else {
+        server::Auth::reject()
+    }
+}
+
 fn parse_target_vm_id(user: &str) -> Result<Uuid, String> {
     Uuid::parse_str(user).map_err(|_| "SSH username must be the target VM UUID".to_string())
 }
@@ -470,7 +559,7 @@ async fn lookup_active_key(
     // A public key may legitimately be registered by several tenants. Resolve
     // the requested VM first; another tenant's later registration must never
     // change the identity selected for this connection.
-    let Some(owner_key) = vm_owner_key(state, vm_id).await? else {
+    let Some(owner_key) = ssh_vm_owner(state, vm_id).await? else {
         return Ok(None);
     };
     let store = Arc::clone(&state.store);
@@ -515,14 +604,9 @@ async fn attach_authorized_pty(
     // PTY to that record's owner too.
     authorize_vm_owner(state, auth).await?;
 
-    crate::ops::ensure_active_local_for_owner(state, auth.vm_id, &auth.owner_key).await?;
-
-    let supervisor = Arc::clone(&state.supervisor);
-    let vm_id = auth.vm_id;
-    let stream =
-        tokio::task::spawn_blocking(move || supervisor.attach_pty(vm_id, cols, rows, shell))
-            .await
-            .map_err(|e| OrchError::Internal(format!("attach PTY join: {e}")))??;
+    let authorised =
+        crate::ops::ensure_active_local_for_owner(state, auth.vm_id, &auth.owner_key).await?;
+    let stream = crate::pty::attach_bound_pty(state, authorised, cols, rows, shell).await?;
     Ok((stream, permit))
 }
 
@@ -530,7 +614,7 @@ async fn attach_authorized_pty(
 /// activating it. Missing and foreign VMs return the same error.
 async fn authorize_vm_owner(state: &AppState, auth: &Authenticated) -> Result<(), OrchError> {
     let not_found = || OrchError::NotFound(format!("vm {} not found", auth.vm_id));
-    let owner_key = vm_owner_key(state, auth.vm_id).await?;
+    let owner_key = ssh_vm_owner(state, auth.vm_id).await?;
     if owner_key.as_deref() != Some(auth.owner_key.as_str()) {
         tracing::warn!(
             vm_id = %auth.vm_id,
@@ -542,25 +626,25 @@ async fn authorize_vm_owner(state: &AppState, auth: &Authenticated) -> Result<()
     Ok(())
 }
 
-async fn vm_owner_key(state: &AppState, vm_id: Uuid) -> Result<Option<String>, OrchError> {
+async fn ssh_vm_owner(state: &AppState, vm_id: Uuid) -> Result<Option<String>, OrchError> {
     let not_found = || OrchError::NotFound(format!("vm {vm_id} not found"));
-    match local_vm_record(state, vm_id) {
-        Ok(record) => Ok(record.owner_key),
+    let record = match local_vm_record(state, vm_id) {
+        Ok(record) => record,
         Err(OrchError::NotFound(_)) => {
-            let Some(fleet) = state.fleet.as_ref() else {
-                return Err(not_found());
-            };
-            Ok(fleet
-                .get_vm(vm_id)
-                .await
-                .map_err(|error| match error {
-                    tarit_fleet::FleetError::NotFound => not_found(),
-                    other => OrchError::Internal(format!("read fleet VM owner: {other}")),
-                })?
-                .owner_key)
+            let fleet = state.fleet.as_ref().ok_or_else(not_found)?;
+            fleet.get_vm(vm_id).await.map_err(|error| match error {
+                tarit_fleet::FleetError::NotFound => not_found(),
+                other => OrchError::Internal(format!("read fleet VM owner: {other}")),
+            })?
         }
-        Err(error) => Err(error),
-    }
+        Err(error) => return Err(error),
+    };
+    Ok(record.owner_key.filter(|owner| {
+        state
+            .config
+            .api_keys
+            .native_shell_allowed_for_owner(owner, record.api_key_id.as_deref())
+    }))
 }
 
 /// Validate an SSH channel's command and reserve the same global, tenant, and
@@ -768,13 +852,154 @@ mod tests {
     use crate::pty::PtyRegistry;
     use crate::scheduler::Scheduler;
     use crate::supervisor::VmmSupervisor;
-    use chrono::Utc;
     use russh::keys::{EcdsaCurve, HashAlg};
-    use russh::server::Handler as _;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Mutex, RwLock};
     use tarit_store::Store;
+    use tarit_types::Timestamp;
+
+    #[tokio::test]
+    async fn transient_accept_failures_back_off_then_accept_a_real_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(async move {
+            accept_with_retry(|| {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let listener = &listener;
+                async move {
+                    match call {
+                        0 => Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+                        1 => Err(std::io::Error::from_raw_os_error(libc::ECONNABORTED)),
+                        _ => listener.accept().await,
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(300),
+            "two transient errors must back off instead of busy-looping"
+        );
+        socket.write_all(b"SSH-2.0-retry-test\r\n").await.unwrap();
+        let mut banner = [0; 20];
+        client.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-2.0-retry-test\r\n");
+        assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn ssh_accept_loop_authenticates_opens_channel_and_disconnects_on_shutdown() {
+        let state = test_state();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            struct TrustTestKey;
+            impl russh::client::Handler for TrustTestKey {
+                type Error = russh::Error;
+                async fn check_server_key(
+                    &mut self,
+                    _: &russh::keys::PublicKeyOrCertificate,
+                ) -> Result<bool, Self::Error> {
+                    Ok(true)
+                }
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let key =
+                PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
+            let config = Arc::new(server::Config {
+                keys: vec![key],
+                ..Default::default()
+            });
+            let auth_key =
+                PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
+            let vm_id = Uuid::new_v4();
+            insert_vm_record(&state, vm_id, "tenant-a");
+            state
+                .store
+                .lock()
+                .unwrap()
+                .insert_ssh_key(&SshKeyRecord {
+                    id: Uuid::new_v4(),
+                    owner_key: "tenant-a".into(),
+                    fingerprint: public_key_fingerprint_sha256(auth_key.public_key()).unwrap(),
+                    public_key: auth_key.public_key().to_openssh().unwrap(),
+                    key_type: "ssh-ed25519".into(),
+                    created_at: Timestamp::now(),
+                    is_active: true,
+                })
+                .unwrap();
+            let server = tokio::spawn(async move {
+                serve_ssh(config, &listener, &mut GatewayServer { state }).await
+            });
+            let mut client = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                russh::client::connect(
+                    Arc::new(russh::client::Config::default()),
+                    address,
+                    TrustTestKey,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let user = vm_id.to_string();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                assert!(!client.authenticate_none(&user).await.unwrap().success());
+                let authentication = client
+                    .authenticate_publickey(
+                        &user,
+                        russh::keys::PrivateKeyWithHashAlg::new(Arc::new(auth_key), None),
+                    )
+                    .await
+                    .unwrap();
+                assert!(authentication.success());
+                client
+                    .channel_open_session()
+                    .await
+                    .unwrap()
+                    .close()
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+            server.abort();
+            let _ = server.await;
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !client.is_closed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn invalid_ssh_listener_error_is_terminal() {
+        let mut calls = 0;
+        let error = accept_with_retry(|| {
+            calls += 1;
+            std::future::ready(Err::<(), _>(std::io::Error::from_raw_os_error(libc::EBADF)))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(calls, 1);
+    }
 
     const ED25519_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g test@example";
     const ED25519_FINGERPRINT: &str = "SHA256:mKqU+0K8OhKmA8bBQi9Rz0Q5l7/g160hIP+rJYSTNj4";
@@ -827,7 +1052,7 @@ mod tests {
                 fingerprint,
                 public_key: ED25519_KEY.into(),
                 key_type: "ssh-ed25519".into(),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 is_active: true,
             })
             .unwrap();
@@ -840,11 +1065,113 @@ mod tests {
             .unwrap();
 
         let auth = runtime
-            .block_on(handler.auth_publickey(&vm_id.to_string(), &key))
+            .block_on(handler.authorize_verified_key(&vm_id.to_string(), &key))
             .unwrap();
 
         assert!(matches!(auth, server::Auth::Accept));
         assert_eq!(handler.auth.as_ref().unwrap().owner_key, "test-owner");
+    }
+
+    #[test]
+    fn queued_ssh_attach_is_bound_to_the_authorised_vm() {
+        let state = test_state();
+        let id = Uuid::new_v4();
+        insert_vm_record(&state, id, "tenant-a");
+        let auth = authenticated("tenant-a", id);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let authorised = runtime.block_on(async {
+            authorize_vm_owner(&state, &auth).await.unwrap();
+            crate::ops::ensure_active_local_for_owner(&state, id, &auth.owner_key)
+                .await
+                .unwrap()
+        });
+        crate::pty::check_attach_refuses_reassigned_id(&state, authorised, &runtime);
+    }
+
+    #[test]
+    fn service_tenant_vms_refuse_ssh_unless_service_shells_are_enabled() {
+        let key = PublicKey::from_openssh(ED25519_KEY).unwrap();
+        let fingerprint = public_key_fingerprint_sha256(&key).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let alice_key_id = ApiKeyRegistry::from_plaintext_entries(vec![(
+            "alice-key".into(),
+            "svc.alice".into(),
+            ApiRole::User,
+            0,
+        )])
+        .unwrap()
+        .resolve("alice-key")
+        .unwrap()
+        .api_key_id;
+        let service_key_id = "service:abc/svc.alice";
+        // svc.bob acts only through the service key; svc.alice also has her
+        // own user key.
+        for (shells_enabled, owner, vm_key_id, accepted) in [
+            (false, "svc.bob", None, false),
+            (false, "svc.bob", Some("other-key-id"), false),
+            (true, "svc.bob", None, true),
+            (false, "test-owner", None, true),
+            (false, "test-owner", Some(service_key_id), false),
+            // A direct tenant's own VM stays reachable over SSH.
+            (false, "svc.alice", Some(alice_key_id.as_str()), true),
+            (false, "svc.alice", None, true),
+            // A VM a service request created for her does not.
+            (false, "svc.alice", Some(service_key_id), false),
+            (true, "svc.alice", Some(service_key_id), true),
+        ] {
+            let mut state = test_state();
+            state.config.api_keys = ApiKeyRegistry::from_plaintext_entries(vec![
+                ("tenant-a-key".into(), "tenant-a".into(), ApiRole::User, 1),
+                ("alice-key".into(), "svc.alice".into(), ApiRole::User, 0),
+                ("service-key".into(), "svc".into(), ApiRole::Service, 0),
+            ])
+            .unwrap()
+            .with_service_shell_access(shells_enabled);
+            // A key registered for the tenant earlier must not open a shell.
+            state
+                .store
+                .lock()
+                .unwrap()
+                .insert_ssh_key(&SshKeyRecord {
+                    id: Uuid::new_v4(),
+                    owner_key: owner.into(),
+                    fingerprint: fingerprint.clone(),
+                    public_key: ED25519_KEY.into(),
+                    key_type: "ssh-ed25519".into(),
+                    created_at: Timestamp::now(),
+                    is_active: true,
+                })
+                .unwrap();
+            let vm_id = Uuid::new_v4();
+            insert_vm_record(&state, vm_id, owner);
+            if let Some(vm_key_id) = vm_key_id {
+                state
+                    .vm_cache
+                    .write()
+                    .unwrap()
+                    .get_mut(&vm_id)
+                    .unwrap()
+                    .api_key_id = Some(vm_key_id.into());
+            }
+            let mut handler = GatewayHandler::new(state, None);
+
+            let auth = runtime
+                .block_on(handler.authorize_verified_key(&vm_id.to_string(), &key))
+                .unwrap();
+
+            assert_eq!(
+                matches!(auth, server::Auth::Accept),
+                accepted,
+                "{owner} {vm_key_id:?} enabled={shells_enabled}"
+            );
+            assert_eq!(handler.auth.is_some(), accepted);
+        }
     }
 
     fn authenticated(tenant: &str, vm_id: Uuid) -> Authenticated {
@@ -856,7 +1183,7 @@ mod tests {
     }
 
     fn insert_vm_record(state: &AppState, id: Uuid, tenant: &str) {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let record = VmRecord {
             id,
             host_id: state.config.host_id.clone(),
@@ -1035,7 +1362,7 @@ mod tests {
                 fingerprint: ED25519_FINGERPRINT.into(),
                 public_key: ED25519_KEY.into(),
                 key_type: "ssh-ed25519".into(),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 is_active: true,
             })
             .unwrap();
@@ -1058,29 +1385,16 @@ mod tests {
                 fingerprint: ED25519_FINGERPRINT.into(),
                 public_key: ED25519_KEY.into(),
                 key_type: "ssh-ed25519".into(),
-                created_at: Utc::now() + chrono::Duration::seconds(1),
+                created_at: Timestamp::now() + time::SignedDuration::seconds(1),
                 is_active: true,
             })
             .unwrap();
         let mut handler = GatewayHandler::new(state, None);
         let vm = vm_id.to_string();
 
-        let offered = |handler: &mut GatewayHandler, user: &str, key: &PublicKey| {
-            runtime
-                .block_on(handler.auth_publickey_offered(user, key))
-                .unwrap()
-        };
-        assert_eq!(
-            offered(&mut handler, &vm, &registered),
-            server::Auth::Accept
-        );
-        assert_eq!(
-            offered(&mut handler, &vm, &other),
-            server::Auth::Accept,
-            "an unregistered key gets the same answer as a registered one"
-        );
+        assert_eq!(auth_publickey_offer(&vm), server::Auth::Accept);
         assert_ne!(
-            offered(&mut handler, "root", &registered),
+            auth_publickey_offer("root"),
             server::Auth::Accept,
             "the user must name a VM"
         );
@@ -1088,7 +1402,9 @@ mod tests {
 
         // Only a signed attempt is checked against the registry.
         let signed = |handler: &mut GatewayHandler, key: &PublicKey| {
-            runtime.block_on(handler.auth_publickey(&vm, key)).unwrap()
+            runtime
+                .block_on(handler.authorize_verified_key(&vm, key))
+                .unwrap()
         };
         assert_ne!(signed(&mut handler, &other), server::Auth::Accept);
         assert!(handler.auth.is_none());
@@ -1165,9 +1481,12 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
+            async_execution_limits: Default::default(),
             execution_retention_hours: 24,
             max_concurrent_snapshots: 2,
             api_requests_per_second: 10_000,
@@ -1195,6 +1514,7 @@ mod tests {
             share_token_ttl_secs: 300,
             share_connect_timeout_ms: 10_000,
             share_idle_timeout_secs: 300,
+            share_private_forward_headers: None,
         };
         let store = Arc::new(Mutex::new(Store::open(":memory:").unwrap()));
         let shares = crate::shares::ShareRepository::new(Arc::clone(&store), None);
@@ -1212,6 +1532,9 @@ mod tests {
             lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
             terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
             pty_registry: Arc::new(PtyRegistry::default()),
+            activity: Default::default(),
+            agent_limits: Default::default(),
+            egress_names: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

@@ -21,6 +21,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_memory_backend::dirty::SoftwareDirtyBitmap;
 
@@ -41,12 +42,16 @@ const MAX_PENDING_RX: usize = 4096;
 /// Maximum active stream connections for this device. One vsock device maps to
 /// one guest, so this bounds guest-controlled REQUEST fan-out.
 const MAX_CONNECTIONS: usize = 1024;
+const HOST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const VIRTIO_MMIO_INT_VRING: u32 = 0x01;
 const VSOCK_FEATURES_LOW: u32 = 0;
 const VSOCK_FEATURES_HIGH: u32 = 1;
 const DEFAULT_BUF_ALLOC: u32 = 256 * 1024;
 const MAX_PACKET_BYTES: usize = 64 * 1024;
 const HOST_READ_CHUNK: usize = 4096;
+// Bound each nonblocking drain, including repeated EINTR/short-write retries,
+// while holding the connection lock. A later host pump continues the drain.
+const MAX_HOST_WRITE_ATTEMPTS: usize = 16;
 const HOST_EPHEMERAL_PORT_START: u32 = 49152;
 const HOST_EPHEMERAL_PORT_END: u32 = 65535;
 
@@ -161,6 +166,10 @@ pub trait HostVsockStream: Read + Write + Send {}
 impl<T: Read + Write + Send> HostVsockStream for T {}
 
 pub trait HostVsockListener: Send + Sync {
+    fn allows_connection(&self, _source_port: u32, _destination_port: u32) -> bool {
+        true
+    }
+
     fn connect(&self, port: u32) -> io::Result<Box<dyn HostVsockStream>>;
 }
 
@@ -171,7 +180,20 @@ struct UdsHostListener {
 
 #[cfg(unix)]
 impl HostVsockListener for UdsHostListener {
-    fn connect(&self, _port: u32) -> io::Result<Box<dyn HostVsockStream>> {
+    fn allows_connection(&self, source_port: u32, destination_port: u32) -> bool {
+        // Linux requires initial-user-namespace CAP_NET_BIND_SERVICE to bind
+        // these source ports. Guest root/the kernel remain trusted; ordinary
+        // guest processes must not impersonate the privileged exec agent.
+        (1..=1023).contains(&source_port) && destination_port == 1024
+    }
+
+    fn connect(&self, port: u32) -> io::Result<Box<dyn HostVsockStream>> {
+        if port != 1024 {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "not the exec channel",
+            ));
+        }
         let stream = UnixStream::connect(&self.path)?;
         stream.set_nonblocking(true)?;
         Ok(Box::new(stream))
@@ -275,7 +297,36 @@ struct Connection {
     peer_buf_alloc: u32,
     peer_fwd_cnt: u32,
     fwd_cnt: u32,
+    credit_update_pending: bool,
+    pending_host_write: VecDeque<u8>,
+    shutdown_pending: Option<u32>,
     established: bool,
+    handshake_deadline: Option<Instant>,
+}
+
+impl Connection {
+    fn flush_host_writes(&mut self) -> io::Result<()> {
+        for _ in 0..MAX_HOST_WRITE_ATTEMPTS {
+            if self.pending_host_write.is_empty() {
+                break;
+            }
+            let (front, _) = self.pending_host_write.as_slices();
+            match self.stream.write(front) {
+                Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
+                Ok(n) => {
+                    self.pending_host_write.drain(..n);
+                    // Credit is freed only by bytes the host actually accepted,
+                    // never by bytes merely copied out of the guest TX queue.
+                    self.fwd_cnt = self.fwd_cnt.wrapping_add(n as u32);
+                    self.credit_update_pending = true;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct VirtioVsockMmio {
@@ -448,6 +499,8 @@ impl VirtioVsockMmio {
     pub fn connect_guest_stream(&self, guest_port: u32) -> io::Result<UnixStream> {
         self.ensure_operational()
             .map_err(|_| io::Error::other("virtio-vsock requires reset"))?;
+        self.expire_handshakes_at(Instant::now())
+            .map_err(|_| io::Error::other("virtio-vsock requires reset"))?;
         if self
             .try_lock_state(&self.connections, "connections")
             .map_err(|_| io::Error::other("virtio-vsock requires reset"))?
@@ -495,7 +548,11 @@ impl VirtioVsockMmio {
                     peer_buf_alloc: DEFAULT_BUF_ALLOC,
                     peer_fwd_cnt: 0,
                     fwd_cnt: 0,
+                    credit_update_pending: false,
+                    pending_host_write: VecDeque::new(),
+                    shutdown_pending: None,
                     established: false,
+                    handshake_deadline: Some(Instant::now() + HOST_HANDSHAKE_TIMEOUT),
                 },
             );
             (key, port)
@@ -577,28 +634,20 @@ impl VirtioVsockMmio {
     /// raised just before the snapshot captured the vCPUs exists nowhere
     /// else, and the guest would wait for it forever. The guest reads the
     /// status before acting, so a repeated interrupt is harmless.
-    pub fn reassert_pending_interrupt(&self) {
+    pub fn reassert_pending_interrupt(&self) -> MmioWriteResult {
         #[cfg(target_os = "linux")]
-        {
-            if self.interrupt_status.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            if let Ok(guard) = self.try_lock_state(&self.irq_evt, "irq_evt") {
-                if let Some(evt) = guard.as_ref() {
-                    let _ = evt.write(1);
-                }
+        if self.interrupt_status.load(Ordering::SeqCst) != 0 {
+            if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
+                super::signal_irq(evt).map_err(crate::bus::MmioError::Interrupt)?;
             }
         }
+        Ok(())
     }
 
     fn trigger_interrupt(&self) -> MmioWriteResult {
         self.interrupt_status
             .fetch_or(VIRTIO_MMIO_INT_VRING, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
-        if let Some(evt) = self.try_lock_state(&self.irq_evt, "irq_evt")?.as_ref() {
-            let _ = evt.write(1);
-        }
-        Ok(())
+        self.reassert_pending_interrupt()
     }
 
     fn queue_config(&self, idx: usize) -> Result<Option<QueueConfig>, MmioError> {
@@ -704,6 +753,7 @@ impl VirtioVsockMmio {
 
     pub fn process_rx_queue(&self) -> Result<usize, MmioError> {
         self.ensure_operational()?;
+        self.queue_pending_credit_updates()?;
         let mem = match self.try_lock_state(&self.guest_mem, "guest_mem")?.clone() {
             Some(mem) => mem,
             None => return Ok(0),
@@ -744,17 +794,33 @@ impl VirtioVsockMmio {
                         return None;
                     }
                 };
-                let packet = match packet {
+                let mut packet = match packet {
                     Some(packet) => packet,
                     None => return None,
                 };
-                let bytes = packet.to_bytes();
                 let Some(cap) = writable
                     .iter()
                     .try_fold(0usize, |acc, (_, len)| acc.checked_add(*len as usize))
                 else {
                     return Some(0);
                 };
+                // Linux posts receive buffers that include the transport header,
+                // and may be smaller than one host read. Stream RW payloads can
+                // span packets: retain the tail at the queue head until delivered.
+                let payload_len = if packet.header.op == op::RW && !packet.data.is_empty() {
+                    if cap <= VSOCK_HEADER_LEN {
+                        return Some(0);
+                    }
+                    packet.data.len().min(cap - VSOCK_HEADER_LEN)
+                } else {
+                    packet.data.len()
+                };
+                // `packet` is already this closure's own copy of the queue head,
+                // so truncate it in place rather than cloning it again.
+                let full_len = packet.data.len();
+                packet.data.truncate(payload_len);
+                packet.header.len = payload_len as u32;
+                let bytes = packet.to_bytes();
                 if cap < bytes.len() {
                     return Some(0);
                 }
@@ -763,7 +829,14 @@ impl VirtioVsockMmio {
                 }
                 match self.try_lock_state(&self.pending_rx, "pending_rx") {
                     Ok(mut pending) => {
-                        pending.pop_front();
+                        if payload_len < full_len {
+                            if let Some(remainder) = pending.front_mut() {
+                                remainder.data.drain(..payload_len);
+                                remainder.header.len = remainder.data.len() as u32;
+                            }
+                        } else {
+                            pending.pop_front();
+                        }
                     }
                     Err(_) => {
                         processing_failed = true;
@@ -772,7 +845,7 @@ impl VirtioVsockMmio {
                 }
                 self.rx_packets.fetch_add(1, Ordering::Relaxed);
                 self.rx_bytes
-                    .fetch_add(packet.data.len() as u64, Ordering::Relaxed);
+                    .fetch_add(payload_len as u64, Ordering::Relaxed);
                 Some(bytes.len() as u32)
             });
 
@@ -794,8 +867,46 @@ impl VirtioVsockMmio {
         }
     }
 
+    fn expire_handshakes_at(&self, now: Instant) -> Result<usize, MmioError> {
+        let expired = {
+            let mut connections = self.try_lock_state(&self.connections, "connections")?;
+            let expired: Vec<_> = connections
+                .iter()
+                .filter_map(|(key, conn)| {
+                    (!conn.established
+                        && conn
+                            .handshake_deadline
+                            .is_some_and(|deadline| now >= deadline))
+                    .then_some((*key, conn.fwd_cnt))
+                })
+                .collect();
+            for (key, _) in &expired {
+                connections.remove(key);
+            }
+            if expired.is_empty() {
+                return Ok(0);
+            }
+            // Same connections -> pending_rx ordering as REQUEST processing.
+            // Remove an undelivered REQUEST before queuing its terminal reset.
+            let mut pending = self.try_lock_state(&self.pending_rx, "pending_rx")?;
+            pending.retain(|packet| {
+                !expired.iter().any(|(key, _)| {
+                    packet.header.dst_cid == key.guest_cid
+                        && packet.header.dst_port == key.guest_port
+                        && packet.header.src_port == key.host_port
+                })
+            });
+            expired
+        };
+        for (key, fwd_cnt) in &expired {
+            self.enqueue_rx(host_packet(*key, op::RST, 0, Vec::new(), *fwd_cnt))?;
+        }
+        Ok(expired.len())
+    }
+
     pub fn pump_host_streams(&self) -> Result<usize, MmioError> {
         self.ensure_operational()?;
+        self.expire_handshakes_at(Instant::now())?;
         let mut packets = Vec::new();
         let mut closed = Vec::new();
         {
@@ -804,25 +915,47 @@ impl VirtioVsockMmio {
                 if !conn.established {
                     continue;
                 }
-                let mut buf = [0u8; HOST_READ_CHUNK];
-                match conn.stream.read(&mut buf) {
-                    Ok(0) => {
-                        // The host end closed: it will neither send nor
-                        // receive. SEND is what tells the guest no more data
-                        // is coming (POLLRDHUP); RCV alone left a guest
-                        // blocked on the stream unaware the host had gone.
+                if conn.flush_host_writes().is_err() {
+                    packets.push(host_packet(*key, op::RST, 0, Vec::new(), conn.fwd_cnt));
+                    closed.push(*key);
+                    continue;
+                }
+                if let Some(flags) = conn.shutdown_pending {
+                    if conn.pending_host_write.is_empty() {
                         packets.push(host_packet(
                             *key,
                             op::SHUTDOWN,
-                            shutdown_flags::RCV | shutdown_flags::SEND,
+                            flags,
                             Vec::new(),
                             conn.fwd_cnt,
                         ));
                         closed.push(*key);
                     }
+                    continue;
+                }
+                let mut buf = [0u8; HOST_READ_CHUNK];
+                match conn.stream.read(&mut buf) {
+                    Ok(0) => {
+                        // The host stopped producing data. Preserve accepted
+                        // guest output until it drains, then report closure.
+                        // SEND lets a guest blocked on read observe EOF.
+                        let flags = shutdown_flags::RCV | shutdown_flags::SEND;
+                        if conn.pending_host_write.is_empty() {
+                            packets.push(host_packet(
+                                *key,
+                                op::SHUTDOWN,
+                                flags,
+                                Vec::new(),
+                                conn.fwd_cnt,
+                            ));
+                            closed.push(*key);
+                        } else {
+                            conn.shutdown_pending = Some(flags);
+                        }
+                    }
                     Ok(n) => {
-                        // NB: fwd_cnt must be the count of bytes we've received
-                        // from the guest (updated in handle_rw), NOT host→guest
+                        // NB: fwd_cnt counts bytes actually forwarded from
+                        // the guest into the host stream, NOT host→guest
                         // bytes. Sending host→guest bytes here made fwd_cnt exceed
                         // the guest's tx_cnt, an impossible credit value that made
                         // the guest reject the packet. Leave fwd_cnt as-is.
@@ -861,6 +994,33 @@ impl VirtioVsockMmio {
         }
     }
 
+    fn queue_pending_credit_updates(&self) -> MmioWriteResult {
+        // Keep the same connections -> pending_rx order everywhere these locks
+        // overlap. Never call RX processing while holding either lock.
+        let mut connections = self.try_lock_state(&self.connections, "connections")?;
+        let mut pending = self.try_lock_state(&self.pending_rx, "pending_rx")?;
+        for (key, conn) in connections.iter_mut() {
+            if !conn.credit_update_pending {
+                continue;
+            }
+            if pending.len() >= MAX_PENDING_RX {
+                // Unlike disposable queue overflow, lost credit can block a
+                // quiet guest forever. Keep one coalesced retry per connection;
+                // the host pump retries even when it has no inbound data.
+                break;
+            }
+            pending.push_back(host_packet(
+                *key,
+                op::CREDIT_UPDATE,
+                0,
+                Vec::new(),
+                conn.fwd_cnt,
+            ));
+            conn.credit_update_pending = false;
+        }
+        Ok(())
+    }
+
     fn enqueue_rx(&self, packet: VsockPacket) -> MmioWriteResult {
         let mut q = self.try_lock_state(&self.pending_rx, "pending_rx")?;
         if q.len() >= MAX_PENDING_RX {
@@ -894,7 +1054,7 @@ impl VirtioVsockMmio {
     }
 
     fn handle_request(&self, header: VsockPacketHeader) -> MmioWriteResult {
-        if header.dst_cid != VSOCK_HOST_CID {
+        if header.dst_cid != VSOCK_HOST_CID || header.src_cid != self.guest_cid {
             return self.enqueue_rx(self.reply_packet(&header, op::RST, 0, Vec::new(), 0));
         }
 
@@ -905,6 +1065,9 @@ impl VirtioVsockMmio {
             return self.enqueue_rx(self.reply_packet(&header, op::RST, 0, Vec::new(), 0));
         };
 
+        if !listener.allows_connection(header.src_port, header.dst_port) {
+            return self.enqueue_rx(self.reply_packet(&header, op::RST, 0, Vec::new(), 0));
+        }
         let key = key_from_guest(&header);
         {
             let connections = self.try_lock_state(&self.connections, "connections")?;
@@ -937,7 +1100,11 @@ impl VirtioVsockMmio {
                         peer_buf_alloc: header.buf_alloc,
                         peer_fwd_cnt: header.fwd_cnt,
                         fwd_cnt: 0,
+                        credit_update_pending: false,
+                        pending_host_write: VecDeque::new(),
+                        shutdown_pending: None,
                         established: true,
+                        handshake_deadline: None,
                     },
                 );
                 log::info!(
@@ -958,6 +1125,7 @@ impl VirtioVsockMmio {
             .get_mut(&key)
         {
             conn.established = true;
+            conn.handshake_deadline = None;
             conn.peer_buf_alloc = header.buf_alloc;
             conn.peer_fwd_cnt = header.fwd_cnt;
             log::info!(
@@ -965,6 +1133,10 @@ impl VirtioVsockMmio {
                 header.dst_port,
                 header.src_port
             );
+        } else {
+            // A delayed response must not leave a peer believing an expired
+            // host handshake established a usable connection.
+            return self.enqueue_rx(self.reply_packet(&header, op::RST, 0, Vec::new(), 0));
         }
         Ok(())
     }
@@ -972,18 +1144,25 @@ impl VirtioVsockMmio {
     fn handle_rw(&self, header: VsockPacketHeader, data: &[u8]) -> MmioWriteResult {
         let key = key_from_guest(&header);
         let mut reset = false;
+        let mut fwd_cnt = 0;
         {
             let mut connections = self.try_lock_state(&self.connections, "connections")?;
             if let Some(conn) = connections.get_mut(&key) {
-                log::debug!("vsock: guest→host {} bytes (RW)", data.len());
-                if let Err(err) = conn.stream.write_all(data) {
-                    log::debug!("vsock write to host stream failed: {err}");
+                // The peer can have at most our advertised credit outstanding.
+                // A compliant sender fills this buffer, then waits for actual
+                // host writes to return credit. Exceeding it is a protocol error.
+                if conn.shutdown_pending.is_some()
+                    || data.len() > DEFAULT_BUF_ALLOC as usize - conn.pending_host_write.len()
+                {
                     reset = true;
+                } else {
+                    conn.pending_host_write.extend(data);
+                    if let Err(error) = conn.flush_host_writes() {
+                        log::debug!("vsock write to host stream failed: {error}");
+                        reset = true;
+                    }
                 }
-                // We forwarded `data.len()` bytes from the guest to the host
-                // application; advance fwd_cnt so our credit updates to the guest
-                // reflect the freed receive-buffer space (vsock flow control).
-                conn.fwd_cnt = conn.fwd_cnt.wrapping_add(data.len() as u32);
+                fwd_cnt = conn.fwd_cnt;
                 conn.peer_buf_alloc = header.buf_alloc;
                 conn.peer_fwd_cnt = header.fwd_cnt;
             } else {
@@ -994,7 +1173,7 @@ impl VirtioVsockMmio {
             }
         }
         if reset {
-            self.enqueue_rx(self.reply_packet(&header, op::RST, 0, Vec::new(), 0))?;
+            self.enqueue_rx(self.reply_packet(&header, op::RST, 0, Vec::new(), fwd_cnt))?;
         }
         Ok(())
     }
@@ -1022,9 +1201,22 @@ impl VirtioVsockMmio {
     }
 
     fn handle_shutdown(&self, header: VsockPacketHeader) -> MmioWriteResult {
-        self.try_lock_state(&self.connections, "connections")?
-            .remove(&key_from_guest(&header));
-        self.enqueue_rx(self.reply_packet(&header, op::SHUTDOWN, header.flags, Vec::new(), 0))
+        let key = key_from_guest(&header);
+        let mut connections = self.try_lock_state(&self.connections, "connections")?;
+        if let Some(conn) = connections.get_mut(&key) {
+            if !conn.pending_host_write.is_empty() {
+                // TX descriptors are already consumed. Drain accepted bytes
+                // before acknowledging closure and dropping their ownership.
+                conn.shutdown_pending = Some(header.flags);
+                return Ok(());
+            }
+        }
+        let fwd_cnt = connections
+            .remove(&key)
+            .map(|conn| conn.fwd_cnt)
+            .unwrap_or(0);
+        drop(connections);
+        self.enqueue_rx(self.reply_packet(&header, op::SHUTDOWN, header.flags, Vec::new(), fwd_cnt))
     }
 
     fn handle_rst(&self, header: VsockPacketHeader) -> MmioWriteResult {
@@ -1233,7 +1425,15 @@ impl MmioDevice for VirtioVsockMmio {
         Ok(val as u64)
     }
 
-    fn mmio_write(&self, off: u64, val: u64, _len: u8) -> MmioWriteResult {
+    fn mmio_write(&self, off: u64, val: u64, len: u8) -> MmioWriteResult {
+        // Virtio MMIO control registers require aligned 32-bit accesses
+        // (Virtio 1.2, 4.2.2.2). KVM's u32 ioeventfd only catches that width:
+        // malformed notifications otherwise reach the confined vCPU thread,
+        // where processing TX could attempt a forbidden host socket connect.
+        // Reject before acquiring queue locks or changing transport state.
+        if len != 4 || !off.is_multiple_of(4) {
+            return Err(MmioError::Device);
+        }
         let val = val as u32;
         if self.is_failed() && !(off == reg::STATUS && val == 0) {
             return Err(MmioError::Device);
@@ -1413,6 +1613,8 @@ mod tests {
     struct FakeStreamState {
         inbound: VecDeque<u8>,
         outbound: Vec<u8>,
+        write_error: Option<ErrorKind>,
+        write_steps: VecDeque<io::Result<usize>>,
     }
 
     #[derive(Clone)]
@@ -1440,7 +1642,16 @@ mod tests {
 
     impl Write for FakeStream {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.state.lock().unwrap().outbound.extend_from_slice(buf);
+            let mut state = self.state.lock().unwrap();
+            if let Some(step) = state.write_steps.pop_front() {
+                let n = step?.min(buf.len());
+                state.outbound.extend_from_slice(&buf[..n]);
+                return Ok(n);
+            }
+            if let Some(kind) = state.write_error {
+                return Err(io::Error::from(kind));
+            }
+            state.outbound.extend_from_slice(buf);
             Ok(buf.len())
         }
 
@@ -1572,13 +1783,7 @@ mod tests {
         )
     }
 
-    fn submit_tx(
-        dev: &VirtioVsockMmio,
-        mem: &Arc<GuestMemoryMmap>,
-        head_idx: u16,
-        avail_idx: u16,
-        packet: &VsockPacket,
-    ) {
+    fn publish_tx(mem: &Arc<GuestMemoryMmap>, head_idx: u16, avail_idx: u16, packet: &VsockPacket) {
         let bytes = packet.to_bytes();
         let pkt_addr = TX_BUF + head_idx as u64 * 0x1000;
         mem.write_slice(&bytes, GuestAddress(pkt_addr)).unwrap();
@@ -1605,6 +1810,16 @@ mod tests {
             GuestAddress(TX_AVAIL),
         )
         .unwrap();
+    }
+
+    fn submit_tx(
+        dev: &VirtioVsockMmio,
+        mem: &Arc<GuestMemoryMmap>,
+        head_idx: u16,
+        avail_idx: u16,
+        packet: &VsockPacket,
+    ) {
+        publish_tx(mem, head_idx, avail_idx, packet);
         dev.mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, 4)
             .unwrap();
     }
@@ -1620,6 +1835,100 @@ mod tests {
                 .unwrap();
         }
         VsockPacket { header, data }
+    }
+
+    #[test]
+    fn malformed_control_writes_preserve_pending_tx_and_transport_state() {
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let mem = new_mem();
+        setup_queues(&dev, &mem, 4);
+        let listener = Arc::new(FakeListener {
+            connects: AtomicUsize::new(0),
+            state: Arc::new(Mutex::new(FakeStreamState::default())),
+        });
+        dev.set_host_listener(listener.clone());
+        publish_tx(&mem, 0, 0, &guest_packet(5000, op::REQUEST, &[]));
+        for width in [0, 1, 2, 3, 5, 8, 16] {
+            assert!(dev
+                .mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, width)
+                .is_err());
+            assert!(dev.mmio_write(reg::STATUS, 0, width).is_err());
+        }
+        assert!(dev
+            .mmio_write(reg::QUEUE_NOTIFY + 1, QUEUE_TX as u64, 4)
+            .is_err());
+        assert_eq!(listener.connects.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(dev.notify_count.load(Ordering::Relaxed), 0);
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(TX_USED + 2)).unwrap(), 0);
+        assert!(Persist::try_save(&dev).is_ok());
+        // A valid notification still consumes precisely the preserved request.
+        dev.mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, 4)
+            .unwrap();
+        assert_eq!(listener.connects.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(TX_USED + 2)).unwrap(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn malformed_notify_survives_real_vcpu_seccomp_and_preserves_socket_request() {
+        const CHILD_ENV: &str = "VMM_VSOCK_MMIO_SECCOMP_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "virtio::vsock::tests::malformed_notify_survives_real_vcpu_seccomp_and_preserves_socket_request", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .spawn().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "seccomp child failed: {status}");
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    let _ = child.wait();
+                    panic!("malformed notify killed or wedged confined worker");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let dev = Arc::new(VirtioVsockMmio::new(7, GUEST_CID));
+        let mem = new_mem();
+        setup_queues(&dev, &mem, 4);
+        dev.set_host_listener(Arc::new(UdsHostListener { path }));
+        // The control socket admits only privileged guest source ports (what
+        // guest root and the agent use); others are reset without connect().
+        publish_tx(&mem, 0, 0, &guest_packet(1023, op::REQUEST, &[]));
+        let confined = dev.clone();
+        std::thread::spawn(move || {
+            vmm_jailer::seccomp::SeccompProfile::vcpu()
+                .install()
+                .unwrap();
+            for width in [1, 2, 8] {
+                assert!(confined
+                    .mmio_write(reg::QUEUE_NOTIFY, QUEUE_TX as u64, width)
+                    .is_err());
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(
+            Persist::try_save(dev.as_ref()).is_ok(),
+            "queue locks remain usable"
+        );
+        assert_eq!(
+            dev.process_tx_queue().unwrap(),
+            1,
+            "pump context drains preserved request"
+        );
+        assert!(
+            listener.accept().is_ok(),
+            "normal host socket connection succeeds"
+        );
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(TX_USED + 2)).unwrap(), 1);
     }
 
     #[test]
@@ -1747,6 +2056,58 @@ mod tests {
     }
 
     #[test]
+    fn rx_splits_stream_payload_to_guest_capacity_without_losing_tail_or_order() {
+        let mem = new_mem();
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let bufs = setup_queues(&dev, &mem, 4);
+        // Model Linux's sub-page RX buffers, including the 44-byte header.
+        for (i, buf) in bufs.iter().enumerate() {
+            mem.write_obj(
+                Descriptor {
+                    addr: *buf,
+                    len: 3000,
+                    flags: desc_flags::WRITE,
+                    next: 0,
+                },
+                GuestAddress(RX_DESC + i as u64 * std::mem::size_of::<Descriptor>() as u64),
+            )
+            .unwrap();
+        }
+        let key = ConnectionKey {
+            guest_cid: GUEST_CID,
+            guest_port: GUEST_PORT,
+            host_port: SERVICE_PORT,
+        };
+        let data: Vec<u8> = (0..8192).map(|i| i as u8).collect();
+        dev.enqueue_rx(host_packet(key, op::RW, 0, data.clone(), 123))
+            .unwrap();
+        dev.enqueue_rx(host_packet(key, op::CREDIT_UPDATE, 0, Vec::new(), 456))
+            .unwrap();
+        mem.write_obj(1u16, GuestAddress(RX_AVAIL + 2)).unwrap();
+        assert_eq!(dev.process_rx_queue().unwrap(), 1);
+        assert_eq!(
+            dev.pending_rx.lock().unwrap().front().unwrap().data.len(),
+            8192 - (3000 - VSOCK_HEADER_LEN)
+        );
+        mem.write_obj(4u16, GuestAddress(RX_AVAIL + 2)).unwrap();
+        assert_eq!(dev.process_rx_queue().unwrap(), 3);
+        let mut received = Vec::new();
+        for buf in &bufs[..3] {
+            let packet = read_rx_packet(&mem, *buf);
+            assert_eq!(packet.header.op, op::RW);
+            assert_eq!(packet.header.fwd_cnt, 123);
+            assert!(packet.data.len() <= 3000 - VSOCK_HEADER_LEN);
+            received.extend(packet.data);
+        }
+        assert_eq!(received, data);
+        let credit = read_rx_packet(&mem, bufs[3]);
+        assert_eq!(credit.header.op, op::CREDIT_UPDATE);
+        assert_eq!(credit.header.fwd_cnt, 456);
+        assert!(dev.pending_rx.lock().unwrap().is_empty());
+        assert_eq!(dev.rx_bytes.load(Ordering::Relaxed), 8192);
+    }
+
+    #[test]
     fn stream_handshake_rw_shutdown_and_rst() {
         let mem = new_mem();
         let dev = VirtioVsockMmio::new(7, GUEST_CID);
@@ -1798,14 +2159,17 @@ mod tests {
         assert_eq!(state.lock().unwrap().outbound, b"ping");
 
         assert_eq!(dev.pump_host_streams().unwrap(), 1);
-        let rw = read_rx_packet(&mem, rx_bufs[1]);
+        let update = read_rx_packet(&mem, rx_bufs[1]);
+        assert_eq!(update.header.op, op::CREDIT_UPDATE);
+        assert_eq!(update.header.fwd_cnt, 4);
+        let rw = read_rx_packet(&mem, rx_bufs[2]);
         assert_eq!(rw.header.op, op::RW);
         assert_eq!(rw.data, b"pong");
 
         let mut shutdown = guest_packet(GUEST_PORT, op::SHUTDOWN, &[]);
         shutdown.header.flags = shutdown_flags::RCV | shutdown_flags::SEND;
         submit_tx(&dev, &mem, 3, 3, &shutdown);
-        let shutdown_reply = read_rx_packet(&mem, rx_bufs[2]);
+        let shutdown_reply = read_rx_packet(&mem, rx_bufs[3]);
         assert_eq!(shutdown_reply.header.op, op::SHUTDOWN);
         assert_eq!(shutdown_reply.header.flags, shutdown.header.flags);
         assert!(dev.connections.lock().unwrap().is_empty());
@@ -1818,7 +2182,7 @@ mod tests {
             &guest_packet(GUEST_PORT + 1, op::REQUEST, &[]),
         );
         assert_eq!(listener.connects.load(AtomicOrdering::Relaxed), 2);
-        let second_response = read_rx_packet(&mem, rx_bufs[3]);
+        let second_response = read_rx_packet(&mem, rx_bufs[4]);
         assert_eq!(second_response.header.op, op::RESPONSE);
         submit_tx(
             &dev,
@@ -1832,7 +2196,7 @@ mod tests {
         let tx_used_idx: u16 = mem.read_obj(GuestAddress(TX_USED + 2)).unwrap();
         assert_eq!(tx_used_idx, 6);
         let rx_used_idx: u16 = mem.read_obj(GuestAddress(RX_USED + 2)).unwrap();
-        assert_eq!(rx_used_idx, 4);
+        assert_eq!(rx_used_idx, 5);
         let used: UsedElem = mem.read_obj(GuestAddress(RX_USED + 4)).unwrap();
         assert_eq!(used.id, 0);
     }
@@ -1969,6 +2333,85 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unanswered_host_handshake_expires_and_closes_stream_without_stale_request() {
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let mut host = dev.connect_guest_stream(1025).unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (key, deadline) = {
+            let table = dev.connections.lock().unwrap();
+            let (key, connection) = table.iter().next().unwrap();
+            (*key, connection.handshake_deadline.unwrap())
+        };
+        assert_eq!(
+            dev.expire_handshakes_at(deadline - Duration::from_nanos(1))
+                .unwrap(),
+            0
+        );
+        assert_eq!(dev.expire_handshakes_at(deadline).unwrap(), 1);
+        assert!(dev.connections.lock().unwrap().is_empty());
+        assert_eq!(host.read(&mut [0; 1]).unwrap(), 0);
+        let pending = dev.pending_rx.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].header.op, op::RST);
+        drop(pending);
+        assert_eq!(
+            dev.expire_handshakes_at(deadline + HOST_HANDSHAKE_TIMEOUT)
+                .unwrap(),
+            0
+        );
+        let late = VsockPacketHeader {
+            src_cid: key.guest_cid,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: key.guest_port,
+            dst_port: key.host_port,
+            len: 0,
+            type_: packet_type::STREAM,
+            op: op::RESPONSE,
+            flags: 0,
+            buf_alloc: DEFAULT_BUF_ALLOC,
+            fwd_cnt: 0,
+        };
+        dev.handle_response(late).unwrap();
+        assert!(dev.connections.lock().unwrap().is_empty());
+        assert_eq!(
+            dev.pending_rx.lock().unwrap().back().unwrap().header.op,
+            op::RST
+        );
+        let _replacement = dev.connect_guest_stream(1025).unwrap();
+        assert_eq!(dev.connections.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timely_host_handshake_response_cancels_expiry() {
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let _host = dev.connect_guest_stream(1025).unwrap();
+        let request = dev.pending_rx.lock().unwrap()[0].header;
+        dev.handle_response(VsockPacketHeader {
+            src_cid: request.dst_cid,
+            dst_cid: request.src_cid,
+            src_port: request.dst_port,
+            dst_port: request.src_port,
+            op: op::RESPONSE,
+            ..request
+        })
+        .unwrap();
+        assert_eq!(
+            dev.expire_handshakes_at(Instant::now() + HOST_HANDSHAKE_TIMEOUT * 2)
+                .unwrap(),
+            0
+        );
+        assert_eq!(dev.connections.lock().unwrap().len(), 1);
+        assert!(dev
+            .connections
+            .lock()
+            .unwrap()
+            .values()
+            .all(|conn| conn.established && conn.handshake_deadline.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn host_initiated_stream_queues_request_and_waits_for_response() {
         let mem = new_mem();
         let dev = VirtioVsockMmio::new(7, GUEST_CID);
@@ -2093,6 +2536,411 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn exec_uds_bridge_requires_privileged_guest_source_and_exact_destination() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exec.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        dev.connect_uds(&path).unwrap();
+        for (source, destination, cid) in [
+            (49152, SERVICE_PORT, GUEST_CID),
+            (1024, SERVICE_PORT, GUEST_CID),
+            (0, SERVICE_PORT, GUEST_CID),
+            (1023, SERVICE_PORT + 1, GUEST_CID),
+            (1023, SERVICE_PORT, GUEST_CID + 1),
+        ] {
+            let mut packet = guest_packet(source, op::REQUEST, &[]);
+            packet.header.dst_port = destination;
+            packet.header.src_cid = cid;
+            dev.handle_request(packet.header).unwrap();
+            assert_eq!(
+                dev.pending_rx
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap()
+                    .header
+                    .op,
+                op::RST
+            );
+            assert!(dev.connections.lock().unwrap().is_empty());
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+        for source in [1023, 1] {
+            dev.handle_request(guest_packet(source, op::REQUEST, &[]).header)
+                .unwrap();
+            let (_accepted, _) = listener.accept().unwrap();
+            assert_eq!(
+                dev.pending_rx
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap()
+                    .header
+                    .op,
+                op::RESPONSE
+            );
+            dev.handle_rst(guest_packet(source, op::RST, &[]).header)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn guest_one_way_output_replenishes_credit_without_credit_requests() {
+        let mem = new_mem();
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        setup_queues(&dev, &mem, 1);
+        let state = Arc::new(Mutex::new(FakeStreamState::default()));
+        dev.set_host_listener(Arc::new(FakeListener {
+            state: state.clone(),
+            connects: AtomicUsize::new(0),
+        }));
+        submit_tx(
+            &dev,
+            &mem,
+            0,
+            0,
+            &guest_packet(GUEST_PORT, op::REQUEST, &[]),
+        );
+        assert_eq!(read_rx_packet(&mem, RX_BUF).header.op, op::RESPONSE);
+        let chunk = vec![0x5a; 2048];
+        let mut sent = 0u32;
+        let mut forwarded = 0u32;
+        for idx in 1u16..=512 {
+            assert!(sent.wrapping_sub(forwarded) + chunk.len() as u32 <= DEFAULT_BUF_ALLOC);
+            // Recycle the guest RX descriptor, as Linux does when consuming
+            // control packets. The host never sends application data back.
+            mem.write_obj(0u16, GuestAddress(RX_AVAIL + 4 + (idx % QSIZE) as u64 * 2))
+                .unwrap();
+            mem.write_obj(idx + 1, GuestAddress(RX_AVAIL + 2)).unwrap();
+            submit_tx(
+                &dev,
+                &mem,
+                0,
+                idx,
+                &guest_packet(GUEST_PORT, op::RW, &chunk),
+            );
+            sent += chunk.len() as u32;
+            let update = read_rx_packet(&mem, RX_BUF);
+            assert_eq!(update.header.op, op::CREDIT_UPDATE);
+            assert_eq!(update.header.src_port, SERVICE_PORT);
+            assert_eq!(update.header.dst_port, GUEST_PORT);
+            assert_eq!(update.header.buf_alloc, DEFAULT_BUF_ALLOC);
+            assert_eq!(update.header.fwd_cnt, sent);
+            forwarded = update.header.fwd_cnt;
+        }
+        assert_eq!(sent, 1024 * 1024);
+        assert_eq!(state.lock().unwrap().outbound, vec![0x5a; sent as usize]);
+    }
+
+    #[test]
+    fn credit_retry_survives_full_rx_queue_wraps_and_waits_for_guest_buffers() {
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let state = Arc::new(Mutex::new(FakeStreamState::default()));
+        dev.set_host_listener(Arc::new(FakeListener {
+            state,
+            connects: AtomicUsize::new(0),
+        }));
+        let packet = guest_packet(GUEST_PORT, op::REQUEST, &[]);
+        dev.handle_request(packet.header).unwrap();
+        let key = key_from_guest(&packet.header);
+        dev.connections
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .fwd_cnt = u32::MAX - 3;
+        while dev.pending_rx.lock().unwrap().len() < MAX_PENDING_RX {
+            dev.enqueue_rx(host_packet(key, op::RST, 0, Vec::new(), 0))
+                .unwrap();
+        }
+        dev.handle_rw(
+            guest_packet(GUEST_PORT, op::RW, b"abcdefgh").header,
+            b"abcdefgh",
+        )
+        .unwrap();
+        dev.process_rx_queue().unwrap();
+        assert_eq!(dev.pending_rx.lock().unwrap().len(), MAX_PENDING_RX);
+        assert!(
+            dev.connections
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .credit_update_pending
+        );
+        // Stand in for draining older packets, then retry with no RX buffers.
+        dev.pending_rx.lock().unwrap().clear();
+        let mem = new_mem();
+        setup_queues(&dev, &mem, 0);
+        dev.pump_host_streams().unwrap();
+        assert_eq!(dev.pending_rx.lock().unwrap().len(), 1);
+        assert_eq!(
+            dev.pending_rx
+                .lock()
+                .unwrap()
+                .front()
+                .unwrap()
+                .header
+                .fwd_cnt,
+            4
+        );
+        mem.write_obj(
+            Descriptor {
+                addr: RX_BUF,
+                len: 0x1000,
+                flags: desc_flags::WRITE,
+                next: 0,
+            },
+            GuestAddress(RX_DESC),
+        )
+        .unwrap();
+        mem.write_obj(0u16, GuestAddress(RX_AVAIL + 4)).unwrap();
+        mem.write_obj(1u16, GuestAddress(RX_AVAIL + 2)).unwrap();
+        dev.pump_host_streams().unwrap();
+        let update = read_rx_packet(&mem, RX_BUF);
+        assert_eq!(update.header.op, op::CREDIT_UPDATE);
+        assert_eq!(update.header.fwd_cnt, 4);
+        assert!(dev.pending_rx.lock().unwrap().is_empty());
+    }
+
+    fn connected_fake() -> (VirtioVsockMmio, Arc<Mutex<FakeStreamState>>, ConnectionKey) {
+        let dev = VirtioVsockMmio::new(7, GUEST_CID);
+        let state = Arc::new(Mutex::new(FakeStreamState::default()));
+        dev.set_host_listener(Arc::new(FakeListener {
+            state: state.clone(),
+            connects: AtomicUsize::new(0),
+        }));
+        let header = guest_packet(GUEST_PORT, op::REQUEST, &[]).header;
+        dev.handle_request(header).unwrap();
+        dev.pending_rx.lock().unwrap().clear();
+        (dev, state, key_from_guest(&header))
+    }
+
+    #[test]
+    fn short_writes_and_would_block_retain_order_and_only_credit_actual_writes() {
+        let (dev, state, key) = connected_fake();
+        state.lock().unwrap().write_steps = VecDeque::from([
+            Ok(3),
+            Err(io::Error::from(ErrorKind::Interrupted)),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+            Ok(2),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+        ]);
+        dev.handle_rw(
+            guest_packet(GUEST_PORT, op::RW, b"abcdefgh").header,
+            b"abcdefgh",
+        )
+        .unwrap();
+        assert_eq!(state.lock().unwrap().outbound, b"abc");
+        dev.handle_rw(guest_packet(GUEST_PORT, op::RW, b"ijkl").header, b"ijkl")
+            .unwrap();
+        assert_eq!(state.lock().unwrap().outbound, b"abcde");
+        // Credit generation must survive full RX while unwritten data remains.
+        while dev.pending_rx.lock().unwrap().len() < MAX_PENDING_RX {
+            dev.enqueue_rx(host_packet(key, op::RST, 0, Vec::new(), 0))
+                .unwrap();
+        }
+        for _ in 0..3 {
+            state.lock().unwrap().write_steps =
+                VecDeque::from([Ok(2), Err(io::Error::from(ErrorKind::WouldBlock))]);
+            dev.pump_host_streams().unwrap();
+            let forwarded = state.lock().unwrap().outbound.len();
+            let connections = dev.connections.lock().unwrap();
+            let conn = connections
+                .get(&key)
+                .expect("backpressure must preserve connection");
+            assert_eq!(conn.fwd_cnt as usize, forwarded);
+            assert_eq!(
+                conn.pending_host_write.iter().copied().collect::<Vec<_>>(),
+                b"abcdefghijkl"[forwarded..]
+            );
+            assert!(conn.credit_update_pending);
+        }
+        dev.pending_rx.lock().unwrap().clear();
+        dev.pump_host_streams().unwrap();
+        assert_eq!(state.lock().unwrap().outbound, b"abcdefghijkl");
+        let connections = dev.connections.lock().unwrap();
+        let conn = connections.get(&key).unwrap();
+        assert!(conn.pending_host_write.is_empty());
+        assert_eq!(conn.fwd_cnt, 12);
+        let pending = dev.pending_rx.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].header.op, op::CREDIT_UPDATE);
+        assert_eq!(pending[0].header.fwd_cnt, 12);
+    }
+
+    #[test]
+    fn full_advertised_credit_buffers_without_loss_and_interrupted_drains_are_bounded() {
+        let (dev, state, key) = connected_fake();
+        state.lock().unwrap().write_error = Some(ErrorKind::WouldBlock);
+        let chunk = vec![0x5a; MAX_PACKET_BYTES];
+        for _ in 0..DEFAULT_BUF_ALLOC as usize / chunk.len() {
+            dev.handle_rw(guest_packet(GUEST_PORT, op::RW, &chunk).header, &chunk)
+                .unwrap();
+        }
+        dev.pump_host_streams().unwrap();
+        {
+            let connections = dev.connections.lock().unwrap();
+            let conn = connections.get(&key).unwrap();
+            assert_eq!(conn.pending_host_write.len(), DEFAULT_BUF_ALLOC as usize);
+            assert_eq!(conn.fwd_cnt, 0);
+        }
+        assert!(
+            dev.pending_rx.lock().unwrap().is_empty(),
+            "queued bytes cannot grant credit"
+        );
+        {
+            let mut stream = state.lock().unwrap();
+            stream.write_error = None;
+            stream.write_steps = (0..2 * MAX_HOST_WRITE_ATTEMPTS)
+                .map(|_| Err(io::Error::from(ErrorKind::Interrupted)))
+                .collect();
+        }
+        dev.pump_host_streams().unwrap();
+        assert_eq!(
+            state.lock().unwrap().write_steps.len(),
+            MAX_HOST_WRITE_ATTEMPTS
+        );
+        dev.pump_host_streams().unwrap();
+        assert!(state.lock().unwrap().outbound.is_empty());
+        dev.pump_host_streams().unwrap();
+        assert_eq!(
+            state.lock().unwrap().outbound,
+            vec![0x5a; DEFAULT_BUF_ALLOC as usize]
+        );
+        assert_eq!(
+            dev.connections.lock().unwrap().get(&key).unwrap().fwd_cnt,
+            DEFAULT_BUF_ALLOC
+        );
+        assert!(dev
+            .pending_rx
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|packet| packet.header.op != op::RST));
+    }
+
+    #[test]
+    fn shutdown_drains_buffered_output_and_reset_discards_pending_ownership() {
+        let (dev, state, key) = connected_fake();
+        state.lock().unwrap().write_error = Some(ErrorKind::WouldBlock);
+        dev.handle_rw(guest_packet(GUEST_PORT, op::RW, b"tail").header, b"tail")
+            .unwrap();
+        let mut shutdown = guest_packet(GUEST_PORT, op::SHUTDOWN, &[]).header;
+        shutdown.flags = shutdown_flags::SEND | shutdown_flags::RCV;
+        dev.handle_shutdown(shutdown).unwrap();
+        dev.pump_host_streams().unwrap();
+        assert!(dev.connections.lock().unwrap().contains_key(&key));
+        assert!(dev.pending_rx.lock().unwrap().is_empty());
+        state.lock().unwrap().write_error = None;
+        dev.pump_host_streams().unwrap();
+        assert_eq!(state.lock().unwrap().outbound, b"tail");
+        assert!(!dev.connections.lock().unwrap().contains_key(&key));
+        let closed = dev.pending_rx.lock().unwrap().pop_back().unwrap();
+        assert_eq!(closed.header.op, op::SHUTDOWN);
+        assert_eq!(closed.header.fwd_cnt, 4);
+        let (dev, state, key) = connected_fake();
+        state.lock().unwrap().write_error = Some(ErrorKind::WouldBlock);
+        dev.handle_rw(
+            guest_packet(GUEST_PORT, op::RW, b"pending").header,
+            b"pending",
+        )
+        .unwrap();
+        dev.handle_rst(guest_packet(GUEST_PORT, op::RST, &[]).header)
+            .unwrap();
+        assert!(!dev.connections.lock().unwrap().contains_key(&key));
+        dev.pump_host_streams().unwrap();
+        assert!(state.lock().unwrap().outbound.is_empty());
+    }
+
+    #[test]
+    fn hard_write_error_after_partial_progress_resets_with_exact_forwarded_count() {
+        let (dev, state, key) = connected_fake();
+        state.lock().unwrap().write_steps =
+            VecDeque::from([Ok(3), Err(io::Error::from(ErrorKind::BrokenPipe))]);
+        dev.handle_rw(
+            guest_packet(GUEST_PORT, op::RW, b"abcdefgh").header,
+            b"abcdefgh",
+        )
+        .unwrap();
+        assert!(!dev.connections.lock().unwrap().contains_key(&key));
+        assert_eq!(state.lock().unwrap().outbound, b"abc");
+        let reset = dev.pending_rx.lock().unwrap().pop_front().unwrap();
+        assert_eq!(reset.header.op, op::RST);
+        assert_eq!(reset.header.fwd_cnt, 3);
+        assert!(dev.pending_rx.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pump_terminal_error_and_credit_violation_release_pending_buffers() {
+        let (dev, state, key) = connected_fake();
+        state.lock().unwrap().write_error = Some(ErrorKind::WouldBlock);
+        dev.handle_rw(
+            guest_packet(GUEST_PORT, op::RW, b"pending").header,
+            b"pending",
+        )
+        .unwrap();
+        state.lock().unwrap().write_error = Some(ErrorKind::BrokenPipe);
+        dev.pump_host_streams().unwrap();
+        assert!(!dev.connections.lock().unwrap().contains_key(&key));
+        let reset = dev.pending_rx.lock().unwrap().pop_front().unwrap();
+        assert_eq!(reset.header.op, op::RST);
+        assert_eq!(reset.header.fwd_cnt, 0);
+        let (dev, state, key) = connected_fake();
+        state.lock().unwrap().write_error = Some(ErrorKind::WouldBlock);
+        let chunk = vec![0; MAX_PACKET_BYTES];
+        for _ in 0..DEFAULT_BUF_ALLOC as usize / chunk.len() {
+            dev.handle_rw(guest_packet(GUEST_PORT, op::RW, &chunk).header, &chunk)
+                .unwrap();
+        }
+        // A valid peer stops at advertised credit; reject excess without
+        // growing the bounded buffer or pretending any bytes were forwarded.
+        dev.handle_rw(
+            guest_packet(GUEST_PORT, op::RW, b"excess").header,
+            b"excess",
+        )
+        .unwrap();
+        assert!(!dev.connections.lock().unwrap().contains_key(&key));
+        assert!(state.lock().unwrap().outbound.is_empty());
+        let reset = dev.pending_rx.lock().unwrap().pop_front().unwrap();
+        assert_eq!(reset.header.op, op::RST);
+        assert_eq!(reset.header.fwd_cnt, 0);
+    }
+
+    #[test]
+    fn failed_host_write_resets_without_replenishing_credit() {
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::ConnectionReset] {
+            let dev = VirtioVsockMmio::new(7, GUEST_CID);
+            let state = Arc::new(Mutex::new(FakeStreamState {
+                write_error: Some(kind),
+                ..Default::default()
+            }));
+            dev.set_host_listener(Arc::new(FakeListener {
+                state: state.clone(),
+                connects: AtomicUsize::new(0),
+            }));
+            dev.handle_request(guest_packet(GUEST_PORT, op::REQUEST, &[]).header)
+                .unwrap();
+            dev.pending_rx.lock().unwrap().clear();
+            dev.handle_rw(
+                guest_packet(GUEST_PORT, op::RW, b"failed").header,
+                b"failed",
+            )
+            .unwrap();
+            dev.process_rx_queue().unwrap();
+            assert!(dev.connections.lock().unwrap().is_empty());
+            assert!(state.lock().unwrap().outbound.is_empty());
+            let pending = dev.pending_rx.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].header.op, op::RST);
+        }
+    }
+
     #[test]
     fn pending_rx_is_bounded_against_oom() {
         // A guest that never posts RX descriptors must not be able to grow
@@ -2111,10 +2959,10 @@ mod tests {
         let dev = VirtioVsockMmio::new(7, GUEST_CID);
         let evt = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).expect("evt");
         dev.set_irq_evt(evt.try_clone().expect("clone evt"));
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert!(evt.read().is_err(), "nothing pending, nothing raised");
         dev.interrupt_status.store(1, Ordering::SeqCst);
-        dev.reassert_pending_interrupt();
+        dev.reassert_pending_interrupt().unwrap();
         assert_eq!(evt.read().expect("interrupt raised"), 1);
     }
 }
