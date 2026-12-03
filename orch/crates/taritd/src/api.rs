@@ -49,6 +49,7 @@ mod auth {
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
                 error: "unauthorized".into(),
+                code: None,
             }),
         )
             .into_response()
@@ -257,6 +258,11 @@ pub struct AppState {
     /// the best-effort background writer.
     pub(crate) audit_outbox: Arc<dyn audit::DurableAuditOutbox>,
     pub(crate) pty_registry: Arc<crate::pty::PtyRegistry>,
+    /// Use of each VM: bounds its guest agent sessions and dates its last use.
+    pub(crate) activity: Arc<crate::activity::VmActivity>,
+    pub(crate) agent_limits: crate::config::AgentLimits,
+    /// Resolves the host names in egress policies; see `crate::egress_names`.
+    pub(crate) egress_names: Arc<crate::egress_names::EgressNames>,
     pub supervisor: Arc<VmmSupervisor>,
     pub scheduler: Arc<Scheduler>,
     pub peer: Arc<PeerClient>,
@@ -459,6 +465,7 @@ pub(crate) async fn enforce_api_traffic(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
                     error: "API handler failed".into(),
+                    code: None,
                 }),
             )
                 .into_response()
@@ -467,6 +474,7 @@ pub(crate) async fn enforce_api_traffic(
             StatusCode::GATEWAY_TIMEOUT,
             Json(ErrorBody {
                 error: "API request deadline exceeded".into(),
+                code: None,
             }),
         )
             .into_response(),
@@ -478,6 +486,7 @@ fn overloaded_response(message: &str) -> Response {
         StatusCode::TOO_MANY_REQUESTS,
         Json(ErrorBody {
             error: message.to_string(),
+            code: None,
         }),
     )
         .into_response();
@@ -517,7 +526,8 @@ impl IntoResponse for ApiError {
         }
         let status =
             StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut response = (status, Json(ErrorBody { error })).into_response();
+        let code = err.code().map(str::to_owned);
+        let mut response = (status, Json(ErrorBody { error, code })).into_response();
         if let Some(retry_after_secs) = err.retry_after_secs() {
             if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
@@ -619,6 +629,7 @@ impl IntoResponse for ShareApiError {
             status,
             Json(ErrorBody {
                 error: error.into(),
+                code: None,
             }),
         )
             .into_response()
@@ -745,11 +756,46 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/pty/sessions/{pty_id}/resize",
             post(crate::pty::resize_session),
         )
+        .route(
+            "/v1/vms/{id}/idle-policy",
+            get(crate::idle::get_idle_policy).put(crate::idle::put_idle_policy),
+        )
+        .route("/v1/vms/{id}/exec", post(crate::sandbox_api::exec_vm))
+        .route(
+            "/v1/vms/{id}/files",
+            get(crate::sandbox_api::read_file)
+                .put(crate::sandbox_api::write_file)
+                .delete(crate::sandbox_api::remove_file),
+        )
+        .route(
+            "/v1/vms/{id}/files/list",
+            get(crate::sandbox_api::list_files),
+        )
+        .route(
+            "/v1/vms/{id}/files/stat",
+            get(crate::sandbox_api::stat_file),
+        )
+        .route(
+            "/v1/vms/{id}/files/mkdir",
+            post(crate::sandbox_api::make_dir),
+        )
+        .route(
+            "/v1/vms/{id}/files/move",
+            post(crate::sandbox_api::move_file),
+        )
         .route("/v1/vms/{id}/pause", post(pause_vm))
         .route("/v1/vms/{id}/suspend", post(suspend_vm))
         .route("/v1/vms/{id}/hibernate", post(hibernate_vm))
         .route("/v1/vms/{id}/resume", post(resume_vm))
         .route("/v1/vms/{id}/snapshot", post(snapshot_vm))
+        .route(
+            "/v1/vms/{id}/snapshots",
+            get(crate::checkpoints::list_vm_snapshots),
+        )
+        .route(
+            "/v1/vms/{id}/rollback",
+            post(crate::checkpoints::rollback_vm),
+        )
         .route("/v1/snapshots", get(list_snapshots))
         .route("/v1/snapshots/{id}", delete(delete_snapshot))
         .route("/v1/vms/{id}/fork", post(fork_vm))
@@ -772,6 +818,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/vms/{id}/egress-policy",
             get(get_egress_policy).put(put_egress_policy),
+        )
+        .route(
+            "/v1/vms/{id}/egress-policy/resolved",
+            get(crate::egress_names::get_resolved_egress),
         )
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
@@ -836,6 +886,7 @@ async fn not_found() -> Response {
         StatusCode::NOT_FOUND,
         Json(ErrorBody {
             error: "not found".into(),
+            code: None,
         }),
     )
         .into_response()
@@ -1936,7 +1987,10 @@ async fn create_vm_impl(
     // applied once the VM exists, wherever it was placed.
     let egress = req.egress.take();
     if let Some(egress) = &egress {
-        crate::net::normalize_tenant_egress_allowlist(&egress.allowlist)?;
+        crate::egress_names::normalize_declared(&egress.allowlist)?;
+    }
+    if let Some(secs) = req.idle_timeout_secs {
+        crate::idle::validate_idle_timeout(secs)?;
     }
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
@@ -1982,7 +2036,7 @@ async fn apply_create_egress(
     Ok(())
 }
 
-async fn inherit_source_egress(
+pub(crate) async fn inherit_source_egress(
     state: &AppState,
     identity: &ApiIdentity,
     source_id: Uuid,
@@ -2004,7 +2058,7 @@ async fn inherit_source_egress(
     .await
 }
 
-async fn delete_owned_vm(
+pub(crate) async fn delete_owned_vm(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -2445,7 +2499,7 @@ async fn enforce_vm_quota(state: &AppState, identity: &ApiIdentity) -> Result<()
 /// Reserve quota before placement, rather than merely counting active rows.
 /// The reservation id is the VM id carried through local and peer placement, so
 /// exactly one slot is consumed for the whole admission loop.
-async fn reserve_vm_quota(
+pub(crate) async fn reserve_vm_quota(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -2497,7 +2551,7 @@ async fn reserve_vm_quota(
     }
 }
 
-async fn release_vm_quota(
+pub(crate) async fn release_vm_quota(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -2874,27 +2928,28 @@ async fn snapshot_vm(
     Path(id): Path<Uuid>,
     Json(body): Json<SnapshotRequest>,
 ) -> Result<Json<SnapshotResponse>, ApiError> {
+    let name = ops::validate_snapshot_name(body.name.clone())?;
     let out = match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let path = ops::snapshot_local(&state, id, &identity.tenant, body.diff).await?;
-            let snapshot = state
-                .store
-                .lock()
-                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-                .get_snapshot(&path)
-                .map_err(store_err)?
-                .ok_or_else(|| OrchError::Internal("snapshot publication missing".into()))?;
+            // The caller's own tenant only, admins included; checked before
+            // the lifecycle state so another tenant never learns it.
+            ensure_vm_ancestry_owner(&identity.tenant, &ops::get_local(&state, id)?)?;
+            let node = ops::snapshot_local_named(&state, id, &identity.tenant, name).await?;
             SnapshotResponse {
-                snapshot_id: snapshot.snapshot_id,
+                snapshot_id: node.snapshot.snapshot_id,
+                parent_snapshot_id: node.parent_snapshot_id,
+                name: node.name,
             }
         }
         Owner::Remote(rpc) => {
             let diff = body.diff;
             let peer = Arc::clone(&state.peer);
             let identity = identity.clone();
-            tokio::task::spawn_blocking(move || peer.snapshot_remote(&rpc, id, diff, &identity))
-                .await
-                .map_err(|e| OrchError::Internal(format!("join: {e}")))??
+            tokio::task::spawn_blocking(move || {
+                peer.snapshot_remote(&rpc, id, diff, name, &identity)
+            })
+            .await
+            .map_err(|e| OrchError::Internal(format!("join: {e}")))??
         }
     };
     audit::record(
@@ -3117,6 +3172,32 @@ async fn fork_vm(
     Path(source_id): Path<Uuid>,
     Json(body): Json<ForkVmRequest>,
 ) -> Result<(StatusCode, Json<ForkVmResponse>), ApiError> {
+    let count = body.count.unwrap_or(1);
+    if count == 0 || count > tarit_types::MAX_FORK_COUNT {
+        return Err(OrchError::BadRequest(format!(
+            "count must be between 1 and {}",
+            tarit_types::MAX_FORK_COUNT
+        ))
+        .into());
+    }
+    if count > 1 || body.keep_snapshot {
+        if body.id.is_some() {
+            return Err(OrchError::BadRequest(
+                "id names the child of a single fork; it cannot be combined with count or \
+                 keep_snapshot"
+                    .into(),
+            )
+            .into());
+        }
+        return crate::checkpoints::fork_many(
+            &state,
+            &identity,
+            source_id,
+            count,
+            body.keep_snapshot,
+        )
+        .await;
+    }
     let fork_started = Instant::now();
     let child_id = body.id.unwrap_or_else(Uuid::new_v4);
     let existing_operation = if body.id.is_some() {
@@ -3184,11 +3265,14 @@ async fn fork_vm(
                     ))
                     .into());
                 }
+                let child = PublicVmRecord::from(child);
                 return Ok((
                     StatusCode::OK,
                     Json(ForkVmResponse {
                         source_vm_id: source_id,
-                        vm: PublicVmRecord::from(child),
+                        vm: child.clone(),
+                        vms: vec![child],
+                        snapshot_id: None,
                         metrics: None,
                     }),
                 ));
@@ -3435,6 +3519,27 @@ async fn fork_vm(
             }
             return Err(error);
         }
+        // The child also keeps the source's idle timeout. Both policies are
+        // on this node only when the source runs here; a fork from another
+        // node starts without one.
+        if let (None, Some(source_owner)) = (&source_host, source.owner_key.as_deref()) {
+            if let Err(error) = crate::idle::inherit_idle_timeout(
+                &state,
+                source_id,
+                source_owner,
+                child_id,
+                &identity.tenant,
+            ) {
+                tracing::warn!(vm = %child_id, %error,
+                    "fork child did not inherit its source's idle timeout");
+            }
+        }
+        // The child descends from whatever snapshot its source did.
+        if source_host.is_none() {
+            if let Some(head) = ops::snapshot_head_local(&state, &source)? {
+                ops::set_snapshot_head_local(&state, child_id, &identity.tenant, Some(head));
+            }
+        }
         audit::record(
             &state,
             &identity,
@@ -3449,11 +3554,14 @@ async fn fork_vm(
                 None => format!("child_vm_id={child_id}"),
             }),
         );
+        let child = PublicVmRecord::from(child);
         Ok::<_, OrchError>((
             StatusCode::CREATED,
             Json(ForkVmResponse {
                 source_vm_id: source_id,
-                vm: PublicVmRecord::from(child),
+                vm: child.clone(),
+                vms: vec![child],
+                snapshot_id: None,
                 metrics: Some(metrics),
             }),
         ))
@@ -4182,6 +4290,27 @@ pub(crate) struct PublicSnapshot {
     memory_mib: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vcpus: Option<u8>,
+    /// The snapshot its VM descended from when this one was taken, if that
+    /// snapshot (or an ancestor of it) still exists on the same node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_snapshot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl From<ops::SnapshotNode> for PublicSnapshot {
+    fn from(node: ops::SnapshotNode) -> Self {
+        Self {
+            snapshot_id: node.snapshot.snapshot_id,
+            source_vm_id: node.snapshot.vm_id,
+            created_at: node.snapshot.created_at,
+            size_bytes: node.snapshot.size_bytes,
+            memory_mib: node.snapshot.memory_mib,
+            vcpus: node.snapshot.vcpus,
+            parent_snapshot_id: node.parent_snapshot_id,
+            name: node.name,
+        }
+    }
 }
 
 /// The caller tenant's snapshots on this node. Snapshot listing is scoped to
@@ -4192,16 +4321,9 @@ pub(crate) fn public_snapshots_local(
     identity: &ApiIdentity,
 ) -> Result<Vec<PublicSnapshot>, OrchError> {
     Ok(
-        ops::list_snapshots_local(state, Some(identity.tenant.as_str()))?
+        ops::snapshot_tree_local(state, Some(identity.tenant.as_str()))?
             .into_iter()
-            .map(|snapshot| PublicSnapshot {
-                snapshot_id: snapshot.snapshot_id,
-                source_vm_id: snapshot.vm_id,
-                created_at: snapshot.created_at,
-                size_bytes: snapshot.size_bytes,
-                memory_mib: snapshot.memory_mib,
-                vcpus: snapshot.vcpus,
-            })
+            .map(PublicSnapshot::from)
             .collect(),
     )
 }
@@ -6963,6 +7085,7 @@ pub(crate) mod tests {
             cmdline: None,
             volumes: Vec::new(),
             egress: None,
+            idle_timeout_secs: None,
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -7397,6 +7520,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn busy_vm_conflict_adds_the_busy_code_and_keeps_its_text() {
+        let rt = test_runtime();
+        let id = Uuid::new_v4();
+        let busy = ApiError(OrchError::vm_busy(id)).into_response();
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        let value = rt.block_on(response_json(busy));
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "error": format!("conflict: VM {id} is busy with another operation"),
+                "code": "busy",
+            })
+        );
+
+        // Every other error keeps the plain envelope.
+        let conflict =
+            ApiError(OrchError::Conflict(format!("VM {id} already exists"))).into_response();
+        let value = rt.block_on(response_json(conflict));
+        assert_eq!(
+            value,
+            serde_json::json!({ "error": format!("conflict: VM {id} already exists") })
+        );
+    }
+
+    #[test]
     fn stopped_vms_are_deleted_from_public_list_semantics() {
         let state = test_state();
         insert_vm(&state, Uuid::new_v4(), "tenant-a", VmStatus::Stopped);
@@ -7622,6 +7770,7 @@ pub(crate) mod tests {
             cmdline: None,
             volumes: Vec::new(),
             egress: None,
+            idle_timeout_secs: None,
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),
@@ -8636,7 +8785,7 @@ pub(crate) mod tests {
         test_state_with_audit().0
     }
 
-    fn test_state_with_audit() -> (AppState, tokio::sync::mpsc::Receiver<StoreWrite>) {
+    pub(crate) fn test_state_with_audit() -> (AppState, tokio::sync::mpsc::Receiver<StoreWrite>) {
         let test_root = PathBuf::from(format!("target/taritd-api-test-{}", unsafe {
             libc::geteuid()
         }));
@@ -8670,6 +8819,7 @@ pub(crate) mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -8721,6 +8871,9 @@ pub(crate) mod tests {
                 lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
                 terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
                 pty_registry: Arc::new(PtyRegistry::default()),
+                activity: Default::default(),
+                agent_limits: Default::default(),
+                egress_names: Default::default(),
                 supervisor: Arc::new(VmmSupervisor::new(config.clone())),
                 scheduler: Arc::new(Scheduler::new(config)),
                 peer: Arc::new(PeerClient::new("peer-secret".into())),
@@ -8733,7 +8886,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn test_runtime() -> tokio::runtime::Runtime {
+    pub(crate) fn test_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -8766,7 +8919,7 @@ pub(crate) mod tests {
         state.vm_cache.write().unwrap().insert(id, record);
     }
 
-    async fn request_json(
+    pub(crate) async fn request_json(
         app: Router,
         method: &str,
         uri: &str,
@@ -8825,7 +8978,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    async fn response_json(response: Response) -> serde_json::Value {
+    pub(crate) async fn response_json(response: Response) -> serde_json::Value {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&body).unwrap()
     }

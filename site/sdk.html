@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tarit SDKs</title>
+<meta name="description" content="Python and TypeScript clients for the taritd HTTP API.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+
+<header class="site">
+  <a class="name" href="./">Tarit</a>
+  <nav>
+    <a href="./">Overview</a>
+    <a href="architecture.html">Architecture</a>
+    <a href="vmm.html">vmm</a>
+    <a href="taritd.html">taritd</a>
+    <a href="sdk.html" aria-current="page">SDK</a>
+    <a href="https://github.com/instavm/tarit">GitHub</a>
+  </nav>
+</header>
+
+<h1>SDKs</h1>
+<p class="lead">Python and TypeScript clients for the <a href="taritd.html">taritd</a> HTTP API.</p>
+
+<p>Both are generated from <a href="https://github.com/instavm/tarit/blob/main/orch/openapi.yaml"><code>orch/openapi.yaml</code></a>,
+so every route is available. A small handwritten layer on top adds commands with
+a deadline, fork with a retry-safe child id, and PTY sessions. The packages are
+not on PyPI or npm yet; install them from the repository.</p>
+
+<h2 id="python">Python</h2>
+<p>Python 3.11 or later.</p>
+<pre><code>pip install ./sdk/python</code></pre>
+<pre><code>import os
+from tarit_sdk.high_level import TaritClient
+from tarit_sdk.api.default import create_vm, delete_vm
+from tarit_sdk.models import CreateVmRequest
+
+with TaritClient("http://127.0.0.1:8080", os.environ["TARIT_API_KEY"]) as tarit:
+    vm = create_vm.sync(client=tarit.raw, body=CreateVmRequest(memory_mib=256, vcpus=1))
+
+    result = tarit.execute(vm.id, "python3 -c 'print(6 * 7)'")
+    print(result.exit_code, result.stdout)
+
+    child = tarit.fork(vm.id).vm          # a running copy of vm
+
+    for each in (child, vm):
+        delete_vm.sync_detailed(each.id, client=tarit.raw)
+</code></pre>
+<p><code>AsyncTaritClient</code> has the same methods for asyncio.
+<code>tarit.raw</code> is the generated client; the generated operations are in
+<code>tarit_sdk.api.default</code> and the models in <code>tarit_sdk.models</code>.</p>
+
+<h2 id="typescript">TypeScript</h2>
+<p>Node.js 20 or later, or any runtime with <code>fetch</code>.</p>
+<pre><code>npm --prefix sdk/typescript ci &amp;&amp; npm --prefix sdk/typescript run build
+npm install ./sdk/typescript</code></pre>
+<pre><code>import { TaritClient } from "@tarit/sdk";
+
+const tarit = new TaritClient({
+  baseUrl: "http://127.0.0.1:8080",
+  apiKey: process.env.TARIT_API_KEY!,
+});
+
+const { data: vm } = await tarit.raw.POST("/v1/vms", { body: { memory_mib: 256, vcpus: 1 } });
+const result = await tarit.execute(vm!.id, "uname -a");
+const { vm: child } = await tarit.fork(vm!.id);
+
+for (const id of [child.id, vm!.id]) {
+  await tarit.raw.DELETE("/v1/vms/{id}", { params: { path: { id } } });
+}
+</code></pre>
+<p><code>tarit.raw</code> is an <a href="https://openapi-ts.dev/openapi-fetch/">openapi-fetch</a>
+client typed from the spec.</p>
+
+<h2 id="methods">Handwritten methods</h2>
+<div class="table-wrap"><table>
+  <tr><th>Python</th><th>TypeScript</th><th>What it does</th></tr>
+  <tr><td><code>execute(vm_id, command, timeout_ms=)</code></td><td><code>execute(vmId, command, options)</code></td><td>Submit a command and poll until it ends or the deadline passes.</td></tr>
+  <tr><td><code>wait_execution(id)</code></td><td><code>waitExecution(id)</code></td><td>Resume waiting for a command after a deadline.</td></tr>
+  <tr><td><code>fork(vm_id, child_id=)</code></td><td><code>fork(vmId, options)</code></td><td>Fork a running VM. Retries with the same child id, so a retry never makes two children.</td></tr>
+  <tr><td><code>open_pty(vm_id, shell=)</code></td><td><code>openPty(vmId, options)</code></td><td>Open a terminal: <code>write</code>, <code>read</code>, <code>resize</code>, <code>close</code>.</td></tr>
+</table></div>
+
+<h2 id="deadlines">Deadlines</h2>
+<p>A deadline stops the client from waiting. It does not cancel the work on the
+server. When <code>execute</code> runs out of time it raises
+<code>TaritDeadlineExceeded</code>. If the server had already answered the
+submission, the error carries the execution id, and <code>wait_execution</code>
+picks it up again without running the command twice. If the deadline passed
+before that answer, the id is <code>None</code> (<code>undefined</code> in
+TypeScript) and the command may still have been accepted.
+When <code>fork</code> runs out of time the error carries the child id, so you can
+look the child up, delete it, or retry with the same id.</p>
+
+<h2 id="more">Reference</h2>
+<ul>
+  <li><a href="https://github.com/instavm/tarit/blob/main/sdk/README.md">sdk/README.md</a>: regeneration, releases and error handling</li>
+  <li><a href="https://github.com/instavm/tarit/blob/main/sdk/computesdk/README.md">sdk/computesdk</a>: a provider for ComputeSDK</li>
+</ul>
+
+<footer class="site">Tarit is an open source project by <a href="https://instavm.io">InstaVM</a>, licensed under AGPL-3.0-or-later. <a href="https://github.com/instavm/tarit">Source</a>.</footer>
+</div>
+</body>
+</html>
