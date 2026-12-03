@@ -114,6 +114,8 @@ Set `TARIT_SHARED_BLOCK_PROVIDER=nfs_v4_1_block` with
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS` | positive usize | `1024` | Node-wide active guest PTY limit, shared by WebSocket PTYs and SSH gateway channels. |
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS_PER_TENANT` | positive usize | `128` | Active guest PTY limit for one authenticated tenant. Must be less than the node-wide limit so one tenant cannot consume every slot. |
 | `TARIT_PTY_MAX_ACTIVE_CONNECTIONS_PER_VM` | positive usize | `16` | Active guest PTY limit for one VM. Must not exceed the per-tenant limit. |
+| `TARIT_AGENT_SESSIONS_PER_VM` | positive usize | `32` | Commands (`POST /v1/vms/{id}/exec`) and file transfers one VM serves at once. A request past the limit returns `429`. |
+| `TARIT_FILE_MAX_BYTES` | positive u64 | `536870912` | Largest body `PUT /v1/vms/{id}/files` accepts. A larger upload returns `422` and leaves the existing file in place. |
 
 ## Warm pool
 
@@ -222,7 +224,11 @@ The `TARIT_CONFIG` TOML schema does not define an `[autoscale]` table. Configure
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_ENABLE_NET` | bool | `false` | Enable per-VM tap devices, `/30` addressing, and NAT. Requires host networking privileges. |
-| `TARIT_GUEST_DNS` | comma-separated IPs (at most 3) | unset | Resolvers written to networked guests' `/etc/resolv.conf` at boot and whenever a restored or forked guest's network is repaired. Requires `TARIT_ENABLE_NET=1`. Egress to them still needs an allowlist entry. |
+| `TARIT_REQUIRE_POST_FORK_HOOK` | bool | `false` | Require a successful executable `/usr/libexec/tarit/post-fork` in every live restore, including forks, hibernation wakes and warm clones. Enable on every worker when guest credentials need repair. An installed hook must succeed in either mode. The hook runs before the guest has any network egress (a wake regains its saved allowlist only after repair succeeds), so it must not need the network. Managed restores require a VMM that acknowledges the requested policy. Required-hook mode also needs an updated guest agent in the saved image. |
+| `TARIT_GUEST_DNS` | comma-separated IPs (at most 3) | unset | Resolvers written to networked guests' `/etc/resolv.conf` at boot and whenever a restored or forked guest's network is repaired. Requires `TARIT_ENABLE_NET=1`. Egress to them still needs an allowlist entry. An IPv4 resolver inside a range guests can never reach (the built-in ranges below or `TARIT_DENY_EGRESS_CIDRS`) is rejected at startup; that includes the Azure-provided resolver `168.63.129.16`, so use a resolver outside those ranges. |
+| `TARIT_EGRESS_DNS_REFRESH_SECS` | integer, at least 5 | `30` | How often taritd resolves the host names in egress policies of running VMs again. The same resolvers as `TARIT_GUEST_DNS` are asked, or the host's resolver when that is unset. |
+| `TARIT_EGRESS_DNS_HOLD_SECS` | integer, at least 5 | `3600` | How long an address stays allowed after a lookup of an egress host name last returned it. Must not be shorter than the refresh interval. |
+| `TARIT_DENY_EGRESS_CIDRS` | comma-separated IPv4 CIDRs or addresses (at most 64) | unset | Infrastructure no guest may reach: the worker's own network, peered networks, management and storage endpoints. Every TAP drops these destinations, together with the built-in ranges (IPv4 link-local `169.254.0.0/16`, Azure WireServer `168.63.129.16`, the guest pool `172.16.0.0/16`), before routing or destination NAT, and no egress allowlist can open them. See [ISOLATION.md](ISOLATION.md#network-boundary). Each entry must be a network address (no host bits set); IPv6 is rejected because guests have no IPv6 path. Requires `TARIT_ENABLE_NET=1`. `TARIT_PRODUCTION=1` refuses to start when it is empty. |
 | `TARIT_NET_STATE` | path | next to `TARIT_DB` with `.net.json` appended to the DB file name | Persistent per-VM tap/IP slot state. With the default DB, this is `~/.taritd/fleet.db.net.json`. `~/` is expanded when set. |
 
 ## Access / SSH gateway
@@ -461,5 +467,8 @@ private `http://` origins and a private `TARIT_PEER_LISTEN`, and set
 - Cluster mode requires a strong peer secret: `TARIT_PEER_SECRET must be set to a strong value when TARIT_DATABASE_URL is configured for a fleet`.
 - `TARIT_PRODUCTION=1` requires the per-VM jail, PID namespace, network
   namespace, cgroup, and path-staging controls to be enabled together.
+- `TARIT_PRODUCTION=1` requires a non-empty infrastructure deny list: `TARIT_PRODUCTION requires TARIT_DENY_EGRESS_CIDRS listing the worker network, peered networks and management/storage endpoints that guests must never reach`.
+- `TARIT_DENY_EGRESS_CIDRS` entries must be IPv4 network addresses: `TARIT_DENY_EGRESS_CIDRS entry {entry} is not an IPv4 CIDR`, `... is IPv6; guests are IPv4-only`, `... has host bits set; write {network}`, `... would deny every destination` (for `0.0.0.0/0`), and `TARIT_DENY_EGRESS_CIDRS allows at most 64 entries`. It needs networking: `TARIT_DENY_EGRESS_CIDRS requires TARIT_ENABLE_NET=1`.
+- A guest resolver must be reachable: `TARIT_GUEST_DNS resolver {address} is inside {cidr}, which guests can never reach; use a resolver outside the denied ranges`.
 - Warm-pool watermarks must be ordered: `warm-pool watermarks for {vcpus} vCPU/{memory_mib} MiB must satisfy hard_floor <= low_watermark <= target <= high_watermark (got {hard_floor} <= {low_watermark} <= {target} <= {high_watermark})`.
 - A warm-pool class cannot set both `image` and `rootfs`: `warm-pool class for {vcpus} vCPU/{memory_mib} MiB cannot set both image and rootfs`.

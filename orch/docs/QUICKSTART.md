@@ -120,4 +120,6 @@ key. The [configuration example](CONFIGURATION.md#one-node-of-a-three-node-clust
   capacity behavior, with the tests that validate each.
 - [Operations](OPERATIONS.md) - clustering, warm pool, networking, security,
   benchmarks, troubleshooting.
+- [Sandboxes for agents](SANDBOX.md) - commands, files, checkpoints, forks,
+  idle sleep and egress, with the SDK and an end-to-end check for a new host.
 - [API](API.md) - full HTTP surface.

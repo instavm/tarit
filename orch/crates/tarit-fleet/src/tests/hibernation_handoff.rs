@@ -67,6 +67,7 @@ async fn simultaneous_wake_claims_transfer_ownership_once() -> Result<(), FleetE
             created_at: now,
             updated_at: now,
         },
+        idle_timeout_secs: Some(300),
         created_at: now,
         updated_at: now,
     };

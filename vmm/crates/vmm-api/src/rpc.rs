@@ -37,7 +37,13 @@ pub fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
 /// timeout, so the CLI blocks until its own VMM answers. The frame size cap
 /// still applies.
 pub fn read_frame_unbounded(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
-    stream.set_read_timeout(None)?;
+    match stream.set_read_timeout(None) {
+        // macOS rejects socket options once the peer has closed its end, which
+        // a VMM does right after writing a fast reply. The reply is still
+        // buffered, and the reads below return it or report EOF.
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) => {}
+        result => result?,
+    }
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
     let len = validated_frame_len(len_buf)?;
@@ -287,6 +293,7 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             }
         }
         ApiRequest::Restore {
+            repair,
             target_memory_mib,
             snapshot_path,
             memory_integrity,
@@ -294,7 +301,7 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             net,
             volumes,
             memory_policy,
-        } => match controller.restore_with_memory_target(
+        } => match controller.restore_with_repair_policy(
             &snapshot_path,
             overlay,
             net,
@@ -302,8 +309,12 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             memory_policy,
             memory_integrity,
             target_memory_mib,
+            repair,
         ) {
-            Ok(()) => ApiResponse::Restored,
+            Ok(()) => match repair {
+                Some(policy) => ApiResponse::CloneRepaired { policy },
+                None => ApiResponse::Restored,
+            },
             Err(e) => error_response(e),
         },
         ApiRequest::RepairGuestNetwork { network } => {
@@ -330,6 +341,9 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
         },
         ApiRequest::AttachPty { .. } => ApiResponse::Err {
             msg: "AttachPty is a streaming request".into(),
+        },
+        ApiRequest::AttachAgent => ApiResponse::Err {
+            msg: "AttachAgent is a streaming request".into(),
         },
         ApiRequest::UpdateEgress {
             allowlist,
@@ -522,6 +536,25 @@ fn serve_shared(
             }
             continue;
         }
+        if matches!(req, ApiRequest::AttachAgent) {
+            // A session lasts as long as its command or transfer. The
+            // absolute framing deadline covers only the request above.
+            if let Err(e) = clear_control_timeouts(&stream) {
+                log::warn!("clear AttachAgent control timeout: {e}");
+                continue;
+            }
+            let controller = controller.clone();
+            if let Err(e) = std::thread::Builder::new()
+                .name("api-attach-agent".into())
+                .spawn(move || {
+                    SeccompProfile::pty().install_or_exit();
+                    serve_attach_agent(stream, controller)
+                })
+            {
+                log::warn!("attach_agent thread spawn: {e}");
+            }
+            continue;
+        }
         if matches!(req, ApiRequest::Status) {
             serve_request(stream, req, &controller);
             continue;
@@ -591,6 +624,33 @@ fn serve_attach_pty(
     if let Err(e) = result {
         if let Some(stream) = error_stream.as_mut() {
             let _ = vmm_core::pty_stream::write_error_frame(stream, &format!("{e}"));
+            let _ = stream.flush();
+        }
+    }
+}
+
+fn serve_attach_agent(stream: UnixStream, controller: std::sync::Arc<VmmController>) {
+    let mut error_stream = stream.try_clone().ok();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        controller.attach_agent(stream)
+    }))
+    .unwrap_or_else(|payload| {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        log::error!("attach_agent handler panicked: {msg}");
+        Err(vmm_core::error::VmmError::Device(format!(
+            "internal error: {msg}"
+        )))
+    });
+
+    if let Err(e) = result {
+        if let Some(stream) = error_stream.as_mut() {
+            use tarit_proto::agent::{write_session_frame, SessionError, FRAME_ERROR};
+            let payload = SessionError::encode(0, &e.to_string());
+            let _ = write_session_frame(stream, FRAME_ERROR, &payload);
             let _ = stream.flush();
         }
     }
@@ -1311,6 +1371,14 @@ mod tests {
         });
         assert_eq!(read_frame_unbounded(&mut reader).unwrap(), b"slow");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_frame_unbounded_reads_a_reply_from_a_closed_peer() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        write_frame(&mut writer, b"done").unwrap();
+        drop(writer);
+        assert_eq!(read_frame_unbounded(&mut reader).unwrap(), b"done");
     }
 
     #[test]

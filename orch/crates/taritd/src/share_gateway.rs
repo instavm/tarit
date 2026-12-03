@@ -677,6 +677,7 @@ impl IntoResponse for GatewayError {
             status,
             axum::Json(ErrorBody {
                 error: error.into(),
+                code: None,
             }),
         )
             .into_response()
@@ -1212,6 +1213,8 @@ fn local_target(
         .supervisor
         .acquire_network_lease(share.vm_id)
         .map_err(|_| GatewayError::Unavailable)?;
+    // The lease pins the live runtime; it must still serve the record above.
+    crate::ops::ensure_authorised_incarnation(state, &vm).map_err(|_| GatewayError::NotFound)?;
     let target = UpstreamTarget::from_net(lease.allocation(), share.guest_port)?;
     Ok((target, lease))
 }
@@ -4152,6 +4155,8 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -4204,6 +4209,9 @@ mod tests {
             lifecycle_pauses: Arc::new(std::sync::Mutex::new(HashMap::new())),
             terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
             pty_registry: Arc::new(PtyRegistry::default()),
+            activity: Default::default(),
+            agent_limits: Default::default(),
+            egress_names: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(peer),

@@ -4,6 +4,8 @@
 generated surface covers every documented HTTP operation; the small handwritten
 layers add API-key configuration, typed failures, deadline-bounded execution
 polling, stable-child-id retry for live forks, and bounded PTY/WebSocket sessions.
+On top of those, `Sandbox` is one object per VM for the common path: run
+commands, move files, checkpoint, fork, hibernate.
 
 ## Regeneration
 
@@ -33,6 +35,97 @@ both environments with required reviewers:
 The npm organization must own the `@tarit` scope. Protect release tags so only
 the release owners can create them.
 
+## Sandbox
+
+`Sandbox` wraps one VM. The server address and API key come from the arguments
+or from `TARIT_URL` and `TARIT_API_KEY`.
+
+```python
+from tarit_sdk.sandbox import Sandbox, Stdout
+
+with Sandbox.create(memory_mib=512, idle_timeout=300, egress=["pypi.org:443"]) as sbx:
+    sbx.files.write("/work/app.py", "print('hello')", parents=True)
+    result = sbx.run("python3 /work/app.py", check=True)   # CommandResult
+    print(result.stdout, result.exit_code, result.duration_ms)
+
+    for event in sbx.stream("pip install requests", timeout=300):
+        if isinstance(event, Stdout):
+            print(event.data, end="")
+
+    pid = sbx.spawn("python3 -m http.server 8000", log_path="/tmp/http.log")
+
+    clean = sbx.checkpoint("clean")          # snapshot; becomes the head
+    sbx.run("rm -rf /work")
+    sbx.rollback(clean)                      # same VM, state as of "clean"
+
+    children = sbx.fork_many(4)              # four copies of the running VM
+    results = [child.run("hostname") for child in children]
+    for child in children:
+        child.delete()
+
+    sbx.hibernate()                          # frees host memory and CPU
+    sbx.run("true")                          # any call wakes it
+```
+
+```typescript
+import { Sandbox } from "@tarit/sdk";
+
+const sbx = await Sandbox.create({ memoryMib: 512, idleTimeoutSecs: 300, egress: ["registry.npmjs.org:443"] });
+try {
+  await sbx.files.write("/work/app.js", "console.log('hello')", { parents: true });
+  const result = await sbx.run("node /work/app.js", { check: true });
+  for await (const event of sbx.stream("npm install", { timeoutMs: 300_000 })) {
+    if (event.type === "stdout") process.stdout.write(event.data);
+  }
+  const clean = await sbx.checkpoint("clean");
+  await sbx.rollback(clean);
+  const children = await sbx.forkMany(4);
+  await Promise.all(children.map((child) => child.delete()));
+} finally {
+  await sbx.delete();
+}
+```
+
+| Python | TypeScript | Does |
+|---|---|---|
+| `Sandbox.create(...)` | `Sandbox.create({...})` | Start a VM. `idle_timeout` / `idleTimeoutSecs` hibernates it when unused; `egress` is what it may reach. |
+| `Sandbox.connect(id)` | `Sandbox.connect(id)` | Attach to an existing VM. |
+| `Sandbox.restore(checkpoint)` | `Sandbox.restore(checkpoint)` | Start a new VM from a checkpoint. |
+| `run(cmd, env=, cwd=, stdin=, timeout=, check=)` | `run(cmd, {env, cwd, stdin, timeoutMs, check})` | Run and wait. A string runs under `sh -c`; a list is an exact argument vector. |
+| `stream(cmd, ...)` | `stream(cmd, {...})` | Run and iterate over output as it is produced. Leaving the loop kills the command. |
+| `spawn(cmd, log_path=)` | `spawn(cmd, {logPath})` | Start a long-lived process, return its pid. |
+| `files.read / read_text / write / list / stat / exists / mkdir / remove / move` | `files.read / readText / write / list / stat / exists / mkdir / remove / move` | Guest files by absolute path. Python also has `upload` and `download` for local files; TypeScript has `readStream`. |
+| `checkpoint(name)`, `checkpoints()`, `head()`, `rollback(cp)`, `delete_checkpoint(cp)` | same, `deleteCheckpoint(cp)` | Snapshot tree of this VM, and in-place rollback. Checkpoints are kept until deleted. |
+| `fork()`, `fork_many(n, keep_checkpoint=)` | `fork()`, `forkMany(n, {keepCheckpoint})` | Copies of the running VM from one capture. |
+| `hibernate()`, `resume()`, `pause()`, `info()` | same | Lifecycle. |
+| `idle()`, `set_idle_timeout(secs)` | `idle()`, `setIdleTimeout(secs)` | Idle hibernation policy. |
+| `egress()`, `set_egress([...])` | `egress()`, `setEgress([...])` | Egress policy, with what each host name resolves to. |
+| `pty(...)` | `pty({...})` | Interactive terminal. |
+| `delete()` | `delete()` | Stop and remove the VM. |
+
+Behaviour worth knowing:
+
+- A command that exits non-zero or times out is a result, not an error: read
+  `ok`, `exit_code` and `timed_out`. `check=True` raises `CommandFailed`, which
+  carries the result. A request the server refuses raises `TaritApiError` with
+  the HTTP status.
+- `run` waits for the command's `timeout` (30 seconds by default) plus 30
+  seconds for wake-up and transfer. The server refuses a buffered `run` longer
+  than its request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, 180 seconds by
+  default); use `stream` or `spawn` for longer commands.
+- Python: leaving a `with` block deletes a sandbox that `create`, `restore` or
+  a fork made, and leaves one from `connect` running. Outside `with`, call
+  `delete()`. A sandbox made without `client=` opens its own HTTP connection,
+  and so does each of its forks; pass `client=TaritClient(...)` to share one
+  across many sandboxes.
+- `AsyncSandbox` has the same methods as coroutines; `stream` is an async
+  iterator.
+- Rollback discards everything since the checkpoint, running commands
+  included. It is not available for VMs with data volumes or on fleet nodes.
+- Requests from `Sandbox` are not retried. Exec, files, idle policy,
+  checkpoints, rollback, multi-fork and the resolved egress view are served by
+  the node that runs the VM and are refused with 409 elsewhere.
+
 ## Python
 
 The package in `sdk/python` supports Python 3.11 and later.
@@ -55,6 +148,10 @@ with TaritClient("https://tarit.example", "tenant-api-key") as tarit:
 `AsyncTaritClient` provides the same execution, fork, and PTY helpers for asyncio.
 Generated models and operation modules remain available under `tarit_sdk.models`
 and `tarit_sdk.api`.
+
+The generated `exec_vm` call waits for the whole response. With `stream=True` it
+returns the server-sent events as one string once the command has ended; use
+`Sandbox.stream` to read events as they arrive.
 
 Execution deadlines stop waiting without cancelling the guest command. Python
 `TaritDeadlineExceeded.execution_id` contains the server-returned UUID once

@@ -604,14 +604,9 @@ async fn attach_authorized_pty(
     // PTY to that record's owner too.
     authorize_vm_owner(state, auth).await?;
 
-    crate::ops::ensure_active_local_for_owner(state, auth.vm_id, &auth.owner_key).await?;
-
-    let supervisor = Arc::clone(&state.supervisor);
-    let vm_id = auth.vm_id;
-    let stream =
-        tokio::task::spawn_blocking(move || supervisor.attach_pty(vm_id, cols, rows, shell))
-            .await
-            .map_err(|e| OrchError::Internal(format!("attach PTY join: {e}")))??;
+    let authorised =
+        crate::ops::ensure_active_local_for_owner(state, auth.vm_id, &auth.owner_key).await?;
+    let stream = crate::pty::attach_bound_pty(state, authorised, cols, rows, shell).await?;
     Ok((stream, permit))
 }
 
@@ -1078,6 +1073,25 @@ mod tests {
     }
 
     #[test]
+    fn queued_ssh_attach_is_bound_to_the_authorised_vm() {
+        let state = test_state();
+        let id = Uuid::new_v4();
+        insert_vm_record(&state, id, "tenant-a");
+        let auth = authenticated("tenant-a", id);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let authorised = runtime.block_on(async {
+            authorize_vm_owner(&state, &auth).await.unwrap();
+            crate::ops::ensure_active_local_for_owner(&state, id, &auth.owner_key)
+                .await
+                .unwrap()
+        });
+        crate::pty::check_attach_refuses_reassigned_id(&state, authorised, &runtime);
+    }
+
+    #[test]
     fn service_tenant_vms_refuse_ssh_unless_service_shells_are_enabled() {
         let key = PublicKey::from_openssh(ED25519_KEY).unwrap();
         let fingerprint = public_key_fingerprint_sha256(&key).unwrap();
@@ -1467,6 +1481,8 @@ mod tests {
             allow_insecure_peer_http: true,
             enable_net: false,
             guest_dns: Vec::new(),
+            deny_egress_cidrs: Vec::new(),
+            require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
             api_max_in_flight: 128,
@@ -1516,6 +1532,9 @@ mod tests {
             lifecycle_pauses: Arc::new(Mutex::new(HashMap::new())),
             terminal_transition_gate: Arc::new(tokio::sync::Mutex::new(())),
             pty_registry: Arc::new(PtyRegistry::default()),
+            activity: Default::default(),
+            agent_limits: Default::default(),
+            egress_names: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),
