@@ -748,9 +748,15 @@ mod tests {
         let (rebound_tx, rebound_rx) = std::sync::mpsc::channel();
         let cache = std::sync::Arc::clone(&state.vm_cache);
         let server = std::thread::spawn(move || {
-            let _connected = listener.accept().unwrap();
+            use std::io::Read;
+            let (mut connected, _) = listener.accept().unwrap();
             cache.write().unwrap().get_mut(&id).unwrap().owner_key = Some("tenant-b".into());
             let _ = rebound_tx.send(());
+            connected
+                .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                .unwrap();
+            let mut received = [0_u8; 64];
+            connected.read(&mut received).unwrap_or(0)
         });
         let checks = std::cell::Cell::new(0);
         let refused = state.supervisor.attach_agent(id, || {
@@ -760,10 +766,14 @@ mod tests {
             }
             crate::ops::ensure_authorised_incarnation(&state, &authorised)
         });
-        server.join().unwrap();
         assert!(
             matches!(refused, Err(OrchError::NotFound(_))),
             "a connection to a VM rebound while connecting is dropped"
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            0,
+            "the rebound VM's runtime must receive nothing, not the attach request"
         );
         let _ = std::fs::remove_file(&socket);
     }

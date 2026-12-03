@@ -454,7 +454,14 @@ fn terminal_record(state: &AppState, id: Uuid, status: VmStatus) -> Result<VmRec
     let lifecycle = lifecycle_state(state, id)?.map(|lifecycle| lifecycle.record().clone());
     let cached = state.vm_cache.read().ok().and_then(|c| c.get(&id).cloned());
     let mut record = match (lifecycle, cached) {
-        (Some(lifecycle), Some(cached)) if cached.revision > lifecycle.revision => cached,
+        // Only a newer record of the same incarnation; a cached record of
+        // another VM that took the id must never be terminated in its place.
+        (Some(lifecycle), Some(cached))
+            if cached.revision > lifecycle.revision
+                && cached.created_at == lifecycle.created_at =>
+        {
+            cached
+        }
         (Some(lifecycle), _) => lifecycle,
         (None, Some(cached)) => cached,
         (None, None) => return Err(OrchError::NotFound(format!("vm {id} not found"))),
@@ -485,11 +492,22 @@ fn claim_new_vm_id(state: &AppState, record: &VmRecord) -> Result<(), OrchError>
         .read()
         .map_err(|_| OrchError::Internal("vm cache".into()))?
         .contains_key(&record.id);
+    // A deleted VM leaves the cache before its durable record is pruned.
+    let stored = match state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_vm(record.id)
+    {
+        Ok(_) => true,
+        Err(tarit_store::StoreError::NotFound) => false,
+        Err(error) => return Err(crate::api::store_err(error)),
+    };
     let mut lifecycle = state
         .lifecycle
         .lock()
         .map_err(|_| OrchError::Internal("lifecycle state lock poisoned".into()))?;
-    if cached || lifecycle.contains_key(&record.id) {
+    if cached || stored || lifecycle.contains_key(&record.id) {
         return Err(OrchError::Conflict(format!(
             "VM {} already exists",
             record.id
@@ -7978,6 +7996,39 @@ mod tests {
         assert_eq!(state.scheduler.local_capacity(1, 1).sandbox_count, 0);
     }
 
+    /// A failing create's terminal record is its own, even when the cache
+    /// holds a newer record of another VM (another incarnation) under its id.
+    #[test]
+    fn a_terminal_record_never_comes_from_another_incarnation() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let id = insert_running_vm(&state);
+        let mut other = vm_get(&state, id).unwrap();
+        other.owner_key = Some("tenant-b".into());
+        other.status = VmStatus::Hibernated;
+        other.revision = 5;
+        other.created_at -= time::SignedDuration::minutes(5);
+        commit_vm_record(&state, other).unwrap();
+        let mut attempt = vm_get(&state, id).unwrap();
+        attempt.owner_key = Some("tenant-a".into());
+        attempt.status = VmStatus::Creating;
+        attempt.revision = 1;
+        attempt.created_at = Timestamp::now();
+        set_lifecycle_state(
+            &state,
+            id,
+            LifecycleState::Creating {
+                record: attempt.clone(),
+                phase: CreatingPhase::SQLitePersisted,
+            },
+        )
+        .unwrap();
+
+        let terminal = terminal_record(&state, id, VmStatus::Error).unwrap();
+        assert_eq!(terminal.created_at, attempt.created_at);
+        assert_eq!(terminal.owner_key.as_deref(), Some("tenant-a"));
+        assert_eq!(terminal.revision, 2);
+    }
+
     #[test]
     fn the_warm_pool_serves_a_request_for_its_image() {
         let (mut state, _writes) = test_state_with_durable_writer();
@@ -9929,6 +9980,27 @@ mod tests {
         ));
         assert!(state.scheduler.is_reserved(running.id));
         assert!(!state.scheduler.is_reserved(hibernated.id));
+
+        // A deleted VM leaves the cache before its durable record is pruned;
+        // its id is still taken, and the refused restore leaves no record.
+        let deleted = victim(VmStatus::Stopped);
+        state.vm_cache.write().unwrap().remove(&deleted.id);
+        runtime
+            .block_on(restore_local_with_target(
+                &state,
+                &snapshot_path.display().to_string(),
+                Some(deleted.id),
+                Some("tenant-a".into()),
+                Some("key-a".into()),
+                None,
+            ))
+            .expect_err("a restore onto a retained id must fail");
+        assert!(vm_get(&state, deleted.id).is_err());
+        assert!(lifecycle_state(&state, deleted.id).unwrap().is_none());
+        assert_eq!(
+            state.store.lock().unwrap().get_vm(deleted.id).unwrap(),
+            deleted
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
