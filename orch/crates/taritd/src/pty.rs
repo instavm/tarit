@@ -886,9 +886,47 @@ pub(crate) fn check_attach_refuses_reassigned_id(
     // reach the runtime, so the refusals above came from the binding.
     set_record(authorised.owner_key.clone(), authorised.created_at);
     listener.set_nonblocking(false).unwrap();
-    let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
-    let _ = runtime.block_on(attach_bound_pty(state, authorised, 80, 24, None));
-    server.join().unwrap();
+    let server = std::thread::spawn(move || {
+        drop(listener.accept().unwrap());
+        listener
+    });
+    let _ = runtime.block_on(attach_bound_pty(state, authorised.clone(), 80, 24, None));
+    let listener = server.join().unwrap();
+
+    // The socket path is the id's, so a runtime started for another record
+    // between the first check and the connect would answer it. Rebind the id
+    // once the attach has connected; the check after the connect waits for
+    // that, so the order is fixed, and must drop the connection.
+    let (rebound_tx, rebound_rx) = std::sync::mpsc::channel();
+    let cache = Arc::clone(&state.vm_cache);
+    let server = std::thread::spawn(move || {
+        use std::io::Read;
+        let (mut connected, _) = listener.accept().unwrap();
+        cache.write().unwrap().get_mut(&id).unwrap().owner_key = Some("tenant-b".into());
+        let _ = rebound_tx.send(());
+        connected
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut received = [0_u8; 64];
+        connected.read(&mut received).unwrap_or(0)
+    });
+    let checks = std::cell::Cell::new(0);
+    let refused = state.supervisor.attach_pty(id, 80, 24, None, || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 2 {
+            rebound_rx.recv().unwrap();
+        }
+        ops::ensure_authorised_incarnation(state, &authorised)
+    });
+    assert!(
+        matches!(&refused, Err(OrchError::NotFound(message)) if message == &format!("vm {id} not found")),
+        "a connection to a VM rebound while connecting is dropped: {refused:?}"
+    );
+    assert_eq!(
+        server.join().unwrap(),
+        0,
+        "the rebound VM's runtime must receive nothing, not the attach request"
+    );
     let _ = std::fs::remove_file(&socket);
 }
 

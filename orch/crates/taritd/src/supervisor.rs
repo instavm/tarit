@@ -9107,36 +9107,49 @@ impl VmmSupervisor {
         provisioner.apply_egress(&alloc, &allowlist, allow_existing)
     }
 
-    /// `still_authorised` runs after the live runtime is looked up and before
-    /// its socket is opened. A live runtime never moves to another VM record,
-    /// so a record check here binds the attach to that runtime.
+    /// `still_authorised` runs after the live runtime is looked up and again
+    /// once its socket is connected, before the attach request is sent. The
+    /// socket path is derived from the VM id, so a runtime started for another
+    /// record in between would answer the connect; that record is registered
+    /// before its socket exists, so the second check sees it and the
+    /// connection is closed with nothing sent on it.
     pub fn attach_pty(
         &self,
         id: Uuid,
         cols: u16,
         rows: u16,
         shell: Option<String>,
-        still_authorised: impl FnOnce() -> Result<(), OrchError>,
+        still_authorised: impl Fn() -> Result<(), OrchError>,
     ) -> Result<UnixStream, OrchError> {
-        let client = self.client_for(id)?;
-        still_authorised()?;
-        client
-            .attach_pty(cols, rows, shell)
+        let stream = self.connect_authorised_attach(id, still_authorised)?;
+        VmmClient::attach_pty_on(stream, cols, rows, shell)
             .map_err(|e| OrchError::Vmm(e.to_string()))
     }
 
     /// Open a guest agent session on a running VM. The returned stream is a
     /// relay to the agent; see `tarit_proto::agent` for what to send on it.
+    /// `still_authorised` is checked as for `attach_pty`.
     pub fn attach_agent(
         &self,
         id: Uuid,
-        still_authorised: impl FnOnce() -> Result<(), OrchError>,
+        still_authorised: impl Fn() -> Result<(), OrchError>,
+    ) -> Result<UnixStream, OrchError> {
+        let stream = self.connect_authorised_attach(id, still_authorised)?;
+        VmmClient::attach_agent_on(stream).map_err(|e| OrchError::Vmm(e.to_string()))
+    }
+
+    fn connect_authorised_attach(
+        &self,
+        id: Uuid,
+        still_authorised: impl Fn() -> Result<(), OrchError>,
     ) -> Result<UnixStream, OrchError> {
         let client = self.client_for(id)?;
         still_authorised()?;
-        client
-            .attach_agent()
-            .map_err(|e| OrchError::Vmm(e.to_string()))
+        let stream = client
+            .connect_attach()
+            .map_err(|e| OrchError::Vmm(e.to_string()))?;
+        still_authorised()?;
+        Ok(stream)
     }
 
     pub fn is_running(&self, id: Uuid) -> bool {
