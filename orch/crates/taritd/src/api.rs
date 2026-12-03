@@ -4895,18 +4895,22 @@ async fn persist_exec(
         .vm_created_at
         .map(Timestamp::to_microsecond_precision);
     let rec = &normalized;
+    // Execution records are polled through any node, so the global write is
+    // part of the request: without the fleet store this answers 503 instead
+    // of running a command whose record other nodes could not see.
     if let Some(fleet) = &state.fleet {
-        fleet
-            .upsert_execution(
+        const CONTEXT: &str = "persist global execution state";
+        cluster::fleet_lookup(
+            CONTEXT,
+            fleet.upsert_execution(
                 rec,
                 &identity.tenant,
                 &identity.api_key_id,
                 &state.config.host_id,
-            )
-            .await
-            .map_err(|error| {
-                OrchError::Internal(format!("persist global execution state: {error}"))
-            })?;
+            ),
+        )
+        .await?
+        .map_err(|error| cluster::fleet_error(CONTEXT, error))?;
     }
     // A bounded cache may evict even an in-flight record. Acknowledge SQLite
     // before publishing it so polling and later status updates can always fall
