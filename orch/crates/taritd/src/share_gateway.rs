@@ -644,6 +644,7 @@ impl UpstreamTarget {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum GatewayError {
+    RepairPolicyUnavailable,
     Unauthorized,
     NotFound,
     Unavailable,
@@ -652,6 +653,9 @@ pub(crate) enum GatewayError {
 impl From<OrchError> for GatewayError {
     fn from(error: OrchError) -> Self {
         match error {
+            OrchError::Unavailable(message) if message == cluster::HOOK_PEER_UNAVAILABLE => {
+                Self::RepairPolicyUnavailable
+            }
             OrchError::Unauthorized => Self::Unauthorized,
             OrchError::NotFound(_)
             | OrchError::BadRequest(_)
@@ -672,6 +676,10 @@ impl IntoResponse for GatewayError {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not found"),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "share unavailable"),
+            Self::RepairPolicyUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                cluster::HOOK_PEER_UNAVAILABLE,
+            ),
         };
         (
             status,
@@ -747,6 +755,9 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
                 GatewayError::Unavailable
             })?;
 
+        if let Owner::Remote(target) = &owner {
+            cluster::ensure_peer_repair_policy(&state, target).await?;
+        }
         if is_websocket_request(&parts) {
             if state.share_runtime.is_shutting_down() {
                 return Err(GatewayError::Unavailable);
