@@ -936,7 +936,7 @@ async fn ensure_local_vm_for_pty(
     identity: &ApiIdentity,
 ) -> Result<VmRecord, OrchError> {
     state.config.api_keys.ensure_native_shell(identity)?;
-    match ops::resolve_owner_for_activation(state, vm_id, identity).await? {
+    match ops::resolve_owner_for_session(state, vm_id, identity).await? {
         Owner::Local => {
             let vm = ops::get_local(state, vm_id)?;
             ensure_vm_access(identity, &vm)?;

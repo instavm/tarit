@@ -41,7 +41,7 @@ use crate::{
         enforce_api_traffic, enforce_create_path_policy, ensure_vm_access, ApiError,
         ApiTrafficLimits, AppState,
     },
-    cluster::Owner,
+    cluster::{self, Owner},
     share_gateway::{self, resolve_share_owner, share_peer_identity_id, GatewayError},
 };
 
@@ -377,7 +377,7 @@ async fn internal_localize_artifact(
             tarit_fleet::FleetError::NotFound => {
                 tarit_types::OrchError::NotFound("artifact not found".into())
             }
-            error => tarit_types::OrchError::Internal(format!("fleet artifact: {error}")),
+            error => crate::cluster::fleet_error("fleet artifact", error),
         })?;
     ops::localize_branch_artifact(&state, &artifact, identity, true).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -503,7 +503,7 @@ async fn require_peer_signature(
 ) -> Response {
     let share_request = request.uri().path().starts_with("/internal/v1/shares/");
     match verify_peer_request(request, &state).await {
-        Some(mut request) => {
+        Ok(Some(mut request)) => {
             let source = request
                 .extensions()
                 .get::<VerifiedPeerSource>()
@@ -515,15 +515,85 @@ async fn require_peer_signature(
             }
             next.run(request).await
         }
-        None if share_request => GatewayError::Unavailable.into_response(),
-        None => StatusCode::UNAUTHORIZED.into_response(),
+        Ok(None) | Err(_) if share_request => GatewayError::Unavailable.into_response(),
+        Ok(None) => StatusCode::UNAUTHORIZED.into_response(),
+        // The registry could not be read: a temporary outage, not a bad
+        // credential, so the peer retries instead of giving up on this node.
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
+/// The parts of a signed peer request the registry check needs.
+struct SignedPeer {
+    source: String,
+    source_session: Uuid,
+    nonce: Uuid,
+}
+
+/// Verify a signed peer request. `Ok(None)` rejects it (401). `Err` means the
+/// signature is valid but the fleet registry, which says whether the source
+/// is a current host, could not be read (503). Only a caller holding the peer
+/// secret reaches the registry, so the difference discloses nothing to
+/// anyone else.
 async fn verify_peer_request(
+    request: Request<Body>,
+    state: &AppState,
+) -> Result<Option<Request<Body>>, tarit_types::OrchError> {
+    let Some((mut request, signed)) = verify_peer_signature(request, state).await else {
+        return Ok(None);
+    };
+    let SignedPeer {
+        source,
+        source_session,
+        nonce,
+    } = signed;
+    if let Some(fleet) = state.fleet.as_ref() {
+        const CONTEXT: &str = "fleet get_host for peer authentication";
+        let (registry_now, current_source) =
+            match cluster::fleet_lookup(CONTEXT, fleet.get_host_with_clock(&source)).await? {
+                Ok(Some(found)) => found,
+                Ok(None) => return Ok(None),
+                Err(error) if error.is_unavailable() => {
+                    return Err(cluster::fleet_error(CONTEXT, error));
+                }
+                Err(error) => {
+                    tracing::warn!(%source, %error, "peer registration lookup failed");
+                    return Ok(None);
+                }
+            };
+        let authenticated = match request.extensions().get::<VerifiedPeerCertificate>() {
+            Some(certificate) => current_peer_source(
+                &current_source,
+                &source,
+                source_session,
+                &certificate.0,
+                registry_now,
+            ),
+            // The dedicated listener is plaintext only in this explicitly
+            // configured development mode. Production configuration requires
+            // TLS, and combining this flag with TLS is rejected at startup.
+            None if state.config.allow_insecure_peer_http && state.config.peer_tls.is_none() => {
+                current_peer_source_session(&current_source, &source, source_session, registry_now)
+            }
+            None => false,
+        };
+        if !authenticated {
+            return Ok(None);
+        }
+    }
+    if consume_nonce(&USED_PEER_REQUEST_NONCES, &source, nonce).is_none() {
+        return Ok(None);
+    }
+    request.extensions_mut().insert(VerifiedPeerSource(source));
+    Ok(Some(request))
+}
+
+/// Check the request's headers, body hash and signature: everything that
+/// does not need the fleet registry.
+async fn verify_peer_signature(
     mut request: Request<Body>,
     state: &AppState,
-) -> Option<Request<Body>> {
+) -> Option<(Request<Body>, SignedPeer)> {
     let headers = request.headers();
     if headers.contains_key("x-peer-secret")
         || single_header(headers, "X-Tarit-Peer-Version")? != REQUEST_SIGNATURE_VERSION
@@ -612,32 +682,14 @@ async fn verify_peer_request(
         mac.update(b"\n");
     }
     mac.verify_slice(&signature).ok()?;
-    if let Some(fleet) = state.fleet.as_ref() {
-        let (registry_now, current_source) =
-            fleet.get_host_with_clock(&source).await.ok().flatten()?;
-        let authenticated = match request.extensions().get::<VerifiedPeerCertificate>() {
-            Some(certificate) => current_peer_source(
-                &current_source,
-                &source,
-                source_session,
-                &certificate.0,
-                registry_now,
-            ),
-            // The dedicated listener is plaintext only in this explicitly
-            // configured development mode. Production configuration requires
-            // TLS, and combining this flag with TLS is rejected at startup.
-            None if state.config.allow_insecure_peer_http && state.config.peer_tls.is_none() => {
-                current_peer_source_session(&current_source, &source, source_session, registry_now)
-            }
-            None => false,
-        };
-        if !authenticated {
-            return None;
-        }
-    }
-    consume_nonce(&USED_PEER_REQUEST_NONCES, &source, nonce)?;
-    request.extensions_mut().insert(VerifiedPeerSource(source));
-    Some(request)
+    Some((
+        request,
+        SignedPeer {
+            source,
+            source_session,
+            nonce,
+        },
+    ))
 }
 
 fn current_peer_source(
@@ -1414,10 +1466,12 @@ mod tests {
                 &state
             )
             .await
+            .unwrap()
             .is_some());
             assert!(
                 verify_peer_request(signed_test_request(&state, &source, session, nonce), &state)
                     .await
+                    .unwrap()
                     .is_none(),
                 "request replay is still rejected"
             );
@@ -1427,15 +1481,22 @@ mod tests {
                     &state
                 )
                 .await
+                .unwrap()
                 .is_none(),
                 "old process cannot use current host registration"
             );
             let mut tampered = signed_test_request(&state, &source, session, Uuid::new_v4());
             *tampered.body_mut() = Body::from("tampered");
-            assert!(verify_peer_request(tampered, &state).await.is_none());
+            assert!(verify_peer_request(tampered, &state)
+                .await
+                .unwrap()
+                .is_none());
             let mut unsigned = signed_test_request(&state, &source, session, Uuid::new_v4());
             unsigned.headers_mut().remove("X-Tarit-Peer-Signature");
-            assert!(verify_peer_request(unsigned, &state).await.is_none());
+            assert!(verify_peer_request(unsigned, &state)
+                .await
+                .unwrap()
+                .is_none());
             state.config.allow_insecure_peer_http = false;
             assert!(
                 verify_peer_request(
@@ -1443,6 +1504,7 @@ mod tests {
                     &state
                 )
                 .await
+                .unwrap()
                 .is_none(),
                 "default mode requires connection certificate"
             );
@@ -1458,6 +1520,7 @@ mod tests {
                     &state
                 )
                 .await
+                .unwrap()
                 .is_none(),
                 "TLS configuration never falls back to plaintext"
             );
@@ -1469,7 +1532,10 @@ mod tests {
                 .extensions_mut()
                 .insert(VerifiedPeerCertificate("certificate-b".into()));
             assert!(
-                verify_peer_request(bad_certificate, &state).await.is_none(),
+                verify_peer_request(bad_certificate, &state)
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "present certificate must match even in development mode"
             );
             host.healthy = false;
@@ -1480,6 +1546,7 @@ mod tests {
                     &state
                 )
                 .await
+                .unwrap()
                 .is_none(),
                 "unhealthy registration remains fenced"
             );
@@ -1550,6 +1617,49 @@ mod tests {
             .header("X-Tarit-Identity-Signature", identity_signature)
             .body(Body::from(body))
             .unwrap()
+    }
+
+    #[test]
+    fn an_unreadable_peer_registry_is_503_and_a_bad_signature_is_still_401() {
+        use tower::ServiceExt;
+        let mut state = crate::api::tests::test_state();
+        state.fleet = Some(crate::cluster::unreachable_fleet());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = format!("/internal/v1/vms/{}", Uuid::new_v4());
+            let request = signed_router_request(
+                &state,
+                "GET",
+                &path,
+                "admin",
+                String::new(),
+                "unused",
+                false,
+            );
+            let response = internal_router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER));
+
+            let request =
+                signed_router_request(&state, "GET", &path, "admin", String::new(), "unused", true);
+            let response = internal_router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "the registry is never read for a bad signature"
+            );
+        });
     }
 
     #[test]

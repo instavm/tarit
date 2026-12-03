@@ -765,7 +765,7 @@ async fn attach_authorized_pty(
         max_vms: None,
         api_key_id: format!("ssh:{}", auth.fingerprint),
     };
-    match ops::resolve_owner_for_activation(state, auth.vm_id, &identity).await? {
+    match ops::resolve_owner_for_session(state, auth.vm_id, &identity).await? {
         Owner::Local => {}
         Owner::Remote(_) => {
             return Err(OrchError::Conflict(
@@ -807,7 +807,7 @@ async fn ssh_vm_owner(state: &AppState, vm_id: Uuid) -> Result<Option<String>, O
             let fleet = state.fleet.as_ref().ok_or_else(not_found)?;
             fleet.get_vm(vm_id).await.map_err(|error| match error {
                 tarit_fleet::FleetError::NotFound => not_found(),
-                other => OrchError::Internal(format!("read fleet VM owner: {other}")),
+                other => crate::cluster::fleet_error("read fleet VM owner", other),
             })?
         }
         Err(error) => return Err(error),

@@ -849,6 +849,11 @@ impl PeerClient {
             if status.as_u16() == 401 {
                 return Err(OrchError::Unauthorized);
             }
+            if status.as_u16() == 503 {
+                return Err(OrchError::Unavailable(format!(
+                    "peer {what} unavailable: {body}"
+                )));
+            }
             return Err(OrchError::Internal(format!(
                 "peer {what} HTTP {status}: {body}"
             )));
@@ -1219,6 +1224,9 @@ impl PeerClient {
             if status.as_u16() == 403 {
                 return Err(OrchError::Forbidden("peer stop: forbidden".into()));
             }
+            if status.as_u16() == 503 {
+                return Err(OrchError::Unavailable("peer stop unavailable".into()));
+            }
             return Err(OrchError::Internal(format!("peer stop HTTP {status}")));
         }
         Ok(())
@@ -1245,6 +1253,9 @@ impl PeerClient {
                 "peer volume delete: volume is attached or lifecycle changed".into(),
             )),
             403 => Err(OrchError::Forbidden("peer volume delete: forbidden".into())),
+            503 => Err(OrchError::Unavailable(
+                "peer volume delete unavailable".into(),
+            )),
             _ => Err(OrchError::Internal(format!(
                 "peer volume delete HTTP {status}"
             ))),
@@ -1428,6 +1439,57 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), expected);
         assert_eq!(digest, format!("sha256:{:x}", Sha256::digest(&expected)));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_peer_503_is_unavailable_not_internal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body = r#"{"error":"service unavailable"}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let client = PeerClient::new("peer-secret".into());
+        let target = PeerTarget {
+            host_id: "node-b".into(),
+            boot_session_id: Uuid::new_v4(),
+            rpc_addr: format!("http://{address}"),
+        };
+        let identity = ApiIdentity {
+            api_key_id: "key-a".into(),
+            tenant: "tenant-a".into(),
+            role: ApiRole::User,
+            max_vms: None,
+        };
+        let get = client.get_remote(&target, Uuid::new_v4(), &identity);
+        assert!(matches!(get, Err(OrchError::Unavailable(_))), "{get:?}");
+        let stop = client.stop_remote(&target, Uuid::new_v4(), &identity);
+        assert!(matches!(stop, Err(OrchError::Unavailable(_))), "{stop:?}");
+        let delete = client.delete_volume_remote(&target, Uuid::new_v4(), &identity);
+        assert!(
+            matches!(delete, Err(OrchError::Unavailable(_))),
+            "{delete:?}"
+        );
+        server.join().unwrap();
     }
 
     #[test]
