@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use vmm_devices::virtio::vsock_io_loop::{pump_diag_counters, PERF_DIAG_TARGET};
 use vmm_sys_util::eventfd::EventFd;
 
 const READY_LINE: &str = "VMM_AGENT_READY";
@@ -44,6 +45,15 @@ enum ExecProtocol {
     ChunkedV2,
 }
 
+impl ExecProtocol {
+    fn diag_label(self) -> &'static str {
+        match self {
+            Self::MarkerV1 => "v1",
+            Self::ChunkedV2 => "v2",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum ExecFrameKind {
@@ -66,6 +76,24 @@ impl ExecFrameKind {
             6 => Some(Self::Error),
             _ => None,
         }
+    }
+}
+
+/// Timestamps of one exec on the framed channel. Recorded unconditionally
+/// (a few `Instant::now()` calls) and logged only when the opt-in
+/// [`PERF_DIAG_TARGET`] is enabled; nothing reads them to make a decision.
+#[derive(Debug, Default)]
+struct ExecTrace {
+    request_written: Option<Instant>,
+    wake_ok: Option<bool>,
+    started: Option<Instant>,
+    exited: Option<Instant>,
+}
+
+fn micros_between(from: Option<Instant>, to: Option<Instant>) -> String {
+    match (from, to) {
+        (Some(from), Some(to)) => to.saturating_duration_since(from).as_micros().to_string(),
+        _ => "-".into(),
     }
 }
 
@@ -373,6 +401,12 @@ impl VsockExecChannel {
                             let id = next_connection_id_t.fetch_add(1, Ordering::Relaxed);
                             match prepare_connection(stream, id) {
                                 Ok(connection) => {
+                                    log::debug!(
+                                        target: PERF_DIAG_TARGET,
+                                        "perfdiag connect conn={} proto={}",
+                                        connection.id,
+                                        connection.protocol.diag_label()
+                                    );
                                     log::info!(
                                         "vsock exec: guest agent connected (protocol={:?}, conn={})",
                                         connection.protocol,
@@ -462,6 +496,14 @@ impl VsockExecChannel {
             (connection_id, connection.protocol, stream)
         };
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let diag = log::log_enabled!(target: PERF_DIAG_TARGET, log::Level::Debug);
+        let pump_before = if diag {
+            pump_diag_counters()
+        } else {
+            Default::default()
+        };
+        let exec_start = Instant::now();
+        let mut trace = ExecTrace::default();
         let outcome = run_exec(
             &mut stream,
             protocol,
@@ -469,7 +511,19 @@ impl VsockExecChannel {
             command,
             timeout,
             self.pump_wake.as_ref(),
+            &mut trace,
         );
+        let outcome_label = if diag {
+            match &outcome {
+                RunExecOutcome::Completed(_) => "completed",
+                RunExecOutcome::TimedOut { started: true, .. } => "timeout_started",
+                RunExecOutcome::TimedOut { started: false, .. } => "timeout_unstarted",
+                RunExecOutcome::WriteFailed(_) => "write_failed",
+                RunExecOutcome::TransportFailed(_) => "transport_failed",
+            }
+        } else {
+            ""
+        };
         let (result, stream_intact) = match outcome {
             RunExecOutcome::Completed(result) => (Ok(result), true),
             RunExecOutcome::TimedOut {
@@ -489,6 +543,31 @@ impl VsockExecChannel {
                 (Err(VsockExecError::Ambiguous(error)), false)
             }
         };
+        if diag {
+            let pump = pump_diag_counters().saturating_sub(pump_before);
+            log::debug!(
+                target: PERF_DIAG_TARGET,
+                "perfdiag exec transport=vsock conn={connection_id} proto={} req={request_id} \
+                 outcome={outcome_label} intact={stream_intact} write_us={} wake={} \
+                 req_to_start_us={} start_to_exit_us={} total_us={} pump_wake={} pump_tx={} \
+                 pump_timeout={} pump_timeout_reads={} pump_timeout_rx={}",
+                protocol.diag_label(),
+                micros_between(Some(exec_start), trace.request_written),
+                match trace.wake_ok {
+                    Some(true) => "ok",
+                    Some(false) => "err",
+                    None => "none",
+                },
+                micros_between(trace.request_written, trace.started),
+                micros_between(trace.started, trace.exited),
+                exec_start.elapsed().as_micros(),
+                pump.wake,
+                pump.tx,
+                pump.timeout,
+                pump.timeout_host_reads,
+                pump.timeout_rx_delivered,
+            );
+        }
         if !stream_intact {
             self.clear_connection(connection_id);
         }
@@ -557,13 +636,14 @@ fn run_exec(
     command: &str,
     timeout: Duration,
     pump_wake: Option<&EventFd>,
+    trace: &mut ExecTrace,
 ) -> RunExecOutcome {
     let _ = stream.set_read_timeout(Some(EXEC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(EXEC_IO_TIMEOUT));
     match protocol {
-        ExecProtocol::MarkerV1 => run_exec_marker_v1(stream, command, timeout, pump_wake),
+        ExecProtocol::MarkerV1 => run_exec_marker_v1(stream, command, timeout, pump_wake, trace),
         ExecProtocol::ChunkedV2 => {
-            run_exec_chunked_v2(stream, request_id, command, timeout, pump_wake)
+            run_exec_chunked_v2(stream, request_id, command, timeout, pump_wake, trace)
         }
     }
 }
@@ -573,6 +653,7 @@ fn run_exec_marker_v1(
     command: &str,
     timeout: Duration,
     pump_wake: Option<&EventFd>,
+    trace: &mut ExecTrace,
 ) -> RunExecOutcome {
     let start = Instant::now();
     let deadline = start.checked_add(timeout).unwrap_or(start);
@@ -582,8 +663,9 @@ fn run_exec_marker_v1(
     {
         return RunExecOutcome::WriteFailed(format!("vsock exec write: {error}"));
     }
+    trace.request_written = Some(Instant::now());
     if let Some(evt) = pump_wake {
-        let _ = evt.write(1);
+        trace.wake_ok = Some(evt.write(1).is_ok());
     }
 
     let mut acc = Vec::new();
@@ -626,9 +708,11 @@ fn run_exec_marker_v1(
             }
             if text == "VMM_EXEC_START" {
                 started = true;
+                trace.started.get_or_insert_with(Instant::now);
                 continue;
             }
             if let Some(code) = text.strip_prefix("VMM_EXEC_EXIT=") {
+                trace.exited = Some(Instant::now());
                 let exit_code: i32 = code.trim().parse().unwrap_or(0);
                 let (stdout, stderr) = match outputs.finish() {
                     Ok(outputs) => outputs,
@@ -677,6 +761,7 @@ fn run_exec_chunked_v2(
     command: &str,
     timeout: Duration,
     pump_wake: Option<&EventFd>,
+    trace: &mut ExecTrace,
 ) -> RunExecOutcome {
     let start = Instant::now();
     let deadline = start.checked_add(timeout).unwrap_or(start);
@@ -694,8 +779,9 @@ fn run_exec_chunked_v2(
     {
         return RunExecOutcome::WriteFailed(format!("vsock exec frame write: {error}"));
     }
+    trace.request_written = Some(Instant::now());
     if let Some(evt) = pump_wake {
-        let _ = evt.write(1);
+        trace.wake_ok = Some(evt.write(1).is_ok());
     }
 
     let mut outputs = ExecOutputs::new();
@@ -733,6 +819,7 @@ fn run_exec_chunked_v2(
                     ));
                 }
                 started = true;
+                trace.started.get_or_insert_with(Instant::now);
             }
             ExecFrameKind::Stdout => {
                 let (frame_request_id, bytes) = match parse_chunk_frame(&frame.payload) {
@@ -782,6 +869,7 @@ fn run_exec_chunked_v2(
                         "unexpected exec exit for request {frame_request_id} (wanted {request_id})"
                     ));
                 }
+                trace.exited = Some(Instant::now());
                 let (stdout, stderr) = match outputs.finish() {
                     Ok(outputs) => outputs,
                     Err(error) => return RunExecOutcome::TransportFailed(error),
@@ -1233,13 +1321,21 @@ mod tests {
             write_exit(&mut guest, request_id, 7);
         });
 
+        let mut trace = ExecTrace::default();
         let outcome = run_exec_chunked_v2(
             &mut host,
             11,
             "echo separated",
             Duration::from_secs(1),
             None,
+            &mut trace,
         );
+        // The diagnostic trace sees the request write, START and EXIT in order.
+        let written = trace.request_written.expect("request write recorded");
+        let started = trace.started.expect("START recorded");
+        let exited = trace.exited.expect("EXIT recorded");
+        assert!(written <= started && started <= exited);
+        assert_eq!(trace.wake_ok, None);
         match outcome {
             RunExecOutcome::Completed((exit, stdout, stderr, _)) => {
                 assert_eq!(exit, 7);
@@ -1270,7 +1366,14 @@ mod tests {
             write_exit(&mut guest, request_id, 0);
         });
 
-        let outcome = run_exec_chunked_v2(&mut host, 12, "emit-big", Duration::from_secs(5), None);
+        let outcome = run_exec_chunked_v2(
+            &mut host,
+            12,
+            "emit-big",
+            Duration::from_secs(5),
+            None,
+            &mut ExecTrace::default(),
+        );
         match outcome {
             RunExecOutcome::Completed((exit, stdout, stderr, _)) => {
                 assert_eq!(exit, 0);
@@ -1293,7 +1396,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(80));
         });
 
-        let outcome = run_exec_marker_v1(&mut host, "sleep", Duration::from_millis(40), None);
+        let outcome = run_exec_marker_v1(
+            &mut host,
+            "sleep",
+            Duration::from_millis(40),
+            None,
+            &mut ExecTrace::default(),
+        );
         match outcome {
             RunExecOutcome::TimedOut {
                 started,
@@ -1316,7 +1425,14 @@ mod tests {
         write_start(&mut guest, 11);
         write_chunk(&mut guest, ExecFrameKind::Stderr, 11, b"stage=complete\n");
 
-        let outcome = run_exec_chunked_v2(&mut host, 11, "repair", Duration::from_millis(80), None);
+        let outcome = run_exec_chunked_v2(
+            &mut host,
+            11,
+            "repair",
+            Duration::from_millis(80),
+            None,
+            &mut ExecTrace::default(),
+        );
         assert!(matches!(
             outcome,
             RunExecOutcome::TimedOut { started: true, stdout, stderr, .. }
@@ -1332,8 +1448,14 @@ mod tests {
             let _ = exec_request(&mut guest);
         });
 
-        let outcome =
-            run_exec_chunked_v2(&mut host, 13, "disconnect", Duration::from_secs(1), None);
+        let outcome = run_exec_chunked_v2(
+            &mut host,
+            13,
+            "disconnect",
+            Duration::from_secs(1),
+            None,
+            &mut ExecTrace::default(),
+        );
         assert!(
             matches!(outcome, RunExecOutcome::TransportFailed(message) if message.contains("peer closed"))
         );
@@ -1349,7 +1471,14 @@ mod tests {
             write_start(&mut guest, request_id + 1);
         });
 
-        let outcome = run_exec_chunked_v2(&mut host, 14, "wrong-id", Duration::from_secs(1), None);
+        let outcome = run_exec_chunked_v2(
+            &mut host,
+            14,
+            "wrong-id",
+            Duration::from_secs(1),
+            None,
+            &mut ExecTrace::default(),
+        );
         assert!(
             matches!(outcome, RunExecOutcome::TransportFailed(message) if message.contains("unexpected exec start"))
         );
