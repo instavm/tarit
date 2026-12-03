@@ -292,9 +292,23 @@ pub enum ApiResponse {
     MemoryHotplug(MemoryHotplugStatus),
     Err {
         msg: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_error_code"
+        )]
         code: Option<ApiErrorCode>,
     },
+}
+
+/// A `code` this version cannot read (another JSON type) is an unknown code,
+/// so the frame still decodes and its message is handled as before.
+fn lenient_error_code<'de, D>(deserializer: D) -> Result<Option<ApiErrorCode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.map(|value| serde_json::from_value(value).unwrap_or(ApiErrorCode::Unknown)))
 }
 
 /// Optional machine classification. Unknown future codes remain ordinary failures.
@@ -928,6 +942,15 @@ mod tests {
                 ..
             }
         ));
+        // Main decoded any `code` value by ignoring it; a non-string one
+        // must still decode, keeping the message.
+        for code in ["503", "null", "{}"] {
+            let frame = format!(r#"{{"status":"err","msg":"retryable: busy","code":{code}}}"#);
+            let ApiResponse::Err { msg, .. } = serde_json::from_str(&frame).unwrap() else {
+                panic!("not an error frame");
+            };
+            assert_eq!(msg, "retryable: busy");
+        }
         let coded = ApiResponse::Err {
             msg: "wording can change".into(),
             code: Some(ApiErrorCode::ReflinkRequired),
