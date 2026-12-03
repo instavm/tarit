@@ -88,7 +88,7 @@ jobs:
         run: |
           uv run --project sdk/python python sdk/verify_release.py
           uv run --project sdk/python --with mypy==2.3.1 mypy --strict \
-            sdk/python/tarit_sdk/high_level.py sdk/verify_release.py
+            sdk/python/tarit_sdk/high_level.py sdk/python/tarit_sdk/sandbox.py sdk/verify_release.py
           uvx --from ruff==0.16.5 ruff check \
             sdk/python-high-level sdk/python/tarit_sdk sdk/tests/python sdk/verify_release.py
           uv run --project sdk/python python -m unittest discover -s sdk/tests/python -v
@@ -231,6 +231,7 @@ jobs:
         if: matrix.workspace == 'orch'
         run: |
           python3 -m unittest orch/tests/test_continuous_lifecycle_soak.py
+          python3 -m unittest orch/tests/test_lifecycle_state_machine.py
           bash -n orch/tests/continuous_mixed_oci_soak.sh
 
       - name: Type-check KVM/Linux code paths

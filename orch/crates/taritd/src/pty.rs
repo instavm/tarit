@@ -18,6 +18,7 @@ use std::{
 };
 use tarit_types::OrchError;
 use tarit_types::Timestamp;
+use tarit_types::VmRecord;
 use tarit_vmm_client::{
     PtyResize, PtyStreamFrame, MAX_FRAME_LEN, TYPE_DATA, TYPE_ERROR, TYPE_EXIT, TYPE_RESIZE,
 };
@@ -382,6 +383,18 @@ impl PtyRegistry {
         sessions.retain(|_, session| session.vm_id != vm_id);
     }
 
+    /// PTY and SSH connections open on the VM right now.
+    pub(crate) fn vm_connections(&self, vm_id: Uuid) -> usize {
+        self.active_connections
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .by_vm
+            .get(&vm_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn try_acquire_connection(
         &self,
         tenant: &str,
@@ -639,28 +652,26 @@ async fn handle_ws(
     // creator of this session, so we authorize against that recorded identity.
     let identity = session.owner.clone();
 
-    if let Err(error) = ensure_local_vm_for_pty(&state, vm_id, &identity).await {
-        tracing::warn!(vm = %vm_id, pty = %pty_id, %error, "PTY VM authorization failed");
-        close_ws(&mut socket, 1013, "PTY session unavailable").await;
-        return;
-    }
+    let authorised = match ensure_local_vm_for_pty(&state, vm_id, &identity).await {
+        Ok(vm) => vm,
+        Err(error) => {
+            tracing::warn!(vm = %vm_id, pty = %pty_id, %error, "PTY VM authorization failed");
+            close_ws(&mut socket, 1013, "PTY session unavailable").await;
+            return;
+        }
+    };
 
-    let sup = Arc::clone(&state.supervisor);
     let shell = session.shell.clone();
-    let attach = tokio::task::spawn_blocking(move || {
-        sup.attach_pty(vm_id, session.cols, session.rows, shell)
-    })
-    .await;
-
-    let stream = match attach {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            tracing::warn!(vm = %vm_id, pty = %pty_id, %error, "VMM PTY attach failed");
-            close_ws(&mut socket, 1011, "PTY attach failed").await;
+    let stream = match attach_bound_pty(&state, authorised, session.cols, session.rows, shell).await
+    {
+        Ok(stream) => stream,
+        Err(error @ OrchError::NotFound(_)) => {
+            tracing::warn!(vm = %vm_id, pty = %pty_id, %error, "PTY VM authorization failed");
+            close_ws(&mut socket, 1013, "PTY session unavailable").await;
             return;
         }
         Err(error) => {
-            tracing::warn!(vm = %vm_id, pty = %pty_id, %error, "PTY attach worker failed");
+            tracing::warn!(vm = %vm_id, pty = %pty_id, %error, "VMM PTY attach failed");
             close_ws(&mut socket, 1011, "PTY attach failed").await;
             return;
         }
@@ -808,24 +819,128 @@ impl From<&PtySession> for PtySessionResponse {
     }
 }
 
+/// Attach to the live runtime of the VM record that was authorised, never to
+/// whatever VM holds its id when the queued attach runs.
+pub(crate) async fn attach_bound_pty(
+    state: &AppState,
+    authorised: VmRecord,
+    cols: u16,
+    rows: u16,
+    shell: Option<String>,
+) -> Result<std::os::unix::net::UnixStream, OrchError> {
+    let supervisor = Arc::clone(&state.supervisor);
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        supervisor.attach_pty(authorised.id, cols, rows, shell, || {
+            ops::ensure_authorised_incarnation(&state, &authorised)
+        })
+    })
+    .await
+    .map_err(|e| OrchError::Internal(format!("attach PTY join: {e}")))?
+}
+
+/// Give the authorised VM's id a live runtime under another owner or
+/// incarnation, then run the queued attach: it must be refused, answer like a
+/// foreign VM and never open that runtime's socket.
+#[cfg(test)]
+pub(crate) fn check_attach_refuses_reassigned_id(
+    state: &AppState,
+    authorised: VmRecord,
+    runtime: &tokio::runtime::Runtime,
+) {
+    use std::os::unix::net::UnixListener;
+    let id = authorised.id;
+    let socket = std::path::PathBuf::from(format!("/tmp/tarit-attach-bind-{id}.sock"));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    state
+        .supervisor
+        .install_test_control_runtime(id, socket.clone());
+    let set_record = |owner_key: Option<String>, created_at: Timestamp| {
+        let mut cache = state.vm_cache.write().unwrap();
+        let vm = cache.get_mut(&id).unwrap();
+        vm.owner_key = owner_key;
+        vm.created_at = created_at;
+    };
+    for (owner_key, created_at) in [
+        (Some("tenant-b".to_string()), authorised.created_at),
+        (
+            authorised.owner_key.clone(),
+            authorised.created_at + time::SignedDuration::seconds(1),
+        ),
+    ] {
+        set_record(owner_key, created_at);
+        let refused = runtime.block_on(attach_bound_pty(state, authorised.clone(), 80, 24, None));
+        assert!(
+            matches!(&refused, Err(OrchError::NotFound(message)) if message == &format!("vm {id} not found")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the reassigned VM's runtime must never be opened"
+        );
+    }
+    // Control: with the authorised record in place the same attach does
+    // reach the runtime, so the refusals above came from the binding.
+    set_record(authorised.owner_key.clone(), authorised.created_at);
+    listener.set_nonblocking(false).unwrap();
+    let server = std::thread::spawn(move || {
+        drop(listener.accept().unwrap());
+        listener
+    });
+    let _ = runtime.block_on(attach_bound_pty(state, authorised.clone(), 80, 24, None));
+    let listener = server.join().unwrap();
+
+    // The socket path is the id's, so a runtime started for another record
+    // between the first check and the connect would answer it. Rebind the id
+    // once the attach has connected; the check after the connect waits for
+    // that, so the order is fixed, and must drop the connection.
+    let (rebound_tx, rebound_rx) = std::sync::mpsc::channel();
+    let cache = Arc::clone(&state.vm_cache);
+    let server = std::thread::spawn(move || {
+        use std::io::Read;
+        let (mut connected, _) = listener.accept().unwrap();
+        cache.write().unwrap().get_mut(&id).unwrap().owner_key = Some("tenant-b".into());
+        let _ = rebound_tx.send(());
+        connected
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut received = [0_u8; 64];
+        connected.read(&mut received).unwrap_or(0)
+    });
+    let checks = std::cell::Cell::new(0);
+    let refused = state.supervisor.attach_pty(id, 80, 24, None, || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 2 {
+            rebound_rx.recv().unwrap();
+        }
+        ops::ensure_authorised_incarnation(state, &authorised)
+    });
+    assert!(
+        matches!(&refused, Err(OrchError::NotFound(message)) if message == &format!("vm {id} not found")),
+        "a connection to a VM rebound while connecting is dropped: {refused:?}"
+    );
+    assert_eq!(
+        server.join().unwrap(),
+        0,
+        "the rebound VM's runtime must receive nothing, not the attach request"
+    );
+    let _ = std::fs::remove_file(&socket);
+}
+
 async fn ensure_local_vm_for_pty(
     state: &AppState,
     vm_id: Uuid,
     identity: &ApiIdentity,
-) -> Result<(), OrchError> {
+) -> Result<VmRecord, OrchError> {
     state.config.api_keys.ensure_native_shell(identity)?;
     match ops::resolve_owner_for_activation(state, vm_id, identity).await? {
         Owner::Local => {
             let vm = ops::get_local(state, vm_id)?;
             ensure_vm_access(identity, &vm)?;
-            if let Some(owner_key) = vm.owner_key.as_deref() {
-                ops::ensure_active_local_for_owner(state, vm_id, owner_key).await?;
-            } else {
-                // Only admins can authorize an unowned legacy VM. Preserve
-                // that access without treating the admin's tenant as its owner.
-                ops::ensure_active_local(state, vm_id).await?;
-            }
-            Ok(())
+            ops::ensure_active_local_as(state, &vm, &identity.tenant).await
         }
         // TODO: proxy the WebSocket to the peer returned here once the internal
         // peer API grows an upgrade/stream forwarding path.
@@ -1017,6 +1132,22 @@ mod tests {
                 ));
             });
     }
+    #[test]
+    fn queued_pty_attach_is_bound_to_the_authorised_vm() {
+        let state = crate::api::tests::test_state();
+        let id = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", tarit_types::VmStatus::Running);
+        let tenant = state.config.api_keys.resolve("tenant-a-key").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let authorised = runtime
+            .block_on(ensure_local_vm_for_pty(&state, id, &tenant))
+            .unwrap();
+        super::check_attach_refuses_reassigned_id(&state, authorised, &runtime);
+    }
+
     use crate::config::ApiRole;
 
     fn test_identity() -> ApiIdentity {

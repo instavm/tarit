@@ -100,6 +100,8 @@ struct RemoteSnapshotRequest {
     diff: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     fork_child_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -971,6 +973,7 @@ impl PeerClient {
         target: &PeerTarget,
         vm_id: Uuid,
         diff: bool,
+        name: Option<String>,
         identity: &ApiIdentity,
     ) -> Result<tarit_types::SnapshotResponse, OrchError> {
         self.post_json(
@@ -979,6 +982,7 @@ impl PeerClient {
             &RemoteSnapshotRequest {
                 diff,
                 fork_child_id: None,
+                name,
             },
             Some(identity),
             "snapshot",
@@ -998,6 +1002,7 @@ impl PeerClient {
             &RemoteSnapshotRequest {
                 diff: false,
                 fork_child_id: Some(child_id),
+                name: None,
             },
             Some(identity),
             "fork snapshot",

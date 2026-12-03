@@ -122,8 +122,20 @@ snapshot=$(service svc.b -f -d '{"diff":false}' "$BASE/v1/vms/$vm/snapshot" | py
 payload="{\"snapshot_id\":\"$snapshot\"}"
 C=$(service svc.unused -o /dev/null -w '%{http_code}' -d "$payload" "$BASE/v1/restore")
 [ "$C" = 404 ] || { echo "FAIL: service cross-tenant snapshot restore ($C)"; PASS=0; }
+# Customer snapshots restore only into their own tenant, admin included.
 C=$(code -H "X-API-Key: $TARIT_API_KEY" -H 'Content-Type: application/json' -d "$payload" "$BASE/v1/restore")
-[ "$C" = 201 ] || { echo "FAIL: admin snapshot restore ($C)"; PASS=0; }
+[ "$C" = 404 ] || { echo "FAIL: admin cross-tenant snapshot restore ($C)"; PASS=0; }
+# The owner can restore it, so the refusals above are isolation, not a bad
+# snapshot. Free svc.b's one-VM quota first; the snapshot outlives its VM.
+C=$(service svc.b -o /dev/null -w '%{http_code}' -X DELETE "$BASE/v1/vms/$vm")
+[ "$C" = 204 ] || { echo "FAIL: service tenant VM delete ($C)"; PASS=0; }
+restored=$(service svc.b -f -d "$payload" "$BASE/v1/restore" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])') || { echo "FAIL: owner snapshot restore"; PASS=0; }
+if [ -n "${restored:-}" ]; then
+  service svc.b -f "$BASE/v1/vms" | ids | grep -qw "$restored" || { echo "FAIL: restored VM not listed for its owner"; PASS=0; }
+  service svc.a -f "$BASE/v1/vms" | ids | grep -qw "$restored" && { echo "FAIL: restored VM visible to another service tenant"; PASS=0; }
+  C=$(service svc.a -o /dev/null -w '%{http_code}' "$BASE/v1/vms/$restored")
+  [ "$C" = 403 ] || { echo "FAIL: service cross-tenant access to restored VM ($C)"; PASS=0; }
+fi
 
 echo ""
 if [ "$PASS" = 1 ]; then echo "RESULT: MULTITENANT_PASS"; exit 0; else echo "RESULT: MULTITENANT_FAIL"; exit 1; fi

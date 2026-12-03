@@ -1,0 +1,112 @@
+iteration 1/100: complete
+iteration 2/100: complete
+iteration 3/100: complete
+iteration 4/100: complete
+iteration 5/100: complete
+iteration 6/100: complete
+iteration 7/100: complete
+iteration 8/100: complete
+iteration 9/100: complete
+iteration 10/100: complete
+iteration 11/100: complete
+iteration 12/100: complete
+iteration 13/100: complete
+iteration 14/100: complete
+iteration 15/100: complete
+iteration 16/100: complete
+iteration 17/100: complete
+iteration 18/100: complete
+iteration 19/100: complete
+iteration 20/100: complete
+iteration 21/100: complete
+iteration 22/100: complete
+iteration 23/100: complete
+iteration 24/100: complete
+iteration 25/100: complete
+iteration 26/100: complete
+iteration 27/100: complete
+iteration 28/100: complete
+iteration 29/100: complete
+iteration 30/100: complete
+iteration 31/100: complete
+iteration 32/100: complete
+iteration 33/100: complete
+iteration 34/100: complete
+iteration 35/100: complete
+iteration 36/100: complete
+iteration 37/100: complete
+iteration 38/100: complete
+iteration 39/100: complete
+iteration 40/100: complete
+iteration 41/100: complete
+iteration 42/100: complete
+iteration 43/100: complete
+iteration 44/100: complete
+iteration 45/100: complete
+iteration 46/100: complete
+iteration 47/100: complete
+iteration 48/100: complete
+iteration 49/100: complete
+iteration 50/100: complete
+iteration 51/100: complete
+iteration 52/100: complete
+iteration 53/100: complete
+iteration 54/100: complete
+iteration 55/100: complete
+iteration 56/100: complete
+iteration 57/100: complete
+iteration 58/100: complete
+iteration 59/100: complete
+iteration 60/100: complete
+iteration 61/100: complete
+iteration 62/100: complete
+iteration 63/100: complete
+iteration 64/100: complete
+iteration 65/100: complete
+iteration 66/100: complete
+iteration 67/100: complete
+iteration 68/100: complete
+iteration 69/100: complete
+iteration 70/100: complete
+iteration 71/100: complete
+iteration 72/100: complete
+iteration 73/100: complete
+iteration 74/100: complete
+iteration 75/100: complete
+iteration 76/100: complete
+iteration 77/100: complete
+iteration 78/100: complete
+iteration 79/100: complete
+iteration 80/100: complete
+iteration 81/100: complete
+iteration 82/100: complete
+iteration 83/100: complete
+iteration 84/100: complete
+iteration 85/100: complete
+iteration 86/100: complete
+iteration 87/100: complete
+iteration 88/100: complete
+iteration 89/100: complete
+iteration 90/100: complete
+iteration 91/100: complete
+iteration 92/100: complete
+iteration 93/100: complete
+iteration 94/100: complete
+iteration 95/100: complete
+iteration 96/100: complete
+iteration 97/100: complete
+iteration 98/100: complete
+iteration 99/100: complete
+iteration 100/100: complete
+== perf gates (host: bench-host, iterations: 100) ==
+  PASS  cold create -> first exec          median=    94 p95=   105 p99=   106 ms (p99 <= 700)
+  FAIL  snapshot (full)                    median=    88 p95=   384 p99=   410 ms (p99 <= 350)
+  PASS  snapshot (diff)                    median=     6 p95=    19 p99=    20 ms (p99 <= 80)
+  PASS  restore -> first exec              median=    16 p95=    26 p99=    28 ms (p99 <= 700)
+  FAIL  suspend                            median=   182 p95=   477 p99=   540 ms (p99 <= 350)
+  PASS  resume -> first exec               median=    45 p95=    52 p99=    54 ms (p99 <= 250)
+  PASS  suspend -> resume -> first exec    median=   228 p95=   521 p99=   580 ms (p99 <= 600)
+  PASS  VMM RSS                            median= 48206 p95= 48612 p99= 48864 KB (p99 <= 131072)
+  lifecycle success rate: 100/100 (100.0%)
+  warm handout: not measured here (warm-pool assignment is an orchestrator operation, not a VMM API)
+perf: REGRESSION vs p99 ceilings

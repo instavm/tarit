@@ -137,4 +137,6 @@ failover and scale behavior each of these settings drives.
   capacity behavior, with the tests that validate each.
 - [Operations](OPERATIONS.md) - clustering, warm pool, networking, security,
   benchmarks, troubleshooting.
+- [Sandboxes for agents](SANDBOX.md) - commands, files, checkpoints, forks,
+  idle sleep and egress, with the SDK and an end-to-end check for a new host.
 - [API](API.md) - full HTTP surface.
