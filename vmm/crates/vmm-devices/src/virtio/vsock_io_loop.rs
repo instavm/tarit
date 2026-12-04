@@ -14,7 +14,7 @@
 use crate::virtio::vsock::VirtioVsockMmio;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use vmm_sys_util::eventfd::EventFd;
@@ -24,6 +24,75 @@ const POLL_TIMEOUT_MS: libc::c_int = 250;
 /// How long the paused pump sleeps between checks of the pause flag.
 const PAUSE_POLL: std::time::Duration = std::time::Duration::from_micros(100);
 const QUIESCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Log target for opt-in performance diagnostics. Nothing is counted unless
+/// this target is enabled at debug level when a pump thread starts (the CI
+/// performance gate sets `RUST_LOG=error,vmm_perf_diag=debug`).
+pub const PERF_DIAG_TARGET: &str = "vmm_perf_diag";
+
+/// Why pump loop iterations ran, and how often a poll timeout (rather than a
+/// TX kick or the private wake) was the iteration that moved host bytes or
+/// completed guest RX. Process-wide and cumulative; readers take deltas.
+/// Diagnostic only: no pump decision reads these.
+struct PumpDiag {
+    wake: AtomicU64,
+    tx: AtomicU64,
+    timeout: AtomicU64,
+    timeout_host_reads: AtomicU64,
+    timeout_rx_delivered: AtomicU64,
+}
+
+static PUMP_DIAG: PumpDiag = PumpDiag {
+    wake: AtomicU64::new(0),
+    tx: AtomicU64::new(0),
+    timeout: AtomicU64::new(0),
+    timeout_host_reads: AtomicU64::new(0),
+    timeout_rx_delivered: AtomicU64::new(0),
+};
+
+/// Snapshot of the pump diagnostic counters. All zero unless
+/// [`PERF_DIAG_TARGET`] was enabled at debug level when the pump started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PumpDiagCounters {
+    /// Iterations woken by the private wake eventfd (controller exec write).
+    pub wake: u64,
+    /// Iterations woken by a guest TX queue kick.
+    pub tx: u64,
+    /// Iterations that ran because the poll fallback timed out.
+    pub timeout: u64,
+    /// Timeout iterations that read bytes or state changes from a host stream.
+    pub timeout_host_reads: u64,
+    /// Timeout iterations during which the device completed at least one guest
+    /// RX descriptor. An upper bound: a guest RX-queue kick handled on a vCPU
+    /// in the same instant also advances the shared RX packet counter.
+    pub timeout_rx_delivered: u64,
+}
+
+impl PumpDiagCounters {
+    pub fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            wake: self.wake.saturating_sub(earlier.wake),
+            tx: self.tx.saturating_sub(earlier.tx),
+            timeout: self.timeout.saturating_sub(earlier.timeout),
+            timeout_host_reads: self
+                .timeout_host_reads
+                .saturating_sub(earlier.timeout_host_reads),
+            timeout_rx_delivered: self
+                .timeout_rx_delivered
+                .saturating_sub(earlier.timeout_rx_delivered),
+        }
+    }
+}
+
+pub fn pump_diag_counters() -> PumpDiagCounters {
+    PumpDiagCounters {
+        wake: PUMP_DIAG.wake.load(Ordering::Relaxed),
+        tx: PUMP_DIAG.tx.load(Ordering::Relaxed),
+        timeout: PUMP_DIAG.timeout.load(Ordering::Relaxed),
+        timeout_host_reads: PUMP_DIAG.timeout_host_reads.load(Ordering::Relaxed),
+        timeout_rx_delivered: PUMP_DIAG.timeout_rx_delivered.load(Ordering::Relaxed),
+    }
+}
 
 /// Handle for the vsock pump thread. Dropping it stops + joins the thread.
 pub struct VsockPump {
@@ -241,6 +310,9 @@ fn run(
     if ready_tx.send(Ok(())).is_err() {
         return;
     }
+    // Decided once per thread so the loop pays one predictable branch when
+    // diagnostics are off. This thread never logs diagnostics itself.
+    let diag = log::log_enabled!(target: PERF_DIAG_TARGET, log::Level::Debug);
 
     while !stop.load(Ordering::Relaxed) {
         // Pause request: acknowledge and park. While parked this thread
@@ -300,11 +372,40 @@ fn run(
         }
 
         if n == 0 {
-            if let Err(error) = device.pump_host_streams() {
-                log::error!("vsock pump: device failed: {error}");
-                break;
+            let rx_before = if diag {
+                PUMP_DIAG.timeout.fetch_add(1, Ordering::Relaxed);
+                device.rx_packets.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            match device.pump_host_streams() {
+                Ok(queued) => {
+                    if diag {
+                        if queued > 0 {
+                            PUMP_DIAG.timeout_host_reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if device.rx_packets.load(Ordering::Relaxed) != rx_before {
+                            PUMP_DIAG
+                                .timeout_rx_delivered
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::error!("vsock pump: device failed: {error}");
+                    break;
+                }
             }
             continue;
+        }
+
+        if diag {
+            if pfds[0].revents != 0 {
+                PUMP_DIAG.tx.fetch_add(1, Ordering::Relaxed);
+            }
+            if pfds[1].revents != 0 {
+                PUMP_DIAG.wake.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         if pfds[0].revents != 0 {

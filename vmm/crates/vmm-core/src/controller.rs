@@ -2890,18 +2890,36 @@ impl VmmController {
                         return Ok(r);
                     }
                     Some(Err(crate::vsock_exec::VsockExecError::NotDelivered(e))) => {
+                        log::debug!(
+                            target: vmm_devices::virtio::vsock_io_loop::PERF_DIAG_TARGET,
+                            "perfdiag exec transport=serial reason=vsock_not_delivered"
+                        );
                         log::warn!("vsock exec not delivered ({e}); falling back to serial");
                     }
                     Some(Err(e @ crate::vsock_exec::VsockExecError::Ambiguous(_))) => {
                         log::warn!("vsock exec failed: {e}");
                         return Err(VmmError::Device(format!("vsock exec failed: {e}")));
                     }
-                    None => log::info!("exec falling back to serial: no vsock guest connection"),
+                    None => {
+                        log::debug!(
+                            target: vmm_devices::virtio::vsock_io_loop::PERF_DIAG_TARGET,
+                            "perfdiag exec transport=serial reason=no_vsock_connection"
+                        );
+                        log::info!("exec falling back to serial: no vsock guest connection")
+                    }
                 }
             } else {
+                log::debug!(
+                    target: vmm_devices::virtio::vsock_io_loop::PERF_DIAG_TARGET,
+                    "perfdiag exec transport=serial reason=no_vsock_channel"
+                );
                 log::info!("exec falling back to serial: no vsock exec channel");
             }
         } else if !command.is_empty() {
+            log::debug!(
+                target: vmm_devices::virtio::vsock_io_loop::PERF_DIAG_TARGET,
+                "perfdiag exec transport=serial reason=vsock_disabled"
+            );
             log::info!("exec using serial: vsock disabled by VMM_VSOCK_EXEC");
         }
 
@@ -3926,6 +3944,33 @@ fn capture_live_state_blob(running: &RunningVm, existing: &[u8]) -> Result<Vec<u
         .map_err(|error| VmmError::Snapshot(format!("serialize live device state: {error}")))
 }
 
+/// Opt-in suspend timing line for the performance gate: which memory path
+/// suspend took, whether the page-cache drop was applied, and phase times.
+/// `marks` are: closure start, image write start, image written and persisted
+/// (write + first sync + rename), cloned fd synced again, guest RAM remapped
+/// (or UFFD armed). Logged after the cache drop.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+fn log_suspend_diag(mem: &str, mem_len: u64, fadvise_ok: bool, marks: [std::time::Instant; 5]) {
+    let target = vmm_devices::virtio::vsock_io_loop::PERF_DIAG_TARGET;
+    if !log::log_enabled!(target: target, log::Level::Debug) {
+        return;
+    }
+    let us = |from: std::time::Instant, to: std::time::Instant| {
+        to.saturating_duration_since(from).as_micros()
+    };
+    let now = std::time::Instant::now();
+    log::debug!(
+        target: target,
+        "perfdiag suspend mem={mem} mem_bytes={mem_len} fadvise_ok={fadvise_ok} capture_us={} \
+         write_persist_us={} resync_us={} remap_us={} fadvise_us={}",
+        us(marks[0], marks[1]),
+        us(marks[1], marks[2]),
+        us(marks[2], marks[3]),
+        us(marks[3], marks[4]),
+        us(marks[4], now),
+    );
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
     if vm.state == VmState::Suspended {
@@ -3966,6 +4011,8 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
     };
     vm.state = VmState::Paused;
     let result = (|| -> Result<()> {
+        // Opt-in diagnostics only (see `log_suspend_diag`); no decision reads these.
+        let diag_start = std::time::Instant::now();
         capture_live_state(vm)?;
 
         let guest_mem = vm
@@ -3999,6 +4046,7 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
         };
         // No populated-page hint: reading every page here is what resolves
         // outstanding lazy-restore faults (see above).
+        let diag_write_start = std::time::Instant::now();
         if let Err(e) =
             write_scratch_snapshot_file(&owned_snapshot, &state_blob, mem_slice, None, false)
         {
@@ -4009,6 +4057,7 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
             remove_owned_scratch_file(&owned_snapshot);
             return Err(error);
         }
+        let diag_written = std::time::Instant::now();
 
         let file = match owned_snapshot.file().try_clone() {
             Ok(file) => file,
@@ -4021,6 +4070,7 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
             remove_owned_scratch_file(&owned_snapshot);
             return Err(VmmError::Snapshot(format!("sync {path}: {e}")));
         }
+        let diag_synced = std::time::Instant::now();
 
         // The previous lazy restore (from restore or an older suspend) must stay
         // active until the full memory image has been copied above. Drop it only now
@@ -4033,7 +4083,20 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
         match guest_mem.map_file_private(&file, layout.mem_offset) {
             Ok(()) => {
                 guest_mem.clear_lazy_page_discard();
-                drop_file_cache(&file, layout.mem_offset, layout.mem_len);
+                let diag_mapped = std::time::Instant::now();
+                let fadvise_ok = drop_file_cache(&file, layout.mem_offset, layout.mem_len);
+                log_suspend_diag(
+                    "mapped",
+                    layout.mem_len,
+                    fadvise_ok,
+                    [
+                        diag_start,
+                        diag_write_start,
+                        diag_written,
+                        diag_synced,
+                        diag_mapped,
+                    ],
+                );
                 vm.transient_files.set_suspend_snapshot(owned_snapshot);
                 vm.state = VmState::Suspended;
                 log::info!(
@@ -4068,7 +4131,20 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
             remove_owned_scratch_file(&owned_snapshot);
             return Err(VmmError::Snapshot(format!("release guest RAM: {e}")));
         }
-        drop_file_cache(&file, layout.mem_offset, layout.mem_len);
+        let diag_mapped = std::time::Instant::now();
+        let fadvise_ok = drop_file_cache(&file, layout.mem_offset, layout.mem_len);
+        log_suspend_diag(
+            "uffd",
+            layout.mem_len,
+            fadvise_ok,
+            [
+                diag_start,
+                diag_write_start,
+                diag_written,
+                diag_synced,
+                diag_mapped,
+            ],
+        );
         vm.transient_files.set_suspend_snapshot(owned_snapshot);
         vm.lazy_restore = Some(lazy_restore);
         vm.state = VmState::Suspended;
@@ -4912,16 +4988,18 @@ fn ranges_overlap(extents: &[(u64, u64)], at: u64, len: u64) -> bool {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-fn drop_file_cache(file: &std::fs::File, offset: u64, len: u64) {
+/// Returns whether the advice was applied; callers other than the opt-in
+/// suspend diagnostic ignore it (failures are already logged here).
+fn drop_file_cache(file: &std::fs::File, offset: u64, len: u64) -> bool {
     use std::os::fd::AsRawFd;
 
     let Ok(offset) = libc::off_t::try_from(offset) else {
         log::warn!("snapshot: cannot fadvise file cache; offset too large");
-        return;
+        return false;
     };
     let Ok(len) = libc::off_t::try_from(len) else {
         log::warn!("snapshot: cannot fadvise file cache; length too large");
-        return;
+        return false;
     };
     // SAFETY: `file.as_raw_fd()` is a valid open fd, and offset/len were checked
     // to fit `off_t`; posix_fadvise does not dereference Rust pointers.
@@ -4933,6 +5011,7 @@ fn drop_file_cache(file: &std::fs::File, offset: u64, len: u64) {
             std::io::Error::from_raw_os_error(rc)
         );
     }
+    rc == 0
 }
 
 #[cfg(any(
