@@ -2295,9 +2295,16 @@ fn seed_restore_overlay(
     chunk_size: u64,
     cancellation: &OverlaySeedCancellation,
 ) -> Result<(), OrchError> {
-    copy_private_artifact_owned_checked(source, destination, unsafe { libc::geteuid() }, &|| {
-        cancellation.check()
-    })
+    // The seeded upper is a running VM's scratch disk. A host crash loses the
+    // VM with it, and anything that later captures this upper syncs it first,
+    // so the copy only has to be coherent in the page cache.
+    copy_private_artifact_owned_checked(
+        source,
+        destination,
+        unsafe { libc::geteuid() },
+        CopyDurability::PageCache,
+        &|| cancellation.check(),
+    )
     .map_err(|error| OrchError::Internal(format!("seed private restore disk upper: {error}")))?;
     cancellation
         .check()
@@ -3675,6 +3682,9 @@ pub struct VmmSupervisor {
     config: Config,
     running: Mutex<HashMap<Uuid, RunningVm>>,
     runtime_deaths: Mutex<HashMap<Uuid, tarit_types::Timestamp>>,
+    /// A death-journal removal whose directory sync failed; the next clear
+    /// syncs the directory even if it removes nothing.
+    runtime_death_sync_pending: AtomicBool,
     /// Authoritative ownership for UUID-scoped runtime artifacts. An id enters
     /// before any jail/overlay can be created and leaves only after teardown
     /// succeeds, so registry-to-registry lifecycle handoffs cannot expose a GC
@@ -3926,6 +3936,7 @@ impl VmmSupervisor {
             config,
             running: Mutex::new(HashMap::new()),
             runtime_deaths: Mutex::new(HashMap::new()),
+            runtime_death_sync_pending: AtomicBool::new(false),
             artifact_owners: Mutex::new(artifact_owners),
             network_leases: Mutex::new(HashMap::new()),
             booting: Mutex::new(HashMap::new()),
@@ -4044,11 +4055,30 @@ impl VmmSupervisor {
 
     pub(crate) fn clear_runtime_stopped(&self, id: Uuid) -> Result<(), OrchError> {
         let dir = self.config.socket_dir.join("runtime-deaths");
-        remove_file_if_present(&dir.join(id.to_string()))
-            .and_then(|()| File::open(dir)?.sync_all())
-            .map_err(|error| {
-                OrchError::Internal(format!("clear runtime death boundary for {id}: {error}"))
-            })?;
+        let removed = match std::fs::remove_file(dir.join(id.to_string())) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(OrchError::Internal(format!(
+                    "clear runtime death boundary for {id}: {error}"
+                )))
+            }
+        };
+        // Sync the directory only when there is a removal to make durable.
+        // Every restore clears the boundary of a VM id that has none, and
+        // the sync is an ext4 journal commit: under write load it takes
+        // seconds, and callers hold the artifact-owner lock across it.
+        if removed || self.runtime_death_sync_pending.load(Ordering::Acquire) {
+            self.runtime_death_sync_pending
+                .store(true, Ordering::Release);
+            File::open(&dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|error| {
+                    OrchError::Internal(format!("clear runtime death boundary for {id}: {error}"))
+                })?;
+            self.runtime_death_sync_pending
+                .store(false, Ordering::Release);
+        }
         self.runtime_deaths
             .lock()
             .map_err(|_| OrchError::Internal("runtime death registry poisoned".into()))?
@@ -6724,6 +6754,42 @@ impl VmmSupervisor {
         // It is cancelled with the boot, and every failure cleanup below (and
         // inside spawn_server_for_boot_with_writer) cancels and joins it first,
         // so jail/overlay removal never races a live writer.
+        //
+        // Reserve the copy's space first, as jail staging does: a refill burst
+        // otherwise starts every copy at once on a nearly full disk, and the
+        // copies and the guests already running all hit ENOSPC together. The
+        // reservation lasts until this restore returns, after which a written
+        // copy counts as used space.
+        let _seed_reservation = match &overlay {
+            RestoreOverlay::None => None,
+            RestoreOverlay::Seeded(source) => {
+                let destination = runtime
+                    .host_overlay
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(self.overlay_path_for(id)));
+                // The copy keeps the source's sparseness: count allocated blocks.
+                let bytes = std::fs::metadata(source)
+                    .map_or(0, |metadata| metadata.blocks().saturating_mul(512));
+                let reserved = self.disk_pressure.reserve_growth(
+                    "restore disk upper",
+                    [PathGrowth {
+                        path: destination,
+                        bytes,
+                        inodes: 1,
+                    }],
+                );
+                match reserved {
+                    Ok(reservation) => Some(reservation),
+                    Err(error) => {
+                        return Err(self.cleanup_boot_failure_without_process(
+                            id,
+                            &ticket.control,
+                            error,
+                        ));
+                    }
+                }
+            }
+        };
         let mut seeding = match &overlay {
             RestoreOverlay::None => None,
             RestoreOverlay::Seeded(source) => {
@@ -9853,13 +9919,30 @@ fn copy_private_artifact_owned(
     destination_path: &Path,
     expected_uid: u32,
 ) -> std::io::Result<OwnedArtifact> {
-    copy_private_artifact_owned_checked(source_path, destination_path, expected_uid, &|| Ok(()))
+    copy_private_artifact_owned_checked(
+        source_path,
+        destination_path,
+        expected_uid,
+        CopyDurability::Durable,
+        &|| Ok(()),
+    )
+}
+
+/// Whether a private artifact copy must survive a host crash once it returns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CopyDurability {
+    /// Sync the source before reading it, then the copy and its directory.
+    Durable,
+    /// No syncs. Each one forces writeback and, for the directory, a journal
+    /// commit, which a burst of restores pays once per VM.
+    PageCache,
 }
 
 fn copy_private_artifact_owned_checked(
     source_path: &Path,
     destination_path: &Path,
     expected_uid: u32,
+    durability: CopyDurability,
     check: &dyn Fn() -> std::io::Result<()>,
 ) -> std::io::Result<OwnedArtifact> {
     check()?;
@@ -9890,13 +9973,17 @@ fn copy_private_artifact_owned_checked(
     // All block requests are handled synchronously on a vCPU's MMIO exit.
     // Once pause() acknowledges every vCPU, no request remains in flight; this
     // fsync pushes the completed overlay writes before we copy its upper.
-    source.sync_all()?;
+    if durability == CopyDurability::Durable {
+        source.sync_all()?;
+    }
 
     let destination = OwnedArtifact::create_private(destination_path)?;
     let result = (|| {
         copy_artifact_data_checked(&source, &destination._file, before.len(), check)?;
         check()?;
-        destination._file.sync_all()?;
+        if durability == CopyDurability::Durable {
+            destination._file.sync_all()?;
+        }
 
         let after = source.metadata()?;
         let path_metadata = std::fs::symlink_metadata(source_path)?;
@@ -9912,6 +9999,9 @@ fn copy_private_artifact_owned_checked(
                 "{} changed while it was copied",
                 source_path.display()
             )));
+        }
+        if durability == CopyDurability::PageCache {
+            return Ok(());
         }
 
         let parent = destination_path.parent().ok_or_else(|| {
@@ -12120,6 +12210,35 @@ mod tests {
         assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), Some(end));
         let restarted = VmmSupervisor::new(supervisor.config.clone());
         assert_eq!(restarted.runtime_stopped_at(id).unwrap(), Some(end));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clearing_a_death_boundary_syncs_only_a_real_removal() {
+        let root = PathBuf::from(format!("target/death-journal-clear-{}", Uuid::new_v4()));
+        let supervisor = VmmSupervisor::new(supervisor_config(&root));
+        // A fresh VM id has no boundary: nothing to remove, nothing to sync.
+        supervisor.clear_runtime_stopped(Uuid::new_v4()).unwrap();
+        assert!(!supervisor
+            .runtime_death_sync_pending
+            .load(Ordering::Acquire));
+
+        let id = Uuid::new_v4();
+        supervisor.record_runtime_stopped(id).unwrap();
+        supervisor.clear_runtime_stopped(id).unwrap();
+        assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), None);
+        let restarted = VmmSupervisor::new(supervisor.config.clone());
+        assert_eq!(restarted.runtime_stopped_at(id).unwrap(), None);
+
+        // A removal whose directory sync failed is synced by the next clear,
+        // even one that removes nothing.
+        supervisor
+            .runtime_death_sync_pending
+            .store(true, Ordering::Release);
+        supervisor.clear_runtime_stopped(Uuid::new_v4()).unwrap();
+        assert!(!supervisor
+            .runtime_death_sync_pending
+            .load(Ordering::Acquire));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -14742,6 +14861,7 @@ mod tests {
             &source_path,
             &staged,
             unsafe { libc::geteuid() },
+            CopyDurability::Durable,
             &|| {
                 copy_checks.set(copy_checks.get() + 1);
                 if copy_checks.get() >= 2 {
