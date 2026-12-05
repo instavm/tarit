@@ -540,9 +540,13 @@ def stage_secrets(run: Run) -> None:
     run.check(moved_status in ("403", "000"), "a secret rotated away from the host is not sent to it", moved_status)
     rotated = f"tarit-e2e-{uuid.uuid4().hex}"
     secrets.put(name, rotated, hosts=[host], header="X-Tarit-E2e", format="tok {value}")
-    # Only the current value is redacted, so a redacted echo means the new one was sent.
-    result = fetch(sbx)
-    run.check(f"tok {REDACTED}" in result.stdout, "a replaced secret is used on the next request", result.stdout[:400])
+    # The host came back to the secret: the guest gets its hosts entry again
+    # within a reconcile tick. Only the current value is redacted, so a
+    # redacted echo means the new one was sent.
+    run.check(
+        wait_for(lambda: f"tok {REDACTED}" in fetch(sbx).stdout, 15),
+        "a replaced secret is used once its host is back",
+    )
 
     child = sbx.fork()
     run.adopt(child)
