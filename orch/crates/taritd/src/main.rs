@@ -8,6 +8,7 @@ mod cli;
 mod cluster;
 mod config;
 mod disk;
+mod egress_exits;
 mod egress_names;
 mod egress_proxy;
 mod gateway;
@@ -972,6 +973,7 @@ async fn run_server(
     let vm_exit_reconciler = spawn_vm_exit_reconciler(state.clone(), shutdown_rx.clone());
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
     let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
+    egress_exits::load(&state);
     let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
     let egress_proxy_reconciler =
         egress_proxy::spawn_reconciler(state.clone(), shutdown_rx.clone());
@@ -3309,6 +3311,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,

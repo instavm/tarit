@@ -709,6 +709,22 @@ impl Store {
                DELETE FROM vm_credentials WHERE vm_id = OLD.id AND owner_key = OLD.owner_key;
              END;",
         )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_egress_exit (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               exit TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_exit_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_egress_exit WHERE vm_id = NEW.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_exit_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_egress_exit WHERE vm_id = OLD.id;
+             END;",
+        )?;
         // A watermark represents an open live-runtime interval, not VM age.
         // Triggers couple its creation to the durable status publication, across
         // all writers and retries. Paused/suspended VMMs retain their interval.
@@ -2837,6 +2853,53 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// The named egress exit a VM uses, if any.
+    pub fn get_vm_exit(&self, owner_key: &str, vm_id: Uuid) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT exit FROM vm_egress_exit WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn set_vm_exit(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        exit: Option<&str>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        match exit {
+            Some(exit) => self.conn.execute(
+                "INSERT INTO vm_egress_exit (vm_id, owner_key, exit, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (vm_id) DO UPDATE SET exit = excluded.exit, updated_at = excluded.updated_at
+                 WHERE vm_egress_exit.owner_key = excluded.owner_key",
+                params![vm_id.to_string(), owner_key, exit, now.to_rfc3339()],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM vm_egress_exit WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Every VM with a named exit: `(vm_id, exit name)`.
+    pub fn list_vm_exits(&self) -> Result<Vec<(Uuid, String)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id, exit FROM vm_egress_exit")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            Ok((parse_uuid_col(&vm_id, 0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     pub fn delete_vm(&self, id: Uuid) -> Result<(), StoreError> {
@@ -5366,6 +5429,37 @@ mod tests {
             ));
             assert_eq!(store.get_vm(current.id).unwrap(), current);
         }
+    }
+
+    #[test]
+    fn a_vm_exit_is_stored_per_tenant_and_dropped_when_the_vm_stops() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        store
+            .set_vm_exit("tenant-a", vm.id, Some("static-a"), Timestamp::now())
+            .unwrap();
+        assert_eq!(
+            store.get_vm_exit("tenant-a", vm.id).unwrap().as_deref(),
+            Some("static-a")
+        );
+        assert!(store.get_vm_exit("tenant-b", vm.id).unwrap().is_none());
+        // Another tenant cannot move it.
+        store
+            .set_vm_exit("tenant-b", vm.id, Some("static-b"), Timestamp::now())
+            .unwrap();
+        assert_eq!(
+            store.get_vm_exit("tenant-a", vm.id).unwrap().as_deref(),
+            Some("static-a")
+        );
+        assert_eq!(
+            store.list_vm_exits().unwrap(),
+            [(vm.id, "static-a".to_owned())]
+        );
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert!(store.list_vm_exits().unwrap().is_empty());
     }
 
     #[test]

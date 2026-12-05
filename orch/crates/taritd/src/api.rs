@@ -848,6 +848,11 @@ pub fn router(state: AppState) -> Router {
                 .put(crate::vault::put_secret)
                 .delete(crate::vault::delete_secret),
         )
+        .route(
+            "/v1/vms/{id}/egress-exit",
+            get(crate::egress_exits::get_exit).put(crate::egress_exits::put_exit),
+        )
+        .route("/v1/egress-exits", get(crate::egress_exits::list))
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
             "/v1/shares/{id}",
@@ -2028,6 +2033,9 @@ async fn create_vm_impl(
     }
     for name in &req.secrets {
         crate::vault::validate_name(name)?;
+    }
+    if let Some(exit) = &req.egress_exit {
+        crate::egress_exits::address(state, exit)?;
     }
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
@@ -3450,6 +3458,11 @@ async fn fork_vm(
         operation.target_boot_session_id = Some(state.config.host_session_id);
         operation.updated_at = now;
     }
+    // A child of a source on this node has the source's exit before it
+    // restores, so its first packet leaves from it.
+    if let (None, Some(source_owner)) = (&remote_source, source.owner_key.as_deref()) {
+        crate::egress_exits::prepare_children(&state, source_id, source_owner, &[child_id]);
+    }
     let claim_started = Instant::now();
     claim_fork_operation(&state, &identity, &operation).await?;
     let operation_claim_us = elapsed_micros(claim_started);
@@ -3630,6 +3643,18 @@ async fn fork_vm(
             ) {
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's credentials");
+            }
+            if let Err(error) = crate::egress_exits::inherit(
+                &state,
+                source_id,
+                source_owner,
+                child_id,
+                &identity.tenant,
+            )
+            .await
+            {
+                tracing::warn!(vm = %child_id, %error,
+                    "fork child did not inherit its source's egress exit");
             }
         }
         // The child descends from whatever snapshot its source did.
@@ -7340,6 +7365,7 @@ pub(crate) mod tests {
             egress: None,
             idle_timeout_secs: None,
             secrets: Vec::new(),
+            egress_exit: None,
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -8036,6 +8062,7 @@ pub(crate) mod tests {
             egress: None,
             idle_timeout_secs: None,
             secrets: Vec::new(),
+            egress_exit: None,
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),
@@ -9085,6 +9112,7 @@ pub(crate) mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,

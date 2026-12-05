@@ -4,7 +4,7 @@
 #
 # Stages: exec, files, checkpoints (snapshot tree and rollback), fork (one and
 # several), hibernate, idle (hibernate when unused), and with networking, egress
-# by host name and secrets added by the egress proxy.
+# by host name, secrets added by the egress proxy, and a named egress exit.
 #
 # Build first, as your own user (never under sudo):
 #   make build && sudo make guest
@@ -23,6 +23,9 @@
 #   TARIT_TEST_ENABLE_NET=1      per-VM networking and the egress stage. Needs
 #                                ip, nft, outbound access and TARIT_TEST_UPLINK
 #                                (default: the interface of the default route).
+#   TARIT_TEST_EXIT_ADDRESS      a second IPv4 address already on the uplink; the
+#                                exits stage then checks on the wire that direct
+#                                and credentialed calls leave from it.
 #   TARIT_TEST_SOCKET_ROOT       where the run directory is made (default /tmp).
 #                                Snapshots are written there: allow a few GiB.
 #   TARIT_TEST_KEEP_DIR=1        keep the run directory, taritd log included.
@@ -159,6 +162,16 @@ if [ "$ENABLE_NET" = 1 ]; then
   # A throwaway vault key for the secrets stage, readable by root only.
   (umask 077 && head -c 32 /dev/urandom >"$DIR/secrets.key")
   SERVER_ENV+=("TARIT_SECRETS_KEY_FILE=$DIR/secrets.key")
+  # The uplink's own address as a named exit: SNAT to it behaves like the
+  # default masquerade, so the exits stage needs no address of its own.
+  EXIT_ADDRESS=$(ip -4 -o addr show dev "$UPLINK" | awk '{split($4, a, "/"); print a[1]; exit}')
+  EXITS="uplink=$EXIT_ADDRESS"
+  # A second address on the uplink (TARIT_TEST_EXIT_ADDRESS, already
+  # assigned) lets the exits stage see on the wire that traffic leaves from
+  # an exit and not from the host's default address.
+  [ -z "${TARIT_TEST_EXIT_ADDRESS:-}" ] || EXITS="$EXITS,second=$TARIT_TEST_EXIT_ADDRESS"
+  [ -z "$EXIT_ADDRESS" ] || SERVER_ENV+=("TARIT_EGRESS_EXITS=$EXITS")
+  export SANDBOX_E2E_UPLINK="$UPLINK" SANDBOX_E2E_DEFAULT_ADDRESS="$EXIT_ADDRESS"
 fi
 setsid env "${SERVER_ENV[@]}" "$TARITD" serve >>"$DIR/taritd.log" 2>&1 &
 TARITD_PID=$!

@@ -15,6 +15,8 @@ from .create_vm_request import CreateVmRequest
 from .create_vm_request_egress import CreateVmRequestEgress
 from .create_volume_request import CreateVolumeRequest
 from .create_volume_request_provider import CreateVolumeRequestProvider
+from .egress_exit import EgressExit
+from .egress_exit_list import EgressExitList
 from .egress_policy import EgressPolicy
 from .error_body import ErrorBody
 from .exec_request import ExecRequest
@@ -74,6 +76,7 @@ from .ssh_key_response import SshKeyResponse
 from .update_branch_body import UpdateBranchBody
 from .update_share_request import UpdateShareRequest
 from .usage_summary import UsageSummary
+from .vm_egress_exit import VmEgressExit
 from .vm_record import VmRecord
 from .vm_record_startup_path import VmRecordStartupPath
 from .vm_record_status import VmRecordStatus
@@ -107,6 +110,8 @@ __all__ = (
     "CreateVmRequestEgress",
     "CreateVolumeRequest",
     "CreateVolumeRequestProvider",
+    "EgressExit",
+    "EgressExitList",
     "EgressPolicy",
     "ErrorBody",
     "ExecRequest",
@@ -166,6 +171,7 @@ __all__ = (
     "UpdateBranchBody",
     "UpdateShareRequest",
     "UsageSummary",
+    "VmEgressExit",
     "VmRecord",
     "VmRecordStartupPath",
     "VmRecordStatus",

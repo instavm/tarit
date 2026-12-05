@@ -1,0 +1,207 @@
+//! Named egress exits: source addresses the operator gives a node
+//! (`TARIT_EGRESS_EXITS`), so a VM's traffic can leave from a stable,
+//! dedicated address that a third party can allowlist.
+//!
+//! Each exit is an extra IPv4 address on the uplink, checked at startup. A
+//! VM on an exit gets `snat to <address>` instead of `masquerade` for its
+//! traffic; routing, the uplink and every egress rule stay as they are.
+//! Changing a running VM's exit replaces that one rule in a single nft
+//! transaction; connections already open keep the address they started
+//! with. A new VM, and a fork child, has its exit before it boots, so its
+//! first packet leaves from it; a VM whose exit the node no longer has gets
+//! no network rather than the default address. The egress proxy opens its
+//! upstream connections from the same address, so a VM's direct and
+//! credentialed calls come from one IP.
+
+use crate::api::{ensure_vm_access, ApiError, AppState};
+use crate::config::ApiIdentity;
+use axum::extract::{Path, State};
+use axum::{Extension, Json};
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use tarit_types::{
+    audit_action, audit_outcome, EgressExit, EgressExitList, OrchError, Timestamp, VmEgressExit,
+    VmStatus,
+};
+use uuid::Uuid;
+
+/// The address of a configured exit.
+pub(crate) fn address(state: &AppState, name: &str) -> Result<Ipv4Addr, OrchError> {
+    state.config.egress_exits.get(name).copied().ok_or_else(|| {
+        OrchError::BadRequest(format!(
+            "no egress exit named {name:?} on this node; see GET /v1/egress-exits"
+        ))
+    })
+}
+
+/// Store a VM's exit and move its traffic there if it runs.
+pub(crate) async fn set(
+    state: &AppState,
+    id: Uuid,
+    owner: &str,
+    exit: Option<&str>,
+) -> Result<(), OrchError> {
+    let address = exit.map(|name| address(state, name)).transpose()?;
+    let supervisor = Arc::clone(&state.supervisor);
+    tokio::task::spawn_blocking(move || supervisor.set_exit(id, address))
+        .await
+        .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .set_vm_exit(owner, id, exit, Timestamp::now())
+        .map_err(|error| OrchError::Internal(format!("store: {error}")))
+}
+
+/// Give the network layer every stored exit, so a VM that wakes or is
+/// recovered gets its network set up on the right address.
+pub(crate) fn load(state: &AppState) {
+    let exits = match state.store.lock().map(|store| store.list_vm_exits()) {
+        Ok(Ok(exits)) => exits,
+        _ => {
+            tracing::warn!("stored egress exits could not be read");
+            return;
+        }
+    };
+    for (vm_id, name) in exits {
+        match state.config.egress_exits.get(&name) {
+            Some(address) => {
+                if let Err(error) = state.supervisor.set_exit(vm_id, Some(*address)) {
+                    tracing::warn!(vm = %vm_id, exit = %name, %error, "egress exit not applied");
+                }
+            }
+            None => {
+                tracing::warn!(vm = %vm_id, exit = %name,
+                    "VM names an egress exit this node no longer has; it gets no network until it is given one");
+                state.supervisor.block_exit(vm_id);
+            }
+        }
+    }
+}
+
+/// Give fork children their source's exit before they restore, so their
+/// first packet leaves from it.
+pub(crate) fn prepare_children(state: &AppState, source_id: Uuid, owner: &str, children: &[Uuid]) {
+    let exit = match state.store.lock() {
+        Ok(store) => store.get_vm_exit(owner, source_id).ok().flatten(),
+        Err(_) => None,
+    };
+    let Some(name) = exit else {
+        return;
+    };
+    for child in children {
+        match state.config.egress_exits.get(&name) {
+            Some(address) => {
+                if let Err(error) = state.supervisor.set_exit(*child, Some(*address)) {
+                    tracing::warn!(vm = %child, %error, "fork child's egress exit not prepared");
+                }
+            }
+            None => state.supervisor.block_exit(*child),
+        }
+    }
+}
+
+/// A fork leaves from the same exit as its source, within the same tenant.
+pub(crate) async fn inherit(
+    state: &AppState,
+    source_id: Uuid,
+    source_owner: &str,
+    child_id: Uuid,
+    child_owner: &str,
+) -> Result<(), OrchError> {
+    if source_owner != child_owner {
+        return Ok(());
+    }
+    let exit = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_vm_exit(source_owner, source_id)
+        .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
+    match exit {
+        Some(exit) => set(state, child_id, child_owner, Some(&exit)).await,
+        None => Ok(()),
+    }
+}
+
+/// `GET /v1/egress-exits`.
+pub(crate) async fn list(State(state): State<AppState>) -> Json<EgressExitList> {
+    Json(EgressExitList {
+        exits: state
+            .config
+            .egress_exits
+            .iter()
+            .map(|(name, address)| EgressExit {
+                name: name.clone(),
+                address: *address,
+            })
+            .collect(),
+    })
+}
+
+async fn local_vm(
+    state: &AppState,
+    identity: &ApiIdentity,
+    id: Uuid,
+) -> Result<(tarit_types::VmRecord, String), OrchError> {
+    if let crate::cluster::Owner::Remote(_) = crate::cluster::resolve_owner(state, id).await? {
+        return Err(OrchError::Conflict(
+            "this VM runs on another node, and egress exit requests are not forwarded between \
+             nodes yet; send the request to the node that owns it"
+                .into(),
+        ));
+    }
+    let vm = crate::ops::get_local(state, id)?;
+    ensure_vm_access(identity, &vm)?;
+    let owner = vm
+        .owner_key
+        .clone()
+        .ok_or_else(|| OrchError::BadRequest("an admin-owned VM has no egress exit".into()))?;
+    Ok((vm, owner))
+}
+
+/// `GET /v1/vms/{id}/egress-exit`.
+pub(crate) async fn get_exit(
+    State(state): State<AppState>,
+    Extension(identity): Extension<ApiIdentity>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<VmEgressExit>, ApiError> {
+    let (_, owner) = local_vm(&state, &identity, id).await?;
+    let exit = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_vm_exit(&owner, id)
+        .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
+    Ok(Json(VmEgressExit { exit }))
+}
+
+/// `PUT /v1/vms/{id}/egress-exit`.
+pub(crate) async fn put_exit(
+    State(state): State<AppState>,
+    Extension(identity): Extension<ApiIdentity>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<VmEgressExit>,
+) -> Result<Json<VmEgressExit>, ApiError> {
+    let (vm, owner) = local_vm(&state, &identity, id).await?;
+    if !matches!(
+        vm.status,
+        VmStatus::Running | VmStatus::Hibernated | VmStatus::Paused | VmStatus::Suspended
+    ) {
+        return Err(OrchError::Conflict(format!("VM {id} is {}", vm.status.as_str())).into());
+    }
+    set(&state, id, &owner, request.exit.as_deref()).await?;
+    crate::audit::record(
+        &state,
+        &identity,
+        audit_action::SET_EGRESS_EXIT,
+        Some(id),
+        audit_outcome::OK,
+        Some(format!(
+            "exit={}",
+            request.exit.as_deref().unwrap_or("default")
+        )),
+    );
+    Ok(Json(request))
+}
