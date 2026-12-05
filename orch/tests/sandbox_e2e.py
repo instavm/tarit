@@ -503,6 +503,28 @@ def stage_usage(run: Run) -> None:
     rows = usage(vm_id=vm)
     run.check(len(rows) == 1 and rows[0].get("vm_id") == vm, "one row, for that VM", rows)
     run.check(rows[0].get("exec_count", 0) >= 1, "with its command", rows)
+    shape = sbx.info()
+    seconds = rows[0]["vm_runtime_seconds"]
+    run.check(
+        abs(rows[0]["vcpu_seconds"] - seconds * shape.vcpus) < 1e-6
+        and abs(rows[0]["memory_mib_seconds"] - seconds * shape.memory_mib) < 1e-3
+        and rows[0]["unshaped_runtime_seconds"] == 0,
+        "and with the VM's shape in vCPU and memory time",
+        rows,
+    )
+    sbx.hibernate()
+    sbx.resume()
+    sbx.delete()
+    run.sandboxes.remove(sbx)
+    wait_for(lambda: usage(vm_id=vm)[0]["vm_runtime_seconds"] > seconds, 10)
+    after = usage(vm_id=vm)
+    run.check(
+        after[0]["vm_runtime_seconds"] > seconds
+        and abs(after[0]["vcpu_seconds"] - after[0]["vm_runtime_seconds"] * shape.vcpus) < 1e-6
+        and abs(after[0]["memory_mib_seconds"] - after[0]["vm_runtime_seconds"] * shape.memory_mib) < 1e-3,
+        "hibernate, resume and delete keep the shape in every window",
+        after,
+    )
     per_vm = usage(group_by="vm")
     run.check(any(row.get("vm_id") == vm for row in per_vm), "group_by=vm lists it among the tenant's VMs")
     by_key = usage()

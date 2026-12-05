@@ -213,6 +213,8 @@ impl PostgresFleet {
              ALTER TABLE fleet_vms ADD COLUMN IF NOT EXISTS rootfs_read_only BOOLEAN NOT NULL DEFAULT FALSE;
              ALTER TABLE fleet_vms ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 1;
              ALTER TABLE fleet_vm_fork_operations ADD COLUMN IF NOT EXISTS target_boot_session_id UUID;
+             ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS memory_mib BIGINT;
+             ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS vcpus INTEGER;
              CREATE INDEX IF NOT EXISTS fleet_vms_owner_status ON fleet_vms (owner_key, status);
              CREATE TABLE IF NOT EXISTS fleet_schema_migrations (
                version BIGINT PRIMARY KEY,
@@ -3139,8 +3141,8 @@ impl PostgresFleet {
             client
                 .execute(
                     "INSERT INTO usage_events
-                       (id, api_key_id, owner_key, host_id, vm_id, kind, seconds, duration_ms, window_start, window_end, created_at)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                       (id, api_key_id, owner_key, host_id, vm_id, kind, seconds, duration_ms, window_start, window_end, created_at, memory_mib, vcpus)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
                      ON CONFLICT (vm_id, kind, window_end) DO NOTHING",
                     &[
                         &e.id,
@@ -3154,6 +3156,8 @@ impl PostgresFleet {
                         &e.window_start,
                         &e.window_end,
                         &e.created_at,
+                        &e.memory_mib.map(u64_to_sql_i64).transpose()?,
+                        &e.vcpus.map(i32::from),
                     ],
                 )
                 .await?;
@@ -3206,7 +3210,10 @@ impl PostgresFleet {
                 "SELECT api_key_id, owner_key, CASE WHEN $5 THEN vm_id END AS vm,
                    COALESCE(SUM(seconds) FILTER (WHERE kind='vm_runtime'), 0)::double precision AS vm_runtime_seconds,
                    COUNT(*) FILTER (WHERE kind='exec') AS exec_count,
-                   COALESCE(SUM(duration_ms) FILTER (WHERE kind='exec'), 0)::bigint AS exec_duration_ms
+                   COALESCE(SUM(duration_ms) FILTER (WHERE kind='exec'), 0)::bigint AS exec_duration_ms,
+                   COALESCE(SUM(seconds * vcpus) FILTER (WHERE kind='vm_runtime'), 0)::double precision,
+                   COALESCE(SUM(seconds * memory_mib) FILTER (WHERE kind='vm_runtime'), 0)::double precision,
+                   COALESCE(SUM(seconds) FILTER (WHERE kind='vm_runtime' AND (vcpus IS NULL OR memory_mib IS NULL)), 0)::double precision
                  FROM usage_events
                  WHERE window_end >= $2 AND window_end < $3
                    AND ($1::text IS NULL OR api_key_id = $1)
@@ -3225,6 +3232,9 @@ impl PostgresFleet {
                 vm_runtime_seconds: r.get(3),
                 exec_count: r.get(4),
                 exec_duration_ms: r.get(5),
+                vcpu_seconds: r.get(6),
+                memory_mib_seconds: r.get(7),
+                unshaped_runtime_seconds: r.get(8),
             })
             .collect())
     }
@@ -4698,16 +4708,22 @@ mod tests {
             window_start: now,
             window_end: now + time::SignedDuration::milliseconds(offset_ms),
             created_at: now,
+            memory_mib: None,
+            vcpus: None,
         };
         fleet
             .insert_usage_events(&[
-                event(
-                    first,
-                    tarit_types::UsageKind::VmRuntime,
-                    Some(10.0),
-                    None,
-                    1,
-                ),
+                UsageEvent {
+                    memory_mib: Some(1024),
+                    vcpus: Some(2),
+                    ..event(
+                        first,
+                        tarit_types::UsageKind::VmRuntime,
+                        Some(10.0),
+                        None,
+                        1,
+                    )
+                },
                 event(first, tarit_types::UsageKind::Exec, None, Some(7), 2),
                 event(
                     second,
@@ -4738,6 +4754,14 @@ mod tests {
                 by_key[0].exec_count
             ),
             (None, 14.0, 1)
+        );
+        assert_eq!(
+            (
+                by_key[0].vcpu_seconds,
+                by_key[0].memory_mib_seconds,
+                by_key[0].unshaped_runtime_seconds
+            ),
+            (20.0, 10240.0, 4.0)
         );
         let mut per_vm = fleet
             .usage_summary(

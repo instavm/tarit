@@ -1031,6 +1031,13 @@ pub struct UsageEvent {
     pub window_start: Timestamp,
     pub window_end: Timestamp,
     pub created_at: Timestamp,
+    /// The VM's configured memory during a `VmRuntime` window. Absent on
+    /// events written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    /// The VM's vCPU count during a `VmRuntime` window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u8>,
 }
 
 /// Aggregated usage stats per API key over a time range.
@@ -1042,6 +1049,13 @@ pub struct UsageSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_id: Option<Uuid>,
     pub vm_runtime_seconds: f64,
+    /// Runtime seconds times vCPUs, from the shape each window recorded.
+    pub vcpu_seconds: f64,
+    /// Runtime seconds times configured memory in MiB.
+    pub memory_mib_seconds: f64,
+    /// Runtime seconds from windows that recorded no shape (written before
+    /// shapes were); not in the two sums above.
+    pub unshaped_runtime_seconds: f64,
     pub exec_count: i64,
     pub exec_duration_ms: i64,
 }

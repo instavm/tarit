@@ -641,6 +641,9 @@ impl Store {
         // Inactive transitions atomically settle any unconsumed interval before
         // clearing it, including startup recovery and administrative writers.
         // A previously frozen death boundary wins over the observation time.
+        // The shape a runtime window was billed at; the triggers below write it.
+        ensure_column(&conn, "usage_outbox", "memory_mib", "INTEGER")?;
+        ensure_column(&conn, "usage_outbox", "vcpus", "INTEGER")?;
         conn.execute_batch(
             "SAVEPOINT migrate_runtime_triggers;
              CREATE TRIGGER IF NOT EXISTS start_runtime_on_vm_insert
@@ -667,10 +670,10 @@ impl Store {
              AFTER UPDATE OF status ON vms
              WHEN NEW.status NOT IN ('running','paused','suspended') BEGIN
                INSERT INTO usage_outbox
-                 (id, api_key_id, owner_key, host_id, vm_id, kind, seconds,
+                 (id, api_key_id, owner_key, host_id, vm_id, kind, memory_mib, vcpus, seconds,
                   window_start, window_end, created_at)
                SELECT lower(hex(randomblob(16))), OLD.api_key_id, OLD.owner_key,
-                      OLD.host_id, OLD.id, 'vm_runtime',
+                      OLD.host_id, OLD.id, 'vm_runtime', OLD.memory_mib, OLD.vcpus,
                       round((julianday(COALESCE(e.ended_at, NEW.updated_at)) -
                              julianday(w.last_billed_at)) * 86400000) / 1000.0,
                       w.last_billed_at, COALESCE(e.ended_at, NEW.updated_at),
@@ -687,10 +690,10 @@ impl Store {
              CREATE TRIGGER finalize_runtime_on_vm_delete
              BEFORE DELETE ON vms BEGIN
                INSERT INTO usage_outbox
-                 (id, api_key_id, owner_key, host_id, vm_id, kind, seconds,
+                 (id, api_key_id, owner_key, host_id, vm_id, kind, memory_mib, vcpus, seconds,
                   window_start, window_end, created_at)
                SELECT lower(hex(randomblob(16))), OLD.api_key_id, OLD.owner_key,
-                      OLD.host_id, OLD.id, 'vm_runtime',
+                      OLD.host_id, OLD.id, 'vm_runtime', OLD.memory_mib, OLD.vcpus,
                       round((julianday(COALESCE(e.ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) -
                              julianday(w.last_billed_at)) * 86400000) / 1000.0,
                       w.last_billed_at, COALESCE(e.ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -3254,8 +3257,8 @@ impl Store {
         self.conn.execute(
             "INSERT OR IGNORE INTO usage_outbox (
                id, api_key_id, owner_key, host_id, vm_id, kind, seconds, duration_ms,
-               window_start, window_end, created_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+               window_start, window_end, created_at, memory_mib, vcpus
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 e.id.to_string(),
                 e.api_key_id,
@@ -3268,6 +3271,8 @@ impl Store {
                 e.window_start.to_rfc3339(),
                 e.window_end.to_rfc3339(),
                 e.created_at.to_rfc3339(),
+                e.memory_mib.map(u64_to_sql_i64).transpose()?,
+                e.vcpus,
             ],
         )?;
         Ok(())
@@ -3277,7 +3282,7 @@ impl Store {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
             "SELECT id, api_key_id, owner_key, host_id, vm_id, kind, seconds, duration_ms,
-                    window_start, window_end, created_at
+                    window_start, window_end, created_at, memory_mib, vcpus
              FROM usage_outbox WHERE sent = 0 ORDER BY created_at LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], row_to_usage)?;
@@ -3417,7 +3422,11 @@ impl Store {
             "SELECT api_key_id, owner_key, CASE WHEN ?5 THEN vm_id END AS vm,
                COALESCE(SUM(CASE WHEN kind = 'vm_runtime' THEN seconds END), 0.0),
                COALESCE(SUM(CASE WHEN kind = 'exec' THEN 1 ELSE 0 END), 0),
-               COALESCE(SUM(CASE WHEN kind = 'exec' THEN duration_ms END), 0)
+               COALESCE(SUM(CASE WHEN kind = 'exec' THEN duration_ms END), 0),
+               COALESCE(SUM(CASE WHEN kind = 'vm_runtime' THEN seconds * vcpus END), 0.0),
+               COALESCE(SUM(CASE WHEN kind = 'vm_runtime' THEN seconds * memory_mib END), 0.0),
+               COALESCE(SUM(CASE WHEN kind = 'vm_runtime' AND (vcpus IS NULL OR memory_mib IS NULL)
+                                 THEN seconds END), 0.0)
              FROM usage_outbox
              WHERE window_end >= ?2 AND window_end < ?3
                AND (?1 IS NULL OR api_key_id = ?1)
@@ -3442,6 +3451,9 @@ impl Store {
                     vm_runtime_seconds: row.get(3)?,
                     exec_count: row.get(4)?,
                     exec_duration_ms: row.get(5)?,
+                    vcpu_seconds: row.get(6)?,
+                    memory_mib_seconds: row.get(7)?,
+                    unshaped_runtime_seconds: row.get(8)?,
                 })
             },
         )?;
@@ -4127,6 +4139,11 @@ fn row_to_usage(row: &rusqlite::Row<'_>) -> Result<UsageEvent, rusqlite::Error> 
         window_start: parse_ts(&window_start)?,
         window_end: parse_ts(&window_end)?,
         created_at: parse_ts(&created_at)?,
+        memory_mib: row
+            .get::<_, Option<i64>>(11)?
+            .map(|mib| sql_i64_to_u64(mib, 11, "invalid usage memory"))
+            .transpose()?,
+        vcpus: row.get(12)?,
     })
 }
 
@@ -5945,6 +5962,8 @@ mod tests {
             window_start: now,
             window_end: now,
             created_at: now,
+            memory_mib: None,
+            vcpus: None,
         };
         let audit = AuditEvent {
             id: Uuid::new_v4(),
@@ -6000,6 +6019,8 @@ mod tests {
             window_start: at,
             window_end: at,
             created_at: at,
+            memory_mib: None,
+            vcpus: None,
         };
         let old = now - time::SignedDuration::days(40);
         store
@@ -6085,6 +6106,36 @@ mod tests {
                 .unwrap()[0]
                 .vm_runtime_seconds,
             16.5
+        );
+        // A shaped window counts toward vCPU and memory time; an unshaped one
+        // is reported apart.
+        let shaped_vm = Uuid::new_v4();
+        store
+            .enqueue_usage(&UsageEvent {
+                vm_id: shaped_vm,
+                memory_mib: Some(2048),
+                vcpus: Some(2),
+                ..usage("c", UsageKind::VmRuntime, Some(10.0), None, now)
+            })
+            .unwrap();
+        store
+            .enqueue_usage(&UsageEvent {
+                vm_id: shaped_vm,
+                window_end: now + time::SignedDuration::milliseconds(1),
+                ..usage("c", UsageKind::VmRuntime, Some(5.0), None, now)
+            })
+            .unwrap();
+        let shaped = store
+            .local_usage_summary(by_key(Some("c")), from, to)
+            .unwrap();
+        assert_eq!(
+            (
+                shaped[0].vm_runtime_seconds,
+                shaped[0].vcpu_seconds,
+                shaped[0].memory_mib_seconds,
+                shaped[0].unshaped_runtime_seconds
+            ),
+            (15.0, 20.0, 20480.0, 5.0)
         );
 
         let audit = |key: &str, vm: Option<Uuid>, action: &str, at| AuditEvent {
@@ -6271,6 +6322,8 @@ mod tests {
             window_start: start,
             window_end: end,
             created_at: end,
+            memory_mib: None,
+            vcpus: None,
         };
         assert_eq!(store.freeze_billing_end(id, end).unwrap(), Some(end));
         store.conn.execute_batch("CREATE TRIGGER reject_billing_close BEFORE DELETE ON billing_watermark BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
@@ -6323,6 +6376,8 @@ mod tests {
                     window_start: start,
                     window_end: end,
                     created_at: end,
+                    memory_mib: None,
+                    vcpus: None,
                 };
                 store.commit_runtime_usage(&event, true).unwrap();
             }

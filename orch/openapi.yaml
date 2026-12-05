@@ -814,7 +814,7 @@ components:
           format: date-time
     UsageSummary:
       type: object
-      required: [api_key_id, owner_key, vm_runtime_seconds, exec_count, exec_duration_ms]
+      required: [api_key_id, owner_key, vm_runtime_seconds, vcpu_seconds, memory_mib_seconds, unshaped_runtime_seconds, exec_count, exec_duration_ms]
       properties:
         api_key_id:
           type: string
@@ -826,6 +826,15 @@ components:
           description: The VM, when usage is grouped per VM.
         vm_runtime_seconds:
           type: number
+        vcpu_seconds:
+          type: number
+          description: Runtime seconds times the VM's vCPU count, from the shape each runtime window recorded.
+        memory_mib_seconds:
+          type: number
+          description: Runtime seconds times the VM's configured memory in MiB, likewise.
+        unshaped_runtime_seconds:
+          type: number
+          description: Runtime from windows written before shapes were recorded; not in the two sums above.
         exec_count:
           type: integer
         exec_duration_ms:
@@ -3289,9 +3298,10 @@ paths:
         the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
         every key, optionally filtered by api_key_id; a non-admin key sees only its own.
 
-        `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Multiply
-        `vm_runtime_seconds` by the VM's `memory_mib` and `vcpus` for memory and CPU time. Usage is
-        written when each metering window closes, so the current window of a running VM is not
+        `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Each
+        runtime window records the VM's vCPU count and configured memory when it is written, so
+        `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
+        Usage is written when each metering window closes, so the current window of a running VM is not
         included yet.
       parameters:
         - name: from

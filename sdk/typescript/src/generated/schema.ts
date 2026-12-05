@@ -1143,9 +1143,10 @@ export interface paths {
          *     the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
          *     every key, optionally filtered by api_key_id; a non-admin key sees only its own.
          *
-         *     `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Multiply
-         *     `vm_runtime_seconds` by the VM's `memory_mib` and `vcpus` for memory and CPU time. Usage is
-         *     written when each metering window closes, so the current window of a running VM is not
+         *     `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Each
+         *     runtime window records the VM's vCPU count and configured memory when it is written, so
+         *     `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
+         *     Usage is written when each metering window closes, so the current window of a running VM is not
          *     included yet.
          */
         get: operations["getUsage"];
@@ -1693,6 +1694,12 @@ export interface components {
              */
             vm_id?: string;
             vm_runtime_seconds: number;
+            /** @description Runtime seconds times the VM's vCPU count, from the shape each runtime window recorded. */
+            vcpu_seconds: number;
+            /** @description Runtime seconds times the VM's configured memory in MiB, likewise. */
+            memory_mib_seconds: number;
+            /** @description Runtime from windows written before shapes were recorded; not in the two sums above. */
+            unshaped_runtime_seconds: number;
             exec_count: number;
             exec_duration_ms: number;
         };
