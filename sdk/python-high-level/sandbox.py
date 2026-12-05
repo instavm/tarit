@@ -271,7 +271,7 @@ def _create_body(
         body["idle_timeout_secs"] = idle_timeout
     if egress is not None:
         body["egress"] = {"allowlist": list(egress)}
-    if labels:
+    if labels is not None:
         body["labels"] = dict(labels)
     if vm_id is not None:
         body["id"] = str(vm_id)
