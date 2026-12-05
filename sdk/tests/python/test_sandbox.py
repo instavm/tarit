@@ -457,6 +457,23 @@ class SandboxEgressTests(unittest.TestCase):
         self.assertEqual(len(server.bodies("PUT", f"{VM}/egress-policy")), 1)
 
 
+class SandboxEgressExitTests(unittest.TestCase):
+    def test_an_exit_is_chosen_at_create_and_can_be_changed(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"GET {VM}/egress-exit": json_response(200, {"exit": "static-a"}),
+                f"PUT {VM}/egress-exit": lambda request: httpx.Response(200, json=json.loads(request.content)),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(egress_exit="static-a", client=client)
+            self.assertEqual(sandbox.egress_exit(), "static-a")
+            sandbox.set_egress_exit(None)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"egress_exit": "static-a"}])
+        self.assertEqual(server.bodies("PUT", f"{VM}/egress-exit"), [{"exit": None}])
+
+
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_async_sandbox_has_the_same_behaviour(self) -> None:
         body = sse(

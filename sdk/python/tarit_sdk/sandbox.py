@@ -254,6 +254,7 @@ def _create_body(
     image: str | None,
     idle_timeout: int | None,
     egress: Sequence[str] | None,
+    egress_exit: str | None,
     vm_id: UUID | str | None,
     options: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
@@ -268,6 +269,8 @@ def _create_body(
         body["idle_timeout_secs"] = idle_timeout
     if egress is not None:
         body["egress"] = {"allowlist": list(egress)}
+    if egress_exit is not None:
+        body["egress_exit"] = egress_exit
     if vm_id is not None:
         body["id"] = str(vm_id)
     return body
@@ -610,6 +613,7 @@ class Sandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        egress_exit: str | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: TaritClient | None = None,
@@ -621,7 +625,8 @@ class Sandbox:
         ``idle_timeout`` hibernates it after that many seconds without use; the next call wakes it.
         ``egress`` is what it may reach (``"pypi.org:443"``, ``"10.0.0.0/8"``, ``"1.1.1.1:53/udp"``);
         without it a networked sandbox reaches nothing. ``options`` are further create fields,
-        such as ``volumes``, sent as given.
+        such as ``volumes``, sent as given. ``egress_exit`` is the node's named exit its traffic
+        leaves from.
         """
         opened, owned = cls._open(client, base_url, api_key)
         try:
@@ -631,6 +636,7 @@ class Sandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                egress_exit=egress_exit,
                 vm_id=id,
                 options=options,
             )
@@ -899,6 +905,15 @@ class Sandbox:
                 break
         return self.egress()
 
+    def egress_exit(self) -> str | None:
+        """The named exit the sandbox's traffic leaves from; ``None`` for the node's default."""
+        exit_name: str | None = _object("get egress exit", self._request("GET", "/egress-exit"))["exit"]
+        return exit_name
+
+    def set_egress_exit(self, exit_name: str | None) -> None:
+        """Send new connections from another exit; ``None`` for the node's default."""
+        _object("set egress exit", self._request("PUT", "/egress-exit", json={"exit": exit_name}))
+
     # teardown
 
     def delete(self) -> None:
@@ -1029,6 +1044,7 @@ class AsyncSandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        egress_exit: str | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: AsyncTaritClient | None = None,
@@ -1043,6 +1059,7 @@ class AsyncSandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                egress_exit=egress_exit,
                 vm_id=id,
                 options=options,
             )
@@ -1256,6 +1273,13 @@ class AsyncSandbox:
                 _object("set egress policy", response)
                 break
         return await self.egress()
+
+    async def egress_exit(self) -> str | None:
+        exit_name: str | None = _object("get egress exit", await self._request("GET", "/egress-exit"))["exit"]
+        return exit_name
+
+    async def set_egress_exit(self, exit_name: str | None) -> None:
+        _object("set egress exit", await self._request("PUT", "/egress-exit", json={"exit": exit_name}))
 
     async def delete(self) -> None:
         _empty("delete sandbox", await self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)
