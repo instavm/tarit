@@ -143,6 +143,22 @@ export interface Egress {
   holdSecs: number;
 }
 
+/** A status a sandbox took. `cursor` orders events; pass it as `after` to read on. */
+export interface VmEvent {
+  cursor: number;
+  type: string;
+  vmId: string;
+  status: string;
+  previousStatus?: string;
+  at: string;
+}
+
+export interface FollowEventsOptions extends SandboxConnectionOptions {
+  /** Start after this cursor. Now, when omitted. */
+  after?: number;
+  vmId?: string;
+}
+
 export interface SandboxInfo {
   id: string;
   status: string;
@@ -750,8 +766,47 @@ export class Sandbox {
     return this.egress();
   }
 
+  /** This sandbox's statuses as it takes them; see `followEvents`. */
+  events(options: { after?: number } = {}): AsyncGenerator<VmEvent> {
+    return followLink(this.link, options.after, this.id);
+  }
+
   /** Stop and remove the sandbox. A sandbox that is already gone is not an error. */
   async delete(): Promise<void> {
     await empty("delete sandbox", await this.request("DELETE", "", { timeoutMs: LIFECYCLE_TIMEOUT_MS }), 204, 404);
+  }
+}
+
+const EVENT_WAIT_SECS = 25;
+
+/**
+ * The statuses the tenant's sandboxes take, in order, until the caller stops.
+ * Keep the last `cursor` to resume without missing anything.
+ */
+export function followEvents(options: FollowEventsOptions = {}): AsyncGenerator<VmEvent> {
+  return followLink(connection(options), options.after, options.vmId);
+}
+
+async function* followLink(link: Connection, start: number | undefined, vmId: string | undefined): AsyncGenerator<VmEvent> {
+  let after = start;
+  for (;;) {
+    const response = await send(link, "GET", "/v1/events", {
+      query: { after, vm_id: vmId, wait_secs: EVENT_WAIT_SECS },
+      timeoutMs: (EVENT_WAIT_SECS + 30) * 1000,
+    });
+    const body = await object("read events", response);
+    after = Number(body.cursor);
+    for (const item of Array.isArray(body.events) ? (body.events as Json[]) : []) {
+      const event: VmEvent = {
+        cursor: Number(item.cursor),
+        type: String(item.type),
+        vmId: String(item.vm_id),
+        status: String(item.status),
+        at: String(item.at),
+      };
+      const previous = text(item.previous_status);
+      if (previous !== undefined) event.previousStatus = previous;
+      yield event;
+    }
   }
 }

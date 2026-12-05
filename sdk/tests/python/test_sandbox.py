@@ -19,6 +19,7 @@ from tarit_sdk.sandbox import (
     Started,
     Stderr,
     Stdout,
+    follow_events,
 )
 
 VM_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -455,6 +456,41 @@ class SandboxEgressTests(unittest.TestCase):
         with server.client() as client, self.assertRaisesRegex(TaritApiError, "wildcards"):
             Sandbox(VM_ID, client).set_egress(["*.example.com"])
         self.assertEqual(len(server.bodies("PUT", f"{VM}/egress-policy")), 1)
+
+
+def event(cursor: int, status: str, previous: str | None = None) -> dict[str, object]:
+    body: dict[str, object] = {"cursor": cursor, "type": "vm.status", "vm_id": str(VM_ID), "status": status, "at": NOW}
+    if previous is not None:
+        body["previous_status"] = previous
+    return body
+
+
+class EventTests(unittest.TestCase):
+    def test_follow_events_reads_on_from_each_page_cursor(self) -> None:
+        pages = iter(
+            [
+                {"events": [event(4, "creating"), event(5, "running", "creating")], "cursor": 5, "truncated": False},
+                {"events": [], "cursor": 5, "truncated": False},
+                {"events": [event(9, "hibernated", "running")], "cursor": 9, "truncated": False},
+            ]
+        )
+        server = Server({"GET /v1/events": lambda _request: httpx.Response(200, json=next(pages))})
+        with server.client() as client:
+            stream = Sandbox(VM_ID, client).events(after=3)
+            seen = [next(stream) for _ in range(3)]
+            stream.close()
+            started = follow_events(client=client)
+        self.assertEqual(
+            [(item.cursor, item.status, item.previous_status) for item in seen],
+            [(4, "creating", None), (5, "running", "creating"), (9, "hibernated", "running")],
+        )
+        afters = [request.url.params.get("after") for request in server.requests]
+        self.assertEqual(afters, ["3", "5", "5"])
+        self.assertTrue(all(request.url.params["vm_id"] == str(VM_ID) for request in server.requests))
+        self.assertTrue(all(request.url.params["wait_secs"] == "25" for request in server.requests))
+        # Nothing is requested until the caller asks for an event.
+        self.assertEqual(len(server.requests), 3)
+        started.close()
 
 
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):

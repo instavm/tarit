@@ -175,6 +175,18 @@ class Egress:
 
 
 @dataclass(frozen=True)
+class VmEvent:
+    """A status a sandbox took. ``cursor`` orders events; pass it as ``after`` to read on."""
+
+    cursor: int
+    type: str
+    vm_id: UUID
+    status: str
+    previous_status: str | None
+    at: datetime | None
+
+
+@dataclass(frozen=True)
 class SandboxInfo:
     id: UUID
     status: str
@@ -482,6 +494,33 @@ def _egress(body: Mapping[str, Any]) -> Egress:
         refresh_interval=int(body.get("refresh_interval_secs", 0)),
         hold=int(body.get("hold_secs", 0)),
     )
+
+
+EVENT_WAIT = 25
+
+
+def _event(body: Mapping[str, Any]) -> VmEvent:
+    return VmEvent(
+        cursor=int(body["cursor"]),
+        type=str(body["type"]),
+        vm_id=UUID(body["vm_id"]),
+        status=str(body["status"]),
+        previous_status=body.get("previous_status"),
+        at=_time(body.get("at")),
+    )
+
+
+def _event_params(after: int | None, vm_id: UUID | None) -> dict[str, Any]:
+    params: dict[str, Any] = {"wait_secs": EVENT_WAIT}
+    if after is not None:
+        params["after"] = after
+    if vm_id is not None:
+        params["vm_id"] = str(vm_id)
+    return params
+
+
+def _event_page(body: Mapping[str, Any]) -> tuple[list[VmEvent], int]:
+    return [_event(item) for item in body.get("events", [])], int(body["cursor"])
 
 
 # --- synchronous ---
@@ -901,6 +940,10 @@ class Sandbox:
 
     # teardown
 
+    def events(self, *, after: int | None = None) -> Generator[VmEvent, None, None]:
+        """Yield this sandbox's statuses as it takes them; see :func:`follow_events`."""
+        return follow_events(after=after, vm_id=self.id, client=self.client)
+
     def delete(self) -> None:
         """Stop and remove the sandbox. A sandbox that is already gone is not an error."""
         _empty("delete sandbox", self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)
@@ -922,6 +965,32 @@ class Sandbox:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({str(self.id)!r})"
+
+
+def follow_events(
+    *,
+    after: int | None = None,
+    vm_id: UUID | str | None = None,
+    client: TaritClient | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+) -> Generator[VmEvent, None, None]:
+    """Yield the statuses the tenant's sandboxes take, in order, until the caller stops.
+
+    Starts after ``after`` (an event's ``cursor``), or now when it is ``None``. Keep the last
+    cursor to resume without missing anything.
+    """
+    opened, owned = Sandbox._open(client, base_url, api_key)
+    vm = None if vm_id is None else UUID(str(vm_id))
+    try:
+        http = opened.raw.get_httpx_client()
+        while True:
+            response = http.get("/v1/events", params=_event_params(after, vm), timeout=EVENT_WAIT + 30)
+            events, after = _event_page(_object("read events", response))
+            yield from events
+    finally:
+        if owned:
+            opened.close()
 
 
 # --- asyncio ---
@@ -1257,6 +1326,9 @@ class AsyncSandbox:
                 break
         return await self.egress()
 
+    def events(self, *, after: int | None = None) -> AsyncGenerator[VmEvent, None]:
+        return afollow_events(after=after, vm_id=self.id, client=self.client)
+
     async def delete(self) -> None:
         _empty("delete sandbox", await self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)
 
@@ -1276,3 +1348,26 @@ class AsyncSandbox:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({str(self.id)!r})"
+
+
+async def afollow_events(
+    *,
+    after: int | None = None,
+    vm_id: UUID | str | None = None,
+    client: AsyncTaritClient | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+) -> AsyncGenerator[VmEvent, None]:
+    """Asyncio variant of :func:`follow_events`."""
+    opened, owned = AsyncSandbox._open(client, base_url, api_key)
+    vm = None if vm_id is None else UUID(str(vm_id))
+    try:
+        http = opened.raw.get_async_httpx_client()
+        while True:
+            response = await http.get("/v1/events", params=_event_params(after, vm), timeout=EVENT_WAIT + 30)
+            events, after = _event_page(_object("read events", response))
+            for event in events:
+                yield event
+    finally:
+        if owned:
+            await opened.close()
