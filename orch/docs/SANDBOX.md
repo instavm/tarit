@@ -227,6 +227,16 @@ practice:
   loopback or link-local address.
 - There is no per-connection log and no proxy.
 
+## Labels and keeping a checkpoint on delete
+
+```python
+sbx = Sandbox.create(labels={"user": "u-123"})
+Sandbox.find({"user": "u-123"})             # the user's sandboxes; forks inherit labels
+
+checkpoint = sbx.delete(checkpoint=True)    # stop it, keep where it was
+later = Sandbox.restore(checkpoint)
+```
+
 ## Check a machine end to end
 
 `orch/tests/e2e_sandbox.sh` starts a throwaway taritd on a free port, with its
@@ -248,7 +258,7 @@ sudo TARIT_TEST_KEEP_DIR=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sand
 
 It prints one line per check and ends with `SANDBOX_E2E_PASS` or
 `SANDBOX_E2E_FAIL` and the failed checks. The stages are `exec`, `files`,
-`checkpoints`, `fork`, `hibernate`, `idle` and `egress`.
+`checkpoints`, `fork`, `hibernate`, `idle`, `labels` and `egress`.
 
 To run the same checks against a node that is already up:
 
