@@ -1528,6 +1528,11 @@ export interface components {
             };
             /** @description Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`. */
             idle_timeout_secs?: number;
+            /**
+             * @description Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests, as with
+             *     `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
+             */
+            secrets?: string[];
             /** @description The named egress exit the VM's traffic leaves from, as with `PUT /v1/vms/{id}/egress-exit`. */
             egress_exit?: string;
         };
@@ -1545,11 +1550,6 @@ export interface components {
         };
         EgressExitList: {
             exits: components["schemas"]["EgressExit"][];
-            /**
-             * @description Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests, as with
-             *     `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
-             */
-            secrets?: string[];
         };
         VmVolumeAttachmentRequest: {
             /** Format: uuid */
