@@ -100,6 +100,7 @@ try {
 | `hibernate()`, `resume()`, `pause()`, `info()` | same | Lifecycle. |
 | `idle()`, `set_idle_timeout(secs)` | `idle()`, `setIdleTimeout(secs)` | Idle hibernation policy. |
 | `egress()`, `set_egress([...])` | `egress()`, `setEgress([...])` | Egress policy, with what each host name resolves to. |
+| `env()`, `set_env({...})` | `env()`, `setEnv({...})` | Variables for every command and shell; a command's own `env` wins. |
 | `pty(...)` | `pty({...})` | Interactive terminal. |
 | `delete()` | `delete()` | Stop and remove the VM. |
 

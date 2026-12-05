@@ -1708,6 +1708,8 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     if let Some(secs) = idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    let env = req.env.clone();
+    crate::vm_env::validate(&env)?;
     let record = run_supervised_lifecycle(&state, id, move |task| async move {
         create_local_owned(&worker_state, &req, id, &task).await
     })
@@ -1720,6 +1722,15 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             if let Err(cleanup) = stop_local(&state, record.id).await {
                 tracing::error!(vm = %record.id, %cleanup,
                     "failed to remove VM whose idle timeout could not be stored");
+            }
+            return Err(error);
+        }
+    }
+    if !env.is_empty() && record.owner_key.is_some() {
+        if let Err(error) = crate::vm_env::set(&state, &record, &env).await {
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose environment could not be stored");
             }
             return Err(error);
         }
@@ -8313,6 +8324,7 @@ mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            env: Default::default(),
         };
 
         let by_image = runtime
@@ -8954,6 +8966,7 @@ mod tests {
                 volumes: Vec::new(),
                 egress: None,
                 idle_timeout_secs: None,
+                env: Default::default(),
             },
         );
         let id = Uuid::new_v4();
@@ -8990,6 +9003,7 @@ mod tests {
                         volumes: Vec::new(),
                         egress: None,
                         idle_timeout_secs: None,
+                        env: Default::default(),
                     },
                 )
                 .await

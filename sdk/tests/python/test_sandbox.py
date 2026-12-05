@@ -259,6 +259,14 @@ class SandboxCommandTests(unittest.TestCase):
         )
 
 
+class SandboxEnvOverrideTests(unittest.TestCase):
+    def test_an_empty_env_overrides_env_in_options(self) -> None:
+        server = Server({"POST /v1/vms": json_response(201, vm())})
+        with server.client() as client:
+            Sandbox.create(client=client, env={}, options={"env": {"OLD": "1"}})
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"env": {}}])
+
+
 class SandboxFileTests(unittest.TestCase):
     def test_files_round_trip(self) -> None:
         entry = {"name": "a.txt", "type": "file", "size": 5, "mode": "0644", "uid": 0, "gid": 0, "modified_at": NOW}
@@ -455,6 +463,23 @@ class SandboxEgressTests(unittest.TestCase):
         with server.client() as client, self.assertRaisesRegex(TaritApiError, "wildcards"):
             Sandbox(VM_ID, client).set_egress(["*.example.com"])
         self.assertEqual(len(server.bodies("PUT", f"{VM}/egress-policy")), 1)
+
+
+class SandboxEnvTests(unittest.TestCase):
+    def test_env_is_sent_at_create_and_can_be_replaced(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"PUT {VM}/env": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"GET {VM}/env": json_response(200, {"env": {"CI": "1"}}),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(env={"CI": "1"}, client=client)
+            self.assertEqual(sandbox.env(), {"CI": "1"})
+            self.assertEqual(sandbox.set_env({}), {})
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"env": {"CI": "1"}}])
+        self.assertEqual(server.bodies("PUT", f"{VM}/env"), [{"env": {}}])
 
 
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):

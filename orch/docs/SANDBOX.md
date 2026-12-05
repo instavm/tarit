@@ -227,6 +227,21 @@ practice:
   loopback or link-local address.
 - There is no per-connection log and no proxy.
 
+## Environment
+
+Variables set on a sandbox reach every command and shell in it; a command's
+own `env` wins.
+
+```python
+sbx = Sandbox.create(env={"CI": "1"})
+sbx.run("echo $CI")                         # 1
+sbx.run("echo $CI", env={"CI": "0"})        # 0
+sbx.set_env({"CI": "1", "TZ": "UTC"})       # for what starts next
+```
+
+They are visible to the guest and returned by the API; they are not for
+credentials.
+
 ## Check a machine end to end
 
 `orch/tests/e2e_sandbox.sh` starts a throwaway taritd on a free port, with its
@@ -248,7 +263,7 @@ sudo TARIT_TEST_KEEP_DIR=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sand
 
 It prints one line per check and ends with `SANDBOX_E2E_PASS` or
 `SANDBOX_E2E_FAIL` and the failed checks. The stages are `exec`, `files`,
-`checkpoints`, `fork`, `hibernate`, `idle` and `egress`.
+`checkpoints`, `fork`, `hibernate`, `idle`, `env` and `egress`.
 
 To run the same checks against a node that is already up:
 
