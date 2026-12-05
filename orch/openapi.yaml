@@ -145,6 +145,50 @@ components:
         error:
           type: string
           description: Why the last lookup of the host name failed. Addresses from earlier lookups stay allowed until they expire.
+    VmEvent:
+      type: object
+      required: [cursor, type, vm_id, status, at]
+      properties:
+        cursor:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Position in this node's feed. Pass it as `after` to read on from here.
+        type:
+          type: string
+          description: "`vm.status`. Other types may be added; skip the ones you do not know."
+          example: vm.status
+        vm_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [creating, running, paused, suspended, hibernated, stopped, error]
+        previous_status:
+          type: string
+          enum: [creating, running, paused, suspended, hibernated, stopped, error]
+          description: The status before. Absent for the first status the tenant sees.
+        at:
+          type: string
+          format: date-time
+    VmEventPage:
+      type: object
+      required: [events, cursor, truncated]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/VmEvent"
+        cursor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Where to read on from, the last event's cursor or the one given.
+        truncated:
+          type: boolean
+          description: |
+            Events after the given cursor were dropped by retention before they were read; the page
+            starts at the oldest event kept.
     ResolvedEgressPolicy:
       type: object
       additionalProperties: false
@@ -2667,6 +2711,76 @@ paths:
           description: VM not found
         "409":
           description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/events:
+    get:
+      operationId: listEvents
+      summary: Follow the statuses of the tenant's VMs
+      description: |
+        Every status a VM of the tenant takes on this node, in order, each once: created, running,
+        hibernated, woken, stopped and so on. Read on from the `cursor` of the last event seen. Without
+        `after` the feed starts now; `after=0` starts at the oldest event kept. Events are kept for
+        7 days and at most 1,000,000 per node. A warm VM appears when the tenant gets it. An admin key
+        reads every tenant's VMs.
+
+        As JSON, `wait_secs` holds the request until an event arrives or the wait ends. With
+        `Accept: text/event-stream` the response is a stream that stays open: each event is an SSE
+        event of type `vm.status` whose `id` is its cursor and whose data is the event as JSON, so a
+        client that reconnects with `Last-Event-ID` misses nothing. A stream that starts after
+        dropped events first sends one `truncated` event.
+
+        Each node has its own feed; a VM that moves to another node continues in that node's feed.
+      parameters:
+        - name: after
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: vm_id
+          in: query
+          description: Only this VM's events.
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          description: Most events in one JSON page.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: wait_secs
+          in: query
+          description: For JSON, how long to wait for an event when there is none yet. Capped below the request deadline.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 30
+            default: 0
+        - name: Last-Event-ID
+          in: header
+          description: For a stream, the cursor to resume after. Takes precedence over `after`.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: A page of events, or with `Accept text/event-stream` a stream of them
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEventPage"
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          description: Bad cursor or limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
   /v1/branches:
     get:
       operationId: listBranches

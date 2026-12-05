@@ -9,6 +9,7 @@ mod cluster;
 mod config;
 mod disk;
 mod egress_names;
+mod events;
 mod gateway;
 mod idle;
 mod image;
@@ -863,6 +864,7 @@ async fn run_server(
             Arc::new(egress_names::DnsLookup::new(&config.guest_dns)),
             egress_names::EgressDnsLimits::from_env().context("load egress DNS settings")?,
         )),
+        events: Default::default(),
         supervisor: Arc::clone(&supervisor),
         scheduler: scheduler.clone(),
         peer: Arc::new(peer),
@@ -969,6 +971,7 @@ async fn run_server(
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
     let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
     let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
+    let event_watcher = events::spawn_watcher(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
@@ -984,6 +987,7 @@ async fn run_server(
             Some(artifact_gc),
             Some(idle_reaper),
             Some(egress_refresher),
+            Some(event_watcher),
             Some(artifact_repair),
             Some(shutdown_signal_task),
         ],
@@ -3359,6 +3363,7 @@ mod tests {
             activity: Default::default(),
             agent_limits: Default::default(),
             egress_names: Default::default(),
+            events: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

@@ -1167,6 +1167,33 @@ pub fn openssh_sha256_fingerprint(key_blob: &[u8]) -> String {
     format!("SHA256:{}", general_purpose::STANDARD_NO_PAD.encode(digest))
 }
 
+/// One entry of `GET /v1/events`: a status a VM took.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VmEventInfo {
+    /// Position in the node's feed. Pass it as `after` to read on from here.
+    pub cursor: u64,
+    /// `vm.status`. Other types may be added; skip the ones you do not know.
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub vm_id: Uuid,
+    pub status: String,
+    /// The status before, or absent for the first one the tenant sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status: Option<String>,
+    pub at: Timestamp,
+}
+
+/// `GET /v1/events` as JSON.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmEventPage {
+    pub events: Vec<VmEventInfo>,
+    /// Where to read on from: the last event's cursor, or the one given.
+    pub cursor: u64,
+    /// Events after the given cursor were dropped by retention before they
+    /// were read; the page starts at the oldest one kept.
+    pub truncated: bool,
+}
+
 /// Live egress policy update (`PATCH /v1/egress/vm/:id`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EgressUpdateRequest {

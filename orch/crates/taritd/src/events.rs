@@ -1,0 +1,452 @@
+//! `GET /v1/events`: the statuses a tenant's VMs take, in order.
+//!
+//! The store records an event in the same statement that changes a VM's
+//! status (see `tarit-store`), so the feed holds every change exactly once.
+//! Each event has a cursor; a client reads on from the last cursor it saw,
+//! as JSON with an optional wait or as a server-sent event stream it can
+//! resume with `Last-Event-ID`. Events are kept for [`RETENTION`] and at most
+//! [`MAX_EVENTS`] per node. Each node has its own feed.
+
+use crate::api::{ApiError, AppState};
+use crate::config::ApiIdentity;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use serde::Deserialize;
+use std::convert::Infallible;
+use std::time::Duration;
+use tarit_store::VmEvent;
+use tarit_types::{OrchError, Timestamp, VmEventInfo, VmEventPage};
+use uuid::Uuid;
+
+pub(crate) const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+pub(crate) const MAX_EVENTS: u64 = 1_000_000;
+const DEFAULT_LIMIT: usize = 100;
+const MAX_LIMIT: usize = 1000;
+const MAX_WAIT_SECS: u64 = 30;
+const WATCH_INTERVAL: Duration = Duration::from_millis(200);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
+const EVENT_TYPE: &str = "vm.status";
+
+/// The newest cursor, so waiting readers wake when it moves.
+pub(crate) struct EventFeed {
+    newest: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for EventFeed {
+    fn default() -> Self {
+        Self {
+            newest: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+
+/// Follow the newest cursor and drop events past retention.
+pub(crate) fn spawn_watcher(
+    state: AppState,
+    mut shutdown_rx: tokio::sync::watch::Receiver<Option<&'static str>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_prune: Option<tokio::time::Instant> = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(Option::is_some) => break,
+                _ = tokio::time::sleep(WATCH_INTERVAL) => {}
+            }
+            let prune = last_prune.is_none_or(|at| at.elapsed() >= PRUNE_INTERVAL);
+            let Ok(store) = state.store.lock() else {
+                continue;
+            };
+            if prune {
+                last_prune = Some(tokio::time::Instant::now());
+                let cutoff = Timestamp::now()
+                    .checked_sub(time::SignedDuration::seconds(RETENTION.as_secs() as i64))
+                    .unwrap_or(Timestamp::MIN);
+                if let Err(error) = store.prune_vm_events(cutoff, MAX_EVENTS) {
+                    tracing::warn!(%error, "event prune failed");
+                }
+            }
+            if let Ok((newest, _)) = store.vm_event_bounds() {
+                state.events.newest.send_if_modified(|current| {
+                    let changed = *current != newest;
+                    *current = newest;
+                    changed
+                });
+            }
+        }
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EventsQuery {
+    after: Option<u64>,
+    vm_id: Option<Uuid>,
+    limit: Option<usize>,
+    wait_secs: Option<u64>,
+}
+
+fn info(event: VmEvent) -> VmEventInfo {
+    VmEventInfo {
+        cursor: event.cursor,
+        event_type: EVENT_TYPE.into(),
+        vm_id: event.vm_id,
+        status: event.status,
+        previous_status: event.previous_status,
+        at: event.at,
+    }
+}
+
+struct Reader {
+    state: AppState,
+    owner: Option<String>,
+    vm_id: Option<Uuid>,
+}
+
+impl Reader {
+    fn read(&self, after: u64, limit: usize) -> Result<Vec<VmEvent>, OrchError> {
+        self.state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .list_vm_events(self.owner.as_deref(), self.vm_id, after, limit)
+            .map_err(|error| OrchError::Internal(format!("store: {error}")))
+    }
+
+    fn bounds(&self) -> Result<(u64, u64), OrchError> {
+        self.state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .vm_event_bounds()
+            .map_err(|error| OrchError::Internal(format!("store: {error}")))
+    }
+}
+
+/// `GET /v1/events`.
+pub(crate) async fn list_events(
+    State(state): State<AppState>,
+    Extension(identity): Extension<ApiIdentity>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> Result<Response, ApiError> {
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+    if limit == 0 || limit > MAX_LIMIT {
+        return Err(OrchError::BadRequest(format!("limit must be 1-{MAX_LIMIT}")).into());
+    }
+    let stream = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/event-stream"));
+    let resume = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| OrchError::BadRequest("Last-Event-ID must be a cursor".into()))
+        })
+        .transpose()?;
+    let reader = Reader {
+        state: state.clone(),
+        // An admin key reads every tenant's VMs, as it lists them.
+        owner: (!identity.is_admin()).then(|| identity.tenant.clone()),
+        vm_id: query.vm_id,
+    };
+    let (newest, oldest) = reader.bounds()?;
+    // Without a cursor the feed starts now.
+    let after = resume.or(query.after).unwrap_or(newest);
+    let truncated = oldest > 0 && after.saturating_add(1) < oldest;
+    if stream {
+        return Ok(event_stream(reader, after, truncated).into_response());
+    }
+    let wait = Duration::from_secs(query.wait_secs.unwrap_or(0).min(MAX_WAIT_SECS)).min(
+        Duration::from_millis(state.config.api_request_timeout_ms)
+            .saturating_sub(Duration::from_secs(5)),
+    );
+    let mut events = reader.read(after, limit)?;
+    if events.is_empty() && !wait.is_zero() {
+        let mut newest = state.events.newest.subscribe();
+        let _ = tokio::time::timeout(wait, async {
+            loop {
+                if newest.changed().await.is_err() {
+                    break;
+                }
+                match reader.read(after, limit) {
+                    Ok(found) if !found.is_empty() => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        events = reader.read(after, limit)?;
+    }
+    let cursor = events.last().map_or(after, |event| event.cursor);
+    Ok(Json(VmEventPage {
+        events: events.into_iter().map(info).collect(),
+        cursor,
+        truncated,
+    })
+    .into_response())
+}
+
+fn event_stream(
+    reader: Reader,
+    after: u64,
+    truncated: bool,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    struct Cursor {
+        reader: Reader,
+        after: u64,
+        newest: tokio::sync::watch::Receiver<u64>,
+        pending: std::collections::VecDeque<VmEvent>,
+        truncated: bool,
+    }
+    let newest = reader.state.events.newest.subscribe();
+    let start = Cursor {
+        reader,
+        after,
+        newest,
+        pending: Default::default(),
+        truncated,
+    };
+    let stream = futures_util::stream::unfold(start, |mut cursor| async move {
+        if std::mem::take(&mut cursor.truncated) {
+            let event = Event::default()
+                .event("truncated")
+                .data("events after the given cursor were dropped by retention");
+            return Some((Ok(event), cursor));
+        }
+        loop {
+            if let Some(event) = cursor.pending.pop_front() {
+                cursor.after = event.cursor;
+                let id = event.cursor.to_string();
+                let data = serde_json::to_string(&info(event)).unwrap_or_default();
+                let event = Event::default().id(id).event(EVENT_TYPE).data(data);
+                return Some((Ok(event), cursor));
+            }
+            match cursor.reader.read(cursor.after, MAX_LIMIT) {
+                Ok(found) if !found.is_empty() => cursor.pending.extend(found),
+                Ok(_) => {
+                    // The feed moved, or a slow poll to cover a missed wakeup.
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), cursor.newest.changed()).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "event stream read failed");
+                    return None;
+                }
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiRole;
+    use tarit_types::{VmRecord, VmStartupPath, VmStatus};
+
+    fn identity(tenant: &str, role: ApiRole) -> ApiIdentity {
+        ApiIdentity {
+            tenant: tenant.into(),
+            role,
+            max_vms: None,
+            api_key_id: format!("key-{tenant}"),
+        }
+    }
+
+    fn vm(owner: &str) -> VmRecord {
+        let now = Timestamp::now();
+        VmRecord {
+            id: Uuid::new_v4(),
+            host_id: "host-a".into(),
+            owner_key: Some(owner.into()),
+            api_key_id: None,
+            status: VmStatus::Creating,
+            revision: 1,
+            startup_path: Some(VmStartupPath::Cold),
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: "/kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: false,
+            cmdline: "console=ttyS0".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn set_status(state: &AppState, vm: &mut VmRecord, status: VmStatus) {
+        vm.status = status;
+        vm.revision += 1;
+        state.store.lock().unwrap().update_vm(vm).unwrap();
+    }
+
+    fn parse(query: &str) -> EventsQuery {
+        let mut parsed = EventsQuery {
+            after: None,
+            vm_id: None,
+            limit: None,
+            wait_secs: None,
+        };
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (name, value) = pair.split_once('=').unwrap();
+            match name {
+                "after" => parsed.after = Some(value.parse().unwrap()),
+                "vm_id" => parsed.vm_id = Some(value.parse().unwrap()),
+                "limit" => parsed.limit = Some(value.parse().unwrap()),
+                "wait_secs" => parsed.wait_secs = Some(value.parse().unwrap()),
+                other => panic!("unknown query {other}"),
+            }
+        }
+        parsed
+    }
+
+    async fn page(state: &AppState, who: &ApiIdentity, query: &str) -> VmEventPage {
+        let query = parse(query);
+        let response = list_events(
+            State(state.clone()),
+            Extension(who.clone()),
+            HeaderMap::new(),
+            Query(query),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("events request failed"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[test]
+    fn tenants_read_their_own_events_from_a_cursor_and_admins_read_all() {
+        let state = crate::api::tests::test_state();
+        crate::api::tests::test_runtime().block_on(async {
+            let tenant = identity("tenant-a", ApiRole::User);
+            let start = page(&state, &tenant, "").await;
+            assert!(start.events.is_empty());
+
+            let mut mine = vm("tenant-a");
+            state.store.lock().unwrap().insert_vm(&mine).unwrap();
+            set_status(&state, &mut mine, VmStatus::Running);
+            let theirs = vm("tenant-b");
+            state.store.lock().unwrap().insert_vm(&theirs).unwrap();
+
+            let read = page(&state, &tenant, &format!("after={}", start.cursor)).await;
+            let seen = read
+                .events
+                .iter()
+                .map(|event| {
+                    (
+                        event.vm_id,
+                        event.status.as_str(),
+                        event.event_type.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                seen,
+                [
+                    (mine.id, "creating", "vm.status"),
+                    (mine.id, "running", "vm.status")
+                ]
+            );
+            assert_eq!(read.events[1].previous_status.as_deref(), Some("creating"));
+            assert_eq!(read.cursor, read.events[1].cursor);
+            assert!(!read.truncated);
+            // Nothing new after the last cursor; a page of one; one VM only.
+            assert!(page(&state, &tenant, &format!("after={}", read.cursor))
+                .await
+                .events
+                .is_empty());
+            assert_eq!(
+                page(&state, &tenant, "after=0&limit=1").await.events.len(),
+                1
+            );
+            let admin = identity("ops", ApiRole::Admin);
+            assert_eq!(page(&state, &admin, "after=0").await.events.len(), 3);
+            assert_eq!(
+                page(&state, &admin, &format!("after=0&vm_id={}", theirs.id))
+                    .await
+                    .events
+                    .len(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn a_wait_returns_as_soon_as_an_event_arrives() {
+        let mut state = crate::api::tests::test_state();
+        // A wait stays 5 s under the request deadline.
+        state.config.api_request_timeout_ms = 60_000;
+        crate::api::tests::test_runtime().block_on(async {
+            let tenant = identity("tenant-a", ApiRole::User);
+            let watcher = {
+                let (_tx, rx) = tokio::sync::watch::channel(None);
+                // The watcher would exit at once on a dropped sender; keep it.
+                std::mem::forget(_tx);
+                spawn_watcher(state.clone(), rx)
+            };
+            let waiting = {
+                let state = state.clone();
+                let tenant = tenant.clone();
+                tokio::spawn(async move { page(&state, &tenant, "after=0&wait_secs=10").await })
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            state
+                .store
+                .lock()
+                .unwrap()
+                .insert_vm(&vm("tenant-a"))
+                .unwrap();
+            let started = std::time::Instant::now();
+            let read = waiting.await.unwrap();
+            assert_eq!(read.events.len(), 1);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            watcher.abort();
+        });
+    }
+
+    #[test]
+    fn a_cursor_older_than_retention_is_reported_and_bad_input_refused() {
+        let state = crate::api::tests::test_state();
+        crate::api::tests::test_runtime().block_on(async {
+            let tenant = identity("tenant-a", ApiRole::User);
+            let mut one = vm("tenant-a");
+            state.store.lock().unwrap().insert_vm(&one).unwrap();
+            set_status(&state, &mut one, VmStatus::Running);
+            set_status(&state, &mut one, VmStatus::Hibernated);
+            state
+                .store
+                .lock()
+                .unwrap()
+                .prune_vm_events(Timestamp::MIN, 1)
+                .unwrap();
+            let read = page(&state, &tenant, "after=0").await;
+            assert!(read.truncated);
+            assert_eq!(read.events.len(), 1);
+            assert_eq!(read.events[0].status, "hibernated");
+            for bad in ["limit=0", "limit=1001"] {
+                let query = parse(bad);
+                assert!(list_events(
+                    State(state.clone()),
+                    Extension(tenant.clone()),
+                    HeaderMap::new(),
+                    Query(query)
+                )
+                .await
+                .is_err());
+            }
+        });
+    }
+}
