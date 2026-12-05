@@ -9396,6 +9396,7 @@ mod tests {
                 egress_names: Default::default(),
                 vault: Default::default(),
                 egress_proxy: Default::default(),
+                events: Default::default(),
                 supervisor,
                 scheduler,
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

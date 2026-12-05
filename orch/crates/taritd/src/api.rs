@@ -267,6 +267,8 @@ pub struct AppState {
     pub(crate) vault: Arc<crate::vault::Vault>,
     /// Adds bound secrets to VMs' HTTPS requests; see `crate::egress_proxy`.
     pub(crate) egress_proxy: Arc<crate::egress_proxy::EgressProxy>,
+    /// Newest cursor of the VM event feed; see `crate::events`.
+    pub(crate) events: Arc<crate::events::EventFeed>,
     pub supervisor: Arc<VmmSupervisor>,
     pub scheduler: Arc<Scheduler>,
     pub peer: Arc<PeerClient>,
@@ -868,6 +870,7 @@ pub fn router(state: AppState) -> Router {
             get(crate::egress_exits::get_exit).put(crate::egress_exits::put_exit),
         )
         .route("/v1/egress-exits", get(crate::egress_exits::list))
+        .route("/v1/events", get(crate::events::list_events))
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
             "/v1/shares/{id}",
@@ -9184,6 +9187,7 @@ pub(crate) mod tests {
                 egress_names: Default::default(),
                 vault: Default::default(),
                 egress_proxy: Default::default(),
+                events: Default::default(),
                 supervisor: Arc::new(VmmSupervisor::new(config.clone())),
                 scheduler: Arc::new(Scheduler::new(config)),
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

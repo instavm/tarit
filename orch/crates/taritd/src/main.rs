@@ -11,6 +11,7 @@ mod disk;
 mod egress_exits;
 mod egress_names;
 mod egress_proxy;
+mod events;
 mod gateway;
 mod idle;
 mod image;
@@ -869,6 +870,7 @@ async fn run_server(
         )),
         vault: Arc::new(vault::Vault::from_env().context("load the secrets key")?),
         egress_proxy: Default::default(),
+        events: Default::default(),
         supervisor: Arc::clone(&supervisor),
         scheduler: scheduler.clone(),
         peer: Arc::new(peer),
@@ -978,6 +980,7 @@ async fn run_server(
     let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
     let egress_proxy_reconciler =
         egress_proxy::spawn_reconciler(state.clone(), shutdown_rx.clone());
+    let event_watcher = events::spawn_watcher(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
@@ -994,6 +997,7 @@ async fn run_server(
             Some(idle_reaper),
             Some(egress_refresher),
             Some(egress_proxy_reconciler),
+            Some(event_watcher),
             Some(artifact_repair),
             Some(shutdown_signal_task),
         ],
@@ -3372,6 +3376,7 @@ mod tests {
             egress_names: Default::default(),
             vault: Default::default(),
             egress_proxy: Default::default(),
+            events: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

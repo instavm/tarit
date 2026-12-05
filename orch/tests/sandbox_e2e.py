@@ -749,6 +749,41 @@ def wire_check_exit(run: Run, exits: list[dict[str, Any]]) -> None:
     run.check(not from_host, "neither leaves from the host's default address", syns)
 
 
+def stage_events(run: Run) -> None:
+    sbx = run.sandbox()
+    sbx.hibernate()
+    sbx.resume()
+    sbx.delete()
+    run.sandboxes.remove(sbx)
+    http = run.client.raw.get_httpx_client()
+
+    def page(after: int) -> list[dict[str, Any]]:
+        response = http.get("/v1/events", params={"after": after, "vm_id": str(sbx.id), "limit": 100})
+        response.raise_for_status()
+        events: list[dict[str, Any]] = response.json()["events"]
+        return events
+
+    events: list[dict[str, Any]] = []
+    deadline = time.monotonic() + 10
+    # Status writes can land just after the calls return.
+    while not (events and events[-1]["status"] == "stopped") and time.monotonic() < deadline:
+        events.extend(page(int(events[-1]["cursor"]) if events else 0))
+        time.sleep(0.2)
+    statuses = [event["status"] for event in events]
+    cursors = [int(event["cursor"]) for event in events]
+    run.need(len(events) >= 4, "the sandbox's events are in the feed", events)
+    run.check(all(event["vm_id"] == str(sbx.id) for event in events), "and name only it")
+    run.check(statuses[0] in ("creating", "running"), "the feed starts with the new sandbox", statuses)
+    wanted = ["running", "hibernated", "running", "stopped"]
+    run.check(statuses[-4:] == wanted, "then hibernated, running again and stopped, in order", statuses)
+    run.check(cursors == sorted(set(cursors)), "with cursors that only go up", cursors)
+    # The SDK resumes from a cursor, exactly after it.
+    rest = sbx.events(after=cursors[0])
+    again = [next(rest).cursor for _ in range(len(cursors) - 1)]
+    rest.close()
+    run.check(again == cursors[1:], "a cursor resumes exactly after itself", again)
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "processes": stage_processes,
@@ -757,6 +792,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "fork": stage_fork,
     "hibernate": stage_hibernate,
     "idle": stage_idle,
+    "events": stage_events,
     "egress": stage_egress,
     "secrets": stage_secrets,
     "exits": stage_exits,

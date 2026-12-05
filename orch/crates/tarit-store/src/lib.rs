@@ -171,6 +171,18 @@ pub struct StoredSecret {
     pub updated_at: Timestamp,
 }
 
+/// One status a tenant's VM took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmEvent {
+    pub cursor: u64,
+    pub owner_key: String,
+    pub vm_id: Uuid,
+    pub status: String,
+    /// `None` for the first status the tenant sees.
+    pub previous_status: Option<String>,
+    pub at: Timestamp,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmQuotaReservationOutcome {
     Reserved,
@@ -723,6 +735,34 @@ impl Store {
              CREATE TRIGGER IF NOT EXISTS delete_exit_on_vm_removal
              AFTER DELETE ON vms BEGIN
                DELETE FROM vm_egress_exit WHERE vm_id = OLD.id;
+             END;",
+        )?;
+        // Every status a tenant's VM takes is recorded in the same statement
+        // that writes it, so the event feed cannot miss or invent a change.
+        // A warm VM appears to its tenant when it is claimed.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_events (
+               seq INTEGER PRIMARY KEY AUTOINCREMENT,
+               owner_key TEXT NOT NULL,
+               vm_id TEXT NOT NULL,
+               status TEXT NOT NULL,
+               previous_status TEXT,
+               at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS vm_events_owner_seq ON vm_events(owner_key, seq);
+             CREATE TRIGGER IF NOT EXISTS record_vm_created
+             AFTER INSERT ON vms WHEN NEW.owner_key IS NOT NULL BEGIN
+               INSERT INTO vm_events (owner_key, vm_id, status, previous_status, at)
+               VALUES (NEW.owner_key, NEW.id, NEW.status, NULL, NEW.updated_at);
+             END;
+             CREATE TRIGGER IF NOT EXISTS record_vm_status
+             AFTER UPDATE OF status, owner_key ON vms
+             WHEN NEW.owner_key IS NOT NULL
+              AND (OLD.status IS NOT NEW.status OR OLD.owner_key IS NOT NEW.owner_key) BEGIN
+               INSERT INTO vm_events (owner_key, vm_id, status, previous_status, at)
+               VALUES (NEW.owner_key, NEW.id, NEW.status,
+                       CASE WHEN OLD.owner_key IS NEW.owner_key THEN OLD.status END,
+                       NEW.updated_at);
              END;",
         )?;
         // A watermark represents an open live-runtime interval, not VM age.
@@ -2900,6 +2940,81 @@ impl Store {
         })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// Events after `after`, oldest first, at most `limit`, for one tenant
+    /// (`None`: every tenant) and optionally one VM.
+    pub fn list_vm_events(
+        &self,
+        owner_key: Option<&str>,
+        vm_id: Option<Uuid>,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<VmEvent>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT seq, owner_key, vm_id, status, previous_status, at FROM vm_events
+              WHERE seq > ?1 AND (?2 IS NULL OR owner_key = ?2) AND (?3 IS NULL OR vm_id = ?3)
+              ORDER BY seq LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                u64_to_sql_i64(after)?,
+                owner_key,
+                vm_id.map(|id| id.to_string()),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                let vm_id: String = row.get(2)?;
+                let at: String = row.get(5)?;
+                Ok(VmEvent {
+                    cursor: sql_i64_to_u64(row.get(0)?, 0, "invalid event sequence")?,
+                    owner_key: row.get(1)?,
+                    vm_id: parse_uuid_col(&vm_id, 2)?,
+                    status: row.get(3)?,
+                    previous_status: row.get(4)?,
+                    at: parse_ts(&at)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// The newest cursor held, or 0 when there is none. One index lookup.
+    pub fn newest_vm_event(&self) -> Result<u64, StoreError> {
+        self.edge_vm_event("SELECT seq FROM vm_events ORDER BY seq DESC LIMIT 1")
+    }
+
+    /// The newest and oldest cursors held, or `(0, 0)` when there are none.
+    /// Two index lookups: MAX and MIN in one query would scan the table.
+    pub fn vm_event_bounds(&self) -> Result<(u64, u64), StoreError> {
+        Ok((
+            self.newest_vm_event()?,
+            self.edge_vm_event("SELECT seq FROM vm_events ORDER BY seq ASC LIMIT 1")?,
+        ))
+    }
+
+    fn edge_vm_event(&self, query: &str) -> Result<u64, StoreError> {
+        let seq = self
+            .conn
+            .query_row(query, [], |row| row.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(sql_i64_to_u64(seq, 0, "invalid event sequence")?)
+    }
+
+    /// Delete events older than `older_than`, and the oldest beyond `keep`.
+    /// Returns how many were deleted.
+    pub fn prune_vm_events(&self, older_than: Timestamp, keep: u64) -> Result<usize, StoreError> {
+        let by_age = self.conn.execute(
+            "DELETE FROM vm_events WHERE at < ?1",
+            params![older_than.to_rfc3339()],
+        )?;
+        let by_count = self.conn.execute(
+            "DELETE FROM vm_events WHERE seq <= (SELECT MAX(seq) FROM vm_events) - ?1",
+            params![u64_to_sql_i64(keep)?],
+        )?;
+        Ok(by_age + by_count)
     }
 
     pub fn delete_vm(&self, id: Uuid) -> Result<(), StoreError> {
@@ -5460,6 +5575,88 @@ mod tests {
         vm.revision += 1;
         store.update_vm(&vm).unwrap();
         assert!(store.list_vm_exits().unwrap().is_empty());
+    }
+
+    #[test]
+    fn every_status_change_of_a_tenant_vm_is_one_event() {
+        let store = Store::open(":memory:").unwrap();
+        // A warm VM has no tenant yet: nothing to report.
+        let mut warm = test_vm(Uuid::new_v4(), "unused");
+        warm.owner_key = None;
+        warm.status = VmStatus::Running;
+        store.insert_vm(&warm).unwrap();
+        assert!(store.list_vm_events(None, None, 0, 100).unwrap().is_empty());
+        // Claimed by a tenant: it appears, with no previous status.
+        warm.owner_key = Some("tenant-a".into());
+        warm.revision += 1;
+        store.update_vm(&warm).unwrap();
+
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        for status in [VmStatus::Running, VmStatus::Hibernated, VmStatus::Running] {
+            vm.status = status;
+            vm.revision += 1;
+            store.update_vm(&vm).unwrap();
+        }
+        // A write that does not change the status is not an event.
+        vm.pid = Some(42);
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        let other = test_vm(Uuid::new_v4(), "tenant-b");
+        store.insert_vm(&other).unwrap();
+
+        let events = store
+            .list_vm_events(Some("tenant-a"), None, 0, 100)
+            .unwrap();
+        let seen = events
+            .iter()
+            .map(|event| {
+                (
+                    event.vm_id,
+                    event.previous_status.as_deref(),
+                    event.status.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                (warm.id, None, "running"),
+                (vm.id, None, "creating"),
+                (vm.id, Some("creating"), "running"),
+                (vm.id, Some("running"), "hibernated"),
+                (vm.id, Some("hibernated"), "running"),
+            ]
+        );
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].cursor < pair[1].cursor));
+        // Cursors, a VM filter and a limit.
+        let after = store
+            .list_vm_events(Some("tenant-a"), Some(vm.id), events[2].cursor, 1)
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].status, "hibernated");
+        assert_eq!(store.list_vm_events(None, None, 0, 100).unwrap().len(), 6);
+        assert_eq!(
+            store
+                .list_vm_events(Some("tenant-b"), None, 0, 100)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (newest, oldest) = store.vm_event_bounds().unwrap();
+        assert_eq!((newest - oldest), 5);
+        // Keep the newest two.
+        assert_eq!(store.prune_vm_events(Timestamp::MIN, 2).unwrap(), 4);
+        assert_eq!(store.vm_event_bounds().unwrap(), (newest, newest - 1));
+        assert_eq!(
+            store
+                .prune_vm_events(Timestamp::now() + time::SignedDuration::seconds(1), 100)
+                .unwrap(),
+            2
+        );
     }
 
     #[test]

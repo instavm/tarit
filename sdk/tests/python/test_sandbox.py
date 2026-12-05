@@ -15,6 +15,7 @@ from tarit_sdk.sandbox import (
     AsyncSandbox,
     AsyncSecrets,
     CommandFailed,
+    EventsTruncated,
     Exited,
     Process,
     Sandbox,
@@ -22,6 +23,7 @@ from tarit_sdk.sandbox import (
     Started,
     Stderr,
     Stdout,
+    follow_events,
 )
 
 VM_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -617,6 +619,57 @@ class SandboxEgressExitTests(unittest.TestCase):
             sandbox.set_egress_exit(None)
         self.assertEqual(server.bodies("POST", "/v1/vms"), [{"egress_exit": "static-a"}])
         self.assertEqual(server.bodies("PUT", f"{VM}/egress-exit"), [{"exit": None}])
+
+
+def event(cursor: int, status: str, previous: str | None = None) -> dict[str, object]:
+    body: dict[str, object] = {"cursor": cursor, "type": "vm.status", "vm_id": str(VM_ID), "status": status, "at": NOW}
+    if previous is not None:
+        body["previous_status"] = previous
+    return body
+
+
+class EventTests(unittest.TestCase):
+    def test_follow_events_reads_on_from_each_page_cursor(self) -> None:
+        pages = iter(
+            [
+                {
+                    "events": [event(4, "creating"), event(5, "running", "creating")],
+                    "cursor": 5,
+                    "truncated": False,
+                    "node": "n1",
+                },
+                {"events": [], "cursor": 5, "truncated": False, "node": "n1"},
+                {"events": [event(9, "hibernated", "running")], "cursor": 9, "truncated": False, "node": "n1"},
+            ]
+        )
+        server = Server({"GET /v1/events": lambda _request: httpx.Response(200, json=next(pages))})
+        with server.client() as client:
+            stream = Sandbox(VM_ID, client).events(after=3)
+            seen = [next(stream) for _ in range(3)]
+            stream.close()
+            started = follow_events(client=client)
+        self.assertEqual(
+            [(item.cursor, item.status, item.previous_status) for item in seen],
+            [(4, "creating", None), (5, "running", "creating"), (9, "hibernated", "running")],
+        )
+        afters = [request.url.params.get("after") for request in server.requests]
+        self.assertEqual(afters, ["3", "5", "5"])
+        # The node that served the first page is asked for on the rest.
+        self.assertEqual([request.url.params.get("node") for request in server.requests], [None, "n1", "n1"])
+        self.assertTrue(all(request.url.params["vm_id"] == str(VM_ID) for request in server.requests))
+        self.assertTrue(all(request.url.params["wait_secs"] == "25" for request in server.requests))
+        # Nothing is requested until the caller asks for an event.
+        self.assertEqual(len(server.requests), 3)
+        started.close()
+
+
+class EventTruncationTests(unittest.TestCase):
+    def test_a_gap_in_the_feed_is_raised_with_where_to_resume(self) -> None:
+        page = {"events": [event(40, "running")], "cursor": 40, "truncated": True, "node": "n1"}
+        server = Server({"GET /v1/events": json_response(200, page)})
+        with server.client() as client, self.assertRaises(EventsTruncated) as raised:
+            next(follow_events(after=3, client=client))
+        self.assertEqual(raised.exception.after, 39)
 
 
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):
