@@ -9,6 +9,7 @@ mod cluster;
 mod config;
 mod disk;
 mod egress_names;
+mod egress_proxy;
 mod gateway;
 mod idle;
 mod image;
@@ -28,6 +29,7 @@ mod shares;
 mod ssh_keys;
 mod supervisor;
 mod usage;
+mod vault;
 mod volume_provider;
 mod warmpool;
 
@@ -863,6 +865,8 @@ async fn run_server(
             Arc::new(egress_names::DnsLookup::new(&config.guest_dns)),
             egress_names::EgressDnsLimits::from_env().context("load egress DNS settings")?,
         )),
+        vault: Arc::new(vault::Vault::from_env().context("load the secrets key")?),
+        egress_proxy: Default::default(),
         supervisor: Arc::clone(&supervisor),
         scheduler: scheduler.clone(),
         peer: Arc::new(peer),
@@ -969,6 +973,8 @@ async fn run_server(
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
     let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
     let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
+    let egress_proxy_reconciler =
+        egress_proxy::spawn_reconciler(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
@@ -984,6 +990,7 @@ async fn run_server(
             Some(artifact_gc),
             Some(idle_reaper),
             Some(egress_refresher),
+            Some(egress_proxy_reconciler),
             Some(artifact_repair),
             Some(shutdown_signal_task),
         ],
@@ -3359,6 +3366,8 @@ mod tests {
             activity: Default::default(),
             agent_limits: Default::default(),
             egress_names: Default::default(),
+            vault: Default::default(),
+            egress_proxy: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(PeerClient::new("peer-secret".into())),

@@ -52,6 +52,7 @@ from .probe_status import ProbeStatus
 from .probe_status_checks import ProbeStatusChecks
 from .probe_status_status import ProbeStatusStatus
 from .pty_session_response import PtySessionResponse
+from .put_secret_request import PutSecretRequest
 from .resize_pty_session_body import ResizePtySessionBody
 from .resize_pty_session_response_200 import ResizePtySessionResponse200
 from .resolved_egress_policy import ResolvedEgressPolicy
@@ -60,6 +61,8 @@ from .resolved_egress_rule_kind import ResolvedEgressRuleKind
 from .restore_branch_request import RestoreBranchRequest
 from .restore_request import RestoreRequest
 from .rollback_request import RollbackRequest
+from .secret_info import SecretInfo
+from .secret_list import SecretList
 from .set_vm_egress_policy_body import SetVmEgressPolicyBody
 from .share_record import ShareRecord
 from .share_token_response import ShareTokenResponse
@@ -74,6 +77,7 @@ from .usage_summary import UsageSummary
 from .vm_record import VmRecord
 from .vm_record_startup_path import VmRecordStartupPath
 from .vm_record_status import VmRecordStatus
+from .vm_secrets import VmSecrets
 from .vm_snapshots import VmSnapshots
 from .vm_volume_attachment_request import VmVolumeAttachmentRequest
 from .vm_volume_attachment_request_mode import VmVolumeAttachmentRequestMode
@@ -140,6 +144,7 @@ __all__ = (
     "ProbeStatusChecks",
     "ProbeStatusStatus",
     "PtySessionResponse",
+    "PutSecretRequest",
     "ResizePtySessionBody",
     "ResizePtySessionResponse200",
     "ResolvedEgressPolicy",
@@ -148,6 +153,8 @@ __all__ = (
     "RestoreBranchRequest",
     "RestoreRequest",
     "RollbackRequest",
+    "SecretInfo",
+    "SecretList",
     "SetVmEgressPolicyBody",
     "ShareRecord",
     "ShareTokenResponse",
@@ -162,6 +169,7 @@ __all__ = (
     "VmRecord",
     "VmRecordStartupPath",
     "VmRecordStatus",
+    "VmSecrets",
     "VmSnapshots",
     "VmVolumeAttachmentRequest",
     "VmVolumeAttachmentRequestMode",

@@ -9178,6 +9178,23 @@ impl VmmSupervisor {
 
     /// The address rules currently installed for a running VM, as the
     /// network layer recorded them. `None` without provisioned networking.
+    /// The provisioned network of a running VM, if it has one.
+    pub(crate) fn net_alloc(&self, id: Uuid) -> Option<crate::net::NetAlloc> {
+        self.running.lock().ok()?.get(&id)?.net.clone()
+    }
+
+    /// Whether the TAP of this allocation accepts egress-proxy connections.
+    /// A TAP provisioned by an older taritd does not.
+    pub(crate) fn has_egress_proxy_rule(
+        &self,
+        alloc: &crate::net::NetAlloc,
+    ) -> Result<bool, OrchError> {
+        match self.net.as_ref() {
+            Some(provisioner) => provisioner.has_egress_proxy_rule(alloc),
+            None => Ok(false),
+        }
+    }
+
     pub(crate) fn applied_egress(&self, id: Uuid) -> Option<Vec<String>> {
         let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
         self.net.as_ref()?.applied_egress(&alloc)

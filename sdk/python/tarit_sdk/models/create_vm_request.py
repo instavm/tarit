@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID
 
 from attrs import define as _attrs_define
@@ -38,6 +38,9 @@ class CreateVmRequest:
                 rejected before anything is created; if the policy cannot be applied, the VM is removed and the create fails.
             idle_timeout_secs (int | Unset): Hibernate the VM once nothing has used it for this many seconds; it wakes on
                 the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
+            secrets (list[str] | Unset): Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests, as
+                with
+                `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
     """
 
     id: UUID | Unset = UNSET
@@ -51,6 +54,7 @@ class CreateVmRequest:
     volumes: list[VmVolumeAttachmentRequest] | Unset = UNSET
     egress: CreateVmRequestEgress | Unset = UNSET
     idle_timeout_secs: int | Unset = UNSET
+    secrets: list[str] | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         id: str | Unset = UNSET
@@ -84,6 +88,10 @@ class CreateVmRequest:
 
         idle_timeout_secs = self.idle_timeout_secs
 
+        secrets: list[str] | Unset = UNSET
+        if not isinstance(self.secrets, Unset):
+            secrets = self.secrets
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -109,6 +117,8 @@ class CreateVmRequest:
             field_dict["egress"] = egress
         if idle_timeout_secs is not UNSET:
             field_dict["idle_timeout_secs"] = idle_timeout_secs
+        if secrets is not UNSET:
+            field_dict["secrets"] = secrets
 
         return field_dict
 
@@ -157,6 +167,8 @@ class CreateVmRequest:
 
         idle_timeout_secs = d.pop("idle_timeout_secs", UNSET)
 
+        secrets = cast(list[str], d.pop("secrets", UNSET))
+
         create_vm_request = cls(
             id=id,
             boot_memory_mib=boot_memory_mib,
@@ -169,6 +181,7 @@ class CreateVmRequest:
             volumes=volumes,
             egress=egress,
             idle_timeout_secs=idle_timeout_secs,
+            secrets=secrets,
         )
 
         return create_vm_request

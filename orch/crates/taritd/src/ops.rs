@@ -1708,6 +1708,7 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     if let Some(secs) = idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    let secrets = req.secrets.clone();
     let record = run_supervised_lifecycle(&state, id, move |task| async move {
         create_local_owned(&worker_state, &req, id, &task).await
     })
@@ -1720,6 +1721,25 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             if let Err(cleanup) = stop_local(&state, record.id).await {
                 tracing::error!(vm = %record.id, %cleanup,
                     "failed to remove VM whose idle timeout could not be stored");
+            }
+            return Err(error);
+        }
+    }
+    if !secrets.is_empty() {
+        let bound = match record.owner_key.as_deref() {
+            Some(owner) => crate::vault::bind(&state, record.id, owner, &secrets)
+                .await
+                .map(drop),
+            None => Err(OrchError::BadRequest(
+                "an admin-owned VM has no tenant secrets".into(),
+            )),
+        };
+        if let Err(error) = bound {
+            // All or nothing: never leave a VM running without the secrets the
+            // caller asked for.
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose secrets could not be bound");
             }
             return Err(error);
         }
@@ -8313,6 +8333,7 @@ mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            secrets: Vec::new(),
         };
 
         let by_image = runtime
@@ -8954,6 +8975,7 @@ mod tests {
                 volumes: Vec::new(),
                 egress: None,
                 idle_timeout_secs: None,
+                secrets: Vec::new(),
             },
         );
         let id = Uuid::new_v4();
@@ -8990,6 +9012,7 @@ mod tests {
                         volumes: Vec::new(),
                         egress: None,
                         idle_timeout_secs: None,
+                        secrets: Vec::new(),
                     },
                 )
                 .await
@@ -9333,6 +9356,8 @@ mod tests {
                 activity: Default::default(),
                 agent_limits: Default::default(),
                 egress_names: Default::default(),
+                vault: Default::default(),
+                egress_proxy: Default::default(),
                 supervisor,
                 scheduler,
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

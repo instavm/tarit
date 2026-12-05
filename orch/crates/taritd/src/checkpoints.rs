@@ -250,6 +250,16 @@ async fn fork_many_reserved(
                 tracing::warn!(vm = %vm.id, %error,
                     "fork child did not inherit its source's idle timeout");
             }
+            if let Err(error) = crate::egress_proxy::inherit_credentials(
+                state,
+                source.id,
+                source_owner,
+                vm.id,
+                &identity.tenant,
+            ) {
+                tracing::warn!(vm = %vm.id, %error,
+                    "fork child did not inherit its source's credentials");
+            }
         }
     }
     // Each child holds what it needs of the snapshot open, so the snapshot
