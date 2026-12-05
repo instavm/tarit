@@ -10,6 +10,8 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.create_vm_request_egress import CreateVmRequestEgress
+    from ..models.create_vm_request_env import CreateVmRequestEnv
+    from ..models.create_vm_request_labels import CreateVmRequestLabels
     from ..models.vm_volume_attachment_request import VmVolumeAttachmentRequest
 
 
@@ -43,6 +45,11 @@ class CreateVmRequest:
                 `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
             egress_exit (str | Unset): The named egress exit the VM's traffic leaves from, as with `PUT /v1/vms/{id}/egress-
                 exit`.
+            env (CreateVmRequestEnv | Unset): Environment variables for every command and shell in the VM, as with `PUT
+                /v1/vms/{id}/env`.
+            labels (CreateVmRequestLabels | Unset): Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`.
+            record (bool | Unset): Record the VM's commands, shells and file operations, as with `PUT
+                /v1/vms/{id}/recording`. Default: False.
     """
 
     id: UUID | Unset = UNSET
@@ -58,6 +65,9 @@ class CreateVmRequest:
     idle_timeout_secs: int | Unset = UNSET
     secrets: list[str] | Unset = UNSET
     egress_exit: str | Unset = UNSET
+    env: CreateVmRequestEnv | Unset = UNSET
+    labels: CreateVmRequestLabels | Unset = UNSET
+    record: bool | Unset = False
 
     def to_dict(self) -> dict[str, Any]:
         id: str | Unset = UNSET
@@ -97,6 +107,16 @@ class CreateVmRequest:
 
         egress_exit = self.egress_exit
 
+        env: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.env, Unset):
+            env = self.env.to_dict()
+
+        labels: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.labels, Unset):
+            labels = self.labels.to_dict()
+
+        record = self.record
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -126,12 +146,20 @@ class CreateVmRequest:
             field_dict["secrets"] = secrets
         if egress_exit is not UNSET:
             field_dict["egress_exit"] = egress_exit
+        if env is not UNSET:
+            field_dict["env"] = env
+        if labels is not UNSET:
+            field_dict["labels"] = labels
+        if record is not UNSET:
+            field_dict["record"] = record
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.create_vm_request_egress import CreateVmRequestEgress  # noqa: PLC0415
+        from ..models.create_vm_request_env import CreateVmRequestEnv  # noqa: PLC0415
+        from ..models.create_vm_request_labels import CreateVmRequestLabels  # noqa: PLC0415
         from ..models.vm_volume_attachment_request import VmVolumeAttachmentRequest  # noqa: PLC0415
 
         d = dict(src_dict)
@@ -178,6 +206,22 @@ class CreateVmRequest:
 
         egress_exit = d.pop("egress_exit", UNSET)
 
+        _env = d.pop("env", UNSET)
+        env: CreateVmRequestEnv | Unset
+        if isinstance(_env, Unset):
+            env = UNSET
+        else:
+            env = CreateVmRequestEnv.from_dict(_env)
+
+        _labels = d.pop("labels", UNSET)
+        labels: CreateVmRequestLabels | Unset
+        if isinstance(_labels, Unset):
+            labels = UNSET
+        else:
+            labels = CreateVmRequestLabels.from_dict(_labels)
+
+        record = d.pop("record", UNSET)
+
         create_vm_request = cls(
             id=id,
             boot_memory_mib=boot_memory_mib,
@@ -192,6 +236,9 @@ class CreateVmRequest:
             idle_timeout_secs=idle_timeout_secs,
             secrets=secrets,
             egress_exit=egress_exit,
+            env=env,
+            labels=labels,
+            record=record,
         )
 
         return create_vm_request

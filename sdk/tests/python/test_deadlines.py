@@ -41,10 +41,17 @@ class SyncDeadlineTests(unittest.TestCase):
         def handler(request: httpx.Request) -> httpx.Response:
             methods.append(request.method)
             status = next(statuses)
-            return httpx.Response(status, json=execution("completed" if status == 200 else "pending")
-                                  if status in {200, 202} else {"error": "busy"})
+            return httpx.Response(
+                status,
+                json=execution("completed" if status == 200 else "pending")
+                if status in {200, 202}
+                else {"error": "busy"},
+            )
 
-        with clock.patched(), TaritClient("https://tarit.test", "key", transport=httpx.MockTransport(handler)) as client:
+        with (
+            clock.patched(),
+            TaritClient("https://tarit.test", "key", transport=httpx.MockTransport(handler)) as client,
+        ):
             self.assertEqual(client.execute(VM_ID, "once", deadline_seconds=5).status, "completed")
         self.assertEqual(methods, ["POST", "GET", "GET", "GET", "GET", "GET"])
 
@@ -61,7 +68,7 @@ class SyncDeadlineTests(unittest.TestCase):
             TaritClient("https://tarit.test", "key", transport=httpx.MockTransport(handler)) as client,
             self.assertRaises(TaritDeadlineExceeded) as raised,
         ):
-            client.wait_execution(EXECUTION_ID, deadline_seconds=.05)
+            client.wait_execution(EXECUTION_ID, deadline_seconds=0.05)
         self.assertEqual(raised.exception.execution_id, EXECUTION_ID)
         self.assertEqual(methods, ["GET"])
 
@@ -199,9 +206,10 @@ class SyncDeadlineTests(unittest.TestCase):
                     result["vm"]["id"] = child_id
                     return httpx.Response(status, json=result)
 
-                with clock.patched(), TaritClient(
-                    "https://tarit.test", "key", transport=httpx.MockTransport(handler)
-                ) as client:
+                with (
+                    clock.patched(),
+                    TaritClient("https://tarit.test", "key", transport=httpx.MockTransport(handler)) as client,
+                ):
                     if status == 503:
                         with self.assertRaises(TaritDeadlineExceeded) as raised:
                             client.fork(VM_ID, deadline_seconds=1)
@@ -402,7 +410,7 @@ class AsyncDeadlineTests(unittest.IsolatedAsyncioTestCase):
 
         async with AsyncTaritClient("https://tarit.test", "key", transport=httpx.MockTransport(handler)) as client:
             with self.assertRaises(TaritDeadlineExceeded) as raised:
-                await client.wait_execution(EXECUTION_ID, deadline_seconds=.02)
+                await client.wait_execution(EXECUTION_ID, deadline_seconds=0.02)
         self.assertEqual(raised.exception.execution_id, EXECUTION_ID)
         self.assertEqual(methods, ["GET"])
 
@@ -413,8 +421,12 @@ class AsyncDeadlineTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request: httpx.Request) -> httpx.Response:
             methods.append(request.method)
             status = next(statuses)
-            return httpx.Response(status, json=execution("completed" if status == 200 else "pending")
-                                  if status in {200, 202} else {"error": "busy"})
+            return httpx.Response(
+                status,
+                json=execution("completed" if status == 200 else "pending")
+                if status in {200, 202}
+                else {"error": "busy"},
+            )
 
         async with AsyncTaritClient("https://tarit.test", "key", transport=httpx.MockTransport(handler)) as client:
             result = await client.execute(VM_ID, "once", deadline_seconds=3)
@@ -532,7 +544,9 @@ class AsyncDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(201, json={})
 
             with clock.patched():
-                async with AsyncTaritClient("https://tarit.test", "key", transport=httpx.MockTransport(handler)) as client:
+                async with AsyncTaritClient(
+                    "https://tarit.test", "key", transport=httpx.MockTransport(handler)
+                ) as client:
                     with self.assertRaises(KeyError) as caught:
                         await client.fork(VM_ID, deadline_seconds=1)
             self.assertEqual(ids, [caught.exception.child_id])

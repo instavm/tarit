@@ -14,8 +14,12 @@
             print(chunk.data, end="")
         print(build.wait().exit_code)
 
+Secrets the sandbox should use without seeing them go through ``Secrets`` and
+``Sandbox.create(secrets=[...])``.
+
 The server address and API key come from the arguments, or from ``TARIT_URL``
-and ``TARIT_API_KEY``. ``AsyncSandbox`` has the same methods for asyncio.
+and ``TARIT_API_KEY``. ``AsyncSandbox`` and ``AsyncSecrets`` have the same
+methods for asyncio.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ import os
 import time
 from collections import abc
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Self
 from uuid import UUID
@@ -226,6 +230,55 @@ class Egress:
         return [rule.rule for rule in self.rules]
 
 
+class EventsTruncated(Exception):
+    """Events were dropped by retention before they were read.
+
+    State built from the feed is incomplete; rebuild it, then follow on from ``after``.
+    """
+
+    def __init__(self, after: int) -> None:
+        super().__init__(f"events were dropped by retention; rebuild state, then follow from cursor {after}")
+        self.after = after
+
+
+@dataclass(frozen=True)
+class VmEvent:
+    """A status a sandbox took. ``cursor`` orders events; pass it as ``after`` to read on."""
+
+    cursor: int
+    type: str
+    vm_id: UUID
+    status: str
+    previous_status: str | None
+    at: datetime | None
+
+
+@dataclass(frozen=True)
+class SecretInfo:
+    """A stored secret, without its value."""
+
+    name: str
+    version: int
+    hosts: tuple[str, ...]
+    header: str
+    format: str
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+@dataclass(frozen=True)
+class Recording:
+    """One recorded command (``exec``), shell session (``pty``) or file operation (``file``)."""
+
+    id: UUID
+    kind: str
+    summary: str
+    started_at: datetime | None
+    ended_at: datetime | None
+    bytes: int
+    truncated: bool
+
+
 @dataclass(frozen=True)
 class SandboxInfo:
     id: UUID
@@ -235,6 +288,7 @@ class SandboxInfo:
     created_at: datetime | None
     updated_at: datetime | None
     startup_path: str | None = None
+    labels: Mapping[str, str] = field(default_factory=dict)
 
 
 # --- request and response shaping, shared by the sync and async classes ---
@@ -296,6 +350,7 @@ def _info(body: Mapping[str, Any]) -> SandboxInfo:
         created_at=_time(body.get("created_at")),
         updated_at=_time(body.get("updated_at")),
         startup_path=body.get("startup_path"),
+        labels=dict(body.get("labels") or {}),
     )
 
 
@@ -306,7 +361,11 @@ def _create_body(
     image: str | None,
     idle_timeout: int | None,
     egress: Sequence[str] | None,
+    secrets: Sequence[str] | None,
+    egress_exit: str | None,
     env: Mapping[str, str] | None,
+    labels: Mapping[str, str] | None,
+    record: bool,
     vm_id: UUID | str | None,
     options: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
@@ -321,8 +380,16 @@ def _create_body(
         body["idle_timeout_secs"] = idle_timeout
     if egress is not None:
         body["egress"] = {"allowlist": list(egress)}
+    if secrets:
+        body["secrets"] = list(secrets)
+    if egress_exit is not None:
+        body["egress_exit"] = egress_exit
     if env:
         body["env"] = dict(env)
+    if labels:
+        body["labels"] = dict(labels)
+    if record:
+        body["record"] = True
     if vm_id is not None:
         body["id"] = str(vm_id)
     return body
@@ -607,6 +674,121 @@ def _poll_timeout(wait: float) -> httpx.Timeout:
     return httpx.Timeout(wait + COMMAND_GRACE)
 
 
+def _secret(body: Mapping[str, Any]) -> SecretInfo:
+    return SecretInfo(
+        name=str(body["name"]),
+        version=int(body["version"]),
+        hosts=tuple(body.get("hosts") or ()),
+        header=str(body["header"]),
+        format=str(body["format"]),
+        created_at=_time(body.get("created_at")),
+        updated_at=_time(body.get("updated_at")),
+    )
+
+
+def _secret_body(value: str, hosts: Sequence[str], header: str | None, format: str | None) -> dict[str, Any]:
+    body: dict[str, Any] = {"value": value, "hosts": list(hosts)}
+    if header is not None:
+        body["header"] = header
+    if format is not None:
+        body["format"] = format
+    return body
+
+
+def _names(body: Mapping[str, Any]) -> list[str]:
+    return [str(name) for name in body.get("secrets", [])]
+
+
+def _secret_path(name: str) -> str:
+    if not name or "/" in name:
+        raise ValueError("bad secret name")
+    return f"/v1/secrets/{name}"
+
+
+EVENT_WAIT = 25
+
+
+def _event(body: Mapping[str, Any]) -> VmEvent:
+    return VmEvent(
+        cursor=int(body["cursor"]),
+        type=str(body["type"]),
+        vm_id=UUID(body["vm_id"]),
+        status=str(body["status"]),
+        previous_status=body.get("previous_status"),
+        at=_time(body.get("at")),
+    )
+
+
+def _event_params(after: int | None, vm_id: UUID | None, node: str | None) -> dict[str, Any]:
+    params: dict[str, Any] = {"wait_secs": EVENT_WAIT}
+    if after is not None:
+        params["after"] = after
+    if vm_id is not None:
+        params["vm_id"] = str(vm_id)
+    if node is not None:
+        params["node"] = node
+    return params
+
+
+def _event_page(body: Mapping[str, Any]) -> tuple[list[VmEvent], int, str | None]:
+    events = [_event(item) for item in body.get("events", [])]
+    if body.get("truncated"):
+        raise EventsTruncated(events[0].cursor - 1 if events else int(body["cursor"]))
+    node = body.get("node")
+    return events, int(body["cursor"]), node if isinstance(node, str) else None
+
+
+def _label_params(labels: Mapping[str, str] | None) -> httpx.QueryParams:
+    return httpx.QueryParams([("label", f"{key}={value}") for key, value in (labels or {}).items()])
+
+
+def _infos(operation: str, response: httpx.Response) -> list[SandboxInfo]:
+    if response.status_code != 200:
+        raise _fail(operation, response)
+    body: object = response.json()
+    if not isinstance(body, list):
+        raise TaritApiError(operation, response.status_code, "response is not a JSON array")
+    return [_info(item) for item in body]
+
+
+def _deleted(vm_id: UUID, response: httpx.Response) -> Checkpoint | None:
+    if response.status_code == 200:
+        checkpoint = _object("delete sandbox", response)["checkpoint"]
+        return Checkpoint(
+            id=UUID(checkpoint["snapshot_id"]),
+            name=checkpoint.get("name"),
+            parent_id=_uuid(checkpoint.get("parent_snapshot_id")),
+            source_vm_id=vm_id,
+            created_at=None,
+            size_bytes=None,
+            is_head=False,
+        )
+    _empty("delete sandbox", response, 204, 404)
+    return None
+
+
+def _recording(body: Mapping[str, Any]) -> Recording:
+    return Recording(
+        id=UUID(body["id"]),
+        kind=str(body["kind"]),
+        summary=str(body["summary"]),
+        started_at=_time(body.get("started_at")),
+        ended_at=_time(body.get("ended_at")),
+        bytes=int(body["bytes"]),
+        truncated=bool(body["truncated"]),
+    )
+
+
+def _recording_params(kind: str | None) -> dict[str, str]:
+    return {} if kind is None else {"kind": kind}
+
+
+def _content(operation: str, response: httpx.Response) -> bytes:
+    if response.status_code != 200:
+        raise _fail(operation, response)
+    return response.content
+
+
 # --- synchronous ---
 
 
@@ -805,7 +987,11 @@ class Sandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        secrets: Sequence[str] | None = None,
+        egress_exit: str | None = None,
         env: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        record: bool = False,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: TaritClient | None = None,
@@ -817,7 +1003,11 @@ class Sandbox:
         ``idle_timeout`` hibernates it after that many seconds without use; the next call wakes it.
         ``egress`` is what it may reach (``"pypi.org:443"``, ``"10.0.0.0/8"``, ``"1.1.1.1:53/udp"``);
         without it a networked sandbox reaches nothing. ``options`` are further create fields,
-        such as ``volumes``, sent as given. ``env`` is given to every command and shell in it.
+        such as ``volumes``, sent as given. ``secrets`` names secrets (see :class:`Secrets`) the
+        server adds to the sandbox's HTTPS requests to their hosts; the sandbox never sees them.
+        ``egress_exit`` is the node's named exit its traffic leaves from. ``env`` is given to
+        every command and shell in it. ``labels`` let :meth:`find` find it again.
+        ``record`` records its commands, shells and file operations; see :meth:`recordings`.
         """
         opened, owned = cls._open(client, base_url, api_key)
         try:
@@ -827,17 +1017,38 @@ class Sandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                secrets=secrets,
+                egress_exit=egress_exit,
                 env=env,
+                labels=labels,
+                record=record,
                 vm_id=id,
                 options=options,
             )
             response = opened.raw.get_httpx_client().post("/v1/vms", json=body, timeout=LIFECYCLE_TIMEOUT)
-            record = _object("create sandbox", response, 201, 200)
+            created = _object("create sandbox", response, 201, 200)
         except BaseException:
             if owned:
                 opened.close()
             raise
-        return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+        return cls(created["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+
+    @classmethod
+    def find(
+        cls,
+        labels: Mapping[str, str] | None = None,
+        *,
+        client: TaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> list[SandboxInfo]:
+        """The tenant's sandboxes that carry every one of ``labels``; all of them without."""
+        opened, owned = cls._open(client, base_url, api_key)
+        try:
+            return _infos("find sandboxes", opened.raw.get_httpx_client().get("/v1/vms", params=_label_params(labels)))
+        finally:
+            if owned:
+                opened.close()
 
     @classmethod
     def connect(
@@ -1130,6 +1341,26 @@ class Sandbox:
                 break
         return self.egress()
 
+    # secrets
+
+    def secrets(self) -> list[str]:
+        """Names of the secrets the server adds to this sandbox's HTTPS requests."""
+        return _names(_object("get secrets", self._request("GET", "/secrets")))
+
+    def set_secrets(self, secrets: Sequence[str]) -> list[str]:
+        """Replace the bound secrets. An empty list removes them. Returns once they work."""
+        response = self._request("PUT", "/secrets", json={"secrets": list(secrets)}, timeout=LIFECYCLE_TIMEOUT)
+        return _names(_object("set secrets", response))
+
+    def egress_exit(self) -> str | None:
+        """The named exit the sandbox's traffic leaves from; ``None`` for the node's default."""
+        exit_name: str | None = _object("get egress exit", self._request("GET", "/egress-exit"))["exit"]
+        return exit_name
+
+    def set_egress_exit(self, exit_name: str | None) -> None:
+        """Send new connections from another exit; ``None`` for the node's default."""
+        _object("set egress exit", self._request("PUT", "/egress-exit", json={"exit": exit_name}))
+
     # environment
 
     def env(self) -> dict[str, str]:
@@ -1140,11 +1371,47 @@ class Sandbox:
         """Replace them. Commands and shells started afterwards get the new ones; ``{}`` removes them."""
         return dict(_object("set env", self._request("PUT", "/env", json={"env": dict(env)}))["env"])
 
+    # recordings
+
+    def set_recording(self, enabled: bool, *, pty_input: bool = False) -> None:
+        """Record what is done in the sandbox from now on, or stop.
+
+        ``pty_input`` also records what is typed into shells, including text typed without echo.
+        """
+        body = {"enabled": enabled, "pty_input": pty_input}
+        _object("set recording", self._request("PUT", "/recording", json=body))
+
+    def recordings(self, *, kind: str | None = None) -> list[Recording]:
+        """Recordings of commands, shells and file operations, newest first."""
+        body = _object("list recordings", self._request("GET", "/recordings", params=_recording_params(kind)))
+        return [_recording(item) for item in body.get("recordings", [])]
+
+    def recording(self, recording: Recording | UUID | str) -> bytes:
+        """A recording's content: NDJSON for a command, asciicast v2 for a shell, JSON for a file operation."""
+        rid = recording.id if isinstance(recording, Recording) else recording
+        return _content("read recording", self._request("GET", f"/recordings/{rid}"))
+
     # teardown
 
-    def delete(self) -> None:
-        """Stop and remove the sandbox. A sandbox that is already gone is not an error."""
-        _empty("delete sandbox", self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)
+    def events(self, *, after: int | None = None) -> Generator[VmEvent, None, None]:
+        """Yield this sandbox's statuses as it takes them; see :func:`follow_events`."""
+        return follow_events(after=after, vm_id=self.id, client=self.client)
+
+    def labels(self) -> dict[str, str]:
+        return dict(_object("get labels", self._request("GET", "/labels"))["labels"])
+
+    def set_labels(self, labels: Mapping[str, str]) -> dict[str, str]:
+        """Replace the labels :meth:`find` finds the sandbox by. ``{}`` removes them."""
+        return dict(_object("set labels", self._request("PUT", "/labels", json={"labels": dict(labels)}))["labels"])
+
+    def delete(self, *, checkpoint: bool = False) -> Checkpoint | None:
+        """Stop and remove the sandbox. A sandbox that is already gone is not an error.
+
+        With ``checkpoint`` it is checkpointed first, and the checkpoint is returned for
+        :meth:`restore`.
+        """
+        params = {"checkpoint": "true"} if checkpoint else None
+        return _deleted(self.id, self._request("DELETE", "", params=params, timeout=LIFECYCLE_TIMEOUT))
 
     def close(self) -> None:
         """Close the connection this sandbox opened. The sandbox itself keeps running."""
@@ -1163,6 +1430,92 @@ class Sandbox:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({str(self.id)!r})"
+
+
+class Secrets:
+    """The tenant's secrets for the egress proxy. Values are write-only.
+
+    secrets = Secrets()
+    secrets.put("openai", key, hosts=["api.openai.com"])
+    with Sandbox.create(secrets=["openai"], egress=["api.openai.com:443"]) as sbx:
+        sbx.run("curl -s https://api.openai.com/v1/models")
+    """
+
+    def __init__(
+        self, *, client: TaritClient | None = None, base_url: str | None = None, api_key: str | None = None
+    ) -> None:
+        self.client, self._owns_client = Sandbox._open(client, base_url, api_key)
+
+    @property
+    def _http(self) -> httpx.Client:
+        return self.client.raw.get_httpx_client()
+
+    def put(
+        self,
+        name: str,
+        value: str,
+        *,
+        hosts: Sequence[str],
+        header: str | None = None,
+        format: str | None = None,
+    ) -> SecretInfo:
+        """Store or replace a secret. It is sent only to ``hosts``, over HTTPS.
+
+        Without ``header`` it goes in ``Authorization`` as ``Bearer <value>``. ``format`` places the
+        value in the header, for example ``"token {value}"``.
+        """
+        response = self._http.put(_secret_path(name), json=_secret_body(value, hosts, header, format))
+        return _secret(_object("put secret", response))
+
+    def get(self, name: str) -> SecretInfo:
+        return _secret(_object("get secret", self._http.get(_secret_path(name))))
+
+    def list(self) -> list[SecretInfo]:
+        body = _object("list secrets", self._http.get("/v1/secrets"))
+        return [_secret(item) for item in body.get("secrets", [])]
+
+    def delete(self, name: str) -> None:
+        """Delete a secret. Sandboxes bound to it stop receiving it. A missing secret is not an error."""
+        _empty("delete secret", self._http.delete(_secret_path(name)), 204, 404)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self.client.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+
+def follow_events(
+    *,
+    after: int | None = None,
+    vm_id: UUID | str | None = None,
+    client: TaritClient | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+) -> Generator[VmEvent, None, None]:
+    """Yield the statuses the tenant's sandboxes take, in order, until the caller stops.
+
+    Starts after ``after`` (an event's ``cursor``), or now when it is ``None``. Keep the last
+    cursor to resume without missing anything. Raises :class:`EventsTruncated` if events were
+    dropped by retention before they were read. Cursors belong to the node that served them;
+    a request that reaches another node fails instead of reading a different feed.
+    """
+    opened, owned = Sandbox._open(client, base_url, api_key)
+    vm = None if vm_id is None else UUID(str(vm_id))
+    try:
+        http = opened.raw.get_httpx_client()
+        node: str | None = None
+        while True:
+            response = http.get("/v1/events", params=_event_params(after, vm, node), timeout=EVENT_WAIT + 30)
+            events, after, node = _event_page(_object("read events", response))
+            yield from events
+    finally:
+        if owned:
+            opened.close()
 
 
 # --- asyncio ---
@@ -1333,7 +1686,11 @@ class AsyncSandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        secrets: Sequence[str] | None = None,
+        egress_exit: str | None = None,
         env: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        record: bool = False,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: AsyncTaritClient | None = None,
@@ -1348,19 +1705,40 @@ class AsyncSandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                secrets=secrets,
+                egress_exit=egress_exit,
                 env=env,
+                labels=labels,
+                record=record,
                 vm_id=id,
                 options=options,
             )
             http = opened.raw.get_async_httpx_client()
-            record = _object(
+            created = _object(
                 "create sandbox", await http.post("/v1/vms", json=body, timeout=LIFECYCLE_TIMEOUT), 201, 200
             )
         except BaseException:
             if owned:
                 await opened.close()
             raise
-        return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+        return cls(created["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+
+    @classmethod
+    async def find(
+        cls,
+        labels: Mapping[str, str] | None = None,
+        *,
+        client: AsyncTaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> list[SandboxInfo]:
+        opened, owned = cls._open(client, base_url, api_key)
+        try:
+            http = opened.raw.get_async_httpx_client()
+            return _infos("find sandboxes", await http.get("/v1/vms", params=_label_params(labels)))
+        finally:
+            if owned:
+                await opened.close()
 
     @classmethod
     async def connect(
@@ -1588,14 +1966,51 @@ class AsyncSandbox:
                 break
         return await self.egress()
 
+    async def set_recording(self, enabled: bool, *, pty_input: bool = False) -> None:
+        body = {"enabled": enabled, "pty_input": pty_input}
+        _object("set recording", await self._request("PUT", "/recording", json=body))
+
+    async def recordings(self, *, kind: str | None = None) -> list[Recording]:
+        response = await self._request("GET", "/recordings", params=_recording_params(kind))
+        return [_recording(item) for item in _object("list recordings", response).get("recordings", [])]
+
+    async def recording(self, recording: Recording | UUID | str) -> bytes:
+        rid = recording.id if isinstance(recording, Recording) else recording
+        return _content("read recording", await self._request("GET", f"/recordings/{rid}"))
+
+    async def secrets(self) -> list[str]:
+        return _names(_object("get secrets", await self._request("GET", "/secrets")))
+
+    async def set_secrets(self, secrets: Sequence[str]) -> list[str]:
+        response = await self._request("PUT", "/secrets", json={"secrets": list(secrets)}, timeout=LIFECYCLE_TIMEOUT)
+        return _names(_object("set secrets", response))
+
+    async def egress_exit(self) -> str | None:
+        exit_name: str | None = _object("get egress exit", await self._request("GET", "/egress-exit"))["exit"]
+        return exit_name
+
+    async def set_egress_exit(self, exit_name: str | None) -> None:
+        _object("set egress exit", await self._request("PUT", "/egress-exit", json={"exit": exit_name}))
+
+    def events(self, *, after: int | None = None) -> AsyncGenerator[VmEvent, None]:
+        return afollow_events(after=after, vm_id=self.id, client=self.client)
+
     async def env(self) -> dict[str, str]:
         return dict(_object("get env", await self._request("GET", "/env"))["env"])
 
     async def set_env(self, env: Mapping[str, str]) -> dict[str, str]:
         return dict(_object("set env", await self._request("PUT", "/env", json={"env": dict(env)}))["env"])
 
-    async def delete(self) -> None:
-        _empty("delete sandbox", await self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)
+    async def labels(self) -> dict[str, str]:
+        return dict(_object("get labels", await self._request("GET", "/labels"))["labels"])
+
+    async def set_labels(self, labels: Mapping[str, str]) -> dict[str, str]:
+        response = await self._request("PUT", "/labels", json={"labels": dict(labels)})
+        return dict(_object("set labels", response)["labels"])
+
+    async def delete(self, *, checkpoint: bool = False) -> Checkpoint | None:
+        params = {"checkpoint": "true"} if checkpoint else None
+        return _deleted(self.id, await self._request("DELETE", "", params=params, timeout=LIFECYCLE_TIMEOUT))
 
     async def close(self) -> None:
         if self._owns_client:
@@ -1613,3 +2028,72 @@ class AsyncSandbox:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({str(self.id)!r})"
+
+
+class AsyncSecrets:
+    """Asyncio variant of :class:`Secrets`."""
+
+    def __init__(
+        self, *, client: AsyncTaritClient | None = None, base_url: str | None = None, api_key: str | None = None
+    ) -> None:
+        self.client, self._owns_client = AsyncSandbox._open(client, base_url, api_key)
+
+    @property
+    def _http(self) -> httpx.AsyncClient:
+        return self.client.raw.get_async_httpx_client()
+
+    async def put(
+        self,
+        name: str,
+        value: str,
+        *,
+        hosts: Sequence[str],
+        header: str | None = None,
+        format: str | None = None,
+    ) -> SecretInfo:
+        response = await self._http.put(_secret_path(name), json=_secret_body(value, hosts, header, format))
+        return _secret(_object("put secret", response))
+
+    async def get(self, name: str) -> SecretInfo:
+        return _secret(_object("get secret", await self._http.get(_secret_path(name))))
+
+    async def list(self) -> list[SecretInfo]:
+        body = _object("list secrets", await self._http.get("/v1/secrets"))
+        return [_secret(item) for item in body.get("secrets", [])]
+
+    async def delete(self, name: str) -> None:
+        _empty("delete secret", await self._http.delete(_secret_path(name)), 204, 404)
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self.client.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        await self.close()
+
+
+async def afollow_events(
+    *,
+    after: int | None = None,
+    vm_id: UUID | str | None = None,
+    client: AsyncTaritClient | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+) -> AsyncGenerator[VmEvent, None]:
+    """Asyncio variant of :func:`follow_events`."""
+    opened, owned = AsyncSandbox._open(client, base_url, api_key)
+    vm = None if vm_id is None else UUID(str(vm_id))
+    try:
+        http = opened.raw.get_async_httpx_client()
+        node: str | None = None
+        while True:
+            response = await http.get("/v1/events", params=_event_params(after, vm, node), timeout=EVENT_WAIT + 30)
+            events, after, node = _event_page(_object("read events", response))
+            for event in events:
+                yield event
+    finally:
+        if owned:
+            await opened.close()

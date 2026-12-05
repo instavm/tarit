@@ -1351,6 +1351,7 @@ class Sandbox:
         """Replace the bound secrets. An empty list removes them. Returns once they work."""
         response = self._request("PUT", "/secrets", json={"secrets": list(secrets)}, timeout=LIFECYCLE_TIMEOUT)
         return _names(_object("set secrets", response))
+
     def egress_exit(self) -> str | None:
         """The named exit the sandbox's traffic leaves from; ``None`` for the node's default."""
         exit_name: str | None = _object("get egress exit", self._request("GET", "/egress-exit"))["exit"]

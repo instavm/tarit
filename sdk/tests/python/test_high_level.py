@@ -328,9 +328,7 @@ class AsyncClientTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Future()
 
         with patch("tarit_sdk.high_level.async_websocket_connect", side_effect=connect):
-            async with AsyncTaritClient(
-                "http://tarit.test", "key", transport=httpx.MockTransport(handler)
-            ) as client:
+            async with AsyncTaritClient("http://tarit.test", "key", transport=httpx.MockTransport(handler)) as client:
                 task = asyncio.create_task(client.open_pty(VM_ID))
                 await asyncio.wait_for(connecting.wait(), 1)
                 task.cancel()

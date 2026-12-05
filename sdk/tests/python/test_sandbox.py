@@ -604,6 +604,8 @@ class SecretTests(unittest.TestCase):
         # One create carries the binding; there is no separate call to undo.
         self.assertEqual(server.bodies("POST", "/v1/vms"), [{"secrets": ["openai"]}])
         self.assertEqual(server.bodies("PUT", f"{VM}/secrets"), [{"secrets": []}])
+
+
 class SandboxEgressExitTests(unittest.TestCase):
     def test_an_exit_is_chosen_at_create_and_can_be_changed(self) -> None:
         server = Server(

@@ -13,8 +13,13 @@ from .create_share_request import CreateShareRequest
 from .create_ssh_key_body import CreateSshKeyBody
 from .create_vm_request import CreateVmRequest
 from .create_vm_request_egress import CreateVmRequestEgress
+from .create_vm_request_env import CreateVmRequestEnv
+from .create_vm_request_labels import CreateVmRequestLabels
 from .create_volume_request import CreateVolumeRequest
 from .create_volume_request_provider import CreateVolumeRequestProvider
+from .delete_vm_response_200 import DeleteVmResponse200
+from .delete_vm_response_200_checkpoint import DeleteVmResponse200Checkpoint
+from .download_vm_recording_response_200 import DownloadVmRecordingResponse200
 from .egress_exit import EgressExit
 from .egress_exit_list import EgressExitList
 from .egress_policy import EgressPolicy
@@ -53,6 +58,7 @@ from .idle_policy import IdlePolicy
 from .idle_policy_request import IdlePolicyRequest
 from .list_pty_sessions_response_200 import ListPtySessionsResponse200
 from .list_ssh_keys_response_200 import ListSshKeysResponse200
+from .list_vm_recordings_kind import ListVmRecordingsKind
 from .make_dir_request import MakeDirRequest
 from .move_file_request import MoveFileRequest
 from .patch_vm_egress_policy_body import PatchVmEgressPolicyBody
@@ -62,6 +68,10 @@ from .probe_status_checks import ProbeStatusChecks
 from .probe_status_status import ProbeStatusStatus
 from .pty_session_response import PtySessionResponse
 from .put_secret_request import PutSecretRequest
+from .recording_info import RecordingInfo
+from .recording_info_kind import RecordingInfoKind
+from .recording_list import RecordingList
+from .recording_policy import RecordingPolicy
 from .resize_pty_session_body import ResizePtySessionBody
 from .resize_pty_session_response_200 import ResizePtySessionResponse200
 from .resolved_egress_policy import ResolvedEgressPolicy
@@ -84,7 +94,16 @@ from .update_branch_body import UpdateBranchBody
 from .update_share_request import UpdateShareRequest
 from .usage_summary import UsageSummary
 from .vm_egress_exit import VmEgressExit
+from .vm_env import VmEnv
+from .vm_env_env import VmEnvEnv
+from .vm_event import VmEvent
+from .vm_event_page import VmEventPage
+from .vm_event_previous_status import VmEventPreviousStatus
+from .vm_event_status import VmEventStatus
+from .vm_labels import VmLabels
+from .vm_labels_labels import VmLabelsLabels
 from .vm_record import VmRecord
+from .vm_record_labels import VmRecordLabels
 from .vm_record_startup_path import VmRecordStartupPath
 from .vm_record_status import VmRecordStatus
 from .vm_secrets import VmSecrets
@@ -116,8 +135,13 @@ __all__ = (
     "CreateSshKeyBody",
     "CreateVmRequest",
     "CreateVmRequestEgress",
+    "CreateVmRequestEnv",
+    "CreateVmRequestLabels",
     "CreateVolumeRequest",
     "CreateVolumeRequestProvider",
+    "DeleteVmResponse200",
+    "DeleteVmResponse200Checkpoint",
+    "DownloadVmRecordingResponse200",
     "EgressExit",
     "EgressExitList",
     "EgressPolicy",
@@ -156,6 +180,7 @@ __all__ = (
     "IdlePolicyRequest",
     "ListPtySessionsResponse200",
     "ListSshKeysResponse200",
+    "ListVmRecordingsKind",
     "MakeDirRequest",
     "MoveFileRequest",
     "PatchVmEgressPolicyBody",
@@ -165,6 +190,10 @@ __all__ = (
     "ProbeStatusStatus",
     "PtySessionResponse",
     "PutSecretRequest",
+    "RecordingInfo",
+    "RecordingInfoKind",
+    "RecordingList",
+    "RecordingPolicy",
     "ResizePtySessionBody",
     "ResizePtySessionResponse200",
     "ResolvedEgressPolicy",
@@ -187,7 +216,16 @@ __all__ = (
     "UpdateShareRequest",
     "UsageSummary",
     "VmEgressExit",
+    "VmEnv",
+    "VmEnvEnv",
+    "VmEvent",
+    "VmEventPage",
+    "VmEventPreviousStatus",
+    "VmEventStatus",
+    "VmLabels",
+    "VmLabelsLabels",
     "VmRecord",
+    "VmRecordLabels",
     "VmRecordStartupPath",
     "VmRecordStatus",
     "VmSecrets",
