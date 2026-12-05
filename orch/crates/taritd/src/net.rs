@@ -7513,6 +7513,86 @@ esac
         assert!(parse_unbound_ingress_table(&bound, &alloc).is_none());
     }
 
+    /// Run `delete_ingress_table_for_alloc` for slot 2 against stub `nft`
+    /// and `ip` commands: the slot's table lists as `listing`, and the TAP is
+    /// present, absent, or cannot be looked up (`mode`). Returns the result
+    /// and the commands run.
+    fn delete_ingress_with(listing: &str, mode: &str) -> (Result<usize, OrchError>, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../target")
+            .join(format!("net-ingress-test-{}", Uuid::new_v4()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(root.join("listing"), listing).unwrap();
+        let script = r#"#!/bin/sh
+printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_INGRESS_ROOT/commands"
+case "${0##*/}:$*" in
+  'nft:list tables netdev') echo 'table netdev taritd_ingress_2' ;;
+  'nft:-a list table netdev taritd_ingress_2') cat "$TARIT_TEST_INGRESS_ROOT/listing" ;;
+  'ip:-j link show')
+    [ "$TARIT_TEST_INGRESS_MODE" != link-failure ] || exit 1
+    if [ "$TARIT_TEST_INGRESS_MODE" = tap-present ]; then echo '[{"ifname":"insta2"}]'; else echo '[]'; fi ;;
+esac
+"#;
+        for name in ["ip", "nft"] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                old_path.as_deref().unwrap_or_default().to_string_lossy()
+            ),
+        );
+        std::env::set_var("TARIT_TEST_INGRESS_ROOT", &root);
+        std::env::set_var("TARIT_TEST_INGRESS_MODE", mode);
+        let result = delete_ingress_table_for_alloc(&NetAlloc::for_idx(2));
+        match old_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+        std::env::remove_var("TARIT_TEST_INGRESS_ROOT");
+        std::env::remove_var("TARIT_TEST_INGRESS_MODE");
+        let commands = std::fs::read_to_string(root.join("commands")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&root);
+        (result, commands)
+    }
+
+    #[test]
+    fn a_slot_table_left_by_its_tap_is_deleted_only_once_the_tap_is_gone() {
+        let _guard = RECOVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let alloc = NetAlloc::for_idx(2);
+        let c = ingress_comment(&alloc);
+        let unbound = format!(
+            "table netdev taritd_ingress_2 {{ # handle 8\n\tchain ingress {{ # handle 1\n\t\ttype filter hook ingress priority filter; policy drop;\n\t\tether type arp accept comment \"{c}\" # handle 2\n\t\tip saddr != {g} counter packets 0 bytes 0 drop comment \"{c}\" # handle 3\n\t\tip daddr {h} accept comment \"{c}\" # handle 4\n\t\tip daddr 172.16.0.0/16 drop comment \"{c}\" # handle 7\n\t\tether type ip accept comment \"{c}\" # handle 8\n\t}}\n}}\n",
+            g = alloc.guest_ip,
+            h = alloc.host_ip,
+        );
+        let emptied = "table netdev taritd_ingress_2 { # handle 3\n}\n".to_owned();
+        let delete = "nft delete table netdev taritd_ingress_2";
+        for listing in [&unbound, &emptied] {
+            // TAP gone: the table is this allocation's remains and goes.
+            let (result, commands) = delete_ingress_with(listing, "tap-absent");
+            assert_eq!(result.unwrap(), 1, "{commands}");
+            assert!(commands.contains(delete), "{commands}");
+            // TAP still there: not proven remains, so it stays.
+            let (result, commands) = delete_ingress_with(listing, "tap-present");
+            assert!(result.is_err(), "{commands}");
+            assert!(!commands.contains(delete), "{commands}");
+            // The TAP cannot be looked up: nothing is deleted either.
+            let (result, commands) = delete_ingress_with(listing, "link-failure");
+            assert!(result.is_err(), "{commands}");
+            assert!(!commands.contains(delete), "{commands}");
+        }
+    }
+
     #[test]
     fn only_a_completely_empty_slot_table_counts_as_emptied() {
         // What nft 1.0 lists once the kernel dropped the chain with its TAP.
