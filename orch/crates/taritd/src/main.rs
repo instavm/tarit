@@ -21,6 +21,7 @@ mod peer;
 mod peer_tls;
 mod proxy_headers;
 mod pty;
+mod recordings;
 mod sandbox_api;
 mod scheduler;
 mod share_gateway;
@@ -969,6 +970,7 @@ async fn run_server(
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
     let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
     let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
+    let recording_sweeper = recordings::spawn_sweeper(state.clone(), shutdown_rx.clone());
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
@@ -984,6 +986,7 @@ async fn run_server(
             Some(artifact_gc),
             Some(idle_reaper),
             Some(egress_refresher),
+            Some(recording_sweeper),
             Some(artifact_repair),
             Some(shutdown_signal_task),
         ],

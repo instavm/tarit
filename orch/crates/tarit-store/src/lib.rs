@@ -135,6 +135,23 @@ pub struct Store {
     conn: Connection,
 }
 
+/// One recording of activity in a VM. The content is a file taritd keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingRecord {
+    pub id: Uuid,
+    pub vm_id: Uuid,
+    pub owner_key: String,
+    /// `exec`, `pty` or `file`.
+    pub kind: String,
+    /// The command, shell or file operation, for listings.
+    pub summary: String,
+    pub started_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
+    pub bytes: u64,
+    /// Content past the size limit was dropped.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmQuotaReservationOutcome {
     Reserved,
@@ -633,6 +650,29 @@ impl Store {
                UPDATE shares SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE vm_id = NEW.id AND revoked_at IS NULL;
+             END;",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_recording (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS recordings (
+               id TEXT PRIMARY KEY NOT NULL,
+               vm_id TEXT NOT NULL,
+               owner_key TEXT NOT NULL,
+               kind TEXT NOT NULL,
+               summary TEXT NOT NULL,
+               started_at TEXT NOT NULL,
+               ended_at TEXT,
+               bytes INTEGER NOT NULL DEFAULT 0,
+               truncated INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS recordings_vm_started ON recordings(vm_id, started_at DESC);
+             CREATE TRIGGER IF NOT EXISTS stop_recording_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_recording WHERE vm_id = NEW.id;
              END;",
         )?;
         // A watermark represents an open live-runtime interval, not VM age.
@@ -2538,6 +2578,156 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a VM's activity is recorded.
+    pub fn vm_recording_enabled(&self, owner_key: &str, vm_id: Uuid) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM vm_recording WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn set_vm_recording(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        enabled: bool,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        if enabled {
+            self.conn.execute(
+                "INSERT INTO vm_recording (vm_id, owner_key, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (vm_id) DO NOTHING",
+                params![vm_id.to_string(), owner_key, now.to_rfc3339()],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM vm_recording WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn insert_recording(&self, recording: &RecordingRecord) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO recordings (id, vm_id, owner_key, kind, summary, started_at, ended_at,
+                                     bytes, truncated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                recording.id.to_string(),
+                recording.vm_id.to_string(),
+                recording.owner_key,
+                recording.kind,
+                recording.summary,
+                recording.started_at.to_rfc3339(),
+                recording.ended_at.map(|at| at.to_rfc3339()),
+                u64_to_sql_i64(recording.bytes)?,
+                recording.truncated,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_recording(
+        &self,
+        id: Uuid,
+        ended_at: Timestamp,
+        bytes: u64,
+        truncated: bool,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE recordings SET ended_at = ?2, bytes = ?3, truncated = ?4 WHERE id = ?1",
+            params![
+                id.to_string(),
+                ended_at.to_rfc3339(),
+                u64_to_sql_i64(bytes)?,
+                truncated
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A VM's recordings, newest first, optionally of one kind.
+    pub fn list_recordings(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RecordingRecord>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, vm_id, owner_key, kind, summary, started_at, ended_at, bytes, truncated
+               FROM recordings
+              WHERE vm_id = ?1 AND owner_key = ?2 AND (?3 IS NULL OR kind = ?3)
+              ORDER BY started_at DESC, id LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                vm_id.to_string(),
+                owner_key,
+                kind,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            row_to_recording,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn get_recording(
+        &self,
+        owner_key: &str,
+        id: Uuid,
+    ) -> Result<Option<RecordingRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, vm_id, owner_key, kind, summary, started_at, ended_at, bytes, truncated
+                   FROM recordings WHERE id = ?1 AND owner_key = ?2",
+                params![id.to_string(), owner_key],
+                row_to_recording,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn delete_recording(&self, id: Uuid) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM recordings WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Recordings to remove: started before `older_than`, or beyond the
+    /// newest `keep_per_vm` of their VM. Rows only; the caller removes files.
+    pub fn expired_recordings(
+        &self,
+        older_than: Timestamp,
+        keep_per_vm: usize,
+    ) -> Result<Vec<RecordingRecord>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, vm_id, owner_key, kind, summary, started_at, ended_at, bytes, truncated
+               FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY vm_id ORDER BY started_at DESC, id)
+                               AS position
+                       FROM recordings)
+              WHERE started_at < ?1 OR position > ?2",
+        )?;
+        let rows = statement.query_map(
+            params![
+                older_than.to_rfc3339(),
+                i64::try_from(keep_per_vm).unwrap_or(i64::MAX)
+            ],
+            row_to_recording,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn delete_vm(&self, id: Uuid) -> Result<(), StoreError> {
         let n = self
             .conn
@@ -3862,6 +4052,24 @@ fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
         && left.generation == right.generation
 }
 
+fn row_to_recording(row: &rusqlite::Row<'_>) -> Result<RecordingRecord, rusqlite::Error> {
+    let id: String = row.get(0)?;
+    let vm_id: String = row.get(1)?;
+    let started_at: String = row.get(5)?;
+    let ended_at: Option<String> = row.get(6)?;
+    Ok(RecordingRecord {
+        id: parse_uuid_col(&id, 0)?,
+        vm_id: parse_uuid_col(&vm_id, 1)?,
+        owner_key: row.get(2)?,
+        kind: row.get(3)?,
+        summary: row.get(4)?,
+        started_at: parse_ts(&started_at)?,
+        ended_at: ended_at.as_deref().map(parse_ts).transpose()?,
+        bytes: sql_i64_to_u64(row.get(7)?, 7, "invalid recording size")?,
+        truncated: row.get::<_, i64>(8)? != 0,
+    })
+}
+
 fn row_to_egress_policy(row: &rusqlite::Row<'_>) -> Result<EgressPolicyRecord, rusqlite::Error> {
     let vm_id: String = row.get(0)?;
     let revision = sql_i64_to_u64(row.get(2)?, 2, "invalid egress revision")?;
@@ -5040,6 +5248,79 @@ mod tests {
             ));
             assert_eq!(store.get_vm(current.id).unwrap(), current);
         }
+    }
+
+    #[test]
+    fn recordings_are_listed_newest_first_and_expire_by_age_and_count() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = Uuid::new_v4();
+        assert!(!store.vm_recording_enabled("tenant-a", vm).unwrap());
+        store
+            .set_vm_recording("tenant-a", vm, true, Timestamp::now())
+            .unwrap();
+        assert!(store.vm_recording_enabled("tenant-a", vm).unwrap());
+        assert!(!store.vm_recording_enabled("tenant-b", vm).unwrap());
+        let now = Timestamp::now();
+        let record = |kind: &str, age_secs: i64| RecordingRecord {
+            id: Uuid::new_v4(),
+            vm_id: vm,
+            owner_key: "tenant-a".into(),
+            kind: kind.into(),
+            summary: "echo hi".into(),
+            started_at: now - time::SignedDuration::seconds(age_secs),
+            ended_at: None,
+            bytes: 0,
+            truncated: false,
+        };
+        let old = record("exec", 3600);
+        let middle = record("pty", 60);
+        let newest = record("exec", 1);
+        for recording in [&old, &middle, &newest] {
+            store.insert_recording(recording).unwrap();
+        }
+        store.finish_recording(newest.id, now, 42, true).unwrap();
+        let listed = store.list_recordings("tenant-a", vm, None, 10).unwrap();
+        assert_eq!(
+            listed.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [newest.id, middle.id, old.id]
+        );
+        assert_eq!((listed[0].bytes, listed[0].truncated), (42, true));
+        assert!(listed[0].ended_at.is_some());
+        assert_eq!(
+            store
+                .list_recordings("tenant-a", vm, Some("pty"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .list_recordings("tenant-b", vm, None, 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .get_recording("tenant-b", newest.id)
+            .unwrap()
+            .is_none());
+        // Older than 10 minutes, or beyond the newest two.
+        let expired = store
+            .expired_recordings(now - time::SignedDuration::seconds(600), 2)
+            .unwrap();
+        assert_eq!(
+            expired.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [old.id]
+        );
+        store.delete_recording(old.id).unwrap();
+        assert_eq!(
+            store
+                .list_recordings("tenant-a", vm, None, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        store
+            .set_vm_recording("tenant-a", vm, false, Timestamp::now())
+            .unwrap();
+        assert!(!store.vm_recording_enabled("tenant-a", vm).unwrap());
     }
 
     #[test]

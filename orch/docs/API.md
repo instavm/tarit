@@ -310,6 +310,7 @@ Defaults from `tarit-types` and `Config`:
 | `cmdline` | default virtio block kernel cmdline when rootfs exists, otherwise `console=ttyS0 panic=1` |
 | `idle_timeout_secs` | unset: never hibernated for being idle. See [Idle timeout](#idle-timeout-v1vmsididle-policy). |
 | `volumes` | none. Up to 15 persistent volumes, each at most once. See [Volumes](#volumes-v1volumes). |
+| `record` | `false`. Record the VM's commands, shells and file operations; see [Recordings](#recordings-v1vmsidrecordings). |
 | `egress` | unset. With `TARIT_ENABLE_NET=1` a VM can reach nothing until it has an egress policy; set one here (same form as `PATCH /v1/egress/vm/{id}`) to create the VM with it. An invalid policy is rejected with `400` before anything is created, and if it cannot be applied the new VM is removed and the create fails. |
 
 A fork inherits its source's egress policy. Networked guests get the resolvers
@@ -1342,6 +1343,37 @@ a name; addresses from earlier lookups stay listed until they expire.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
 this request is not forwarded between nodes).
+
+### Recordings: `/v1/vms/{id}/recordings`
+
+A record of what was done in a VM through taritd, for audit and replay.
+Off by default; turn it on with `PUT /v1/vms/{id}/recording`
+`{"enabled": true}` or `record: true` at create. A fork inherits the
+setting.
+
+While it is on, each of these becomes one recording:
+
+| `kind` | What | Content |
+| --- | --- | --- |
+| `exec` | A command started with `POST /v1/vms/{id}/exec` | NDJSON: a header with the command, argv, cwd and the names (not values) of its environment variables; `{"t": secs, "stdout": text}` and `"stderr"` lines as output arrives; then `{"t": ..., "exit_code": n}` |
+| `pty` | A PTY or SSH session | asciicast v2: output (`"o"`), input (`"i"`), resizes (`"r"`) and the exit code as a marker (`"m"`) |
+| `file` | A write, move, removal or mkdir through `/v1/vms/{id}/files` | One JSON document: operation, path and size. Not the content. |
+
+```sh
+api -X PUT -d '{"enabled":true}' "$TARIT_URL/v1/vms/$VM/recording"
+api "$TARIT_URL/v1/vms/$VM/recordings?kind=pty"            # newest first
+api "$TARIT_URL/v1/vms/$VM/recordings/$REC" > session.cast  # asciinema play session.cast
+```
+
+- A background command's recording ends when it starts; its output goes to
+  the guest.
+- What the guest does on its own, outside taritd's API, is not recorded.
+- Each recording is cut at 16 MiB (`truncated`). Recordings are kept for 7
+  days and at most 1,000 per VM, and stay readable after the VM is deleted
+  until they expire. `DELETE /v1/vms/{id}/recordings/{rid}` removes one.
+- Recording is best effort: a recording that cannot be written is logged and
+  the operation goes on.
+- Recordings are kept by the node that runs the VM, next to its database.
 
 ### `GET /v1/cluster`
 
