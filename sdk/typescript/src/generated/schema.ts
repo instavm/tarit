@@ -892,6 +892,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Follow the statuses of the tenant's VMs
+         * @description Every status a VM of the tenant takes on this node, in order, each once: created, running,
+         *     hibernated, woken, stopped and so on. Read on from the `cursor` of the last event seen. Without
+         *     `after` the feed starts now; `after=0` starts at the oldest event kept. Events are kept for
+         *     7 days and at most 1,000,000 per node. A warm VM appears when the tenant gets it. An admin key
+         *     reads every tenant's VMs.
+         *
+         *     As JSON, `wait_secs` holds the request until an event arrives or the wait ends. With
+         *     `Accept: text/event-stream` the response is a stream that stays open: each event is an SSE
+         *     event of type `vm.status` whose `id` is its cursor and whose data is the event as JSON, so a
+         *     client that reconnects with `Last-Event-ID` misses nothing. Whenever a stream finds that
+         *     events past its position were dropped, at the start or after falling behind, it sends one
+         *     `truncated` event before the events after the gap. A cursor above 2^63-1 is refused with
+         *     `400`.
+         *
+         *     Each node has its own feed; a VM that moves to another node continues in that node's feed.
+         */
+        get: operations["listEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/branches": {
         parameters: {
             query?: never;
@@ -1251,6 +1285,48 @@ export interface components {
             resolved_at?: string;
             /** @description Why the last lookup of the host name failed. Addresses from earlier lookups stay allowed until they expire. */
             error?: string;
+        };
+        VmEvent: {
+            /**
+             * Format: int64
+             * @description Position in this node's feed. Pass it as `after` to read on from here.
+             */
+            cursor: number;
+            /**
+             * @description `vm.status`. Other types may be added; skip the ones you do not know.
+             * @example vm.status
+             */
+            type: string;
+            /** Format: uuid */
+            vm_id: string;
+            /** @enum {string} */
+            status: "creating" | "running" | "paused" | "suspended" | "hibernated" | "stopped" | "error";
+            /**
+             * @description The status before. Absent for the first status the tenant sees.
+             * @enum {string}
+             */
+            previous_status?: "creating" | "running" | "paused" | "suspended" | "hibernated" | "stopped" | "error";
+            /** Format: date-time */
+            at: string;
+        };
+        VmEventPage: {
+            events: components["schemas"]["VmEvent"][];
+            /**
+             * Format: int64
+             * @description Where to read on from: the last event's cursor, or, past dropped events with none after
+             *     them, the cursor before the oldest kept, or else the one given.
+             */
+            cursor: number;
+            /**
+             * @description Events after the given cursor were dropped by retention before they were read; the page
+             *     starts at the oldest event kept. A reader that keeps state from the feed must rebuild it.
+             */
+            truncated: boolean;
+            /**
+             * @description The node whose feed this is. Cursors belong to one node's feed; pass this back as `node`
+             *     and any other node refuses the request with `409` instead of reading the wrong feed.
+             */
+            node: string;
         };
         ResolvedEgressPolicy: {
             /** Format: uuid */
@@ -4594,6 +4670,65 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    listEvents: {
+        parameters: {
+            query?: {
+                after?: number;
+                /** @description Only this VM's events. */
+                vm_id?: string;
+                /** @description Most events in one JSON page. */
+                limit?: number;
+                /** @description For JSON, how long to wait for an event when there is none yet. Capped below the request deadline. */
+                wait_secs?: number;
+                /** @description The `node` of the page the cursor came from. Another node answers `409`. */
+                node?: string;
+            };
+            header?: {
+                /** @description For a stream, the cursor to resume after. Takes precedence over `after`. */
+                "Last-Event-ID"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of events, or with `Accept text/event-stream` a stream of them */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEventPage"];
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Bad cursor or limit */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `node` names another node: the cursor belongs to that node's feed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
             };
         };
     };

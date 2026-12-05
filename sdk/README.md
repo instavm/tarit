@@ -100,6 +100,7 @@ try {
 | `hibernate()`, `resume()`, `pause()`, `info()` | same | Lifecycle. |
 | `idle()`, `set_idle_timeout(secs)` | `idle()`, `setIdleTimeout(secs)` | Idle hibernation policy. |
 | `egress()`, `set_egress([...])` | `egress()`, `setEgress([...])` | Egress policy, with what each host name resolves to. |
+| `events(after=)`, `follow_events(after=, vm_id=)` | `events({after})`, `followEvents({after, vmId})` | Statuses as sandboxes take them, in order, resumable from a cursor. |
 | `pty(...)` | `pty({...})` | Interactive terminal. |
 | `delete()` | `delete()` | Stop and remove the VM. |
 

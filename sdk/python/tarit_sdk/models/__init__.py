@@ -71,6 +71,10 @@ from .ssh_key_response import SshKeyResponse
 from .update_branch_body import UpdateBranchBody
 from .update_share_request import UpdateShareRequest
 from .usage_summary import UsageSummary
+from .vm_event import VmEvent
+from .vm_event_page import VmEventPage
+from .vm_event_previous_status import VmEventPreviousStatus
+from .vm_event_status import VmEventStatus
 from .vm_record import VmRecord
 from .vm_record_startup_path import VmRecordStartupPath
 from .vm_record_status import VmRecordStatus
@@ -159,6 +163,10 @@ __all__ = (
     "UpdateBranchBody",
     "UpdateShareRequest",
     "UsageSummary",
+    "VmEvent",
+    "VmEventPage",
+    "VmEventPreviousStatus",
+    "VmEventStatus",
     "VmRecord",
     "VmRecordStartupPath",
     "VmRecordStatus",

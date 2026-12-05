@@ -4903,6 +4903,7 @@ mod tests {
             activity: Default::default(),
             agent_limits: Default::default(),
             egress_names: Default::default(),
+            events: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(peer),
