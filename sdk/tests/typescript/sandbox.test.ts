@@ -221,6 +221,12 @@ test("spawn returns the process id", async () => {
   ]);
 });
 
+test("an empty label map overrides labels in options", async () => {
+  const fake = server({ "POST /v1/vms": () => json(201, vm()) });
+  await Sandbox.create({ ...fake.options, labels: {}, options: { labels: { user: "old" } } });
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ labels: {} }]);
+});
+
 test("files round trip", async () => {
   const entry = { name: "a.txt", type: "file", size: 5, mode: "0644", uid: 0, gid: 0, modified_at: now };
   const stored = new Map<string, Uint8Array<ArrayBuffer>>();
@@ -403,4 +409,21 @@ test("setEgress reports a refused policy without retrying", async () => {
   });
   await assert.rejects(sandbox.setEgress(["*.example.com"]), /wildcards/);
   assert.equal(bodies("PUT", `${vmPath}/egress-policy`).length, 1);
+});
+
+test("labels find sandboxes and delete can keep a checkpoint", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    "GET /v1/vms": () => json(200, [{ ...vm(), labels: { user: "u-1" } }]),
+    [`DELETE ${vmPath}`]: () => json(200, { checkpoint: { snapshot_id: "44444444-4444-4444-8444-444444444444", name: "before delete" } }),
+  });
+  const sandbox = await Sandbox.create({ ...fake.options, labels: { user: "u-1" } });
+  const found = await Sandbox.find({ user: "u-1", tier: "free" }, fake.options);
+  assert.deepEqual(found.map((item) => item.labels), [{ user: "u-1" }]);
+  const listing = fake.requests.find((seen) => seen.method === "GET");
+  assert.equal(listing?.path, "/v1/vms");
+  const checkpoint = await sandbox.delete({ checkpoint: true });
+  assert.equal(checkpoint?.name, "before delete");
+  assert.equal(fake.requests.at(-1)?.query.checkpoint, "true");
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ labels: { user: "u-1" } }]);
 });

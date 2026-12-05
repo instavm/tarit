@@ -13,8 +13,11 @@ from .create_share_request import CreateShareRequest
 from .create_ssh_key_body import CreateSshKeyBody
 from .create_vm_request import CreateVmRequest
 from .create_vm_request_egress import CreateVmRequestEgress
+from .create_vm_request_labels import CreateVmRequestLabels
 from .create_volume_request import CreateVolumeRequest
 from .create_volume_request_provider import CreateVolumeRequestProvider
+from .delete_vm_response_200 import DeleteVmResponse200
+from .delete_vm_response_200_checkpoint import DeleteVmResponse200Checkpoint
 from .egress_policy import EgressPolicy
 from .error_body import ErrorBody
 from .exec_request import ExecRequest
@@ -71,7 +74,10 @@ from .ssh_key_response import SshKeyResponse
 from .update_branch_body import UpdateBranchBody
 from .update_share_request import UpdateShareRequest
 from .usage_summary import UsageSummary
+from .vm_labels import VmLabels
+from .vm_labels_labels import VmLabelsLabels
 from .vm_record import VmRecord
+from .vm_record_labels import VmRecordLabels
 from .vm_record_startup_path import VmRecordStartupPath
 from .vm_record_status import VmRecordStatus
 from .vm_snapshots import VmSnapshots
@@ -101,8 +107,11 @@ __all__ = (
     "CreateSshKeyBody",
     "CreateVmRequest",
     "CreateVmRequestEgress",
+    "CreateVmRequestLabels",
     "CreateVolumeRequest",
     "CreateVolumeRequestProvider",
+    "DeleteVmResponse200",
+    "DeleteVmResponse200Checkpoint",
     "EgressPolicy",
     "ErrorBody",
     "ExecRequest",
@@ -159,7 +168,10 @@ __all__ = (
     "UpdateBranchBody",
     "UpdateShareRequest",
     "UsageSummary",
+    "VmLabels",
+    "VmLabelsLabels",
     "VmRecord",
+    "VmRecordLabels",
     "VmRecordStartupPath",
     "VmRecordStatus",
     "VmSnapshots",

@@ -474,6 +474,108 @@ impl PostgresFleet {
         rows.iter().map(row_to_vm).collect()
     }
 
+    /// Replace a VM's labels for the whole fleet. An empty map is kept as a
+    /// row, so it overrides an older copy on some node.
+    pub async fn set_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), FleetError> {
+        self.write_vm_labels(owner_key, vm_id, labels, true).await
+    }
+
+    /// Publish a node's labels for a VM the fleet has none for. Used once at
+    /// startup for VMs labelled before labels were kept in the fleet.
+    pub async fn seed_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), FleetError> {
+        self.write_vm_labels(owner_key, vm_id, labels, false).await
+    }
+
+    async fn write_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        labels: &std::collections::BTreeMap<String, String>,
+        replace: bool,
+    ) -> Result<(), FleetError> {
+        let client = self.pool.get().await?;
+        let json = serde_json::to_string(labels)
+            .map_err(|error| FleetError::Config(format!("encode VM labels: {error}")))?;
+        client
+            .execute(
+                "INSERT INTO fleet_vm_labels (vm_id, owner_key, labels_json, updated_at)
+                 VALUES ($1, $2, $3, now())
+                 ON CONFLICT (vm_id) DO UPDATE SET labels_json = EXCLUDED.labels_json,
+                                                   updated_at = now()
+                 WHERE $4 AND fleet_vm_labels.owner_key = EXCLUDED.owner_key",
+                &[&vm_id, &owner_key, &json, &replace],
+            )
+            .await?;
+        let row = client
+            .query_one(
+                "SELECT owner_key FROM fleet_vm_labels WHERE vm_id = $1",
+                &[&vm_id],
+            )
+            .await?;
+        if row.get::<_, String>(0) != owner_key {
+            return Err(FleetError::Conflict(
+                "VM labels belong to another tenant".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A VM's labels as the fleet has them, or `None` when the fleet has no
+    /// record of them.
+    pub async fn get_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, FleetError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT labels_json FROM fleet_vm_labels WHERE vm_id = $1 AND owner_key = $2",
+                &[&vm_id, &owner_key],
+            )
+            .await?;
+        row.map(|row| {
+            serde_json::from_str(&row.get::<_, String>(0))
+                .map_err(|error| FleetError::Config(format!("decode VM labels: {error}")))
+        })
+        .transpose()
+    }
+
+    /// Labels of every labelled VM of one tenant, or of all tenants.
+    pub async fn list_vm_labels(
+        &self,
+        owner_key: Option<&str>,
+    ) -> Result<
+        std::collections::HashMap<Uuid, std::collections::BTreeMap<String, String>>,
+        FleetError,
+    > {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT vm_id, labels_json FROM fleet_vm_labels
+                  WHERE ($1::TEXT IS NULL OR owner_key = $1)",
+                &[&owner_key],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let labels = serde_json::from_str(&row.get::<_, String>(1))
+                    .map_err(|error| FleetError::Config(format!("decode VM labels: {error}")))?;
+                Ok((row.get::<_, Uuid>(0), labels))
+            })
+            .collect()
+    }
+
     pub async fn get_vm(&self, id: Uuid) -> Result<VmRecord, FleetError> {
         let client = self.pool.get().await?;
         let row = client
@@ -1974,6 +2076,8 @@ impl PostgresFleet {
                 &[&vm.id, &Timestamp::now().to_rfc3339()],
             )
             .await?;
+            tx.execute("DELETE FROM fleet_vm_labels WHERE vm_id = $1", &[&vm.id])
+                .await?;
         }
         tx.execute(
             "DELETE FROM fleet_vms WHERE id = $1 AND created_at = $2",
@@ -3264,6 +3368,13 @@ impl PostgresFleet {
 }
 
 const FLEET_SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS fleet_vm_labels (
+  vm_id UUID PRIMARY KEY,
+  owner_key TEXT NOT NULL,
+  labels_json TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS fleet_vm_labels_owner ON fleet_vm_labels (owner_key);
 CREATE TABLE IF NOT EXISTS fleet_hosts (
   host_id TEXT PRIMARY KEY,
   boot_session_id UUID,
@@ -4670,6 +4781,40 @@ mod tests {
             )
             .await?;
         result
+    }
+
+    #[tokio::test]
+    async fn vm_labels_are_shared_by_the_fleet_and_owned_by_one_tenant() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL labels test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let owner = format!("labels-{}", Uuid::new_v4());
+        let vm = Uuid::new_v4();
+        let labels = std::collections::BTreeMap::from([("user".to_owned(), "u-1".to_owned())]);
+        assert_eq!(fleet.get_vm_labels(&owner, vm).await?, None);
+        fleet.set_vm_labels(&owner, vm, &labels).await?;
+        assert_eq!(fleet.get_vm_labels(&owner, vm).await?, Some(labels.clone()));
+        assert_eq!(fleet.get_vm_labels("someone-else", vm).await?, None);
+        assert!(fleet
+            .set_vm_labels("someone-else", vm, &labels)
+            .await
+            .is_err());
+        let listed = fleet.list_vm_labels(Some(&owner)).await?;
+        assert_eq!(listed.get(&vm), Some(&labels));
+        // Clearing keeps a row, and a startup seed does not bring old labels back.
+        fleet.set_vm_labels(&owner, vm, &Default::default()).await?;
+        fleet.seed_vm_labels(&owner, vm, &labels).await?;
+        assert_eq!(
+            fleet.get_vm_labels(&owner, vm).await?,
+            Some(Default::default())
+        );
+        let fresh = Uuid::new_v4();
+        fleet.seed_vm_labels(&owner, fresh, &labels).await?;
+        assert_eq!(fleet.get_vm_labels(&owner, fresh).await?, Some(labels));
+        Ok(())
     }
 
     #[tokio::test]

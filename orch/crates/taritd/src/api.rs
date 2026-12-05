@@ -833,6 +833,10 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/egress-policy/resolved",
             get(crate::egress_names::get_resolved_egress),
         )
+        .route(
+            "/v1/vms/{id}/labels",
+            get(crate::labels::get_labels).put(crate::labels::put_labels),
+        )
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
             "/v1/shares/{id}",
@@ -2002,6 +2006,7 @@ async fn create_vm_impl(
     if let Some(secs) = req.idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    crate::labels::validate(&req.labels)?;
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
     if let (Ok((_, created)), Some(egress)) = (&result, egress) {
@@ -2644,7 +2649,10 @@ fn is_active_vm_status(status: VmStatus) -> bool {
 async fn list_vms(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Result<Json<Vec<PublicVmRecord>>, ApiError> {
+    let selectors = crate::labels::selectors(query.as_deref())?;
+    let mut labels = crate::labels::all_visible(&state, &identity).await?;
     if let Some(fleet) = &state.fleet {
         let owner_filter = (!identity.is_admin()).then_some(identity.tenant.as_str());
         let vms = fleet
@@ -2654,7 +2662,11 @@ async fn list_vms(
         return Ok(Json(
             vms.into_iter()
                 .filter(|vm| vm.status != VmStatus::Stopped)
-                .map(PublicVmRecord::from)
+                .map(|vm| PublicVmRecord {
+                    labels: labels.remove(&vm.id).unwrap_or_default(),
+                    ..PublicVmRecord::from(vm)
+                })
+                .filter(|vm| crate::labels::matches_all(&selectors, &vm.labels))
                 .collect(),
         ));
     }
@@ -2666,7 +2678,11 @@ async fn list_vms(
                 .filter(|vm| {
                     vm.status != VmStatus::Stopped && identity_can_access_vm(&identity, vm)
                 })
-                .map(PublicVmRecord::from)
+                .map(|vm| PublicVmRecord {
+                    labels: labels.remove(&vm.id).unwrap_or_default(),
+                    ..PublicVmRecord::from(vm)
+                })
+                .filter(|vm| crate::labels::matches_all(&selectors, &vm.labels))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -2682,14 +2698,20 @@ async fn get_vm(
         Owner::Local => {
             let vm = ops::get_local(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
-            Ok(Json(PublicVmRecord::from(vm)))
+            Ok(Json(PublicVmRecord {
+                labels: crate::labels::of_vm(&state, &vm).await?,
+                ..PublicVmRecord::from(vm)
+            }))
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
             let vm = tokio::task::spawn_blocking(move || peer.get_remote(&rpc, id, &identity))
                 .await
                 .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
-            Ok(Json(PublicVmRecord::from(vm)))
+            Ok(Json(PublicVmRecord {
+                labels: crate::labels::of_vm(&state, &vm).await?,
+                ..PublicVmRecord::from(vm)
+            }))
         }
     }
 }
@@ -2794,16 +2816,59 @@ async fn set_balloon(
     Ok(Json(balloon))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteVmQuery {
+    /// Checkpoint the VM first and answer with the checkpoint.
+    #[serde(default)]
+    checkpoint: bool,
+}
+
 async fn delete_vm(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, ApiError> {
+    Query(query): Query<DeleteVmQuery>,
+) -> Result<Response, ApiError> {
+    let mut checkpoint = None;
     match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
             let vm = ops::get_local_for_delete(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
+            if query.checkpoint {
+                // A checkpoint belongs to the caller's tenant, so only that
+                // tenant may take one, admins included.
+                ensure_vm_ancestry_owner(&identity.tenant, &vm)?;
+                let node = ops::snapshot_local_named(
+                    &state,
+                    id,
+                    &identity.tenant,
+                    Some("before delete".into()),
+                )
+                .await?;
+                audit::record(
+                    &state,
+                    &identity,
+                    audit_action::SNAPSHOT,
+                    Some(id),
+                    audit_outcome::OK,
+                    Some("before delete".into()),
+                );
+                checkpoint = Some(SnapshotResponse {
+                    snapshot_id: node.snapshot.snapshot_id,
+                    parent_snapshot_id: node.parent_snapshot_id,
+                    name: node.name,
+                });
+            }
             ops::stop_local(&state, id).await?
+        }
+        Owner::Remote(_) if query.checkpoint => {
+            return Err(OrchError::Conflict(
+                "this VM runs on another node, and a delete with a checkpoint is not forwarded \
+                 between nodes yet; send the request to the node that owns it"
+                    .into(),
+            )
+            .into())
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
@@ -2821,7 +2886,10 @@ async fn delete_vm(
         audit_outcome::OK,
         None,
     );
-    Ok(StatusCode::NO_CONTENT)
+    Ok(match checkpoint {
+        Some(checkpoint) => Json(serde_json::json!({ "checkpoint": checkpoint })).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
 async fn pause_vm(
@@ -3593,6 +3661,21 @@ async fn fork_vm(
             ) {
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's idle timeout");
+            }
+        }
+        // Labels come from the fleet when the source runs on another node.
+        if let Some(source_owner) = source.owner_key.as_deref() {
+            if let Err(error) = crate::labels::inherit(
+                &state,
+                source_id,
+                source_owner,
+                child_id,
+                &identity.tenant,
+            )
+            .await
+            {
+                tracing::warn!(vm = %child_id, %error,
+                    "fork child did not inherit its source's labels");
             }
         }
         // The child descends from whatever snapshot its source did.
@@ -7302,6 +7385,7 @@ pub(crate) mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            labels: Default::default(),
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -7997,6 +8081,7 @@ pub(crate) mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            labels: Default::default(),
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),
