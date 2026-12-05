@@ -101,7 +101,8 @@ try {
 | `idle()`, `set_idle_timeout(secs)` | `idle()`, `setIdleTimeout(secs)` | Idle hibernation policy. |
 | `egress()`, `set_egress([...])` | `egress()`, `setEgress([...])` | Egress policy, with what each host name resolves to. |
 | `pty(...)` | `pty({...})` | Interactive terminal. |
-| `delete()` | `delete()` | Stop and remove the VM. |
+| `labels()`, `set_labels({...})`, `Sandbox.find(labels)` | `labels()`, `setLabels({...})`, `Sandbox.find(labels)` | Labels to find sandboxes by; forks inherit them. |
+| `delete(checkpoint=)` | `delete({checkpoint})` | Stop and remove the VM; with `checkpoint`, keep a checkpoint and return it. |
 
 Behaviour worth knowing:
 
