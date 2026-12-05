@@ -820,6 +820,10 @@ components:
           type: string
         owner_key:
           type: string
+        vm_id:
+          type: string
+          format: uuid
+          description: The VM, when usage is grouped per VM.
         vm_runtime_seconds:
           type: number
         exec_count:
@@ -3279,8 +3283,16 @@ paths:
   /v1/usage:
     get:
       operationId: getUsage
-      summary: Aggregated usage stats per API key
-      description: Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+      summary: Aggregated usage stats per API key or per VM
+      description: |
+        Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from
+        the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
+        every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+
+        `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Multiply
+        `vm_runtime_seconds` by the VM's `memory_mib` and `vcpus` for memory and CPU time. Usage is
+        written when each metering window closes, so the current window of a running VM is not
+        included yet.
       parameters:
         - name: from
           in: query
@@ -3302,6 +3314,21 @@ paths:
           schema:
             type: string
           description: Admin only; filter to one API key id.
+        - name: group_by
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [key, vm]
+            default: key
+          description: One row per API key, or one per VM.
+        - name: vm_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: One VM's usage. Implies `group_by=vm`.
       responses:
         "200":
           description: Usage summaries
@@ -3311,6 +3338,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/UsageSummary"
+        "400":
+          description: "`group_by` is neither `key` nor `vm`"
         "401":
           description: Missing or invalid API key
         "500":

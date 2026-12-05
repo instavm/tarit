@@ -4745,6 +4745,10 @@ struct UsageQuery {
     from: Option<tarit_types::Timestamp>,
     to: Option<tarit_types::Timestamp>,
     api_key_id: Option<String>,
+    /// `vm` for one row per VM; `key`, the default, for one per API key.
+    group_by: Option<String>,
+    /// One VM's usage; implies `group_by=vm`.
+    vm_id: Option<Uuid>,
 }
 
 /// Aggregated usage stats per API key, read from the primary store (or the
@@ -4764,9 +4768,23 @@ async fn usage_stats(
     } else {
         Some(identity.api_key_id.as_str())
     };
+    let per_vm = match q.group_by.as_deref() {
+        None | Some("key") => q.vm_id.is_some(),
+        Some("vm") => true,
+        Some(other) => {
+            return Err(
+                OrchError::BadRequest(format!("group_by must be key or vm, not {other:?}")).into(),
+            )
+        }
+    };
+    let filter = tarit_types::UsageFilter {
+        api_key_id: key_filter,
+        vm_id: q.vm_id,
+        per_vm,
+    };
     let out = match state.fleet.as_ref() {
         Some(fleet) => fleet
-            .usage_summary(key_filter, from, to)
+            .usage_summary(filter, from, to)
             .await
             .map_err(|e| OrchError::Internal(format!("usage summary: {e}")))?,
         // A single host without a fleet store keeps its events in the local
@@ -4775,7 +4793,7 @@ async fn usage_stats(
             .store
             .lock()
             .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-            .local_usage_summary(key_filter, from, to)
+            .local_usage_summary(filter, from, to)
             .map_err(|e| OrchError::Internal(format!("usage summary: {e}")))?,
     };
     Ok(Json(out))

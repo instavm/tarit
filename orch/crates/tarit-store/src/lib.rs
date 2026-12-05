@@ -8,9 +8,9 @@ use tarit_types::{
     ArtifactKind, ArtifactRecord, ArtifactReplicaRecord, ArtifactReplicaStatus,
     ArtifactReplicationState, ArtifactStatus, AuditEvent, BranchRecord, EgressPolicyRecord,
     ExecutionRecord, ExecutionStatus, ForkOperationRecord, ForkOperationStatus, ShareRecord,
-    ShareVisibility, SshKeyRecord, UsageEvent, UsageKind, UsageSummary, VmRecord, VmRuntimeLayout,
-    VmStartupPath, VmStatus, VmVolumeAttachmentRecord, VolumeAttachmentMode, VolumeCapabilities,
-    VolumeRecord, VolumeStatus, VolumeStorageClass,
+    ShareVisibility, SshKeyRecord, UsageEvent, UsageFilter, UsageKind, UsageSummary, VmRecord,
+    VmRuntimeLayout, VmStartupPath, VmStatus, VmVolumeAttachmentRecord, VolumeAttachmentMode,
+    VolumeCapabilities, VolumeRecord, VolumeStatus, VolumeStorageClass,
 };
 use uuid::Uuid;
 
@@ -3408,30 +3408,40 @@ impl Store {
     /// time order.
     pub fn local_usage_summary(
         &self,
-        api_key_id: Option<&str>,
+        filter: UsageFilter<'_>,
         from: Timestamp,
         to: Timestamp,
     ) -> Result<Vec<UsageSummary>, StoreError> {
+        // Without per_vm every VM shares the NULL group.
         let mut stmt = self.conn.prepare(
-            "SELECT api_key_id, owner_key,
+            "SELECT api_key_id, owner_key, CASE WHEN ?5 THEN vm_id END AS vm,
                COALESCE(SUM(CASE WHEN kind = 'vm_runtime' THEN seconds END), 0.0),
                COALESCE(SUM(CASE WHEN kind = 'exec' THEN 1 ELSE 0 END), 0),
                COALESCE(SUM(CASE WHEN kind = 'exec' THEN duration_ms END), 0)
              FROM usage_outbox
              WHERE window_end >= ?2 AND window_end < ?3
                AND (?1 IS NULL OR api_key_id = ?1)
-             GROUP BY api_key_id, owner_key
-             ORDER BY api_key_id",
+               AND (?4 IS NULL OR vm_id = ?4)
+             GROUP BY api_key_id, owner_key, vm
+             ORDER BY api_key_id, vm",
         )?;
         let rows = stmt.query_map(
-            params![api_key_id, from.to_rfc3339(), to.to_rfc3339()],
+            params![
+                filter.api_key_id,
+                from.to_rfc3339(),
+                to.to_rfc3339(),
+                filter.vm_id.map(|id| id.to_string()),
+                filter.per_vm
+            ],
             |row| {
+                let vm: Option<String> = row.get(2)?;
                 Ok(UsageSummary {
                     api_key_id: row.get(0)?,
                     owner_key: row.get(1)?,
-                    vm_runtime_seconds: row.get(2)?,
-                    exec_count: row.get(3)?,
-                    exec_duration_ms: row.get(4)?,
+                    vm_id: vm.map(|vm| parse_uuid_col(&vm, 2)).transpose()?,
+                    vm_runtime_seconds: row.get(3)?,
+                    exec_count: row.get(4)?,
+                    exec_duration_ms: row.get(5)?,
                 })
             },
         )?;
@@ -6010,15 +6020,72 @@ mod tests {
 
         let from = now - time::SignedDuration::days(30);
         let to = now + time::SignedDuration::seconds(1);
-        let all = store.local_usage_summary(None, from, to).unwrap();
+        let by_key = |key| UsageFilter {
+            api_key_id: key,
+            ..UsageFilter::default()
+        };
+        let all = store.local_usage_summary(by_key(None), from, to).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].api_key_id, "a");
         assert_eq!(all[0].vm_runtime_seconds, 12.5);
         assert_eq!((all[0].exec_count, all[0].exec_duration_ms), (1, 7));
         assert_eq!((all[1].vm_runtime_seconds, all[1].exec_count), (0.0, 1));
-        let only_b = store.local_usage_summary(Some("b"), from, to).unwrap();
+        let only_b = store
+            .local_usage_summary(by_key(Some("b")), from, to)
+            .unwrap();
         assert_eq!(only_b.len(), 1);
         assert_eq!(only_b[0].api_key_id, "b");
+        assert!(all.iter().all(|row| row.vm_id.is_none()));
+        // Per VM: another VM of key a is its own row; a VM filter keeps one.
+        let other_vm = Uuid::new_v4();
+        store
+            .enqueue_usage(&UsageEvent {
+                vm_id: other_vm,
+                ..usage("a", UsageKind::VmRuntime, Some(4.0), None, now)
+            })
+            .unwrap();
+        let per_vm = store
+            .local_usage_summary(
+                UsageFilter {
+                    api_key_id: Some("a"),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .unwrap();
+        let mut seen = per_vm
+            .iter()
+            .map(|row| (row.vm_id.unwrap(), row.vm_runtime_seconds))
+            .collect::<Vec<_>>();
+        seen.sort_by_key(|(vm, _)| *vm);
+        let mut wanted = vec![(vm_id, 12.5), (other_vm, 4.0)];
+        wanted.sort_by_key(|(vm, _)| *vm);
+        assert_eq!(seen, wanted);
+        let one = store
+            .local_usage_summary(
+                UsageFilter {
+                    vm_id: Some(other_vm),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(
+            (one[0].vm_id, one[0].vm_runtime_seconds),
+            (Some(other_vm), 4.0)
+        );
+        assert_eq!(
+            store
+                .local_usage_summary(by_key(Some("a")), from, to)
+                .unwrap()[0]
+                .vm_runtime_seconds,
+            16.5
+        );
 
         let audit = |key: &str, vm: Option<Uuid>, action: &str, at| AuditEvent {
             id: Uuid::new_v4(),
@@ -6053,9 +6120,9 @@ mod tests {
             .unwrap();
         assert_eq!(store.list_local_audit(None, None, 10).unwrap().len(), 2);
         let wide = store
-            .local_usage_summary(Some("a"), old - time::SignedDuration::days(1), to)
+            .local_usage_summary(by_key(Some("a")), old - time::SignedDuration::days(1), to)
             .unwrap();
-        assert_eq!(wide[0].vm_runtime_seconds, 12.5);
+        assert_eq!(wide[0].vm_runtime_seconds, 16.5);
     }
 
     #[test]

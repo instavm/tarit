@@ -1377,11 +1377,22 @@ Status codes: `200`, `401`, `403`, `500`.
 
 ### `GET /v1/usage`
 
-Aggregated per-key usage stats from the primary store, or from the node's local outbox when no fleet database is configured. Admins see every key; a non-admin key sees only its own. Query parameters: `from`, `to` (RFC3339; default last 30 days), and `api_key_id` (admin only).
+Aggregated per-key usage stats from the primary store, or from the node's local outbox when no fleet database is configured. Admins see every key; a non-admin key sees only its own. Query parameters: `from`, `to` (RFC3339; default last 30 days), `api_key_id` (admin only), `group_by` (`key`, the default, or `vm`) and `vm_id` (one VM; implies `group_by=vm`).
+
+With `group_by=vm` each row also has `vm_id`, so usage can be charged per sandbox; multiply `vm_runtime_seconds` by the VM's `memory_mib` and `vcpus` for memory and CPU time. Usage is written as each metering window closes, so a running VM's current window is not counted yet.
 
 ```json
 [
   { "api_key_id": "a9842b8c...c385aa", "owner_key": "default", "vm_runtime_seconds": 11.05, "exec_count": 1, "exec_duration_ms": 1 }
+]
+```
+
+`GET /v1/usage?group_by=vm`:
+
+```json
+[
+  { "api_key_id": "a9842b8c...c385aa", "owner_key": "default", "vm_id": "uuid", "vm_runtime_seconds": 8.0, "exec_count": 1, "exec_duration_ms": 1 },
+  { "api_key_id": "a9842b8c...c385aa", "owner_key": "default", "vm_id": "uuid", "vm_runtime_seconds": 3.05, "exec_count": 0, "exec_duration_ms": 0 }
 ]
 ```
 

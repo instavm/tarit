@@ -1038,9 +1038,23 @@ pub struct UsageEvent {
 pub struct UsageSummary {
     pub api_key_id: String,
     pub owner_key: String,
+    /// The VM, when usage is summed per VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_id: Option<Uuid>,
     pub vm_runtime_seconds: f64,
     pub exec_count: i64,
     pub exec_duration_ms: i64,
+}
+
+/// What a usage summary covers and how it is grouped.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsageFilter<'a> {
+    /// One API key, or every key.
+    pub api_key_id: Option<&'a str>,
+    /// One VM, or every VM.
+    pub vm_id: Option<Uuid>,
+    /// One row per VM instead of one per key.
+    pub per_vm: bool,
 }
 
 /// An audited action taken through the orchestrator, attributed to an API key.

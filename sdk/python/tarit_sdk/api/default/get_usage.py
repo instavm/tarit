@@ -1,11 +1,13 @@
 import datetime
 from http import HTTPStatus
 from typing import Any, cast
+from uuid import UUID
 
 import httpx
 
 from ... import errors
 from ...client import AuthenticatedClient, Client
+from ...models.get_usage_group_by import GetUsageGroupBy
 from ...models.usage_summary import UsageSummary
 from ...types import UNSET, Response, Unset
 
@@ -15,6 +17,8 @@ def _get_kwargs(
     from_: datetime.datetime | Unset = UNSET,
     to: datetime.datetime | Unset = UNSET,
     api_key_id: str | Unset = UNSET,
+    group_by: GetUsageGroupBy | Unset = "key",
+    vm_id: UUID | Unset = UNSET,
 ) -> dict[str, Any]:
 
     params: dict[str, Any] = {}
@@ -30,6 +34,17 @@ def _get_kwargs(
     params["to"] = json_to
 
     params["api_key_id"] = api_key_id
+
+    json_group_by: str | Unset = UNSET
+    if not isinstance(group_by, Unset):
+        json_group_by = group_by
+
+    params["group_by"] = json_group_by
+
+    json_vm_id: str | Unset = UNSET
+    if not isinstance(vm_id, Unset):
+        json_vm_id = str(vm_id)
+    params["vm_id"] = json_vm_id
 
     params = {k: v for k, v in params.items() if v is not UNSET and v is not None}
 
@@ -54,6 +69,10 @@ def _parse_response(
             response_200.append(response_200_item)
 
         return response_200
+
+    if response.status_code == 400:
+        response_400 = cast(Any, None)
+        return response_400
 
     if response.status_code == 401:
         response_401 = cast(Any, None)
@@ -86,17 +105,26 @@ def sync_detailed(
     from_: datetime.datetime | Unset = UNSET,
     to: datetime.datetime | Unset = UNSET,
     api_key_id: str | Unset = UNSET,
+    group_by: GetUsageGroupBy | Unset = "key",
+    vm_id: UUID | Unset = UNSET,
 ) -> Response[Any | list[UsageSummary]]:
-    """Aggregated usage stats per API key
+    """Aggregated usage stats per API key or per VM
 
-     Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from the
-    node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see every key,
-    optionally filtered by api_key_id; a non-admin key sees only its own.
+     Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from
+    the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
+    every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+
+    `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Multiply
+    `vm_runtime_seconds` by the VM's `memory_mib` and `vcpus` for memory and CPU time. Usage is
+    written when each metering window closes, so the current window of a running VM is not
+    included yet.
 
     Args:
         from_ (datetime.datetime | Unset):
         to (datetime.datetime | Unset):
         api_key_id (str | Unset):
+        group_by (GetUsageGroupBy | Unset):  Default: 'key'.
+        vm_id (UUID | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -110,6 +138,8 @@ def sync_detailed(
         from_=from_,
         to=to,
         api_key_id=api_key_id,
+        group_by=group_by,
+        vm_id=vm_id,
     )
 
     response = client.get_httpx_client().request(
@@ -125,17 +155,26 @@ def sync(
     from_: datetime.datetime | Unset = UNSET,
     to: datetime.datetime | Unset = UNSET,
     api_key_id: str | Unset = UNSET,
+    group_by: GetUsageGroupBy | Unset = "key",
+    vm_id: UUID | Unset = UNSET,
 ) -> Any | list[UsageSummary] | None:
-    """Aggregated usage stats per API key
+    """Aggregated usage stats per API key or per VM
 
-     Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from the
-    node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see every key,
-    optionally filtered by api_key_id; a non-admin key sees only its own.
+     Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from
+    the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
+    every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+
+    `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Multiply
+    `vm_runtime_seconds` by the VM's `memory_mib` and `vcpus` for memory and CPU time. Usage is
+    written when each metering window closes, so the current window of a running VM is not
+    included yet.
 
     Args:
         from_ (datetime.datetime | Unset):
         to (datetime.datetime | Unset):
         api_key_id (str | Unset):
+        group_by (GetUsageGroupBy | Unset):  Default: 'key'.
+        vm_id (UUID | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -150,6 +189,8 @@ def sync(
         from_=from_,
         to=to,
         api_key_id=api_key_id,
+        group_by=group_by,
+        vm_id=vm_id,
     ).parsed
 
 
@@ -159,17 +200,26 @@ async def asyncio_detailed(
     from_: datetime.datetime | Unset = UNSET,
     to: datetime.datetime | Unset = UNSET,
     api_key_id: str | Unset = UNSET,
+    group_by: GetUsageGroupBy | Unset = "key",
+    vm_id: UUID | Unset = UNSET,
 ) -> Response[Any | list[UsageSummary]]:
-    """Aggregated usage stats per API key
+    """Aggregated usage stats per API key or per VM
 
-     Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from the
-    node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see every key,
-    optionally filtered by api_key_id; a non-admin key sees only its own.
+     Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from
+    the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
+    every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+
+    `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Multiply
+    `vm_runtime_seconds` by the VM's `memory_mib` and `vcpus` for memory and CPU time. Usage is
+    written when each metering window closes, so the current window of a running VM is not
+    included yet.
 
     Args:
         from_ (datetime.datetime | Unset):
         to (datetime.datetime | Unset):
         api_key_id (str | Unset):
+        group_by (GetUsageGroupBy | Unset):  Default: 'key'.
+        vm_id (UUID | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -183,6 +233,8 @@ async def asyncio_detailed(
         from_=from_,
         to=to,
         api_key_id=api_key_id,
+        group_by=group_by,
+        vm_id=vm_id,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -196,17 +248,26 @@ async def asyncio(
     from_: datetime.datetime | Unset = UNSET,
     to: datetime.datetime | Unset = UNSET,
     api_key_id: str | Unset = UNSET,
+    group_by: GetUsageGroupBy | Unset = "key",
+    vm_id: UUID | Unset = UNSET,
 ) -> Any | list[UsageSummary] | None:
-    """Aggregated usage stats per API key
+    """Aggregated usage stats per API key or per VM
 
-     Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from the
-    node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see every key,
-    optionally filtered by api_key_id; a non-admin key sees only its own.
+     Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from
+    the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
+    every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+
+    `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Multiply
+    `vm_runtime_seconds` by the VM's `memory_mib` and `vcpus` for memory and CPU time. Usage is
+    written when each metering window closes, so the current window of a running VM is not
+    included yet.
 
     Args:
         from_ (datetime.datetime | Unset):
         to (datetime.datetime | Unset):
         api_key_id (str | Unset):
+        group_by (GetUsageGroupBy | Unset):  Default: 'key'.
+        vm_id (UUID | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -222,5 +283,7 @@ async def asyncio(
             from_=from_,
             to=to,
             api_key_id=api_key_id,
+            group_by=group_by,
+            vm_id=vm_id,
         )
     ).parsed
