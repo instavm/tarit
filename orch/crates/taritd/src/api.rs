@@ -263,6 +263,8 @@ pub struct AppState {
     pub(crate) agent_limits: crate::config::AgentLimits,
     /// Resolves the host names in egress policies; see `crate::egress_names`.
     pub(crate) egress_names: Arc<crate::egress_names::EgressNames>,
+    /// Newest cursor of the VM event feed; see `crate::events`.
+    pub(crate) events: Arc<crate::events::EventFeed>,
     pub supervisor: Arc<VmmSupervisor>,
     pub scheduler: Arc<Scheduler>,
     pub peer: Arc<PeerClient>,
@@ -833,6 +835,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/egress-policy/resolved",
             get(crate::egress_names::get_resolved_egress),
         )
+        .route("/v1/events", get(crate::events::list_events))
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
             "/v1/shares/{id}",
@@ -9100,6 +9103,7 @@ pub(crate) mod tests {
                 activity: Default::default(),
                 agent_limits: Default::default(),
                 egress_names: Default::default(),
+                events: Default::default(),
                 supervisor: Arc::new(VmmSupervisor::new(config.clone())),
                 scheduler: Arc::new(Scheduler::new(config)),
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

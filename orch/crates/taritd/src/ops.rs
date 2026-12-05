@@ -9333,6 +9333,7 @@ mod tests {
                 activity: Default::default(),
                 agent_limits: Default::default(),
                 egress_names: Default::default(),
+                events: Default::default(),
                 supervisor,
                 scheduler,
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

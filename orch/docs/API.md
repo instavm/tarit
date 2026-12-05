@@ -1343,6 +1343,53 @@ a name; addresses from earlier lookups stay listed until they expire.
 Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
 this request is not forwarded between nodes).
 
+### Events: `GET /v1/events`
+
+Every status a tenant's VM takes on this node, in order, each exactly once:
+the store records an event in the same write that changes the status. Use it
+to learn that a VM finished starting, hibernated on its idle timeout, woke on
+a request, or stopped, without polling each VM.
+
+```sh
+api "$TARIT_URL/v1/events?after=0"                          # from the oldest kept
+api "$TARIT_URL/v1/events?after=41&wait_secs=25"            # wait for the next one
+api -H 'Accept: text/event-stream' "$TARIT_URL/v1/events"   # a stream, from now
+```
+
+```json
+{
+  "events": [
+    { "cursor": 42, "type": "vm.status", "vm_id": "uuid", "status": "creating", "at": "..." },
+    { "cursor": 43, "type": "vm.status", "vm_id": "uuid", "status": "running",
+      "previous_status": "creating", "at": "..." }
+  ],
+  "cursor": 43,
+  "truncated": false,
+  "node": "worker-1"
+}
+```
+
+- Read on with `after=<cursor>`. Without `after` the feed starts now;
+  `after=0` starts at the oldest event kept. `vm_id` keeps one VM's events;
+  `limit` is 1-1000 (100).
+- `wait_secs` (at most 30, and 5 s under the request deadline) holds a JSON
+  request until an event arrives.
+- With `Accept: text/event-stream` the response stays open. Each event is an
+  SSE event of type `vm.status` with the cursor as its `id`, so a client that
+  reconnects with `Last-Event-ID` misses nothing. A stream that starts after
+  dropped events first sends one `truncated` event.
+- `previous_status` is absent for the first status the tenant sees. A warm VM
+  appears when the tenant gets it, already `running`.
+- `type` is `vm.status` for now; skip types you do not know.
+- Events are kept for 7 days and at most 1,000,000 per node, and `truncated`
+  says when a cursor is older than that; the SDKs raise `EventsTruncated`
+  rather than carry on past the gap.
+- Each page names its `node`. Cursors belong to that node's feed: pass `node`
+  back with the cursor and another node answers `409` rather than read a
+  different feed. An admin key reads every tenant's
+  VMs. Each node has its own feed, so a VM that moves to another node
+  continues in that node's feed.
+
 ### `GET /v1/cluster`
 
 Admin-only. Return cluster capacity and health. In cluster mode, data comes from PostgreSQL `fleet_hosts`. In single-host mode, data comes from the local SQLite host roster.
