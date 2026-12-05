@@ -174,6 +174,17 @@ class Egress:
         return [rule.rule for rule in self.rules]
 
 
+class EventsTruncated(Exception):
+    """Events were dropped by retention before they were read.
+
+    State built from the feed is incomplete; rebuild it, then follow on from ``after``.
+    """
+
+    def __init__(self, after: int) -> None:
+        super().__init__(f"events were dropped by retention; rebuild state, then follow from cursor {after}")
+        self.after = after
+
+
 @dataclass(frozen=True)
 class VmEvent:
     """A status a sandbox took. ``cursor`` orders events; pass it as ``after`` to read on."""
@@ -510,17 +521,23 @@ def _event(body: Mapping[str, Any]) -> VmEvent:
     )
 
 
-def _event_params(after: int | None, vm_id: UUID | None) -> dict[str, Any]:
+def _event_params(after: int | None, vm_id: UUID | None, node: str | None) -> dict[str, Any]:
     params: dict[str, Any] = {"wait_secs": EVENT_WAIT}
     if after is not None:
         params["after"] = after
     if vm_id is not None:
         params["vm_id"] = str(vm_id)
+    if node is not None:
+        params["node"] = node
     return params
 
 
-def _event_page(body: Mapping[str, Any]) -> tuple[list[VmEvent], int]:
-    return [_event(item) for item in body.get("events", [])], int(body["cursor"])
+def _event_page(body: Mapping[str, Any]) -> tuple[list[VmEvent], int, str | None]:
+    events = [_event(item) for item in body.get("events", [])]
+    if body.get("truncated"):
+        raise EventsTruncated(events[0].cursor - 1 if events else int(body["cursor"]))
+    node = body.get("node")
+    return events, int(body["cursor"]), node if isinstance(node, str) else None
 
 
 # --- synchronous ---
@@ -978,15 +995,18 @@ def follow_events(
     """Yield the statuses the tenant's sandboxes take, in order, until the caller stops.
 
     Starts after ``after`` (an event's ``cursor``), or now when it is ``None``. Keep the last
-    cursor to resume without missing anything.
+    cursor to resume without missing anything. Raises :class:`EventsTruncated` if events were
+    dropped by retention before they were read. Cursors belong to the node that served them;
+    a request that reaches another node fails instead of reading a different feed.
     """
     opened, owned = Sandbox._open(client, base_url, api_key)
     vm = None if vm_id is None else UUID(str(vm_id))
     try:
         http = opened.raw.get_httpx_client()
+        node: str | None = None
         while True:
-            response = http.get("/v1/events", params=_event_params(after, vm), timeout=EVENT_WAIT + 30)
-            events, after = _event_page(_object("read events", response))
+            response = http.get("/v1/events", params=_event_params(after, vm, node), timeout=EVENT_WAIT + 30)
+            events, after, node = _event_page(_object("read events", response))
             yield from events
     finally:
         if owned:
@@ -1363,9 +1383,10 @@ async def afollow_events(
     vm = None if vm_id is None else UUID(str(vm_id))
     try:
         http = opened.raw.get_async_httpx_client()
+        node: str | None = None
         while True:
-            response = await http.get("/v1/events", params=_event_params(after, vm), timeout=EVENT_WAIT + 30)
-            events, after = _event_page(_object("read events", response))
+            response = await http.get("/v1/events", params=_event_params(after, vm, node), timeout=EVENT_WAIT + 30)
+            events, after, node = _event_page(_object("read events", response))
             for event in events:
                 yield event
     finally:

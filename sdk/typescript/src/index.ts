@@ -19,6 +19,7 @@ export {
   CommandFailed,
   Sandbox,
   SandboxFiles,
+  EventsTruncated,
   followEvents,
   type Checkpoint,
   type CommandResult,

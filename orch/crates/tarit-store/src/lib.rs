@@ -2616,17 +2616,27 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// The newest cursor held, or 0 when there is none. One index lookup.
+    pub fn newest_vm_event(&self) -> Result<u64, StoreError> {
+        self.edge_vm_event("SELECT seq FROM vm_events ORDER BY seq DESC LIMIT 1")
+    }
+
     /// The newest and oldest cursors held, or `(0, 0)` when there are none.
+    /// Two index lookups: MAX and MIN in one query would scan the table.
     pub fn vm_event_bounds(&self) -> Result<(u64, u64), StoreError> {
-        let (newest, oldest) = self.conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0), COALESCE(MIN(seq), 0) FROM vm_events",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
         Ok((
-            sql_i64_to_u64(newest, 0, "invalid event sequence")?,
-            sql_i64_to_u64(oldest, 1, "invalid event sequence")?,
+            self.newest_vm_event()?,
+            self.edge_vm_event("SELECT seq FROM vm_events ORDER BY seq ASC LIMIT 1")?,
         ))
+    }
+
+    fn edge_vm_event(&self, query: &str) -> Result<u64, StoreError> {
+        let seq = self
+            .conn
+            .query_row(query, [], |row| row.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(sql_i64_to_u64(seq, 0, "invalid event sequence")?)
     }
 
     /// Delete events older than `older_than`, and the oldest beyond `keep`.

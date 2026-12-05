@@ -1316,9 +1316,14 @@ export interface components {
             cursor: number;
             /**
              * @description Events after the given cursor were dropped by retention before they were read; the page
-             *     starts at the oldest event kept.
+             *     starts at the oldest event kept. A reader that keeps state from the feed must rebuild it.
              */
             truncated: boolean;
+            /**
+             * @description The node whose feed this is. Cursors belong to one node's feed; pass this back as `node`
+             *     and any other node refuses the request with `409` instead of reading the wrong feed.
+             */
+            node: string;
         };
         ResolvedEgressPolicy: {
             /** Format: uuid */
@@ -4675,6 +4680,8 @@ export interface operations {
                 limit?: number;
                 /** @description For JSON, how long to wait for an event when there is none yet. Capped below the request deadline. */
                 wait_secs?: number;
+                /** @description The `node` of the page the cursor came from. Another node answers `409`. */
+                node?: string;
             };
             header?: {
                 /** @description For a stream, the cursor to resume after. Takes precedence over `after`. */
@@ -4710,6 +4717,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description `node` names another node: the cursor belongs to that node's feed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
             };
         };
     };

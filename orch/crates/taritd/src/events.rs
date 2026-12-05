@@ -69,7 +69,7 @@ pub(crate) fn spawn_watcher(
                     tracing::warn!(%error, "event prune failed");
                 }
             }
-            if let Ok((newest, _)) = store.vm_event_bounds() {
+            if let Ok(newest) = store.newest_vm_event() {
                 state.events.newest.send_if_modified(|current| {
                     let changed = *current != newest;
                     *current = newest;
@@ -87,6 +87,8 @@ pub(crate) struct EventsQuery {
     vm_id: Option<Uuid>,
     limit: Option<usize>,
     wait_secs: Option<u64>,
+    /// The node the caller's cursor came from.
+    node: Option<String>,
 }
 
 fn info(event: VmEvent) -> VmEventInfo {
@@ -133,6 +135,16 @@ pub(crate) async fn list_events(
     headers: HeaderMap,
     Query(query): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
+    if let Some(node) = &query.node {
+        if *node != state.config.host_id {
+            return Err(OrchError::Conflict(format!(
+                "this cursor belongs to node {node:?}'s feed and this is {:?}; send the request to \
+                 that node, or start again without a cursor",
+                state.config.host_id
+            ))
+            .into());
+        }
+    }
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 || limit > MAX_LIMIT {
         return Err(OrchError::BadRequest(format!("limit must be 1-{MAX_LIMIT}")).into());
@@ -190,6 +202,7 @@ pub(crate) async fn list_events(
         events: events.into_iter().map(info).collect(),
         cursor,
         truncated,
+        node: state.config.host_id.clone(),
     })
     .into_response())
 }
@@ -297,6 +310,7 @@ mod tests {
             vm_id: None,
             limit: None,
             wait_secs: None,
+            node: None,
         };
         for pair in query.split('&').filter(|pair| !pair.is_empty()) {
             let (name, value) = pair.split_once('=').unwrap();
@@ -305,6 +319,7 @@ mod tests {
                 "vm_id" => parsed.vm_id = Some(value.parse().unwrap()),
                 "limit" => parsed.limit = Some(value.parse().unwrap()),
                 "wait_secs" => parsed.wait_secs = Some(value.parse().unwrap()),
+                "node" => parsed.node = Some(value.to_owned()),
                 other => panic!("unknown query {other}"),
             }
         }
@@ -436,7 +451,8 @@ mod tests {
             assert!(read.truncated);
             assert_eq!(read.events.len(), 1);
             assert_eq!(read.events[0].status, "hibernated");
-            for bad in ["limit=0", "limit=1001"] {
+            assert!(!read.node.is_empty());
+            for bad in ["limit=0", "limit=1001", "node=some-other-node"] {
                 let query = parse(bad);
                 assert!(list_events(
                     State(state.clone()),

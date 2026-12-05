@@ -173,7 +173,7 @@ components:
           format: date-time
     VmEventPage:
       type: object
-      required: [events, cursor, truncated]
+      required: [events, cursor, truncated, node]
       properties:
         events:
           type: array
@@ -188,7 +188,12 @@ components:
           type: boolean
           description: |
             Events after the given cursor were dropped by retention before they were read; the page
-            starts at the oldest event kept.
+            starts at the oldest event kept. A reader that keeps state from the feed must rebuild it.
+        node:
+          type: string
+          description: |
+            The node whose feed this is. Cursors belong to one node's feed; pass this back as `node`
+            and any other node refuses the request with `409` instead of reading the wrong feed.
     ResolvedEgressPolicy:
       type: object
       additionalProperties: false
@@ -2758,6 +2763,11 @@ paths:
             minimum: 0
             maximum: 30
             default: 0
+        - name: node
+          in: query
+          description: The `node` of the page the cursor came from. Another node answers `409`.
+          schema:
+            type: string
         - name: Last-Event-ID
           in: header
           description: For a stream, the cursor to resume after. Takes precedence over `after`.
@@ -2781,6 +2791,12 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing or invalid API key
+        "409":
+          description: "`node` names another node: the cursor belongs to that node's feed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /v1/branches:
     get:
       operationId: listBranches

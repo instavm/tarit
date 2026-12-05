@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CommandFailed, Sandbox, followEvents, TaritApiError, type ExecEvent } from "../../typescript/src/index.js";
+import { CommandFailed, EventsTruncated, Sandbox, followEvents, TaritApiError, type ExecEvent } from "../../typescript/src/index.js";
 
 const vmId = "11111111-1111-4111-8111-111111111111";
 const childA = "22222222-2222-4222-8222-222222222222";
@@ -421,4 +421,17 @@ test("followEvents reads on from each page's cursor", async () => {
   assert.deepEqual(seen, ["4:creating", "5:running", "9:hibernated"]);
   assert.deepEqual(fake.requests.map((seen) => seen.query.after), ["3", "5", "5"]);
   assert.ok(fake.requests.every((seen) => seen.query.vm_id === vmId && seen.query.wait_secs === "25"));
+});
+
+test("a gap in the event feed throws with where to resume", async () => {
+  const fake = server({
+    "GET /v1/events": () =>
+      json(200, { events: [{ cursor: 40, type: "vm.status", vm_id: vmId, status: "running", at: "2026-08-31T00:00:00Z" }], cursor: 40, truncated: true, node: "n1" }),
+  });
+  await assert.rejects(
+    async () => {
+      for await (const item of followEvents({ ...fake.options, after: 3 })) void item;
+    },
+    (error: unknown) => error instanceof EventsTruncated && error.after === 39,
+  );
 });

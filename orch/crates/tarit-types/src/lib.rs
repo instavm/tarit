@@ -1192,6 +1192,9 @@ pub struct VmEventPage {
     /// Events after the given cursor were dropped by retention before they
     /// were read; the page starts at the oldest one kept.
     pub truncated: bool,
+    /// The node whose feed this is. Cursors belong to one node's feed: pass
+    /// this back as `node` and another node refuses the request.
+    pub node: String,
 }
 
 /// Live egress policy update (`PATCH /v1/egress/vm/:id`).

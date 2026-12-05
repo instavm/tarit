@@ -20,12 +20,15 @@ class VmEventPage:
         events (list[VmEvent]):
         cursor (int): Where to read on from, the last event's cursor or the one given.
         truncated (bool): Events after the given cursor were dropped by retention before they were read; the page
-            starts at the oldest event kept.
+            starts at the oldest event kept. A reader that keeps state from the feed must rebuild it.
+        node (str): The node whose feed this is. Cursors belong to one node's feed; pass this back as `node`
+            and any other node refuses the request with `409` instead of reading the wrong feed.
     """
 
     events: list[VmEvent]
     cursor: int
     truncated: bool
+    node: str
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -38,6 +41,8 @@ class VmEventPage:
 
         truncated = self.truncated
 
+        node = self.node
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -45,6 +50,7 @@ class VmEventPage:
                 "events": events,
                 "cursor": cursor,
                 "truncated": truncated,
+                "node": node,
             }
         )
 
@@ -66,10 +72,13 @@ class VmEventPage:
 
         truncated = d.pop("truncated")
 
+        node = d.pop("node")
+
         vm_event_page = cls(
             events=events,
             cursor=cursor,
             truncated=truncated,
+            node=node,
         )
 
         vm_event_page.additional_properties = d

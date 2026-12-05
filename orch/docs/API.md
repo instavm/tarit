@@ -1364,7 +1364,8 @@ api -H 'Accept: text/event-stream' "$TARIT_URL/v1/events"   # a stream, from now
       "previous_status": "creating", "at": "..." }
   ],
   "cursor": 43,
-  "truncated": false
+  "truncated": false,
+  "node": "worker-1"
 }
 ```
 
@@ -1381,7 +1382,11 @@ api -H 'Accept: text/event-stream' "$TARIT_URL/v1/events"   # a stream, from now
   appears when the tenant gets it, already `running`.
 - `type` is `vm.status` for now; skip types you do not know.
 - Events are kept for 7 days and at most 1,000,000 per node, and `truncated`
-  says when a cursor is older than that. An admin key reads every tenant's
+  says when a cursor is older than that; the SDKs raise `EventsTruncated`
+  rather than carry on past the gap.
+- Each page names its `node`. Cursors belong to that node's feed: pass `node`
+  back with the cursor and another node answers `409` rather than read a
+  different feed. An admin key reads every tenant's
   VMs. Each node has its own feed, so a VM that moves to another node
   continues in that node's feed.
 

@@ -779,9 +779,21 @@ export class Sandbox {
 
 const EVENT_WAIT_SECS = 25;
 
+/** Events were dropped by retention before they were read: rebuild state, then follow on from `after`. */
+export class EventsTruncated extends Error {
+  readonly after: number;
+
+  constructor(after: number) {
+    super(`events were dropped by retention; rebuild state, then follow from cursor ${after}`);
+    this.name = "EventsTruncated";
+    this.after = after;
+  }
+}
+
 /**
  * The statuses the tenant's sandboxes take, in order, until the caller stops.
- * Keep the last `cursor` to resume without missing anything.
+ * Keep the last `cursor` to resume without missing anything. Throws `EventsTruncated` if
+ * events were dropped by retention before they were read.
  */
 export function followEvents(options: FollowEventsOptions = {}): AsyncGenerator<VmEvent> {
   return followLink(connection(options), options.after, options.vmId);
@@ -789,14 +801,20 @@ export function followEvents(options: FollowEventsOptions = {}): AsyncGenerator<
 
 async function* followLink(link: Connection, start: number | undefined, vmId: string | undefined): AsyncGenerator<VmEvent> {
   let after = start;
+  let node: string | undefined;
   for (;;) {
     const response = await send(link, "GET", "/v1/events", {
-      query: { after, vm_id: vmId, wait_secs: EVENT_WAIT_SECS },
+      query: { after, vm_id: vmId, wait_secs: EVENT_WAIT_SECS, node },
       timeoutMs: (EVENT_WAIT_SECS + 30) * 1000,
     });
     const body = await object("read events", response);
+    const items = Array.isArray(body.events) ? (body.events as Json[]) : [];
+    if (body.truncated === true) {
+      throw new EventsTruncated(items.length > 0 ? Number(items[0]?.cursor) - 1 : Number(body.cursor));
+    }
     after = Number(body.cursor);
-    for (const item of Array.isArray(body.events) ? (body.events as Json[]) : []) {
+    node = text(body.node);
+    for (const item of items) {
       const event: VmEvent = {
         cursor: Number(item.cursor),
         type: String(item.type),

@@ -17,6 +17,7 @@ def _get_kwargs(
     vm_id: UUID | Unset = UNSET,
     limit: int | Unset = 100,
     wait_secs: int | Unset = 0,
+    node: str | Unset = UNSET,
     last_event_id: str | Unset = UNSET,
 ) -> dict[str, Any]:
     headers: dict[str, Any] = {}
@@ -35,6 +36,8 @@ def _get_kwargs(
     params["limit"] = limit
 
     params["wait_secs"] = wait_secs
+
+    params["node"] = node
 
     params = {k: v for k, v in params.items() if v is not UNSET and v is not None}
 
@@ -65,6 +68,11 @@ def _parse_response(
         response_401 = cast(Any, None)
         return response_401
 
+    if response.status_code == 409:
+        response_409 = ErrorBody.from_dict(response.json())
+
+        return response_409
+
     if client.raise_on_unexpected_status:
         raise errors.UnexpectedStatus(response.status_code, response.content)
     else:
@@ -89,6 +97,7 @@ def sync_detailed(
     vm_id: UUID | Unset = UNSET,
     limit: int | Unset = 100,
     wait_secs: int | Unset = 0,
+    node: str | Unset = UNSET,
     last_event_id: str | Unset = UNSET,
 ) -> Response[Any | ErrorBody | VmEventPage]:
     """Follow the statuses of the tenant's VMs
@@ -112,6 +121,7 @@ def sync_detailed(
         vm_id (UUID | Unset):
         limit (int | Unset):  Default: 100.
         wait_secs (int | Unset):  Default: 0.
+        node (str | Unset):
         last_event_id (str | Unset):
 
     Raises:
@@ -127,6 +137,7 @@ def sync_detailed(
         vm_id=vm_id,
         limit=limit,
         wait_secs=wait_secs,
+        node=node,
         last_event_id=last_event_id,
     )
 
@@ -144,6 +155,7 @@ def sync(
     vm_id: UUID | Unset = UNSET,
     limit: int | Unset = 100,
     wait_secs: int | Unset = 0,
+    node: str | Unset = UNSET,
     last_event_id: str | Unset = UNSET,
 ) -> Any | ErrorBody | VmEventPage | None:
     """Follow the statuses of the tenant's VMs
@@ -167,6 +179,7 @@ def sync(
         vm_id (UUID | Unset):
         limit (int | Unset):  Default: 100.
         wait_secs (int | Unset):  Default: 0.
+        node (str | Unset):
         last_event_id (str | Unset):
 
     Raises:
@@ -183,6 +196,7 @@ def sync(
         vm_id=vm_id,
         limit=limit,
         wait_secs=wait_secs,
+        node=node,
         last_event_id=last_event_id,
     ).parsed
 
@@ -194,6 +208,7 @@ async def asyncio_detailed(
     vm_id: UUID | Unset = UNSET,
     limit: int | Unset = 100,
     wait_secs: int | Unset = 0,
+    node: str | Unset = UNSET,
     last_event_id: str | Unset = UNSET,
 ) -> Response[Any | ErrorBody | VmEventPage]:
     """Follow the statuses of the tenant's VMs
@@ -217,6 +232,7 @@ async def asyncio_detailed(
         vm_id (UUID | Unset):
         limit (int | Unset):  Default: 100.
         wait_secs (int | Unset):  Default: 0.
+        node (str | Unset):
         last_event_id (str | Unset):
 
     Raises:
@@ -232,6 +248,7 @@ async def asyncio_detailed(
         vm_id=vm_id,
         limit=limit,
         wait_secs=wait_secs,
+        node=node,
         last_event_id=last_event_id,
     )
 
@@ -247,6 +264,7 @@ async def asyncio(
     vm_id: UUID | Unset = UNSET,
     limit: int | Unset = 100,
     wait_secs: int | Unset = 0,
+    node: str | Unset = UNSET,
     last_event_id: str | Unset = UNSET,
 ) -> Any | ErrorBody | VmEventPage | None:
     """Follow the statuses of the tenant's VMs
@@ -270,6 +288,7 @@ async def asyncio(
         vm_id (UUID | Unset):
         limit (int | Unset):  Default: 100.
         wait_secs (int | Unset):  Default: 0.
+        node (str | Unset):
         last_event_id (str | Unset):
 
     Raises:
@@ -287,6 +306,7 @@ async def asyncio(
             vm_id=vm_id,
             limit=limit,
             wait_secs=wait_secs,
+            node=node,
             last_event_id=last_event_id,
         )
     ).parsed
