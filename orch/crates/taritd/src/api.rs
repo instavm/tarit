@@ -1608,7 +1608,11 @@ async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
                 },
             )
             .await
-            .map_err(|_| busy())?;
+            .map_err(|error| match error {
+                // Another request changed the volume since it was read.
+                tarit_fleet::FleetError::Conflict(_) | tarit_fleet::FleetError::NotFound => busy(),
+                error => volume_fleet_err(error),
+            })?;
         // The node's own copy is what local attachment checks read.
         local_store_transition(
             state,
