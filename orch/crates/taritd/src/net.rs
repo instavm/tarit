@@ -8245,11 +8245,12 @@ esac
             allowlist: normalize_egress_allowlist(&["0.0.0.0/1".into(), "128.0.0.0/1".into()])
                 .unwrap(),
             allow_existing: true,
+            exit: None,
         };
         // The namespace has only loopback, which stands in for the uplink.
         ensure_host_networking().unwrap();
         run_tap_plan(&tap_provision_argv(&alloc, "lo", None, &denied)).unwrap();
-        run_argv(&masquerade_nft_argv(&alloc, "lo")).unwrap();
+        run_argv(&masquerade_nft_argv(&alloc, "lo", None)).unwrap();
         for argv in egress_policy_argv(&alloc, &policy.allowlist, policy.allow_existing).unwrap() {
             run_argv(&argv).unwrap();
         }
