@@ -259,6 +259,14 @@ class SandboxCommandTests(unittest.TestCase):
         )
 
 
+class SandboxEnvOverrideTests(unittest.TestCase):
+    def test_an_empty_env_overrides_env_in_options(self) -> None:
+        server = Server({"POST /v1/vms": json_response(201, vm())})
+        with server.client() as client:
+            Sandbox.create(client=client, env={}, options={"env": {"OLD": "1"}})
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"env": {}}])
+
+
 class SandboxFileTests(unittest.TestCase):
     def test_files_round_trip(self) -> None:
         entry = {"name": "a.txt", "type": "file", "size": 5, "mode": "0644", "uid": 0, "gid": 0, "modified_at": NOW}
