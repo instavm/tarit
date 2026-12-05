@@ -175,6 +175,19 @@ class Egress:
 
 
 @dataclass(frozen=True)
+class Recording:
+    """One recorded command (``exec``), shell session (``pty``) or file operation (``file``)."""
+
+    id: UUID
+    kind: str
+    summary: str
+    started_at: datetime | None
+    ended_at: datetime | None
+    bytes: int
+    truncated: bool
+
+
+@dataclass(frozen=True)
 class SandboxInfo:
     id: UUID
     status: str
@@ -254,6 +267,7 @@ def _create_body(
     image: str | None,
     idle_timeout: int | None,
     egress: Sequence[str] | None,
+    record: bool,
     vm_id: UUID | str | None,
     options: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
@@ -268,6 +282,8 @@ def _create_body(
         body["idle_timeout_secs"] = idle_timeout
     if egress is not None:
         body["egress"] = {"allowlist": list(egress)}
+    if record:
+        body["record"] = True
     if vm_id is not None:
         body["id"] = str(vm_id)
     return body
@@ -484,6 +500,28 @@ def _egress(body: Mapping[str, Any]) -> Egress:
     )
 
 
+def _recording(body: Mapping[str, Any]) -> Recording:
+    return Recording(
+        id=UUID(body["id"]),
+        kind=str(body["kind"]),
+        summary=str(body["summary"]),
+        started_at=_time(body.get("started_at")),
+        ended_at=_time(body.get("ended_at")),
+        bytes=int(body["bytes"]),
+        truncated=bool(body["truncated"]),
+    )
+
+
+def _recording_params(kind: str | None) -> dict[str, str]:
+    return {} if kind is None else {"kind": kind}
+
+
+def _content(operation: str, response: httpx.Response) -> bytes:
+    if response.status_code != 200:
+        raise _fail(operation, response)
+    return response.content
+
+
 # --- synchronous ---
 
 
@@ -610,6 +648,7 @@ class Sandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        record: bool = False,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: TaritClient | None = None,
@@ -621,7 +660,8 @@ class Sandbox:
         ``idle_timeout`` hibernates it after that many seconds without use; the next call wakes it.
         ``egress`` is what it may reach (``"pypi.org:443"``, ``"10.0.0.0/8"``, ``"1.1.1.1:53/udp"``);
         without it a networked sandbox reaches nothing. ``options`` are further create fields,
-        such as ``volumes``, sent as given.
+        such as ``volumes``, sent as given. ``record`` records its commands, shells and file
+        operations; see :meth:`recordings`.
         """
         opened, owned = cls._open(client, base_url, api_key)
         try:
@@ -631,16 +671,17 @@ class Sandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                record=record,
                 vm_id=id,
                 options=options,
             )
             response = opened.raw.get_httpx_client().post("/v1/vms", json=body, timeout=LIFECYCLE_TIMEOUT)
-            record = _object("create sandbox", response, 201, 200)
+            created = _object("create sandbox", response, 201, 200)
         except BaseException:
             if owned:
                 opened.close()
             raise
-        return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+        return cls(created["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
 
     @classmethod
     def connect(
@@ -899,6 +940,22 @@ class Sandbox:
                 break
         return self.egress()
 
+    # recordings
+
+    def set_recording(self, enabled: bool) -> None:
+        """Record what is done in the sandbox from now on, or stop."""
+        _object("set recording", self._request("PUT", "/recording", json={"enabled": enabled}))
+
+    def recordings(self, *, kind: str | None = None) -> list[Recording]:
+        """Recordings of commands, shells and file operations, newest first."""
+        body = _object("list recordings", self._request("GET", "/recordings", params=_recording_params(kind)))
+        return [_recording(item) for item in body.get("recordings", [])]
+
+    def recording(self, recording: Recording | UUID | str) -> bytes:
+        """A recording's content: NDJSON for a command, asciicast v2 for a shell, JSON for a file operation."""
+        rid = recording.id if isinstance(recording, Recording) else recording
+        return _content("read recording", self._request("GET", f"/recordings/{rid}"))
+
     # teardown
 
     def delete(self) -> None:
@@ -1029,6 +1086,7 @@ class AsyncSandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        record: bool = False,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: AsyncTaritClient | None = None,
@@ -1043,18 +1101,19 @@ class AsyncSandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                record=record,
                 vm_id=id,
                 options=options,
             )
             http = opened.raw.get_async_httpx_client()
-            record = _object(
+            created = _object(
                 "create sandbox", await http.post("/v1/vms", json=body, timeout=LIFECYCLE_TIMEOUT), 201, 200
             )
         except BaseException:
             if owned:
                 await opened.close()
             raise
-        return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+        return cls(created["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
 
     @classmethod
     async def connect(
@@ -1256,6 +1315,17 @@ class AsyncSandbox:
                 _object("set egress policy", response)
                 break
         return await self.egress()
+
+    async def set_recording(self, enabled: bool) -> None:
+        _object("set recording", await self._request("PUT", "/recording", json={"enabled": enabled}))
+
+    async def recordings(self, *, kind: str | None = None) -> list[Recording]:
+        response = await self._request("GET", "/recordings", params=_recording_params(kind))
+        return [_recording(item) for item in _object("list recordings", response).get("recordings", [])]
+
+    async def recording(self, recording: Recording | UUID | str) -> bytes:
+        rid = recording.id if isinstance(recording, Recording) else recording
+        return _content("read recording", await self._request("GET", f"/recordings/{rid}"))
 
     async def delete(self) -> None:
         _empty("delete sandbox", await self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)

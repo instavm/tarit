@@ -404,3 +404,20 @@ test("setEgress reports a refused policy without retrying", async () => {
   await assert.rejects(sandbox.setEgress(["*.example.com"]), /wildcards/);
   assert.equal(bodies("PUT", `${vmPath}/egress-policy`).length, 1);
 });
+
+test("recording is asked for at create and recordings are read", async () => {
+  const id = "44444444-4444-4444-8444-444444444444";
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    [`GET ${vmPath}/recordings`]: () =>
+      json(200, { recordings: [{ id, kind: "pty", summary: "bash", started_at: "2026-08-31T00:00:00Z", bytes: 9, truncated: false }] }),
+    [`GET ${vmPath}/recordings/${id}`]: () => new Response("[0.1,\"o\",\"$\"]\n", { status: 200 }),
+  });
+  const sandbox = await Sandbox.create({ ...fake.options, record: true });
+  const items = await sandbox.recordings({ kind: "pty" });
+  assert.equal(items[0]?.summary, "bash");
+  const content = new TextDecoder().decode(await sandbox.recording(items[0]!));
+  assert.ok(content.includes('"o"'));
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ record: true }]);
+  assert.equal(fake.requests.find((seen) => seen.path === `${vmPath}/recordings`)?.query.kind, "pty");
+});

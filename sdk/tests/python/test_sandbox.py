@@ -457,6 +457,42 @@ class SandboxEgressTests(unittest.TestCase):
         self.assertEqual(len(server.bodies("PUT", f"{VM}/egress-policy")), 1)
 
 
+class SandboxRecordingTests(unittest.TestCase):
+    def test_recording_is_asked_for_at_create_and_recordings_are_read(self) -> None:
+        listed = {
+            "recordings": [
+                {
+                    "id": str(SNAPSHOT),
+                    "kind": "exec",
+                    "summary": "echo hi",
+                    "started_at": NOW,
+                    "ended_at": NOW,
+                    "bytes": 12,
+                    "truncated": False,
+                }
+            ]
+        }
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"PUT {VM}/recording": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"GET {VM}/recordings": json_response(200, listed),
+                f"GET {VM}/recordings/{SNAPSHOT}": lambda _request: httpx.Response(200, content=b'{"t":0}\n'),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(record=True, client=client)
+            items = sandbox.recordings(kind="exec")
+            content = sandbox.recording(items[0])
+            sandbox.set_recording(False)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"record": True}])
+        self.assertEqual((items[0].summary, items[0].bytes), ("echo hi", 12))
+        self.assertEqual(content, b'{"t":0}\n')
+        listing = next(request for request in server.requests if request.url.path == f"{VM}/recordings")
+        self.assertEqual(listing.url.params.get("kind"), "exec")
+        self.assertEqual(server.bodies("PUT", f"{VM}/recording"), [{"enabled": False}])
+
+
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_async_sandbox_has_the_same_behaviour(self) -> None:
         body = sse(

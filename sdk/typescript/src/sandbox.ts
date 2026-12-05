@@ -39,6 +39,8 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   idleTimeoutSecs?: number;
   /** What the sandbox may reach: `"pypi.org:443"`, `"10.0.0.0/8"`, `"1.1.1.1:53/udp"`. Nothing, when omitted. */
   egress?: readonly string[];
+  /** Record its commands, shells and file operations; see `recordings()`. */
+  record?: boolean;
   id?: string;
   /** Further create fields, such as `volumes`, sent as given. */
   options?: Record<string, unknown>;
@@ -141,6 +143,17 @@ export interface Egress {
   applied?: string[];
   refreshIntervalSecs: number;
   holdSecs: number;
+}
+
+/** One recorded command (`exec`), shell session (`pty`) or file operation (`file`). */
+export interface Recording {
+  id: string;
+  kind: string;
+  summary: string;
+  startedAt: string;
+  endedAt?: string;
+  bytes: number;
+  truncated: boolean;
 }
 
 export interface SandboxInfo {
@@ -512,6 +525,7 @@ export class Sandbox {
     if (options.image !== undefined) body.image = options.image;
     if (options.idleTimeoutSecs !== undefined) body.idle_timeout_secs = options.idleTimeoutSecs;
     if (options.egress !== undefined) body.egress = { allowlist: [...options.egress] };
+    if (options.record) body.record = true;
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
     return new Sandbox(String((await object("create sandbox", response, 201, 200)).id), link);
@@ -748,6 +762,33 @@ export class Sandbox {
       await response.body?.cancel().catch(() => undefined);
     }
     return this.egress();
+  }
+
+  /** Record what is done in the sandbox from now on, or stop. */
+  async setRecording(enabled: boolean): Promise<void> {
+    await object("set recording", await this.request("PUT", "/recording", { json: { enabled } }));
+  }
+
+  /** Recordings of commands, shells and file operations, newest first. */
+  async recordings(options: { kind?: "exec" | "pty" | "file" } = {}): Promise<Recording[]> {
+    const body = await object("list recordings", await this.request("GET", "/recordings", { query: { kind: options.kind } }));
+    return (Array.isArray(body.recordings) ? (body.recordings as Json[]) : []).map((item) => ({
+      id: String(item.id),
+      kind: String(item.kind),
+      summary: String(item.summary),
+      startedAt: String(item.started_at),
+      ...(text(item.ended_at) === undefined ? {} : { endedAt: String(item.ended_at) }),
+      bytes: Number(item.bytes),
+      truncated: Boolean(item.truncated),
+    }));
+  }
+
+  /** A recording's content: NDJSON for a command, asciicast v2 for a shell, JSON for a file operation. */
+  async recording(recording: Recording | string): Promise<Uint8Array> {
+    const id = typeof recording === "string" ? recording : recording.id;
+    const response = await this.request("GET", `/recordings/${encodeURIComponent(id)}`);
+    if (response.status !== 200) throw await failure("read recording", response);
+    return new Uint8Array(await response.arrayBuffer());
   }
 
   /** Stop and remove the sandbox. A sandbox that is already gone is not an error. */
