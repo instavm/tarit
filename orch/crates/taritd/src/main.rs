@@ -13,6 +13,7 @@ mod gateway;
 mod idle;
 mod image;
 mod internal;
+mod labels;
 mod metrics;
 mod net;
 mod openapi;
