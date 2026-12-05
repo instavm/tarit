@@ -174,6 +174,19 @@ pub trait BlockVolumeProvider: Send + Sync {
         mode: AccessMode,
         generation: u64,
     ) -> Result<PreparedBlockAttachment, VolumeError>;
+    /// Create `target` with the contents of `source`. The caller makes sure
+    /// nothing writes to `source` meanwhile.
+    fn clone_volume(
+        &self,
+        _source: Uuid,
+        _target: Uuid,
+        _size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
+        Err(VolumeError::Unsupported(format!(
+            "{} volumes cannot be cloned",
+            self.provider_name()
+        )))
+    }
 }
 
 /// A single-host provider useful for development, bare-metal installations,
@@ -262,7 +275,7 @@ impl BlockVolumeProvider for LocalBlockProvider {
             read_write_once: true,
             read_write_many: false,
             snapshots: false,
-            clones: false,
+            clones: true,
         }
     }
 
@@ -307,6 +320,70 @@ impl BlockVolumeProvider for LocalBlockProvider {
             size_bytes,
             constraint: PlacementConstraint::local_host(self.host_id.clone()),
         })
+    }
+
+    fn clone_volume(
+        &self,
+        source: Uuid,
+        target: Uuid,
+        size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
+        self.validate_size(size_bytes)?;
+        let path = self.path(target);
+        let done = ProviderVolume {
+            volume_id: target,
+            size_bytes,
+            constraint: PlacementConstraint::local_host(self.host_id.clone()),
+        };
+        // A replay after the clone landed finds it in place.
+        match self.open_existing(&path, true, Some(size_bytes)) {
+            Ok(_) => return Ok(done),
+            Err(VolumeError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        // One copy into a destination at a time in this process; the
+        // no-replace publish below also settles a race between processes.
+        let _serial = clone_lock(target);
+        match self.open_existing(&path, true, Some(size_bytes)) {
+            Ok(_) => return Ok(done),
+            Err(VolumeError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let from = self.open_existing(&self.path(source), true, Some(size_bytes))?;
+        // A name of its own, so no other copy can remove or publish it.
+        let staging = self.root.join(format!(
+            "{target}.block.cloning-{}",
+            Uuid::new_v4().simple()
+        ));
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        let to = options.open(&staging)?;
+        let copied = (|| -> io::Result<()> {
+            copy_sparse(&from, &to, size_bytes)?;
+            to.sync_all()?;
+            // Publish only a complete copy, and never over an existing one:
+            // link fails if the destination exists.
+            fs::hard_link(&staging, &path)?;
+            fs::remove_file(&staging)?;
+            sync_directory(&self.root)
+        })();
+        if let Err(error) = copied {
+            let _ = fs::remove_file(&staging);
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                // Another copy published first; it is a complete copy.
+                return self
+                    .open_existing(&path, true, Some(size_bytes))
+                    .map(|_| done);
+            }
+            return Err(error.into());
+        }
+        validate_owned_file(&to, Some(size_bytes))?;
+        Ok(done)
     }
 
     fn delete(&self, volume_id: Uuid) -> Result<(), VolumeError> {
@@ -409,6 +486,86 @@ fn validate_owned_file(file: &File, expected_size: Option<u64>) -> Result<(), Vo
     Ok(())
 }
 
+/// Serializes copies into one destination within this process.
+fn clone_lock(target: Uuid) -> CloneGuard {
+    let mut active = CLONES_ACTIVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while active.contains(&target) {
+        active = CLONES_RELEASED
+            .wait(active)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    active.push(target);
+    CloneGuard { target }
+}
+
+static CLONES_ACTIVE: std::sync::Mutex<Vec<Uuid>> = std::sync::Mutex::new(Vec::new());
+static CLONES_RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+
+struct CloneGuard {
+    target: Uuid,
+}
+
+impl Drop for CloneGuard {
+    fn drop(&mut self) {
+        let mut active = CLONES_ACTIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.retain(|target| *target != self.target);
+        CLONES_RELEASED.notify_all();
+    }
+}
+
+/// Copy `len` bytes, sharing extents where the filesystem can (a reflink)
+/// and otherwise copying only the data regions, so a sparse volume stays
+/// sparse.
+fn copy_sparse(from: &File, to: &File, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        // FICLONE: the whole file as shared extents, on btrfs and XFS.
+        const FICLONE: libc::c_ulong = 0x4004_9409;
+        // SAFETY: both descriptors are open files this function borrows.
+        if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+    }
+    to.set_len(len)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut at: i64 = 0;
+    let end = i64::try_from(len).map_err(|_| io::Error::other("volume too large"))?;
+    while at < end {
+        // SAFETY: lseek on a descriptor this function borrows.
+        let data = unsafe { libc::lseek(from.as_raw_fd(), at, libc::SEEK_DATA) };
+        if data < 0 {
+            let error = io::Error::last_os_error();
+            // ENXIO: no data after `at`.
+            if error.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            return Err(error);
+        }
+        // SAFETY: as above.
+        let hole = unsafe { libc::lseek(from.as_raw_fd(), data, libc::SEEK_HOLE) };
+        let hole = if hole < 0 { end } else { hole.min(end) };
+        let mut offset = data;
+        while offset < hole {
+            let want =
+                usize::try_from((hole - offset).min(buffer.len() as i64)).unwrap_or(buffer.len());
+            let read =
+                std::os::unix::fs::FileExt::read_at(from, &mut buffer[..want], offset as u64)?;
+            if read == 0 {
+                break;
+            }
+            std::os::unix::fs::FileExt::write_all_at(to, &buffer[..read], offset as u64)?;
+            offset += read as i64;
+        }
+        at = hole;
+    }
+    Ok(())
+}
+
 fn sync_directory(path: &Path) -> io::Result<()> {
     OpenOptions::new()
         .read(true)
@@ -432,6 +589,103 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         root
+    }
+
+    #[test]
+    fn a_local_clone_holds_the_source_contents_and_stays_sparse() {
+        let root = test_root("clone");
+        let provider =
+            LocalBlockProvider::open(&root, "host-a", 64 * MIN_BLOCK_VOLUME_BYTES).unwrap();
+        let size = 32 * MIN_BLOCK_VOLUME_BYTES;
+        let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
+        provider.create(source, size).unwrap();
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(provider.path(source))
+                .unwrap();
+            file.seek(SeekFrom::Start(5)).unwrap();
+            file.write_all(b"head").unwrap();
+            file.seek(SeekFrom::Start(size - 4)).unwrap();
+            file.write_all(b"tail").unwrap();
+        }
+        let cloned = provider.clone_volume(source, target, size).unwrap();
+        assert_eq!((cloned.volume_id, cloned.size_bytes), (target, size));
+        let mut copy = Vec::new();
+        File::open(provider.path(target))
+            .unwrap()
+            .read_to_end(&mut copy)
+            .unwrap();
+        assert_eq!(copy.len() as u64, size);
+        assert_eq!(&copy[5..9], b"head");
+        assert_eq!(&copy[copy.len() - 4..], b"tail");
+        assert!(copy[9..copy.len() - 4].iter().all(|byte| *byte == 0));
+        let metadata = fs::metadata(provider.path(target)).unwrap();
+        assert!(metadata.blocks() * 512 < size / 2, "the clone is sparse");
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        // A replay finds the clone; a clone of a missing volume fails cleanly.
+        provider.clone_volume(source, target, size).unwrap();
+        assert!(matches!(
+            provider.clone_volume(Uuid::new_v4(), Uuid::new_v4(), size),
+            Err(VolumeError::NotFound)
+        ));
+        assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".cloning")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_copies_into_one_destination_publish_one_complete_copy() {
+        let root = test_root("clone-race");
+        let provider =
+            LocalBlockProvider::open(&root, "host-a", 64 * MIN_BLOCK_VOLUME_BYTES).unwrap();
+        let size = 16 * MIN_BLOCK_VOLUME_BYTES;
+        let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
+        provider.create(source, size).unwrap();
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(provider.path(source))
+                .unwrap();
+            for block in 0..16u64 {
+                file.seek(SeekFrom::Start(block * MIN_BLOCK_VOLUME_BYTES))
+                    .unwrap();
+                file.write_all(&[block as u8 + 1; 4096]).unwrap();
+            }
+        }
+        let results = std::thread::scope(|scope| {
+            let workers = (0..6)
+                .map(|_| scope.spawn(|| provider.clone_volume(source, target, size)))
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        let mut copy = Vec::new();
+        File::open(provider.path(target))
+            .unwrap()
+            .read_to_end(&mut copy)
+            .unwrap();
+        for block in 0..16u64 {
+            let at = (block * MIN_BLOCK_VOLUME_BYTES) as usize;
+            assert!(
+                copy[at..at + 4096]
+                    .iter()
+                    .all(|byte| *byte == block as u8 + 1),
+                "block {block}"
+            );
+        }
+        assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".cloning")));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

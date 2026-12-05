@@ -349,7 +349,7 @@ sudo TARIT_TEST_KEEP_DIR=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sand
 It prints one line per check and ends with `SANDBOX_E2E_PASS` or
 `SANDBOX_E2E_FAIL` and the failed checks. The stages are `exec`, `processes`,
 `files`, `checkpoints`, `fork`, `hibernate`, `idle`, `events`, `env`, `labels`,
-`usage`, `recordings`, `egress`, `secrets` and `exits`.
+`usage`, `recordings`, `volumes`, `egress`, `secrets` and `exits`.
 
 To run the same checks against a node that is already up:
 

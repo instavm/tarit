@@ -3,8 +3,8 @@
 # runs tests/sandbox_e2e.py against it through the Python SDK.
 #
 # Stages: exec, processes (background commands), files, checkpoints (snapshot tree and rollback), fork (one and
-# several), hibernate, idle (hibernate when unused), events, env, labels, usage, recordings, and with networking, egress
-# by host name, secrets added by the egress proxy, and a named egress exit.
+# several), hibernate, idle (hibernate when unused), events, env, labels, usage, recordings,
+# volumes, and with networking, egress by host name, secrets added by the egress proxy, and a named egress exit.
 #
 # Build first, as your own user (never under sudo):
 #   make build && sudo make guest

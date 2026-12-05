@@ -2270,6 +2270,19 @@ impl PostgresFleet {
             .collect()
     }
 
+    /// See `Store::release_copying_volumes`: copies left unfinished by a
+    /// stopped taritd on `host_id`.
+    pub async fn release_copying_volumes(&self, host_id: &str) -> Result<u64, FleetError> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .execute(
+                "UPDATE fleet_volumes SET status = 'available', revision = revision + 1, updated_at = now()
+                  WHERE status = 'copying' AND host_id = $1",
+                &[&host_id],
+            )
+            .await?)
+    }
+
     pub async fn transition_volume(
         &self,
         owner_key: &str,

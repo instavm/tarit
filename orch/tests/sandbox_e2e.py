@@ -67,6 +67,7 @@ class Run:
         self.sandboxes: list[Sandbox] = []
         self.checkpoints: list[Checkpoint] = []
         self.secrets: list[str] = []
+        self.volumes: list[str] = []
         self.failures: list[str] = []
         self.stage = ""
         self.checks = 0
@@ -971,6 +972,74 @@ def stage_recordings(run: Run) -> None:
     run.check(len(sbx.recordings()) == before, "nothing is recorded once it is off")
 
 
+def stage_volumes(run: Run) -> None:
+    http = run.client.raw.get_httpx_client()
+    tag = uuid.uuid4().hex[:8]
+    size = 64 * 1024 * 1024
+
+    def create_volume(name: str, source: str | None = None, volume_id: str | None = None) -> Any:
+        body: dict[str, Any] = {"name": name, "size_bytes": size}
+        if source is not None:
+            body["source_volume_id"] = source
+        if volume_id is not None:
+            body["id"] = volume_id
+        return http.post("/v1/volumes", json=body, timeout=190.0)
+
+    response = create_volume(f"e2e-{tag}")
+    run.need(response.status_code == 201, "a volume is created", response.text)
+    volume = response.json()["id"]
+    run.volumes.append(volume)
+    run.check(response.json()["capabilities"]["clones"] is True, "local volumes can be cloned", response.json())
+
+    mount = {"volume_id": volume, "mode": "read_write", "mount_path": "/workspace", "format": "ext4"}
+    sbx = run.sandbox(options={"volumes": [mount]})
+    fstype = sbx.run("findmnt -n -o FSTYPE /workspace").stdout.strip()
+    run.check(fstype == "ext4", "a new volume is formatted and mounted at its mount_path", fstype)
+    run.check(sbx.run("echo kept > /workspace/note && sync").ok, "and is writable")
+    attached = create_volume(f"e2e-{tag}-early", volume)
+    run.check(attached.status_code == 409, "a volume that a VM has attached is not copied", attached.text)
+
+    sbx.delete()
+    run.sandboxes.remove(sbx)
+    # Retries of one copy, sent together, as a client that timed out would.
+    copy = str(uuid.uuid4())
+    run.volumes.append(copy)
+    answers: list[Any] = []
+    workers = [
+        threading.Thread(target=lambda: answers.append(create_volume(f"e2e-{tag}-copy", volume, copy)))
+        for _ in range(4)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    codes = sorted(answer.status_code for answer in answers)
+    run.check(
+        any(code in (200, 201) for code in codes) and all(code in (200, 201, 409) for code in codes),
+        "concurrent retries of one copy succeed or are told to retry",
+        codes,
+    )
+    response = create_volume(f"e2e-{tag}-copy", volume, copy)
+    run.need(response.status_code in (200, 201), "once detached it is copied", response.text)
+    state = http.get(f"/v1/volumes/{volume}").json()["status"]
+    run.check(state == "available", "and the source is available again", state)
+    reader = run.sandbox(options={"volumes": [{"volume_id": copy, "mode": "read_only", "mount_path": "/data"}]})
+    shown = reader.run("cat /data/note").stdout.strip()
+    run.check(shown == "kept", "the copy holds what was written, already formatted", shown)
+    run.check(not reader.run("touch /data/new").ok, "a read-only attachment is mounted read-only")
+
+    before = run.vm_count()
+    run.refused(
+        400,
+        "a relative mount_path",
+        lambda: Sandbox.create(
+            options={"volumes": [{"volume_id": copy, "mode": "read_only", "mount_path": "data"}]},
+            client=run.client,
+        ),
+    )
+    run.check(run.vm_count() == before, "leaves no sandbox behind")
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "processes": stage_processes,
@@ -984,6 +1053,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "labels": stage_labels,
     "usage": stage_usage,
     "recordings": stage_recordings,
+    "volumes": stage_volumes,
     "egress": stage_egress,
     "secrets": stage_secrets,
     "exits": stage_exits,
@@ -998,6 +1068,10 @@ def cleanup(run: Run) -> None:
         except Exception as error:  # noqa: BLE001 - report and keep cleaning
             print(f"  warning: could not delete sandbox {sandbox.id}: {error}", flush=True)
     http = run.client.raw.get_httpx_client()
+    for volume in reversed(run.volumes):
+        response = http.delete(f"/v1/volumes/{volume}", timeout=190.0)
+        if response.status_code not in (204, 404):
+            print(f"  warning: could not delete volume {volume}: HTTP {response.status_code}", flush=True)
     for checkpoint in reversed(run.checkpoints):
         response = http.delete(f"/v1/snapshots/{checkpoint.id}", timeout=190.0)
         if response.status_code not in (204, 404):

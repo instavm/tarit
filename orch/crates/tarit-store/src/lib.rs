@@ -3860,6 +3860,21 @@ impl Store {
         self.get_volume(owner_key, id)
     }
 
+    /// Return this host's volumes left `copying` by a copy that a stopped
+    /// taritd never finished to `available`. Copies run in the taritd
+    /// process, so at startup none is in progress. Returns how many.
+    pub fn release_copying_volumes(
+        &self,
+        host_id: &str,
+        now: Timestamp,
+    ) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "UPDATE volumes SET status = 'available', revision = revision + 1, updated_at = ?2
+              WHERE status = 'copying' AND (host_id = ?1 OR host_id IS NULL)",
+            params![host_id, now.to_rfc3339()],
+        )?)
+    }
+
     pub fn begin_volume_delete(
         &self,
         owner_key: &str,
@@ -6211,6 +6226,81 @@ mod tests {
             .set_vm_recording("tenant-a", vm, None, Timestamp::now())
             .unwrap();
         assert_eq!(store.vm_recording("tenant-a", vm).unwrap(), None);
+    }
+
+    #[test]
+    fn a_copying_volume_cannot_be_attached_and_is_released_at_startup() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        let now = Timestamp::now();
+        let volume = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: "workspace".into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: true,
+            },
+            host_id: Some("host-a".into()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_volume(&volume).unwrap();
+        let copying = store
+            .transition_volume(
+                "tenant-a",
+                volume.id,
+                VolumeTransition {
+                    expected_status: VolumeStatus::Available,
+                    expected_revision: volume.revision,
+                    status: VolumeStatus::Copying,
+                    last_error: None,
+                    updated_at: Timestamp::now(),
+                },
+            )
+            .unwrap();
+        let attach = VmVolumeAttachmentRecord {
+            vm_id: vm.id,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: "tenant-a".into(),
+            mode: VolumeAttachmentMode::ReadWrite,
+            volume_generation: copying.generation,
+            created_at: Timestamp::now(),
+        };
+        assert!(store
+            .bind_vm_volumes(std::slice::from_ref(&attach))
+            .is_err());
+        assert_eq!(
+            store
+                .release_copying_volumes("host-b", Timestamp::now())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .release_copying_volumes("host-a", Timestamp::now())
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store.get_volume("tenant-a", volume.id).unwrap().status,
+            VolumeStatus::Available
+        );
+        store.bind_vm_volumes(&[attach]).unwrap();
     }
 
     #[test]

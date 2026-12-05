@@ -36,6 +36,7 @@ mod tracked_exec;
 mod usage;
 mod vault;
 mod vm_env;
+mod volume_mounts;
 mod volume_provider;
 mod warmpool;
 
@@ -1001,6 +1002,7 @@ async fn run_server(
         egress_proxy::spawn_reconciler(state.clone(), shutdown_rx.clone());
     let event_watcher = events::spawn_watcher(state.clone(), shutdown_rx.clone());
     let recording_sweeper = recordings::spawn_sweeper(state.clone(), shutdown_rx.clone());
+    api::release_unfinished_copies(&state).await;
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 

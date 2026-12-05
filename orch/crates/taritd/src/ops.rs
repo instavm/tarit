@@ -1708,6 +1708,8 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     if let Some(secs) = idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    let volumes = req.volumes.clone();
+    crate::volume_mounts::validate(&volumes)?;
     let recorded = req.record;
     let labels = req.labels.clone();
     crate::labels::validate(&labels)?;
@@ -1805,6 +1807,14 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             }
             return Err(error);
         }
+    }
+    if let Err(error) = crate::volume_mounts::mount_all(&state, &record, &volumes).await {
+        // All or nothing: a caller asking for a mount gets it or no VM.
+        if let Err(cleanup) = stop_local(&state, record.id).await {
+            tracing::error!(vm = %record.id, %cleanup,
+                "failed to remove VM whose volumes could not be mounted");
+        }
+        return Err(error);
     }
     Ok(record)
 }

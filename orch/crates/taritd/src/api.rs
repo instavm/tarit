@@ -1530,6 +1530,191 @@ pub(crate) fn volume_fleet_err(error: tarit_fleet::FleetError) -> OrchError {
     }
 }
 
+async fn read_volume(state: &AppState, owner: &str, id: Uuid) -> Result<VolumeRecord, OrchError> {
+    let found = match &state.fleet {
+        Some(fleet) => fleet
+            .get_volume(owner, id)
+            .await
+            .map_err(volume_fleet_err)?,
+        None => state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock".into()))?
+            .get_volume(owner, id)
+            .map_err(store_err)?,
+    };
+    Ok(found)
+}
+
+fn local_store_transition(
+    state: &AppState,
+    owner: &str,
+    id: Uuid,
+    from: VolumeStatus,
+    to: VolumeStatus,
+) -> Result<bool, OrchError> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock".into()))?;
+    let Ok(current) = store.get_volume(owner, id) else {
+        return Ok(false);
+    };
+    if current.status != from {
+        return Ok(false);
+    }
+    store
+        .transition_volume(
+            owner,
+            id,
+            VolumeTransition {
+                expected_status: from,
+                expected_revision: current.revision,
+                status: to,
+                last_error: None,
+                updated_at: Timestamp::now(),
+            },
+        )
+        .map_err(store_err)?;
+    Ok(true)
+}
+
+/// Mark a copy's source `copying`, in the fleet first when there is one.
+/// Refused unless the source is `available`.
+async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
+    let busy = || {
+        OrchError::Conflict(format!(
+            "volume {id} is attached or being copied; try again later"
+        ))
+    };
+    if let Some(fleet) = &state.fleet {
+        let current = fleet
+            .get_volume(owner, id)
+            .await
+            .map_err(volume_fleet_err)?;
+        if current.status != VolumeStatus::Available {
+            return Err(busy());
+        }
+        fleet
+            .transition_volume(
+                owner,
+                id,
+                VolumeTransition {
+                    expected_status: VolumeStatus::Available,
+                    expected_revision: current.revision,
+                    status: VolumeStatus::Copying,
+                    last_error: None,
+                    updated_at: Timestamp::now(),
+                },
+            )
+            .await
+            .map_err(|_| busy())?;
+        // The node's own copy is what local attachment checks read.
+        local_store_transition(
+            state,
+            owner,
+            id,
+            VolumeStatus::Available,
+            VolumeStatus::Copying,
+        )?;
+        return Ok(());
+    }
+    if !local_store_transition(
+        state,
+        owner,
+        id,
+        VolumeStatus::Available,
+        VolumeStatus::Copying,
+    )? {
+        return Err(busy());
+    }
+    Ok(())
+}
+
+async fn release_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
+    local_store_transition(
+        state,
+        owner,
+        id,
+        VolumeStatus::Copying,
+        VolumeStatus::Available,
+    )?;
+    if let Some(fleet) = &state.fleet {
+        let current = fleet
+            .get_volume(owner, id)
+            .await
+            .map_err(volume_fleet_err)?;
+        if current.status == VolumeStatus::Copying {
+            fleet
+                .transition_volume(
+                    owner,
+                    id,
+                    VolumeTransition {
+                        expected_status: VolumeStatus::Copying,
+                        expected_revision: current.revision,
+                        status: VolumeStatus::Available,
+                        last_error: None,
+                        updated_at: Timestamp::now(),
+                    },
+                )
+                .await
+                .map_err(volume_fleet_err)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies run in the taritd process: any source still `copying` at startup
+/// belongs to a copy that ended with the previous process.
+pub(crate) async fn release_unfinished_copies(state: &AppState) {
+    let local = state.store.lock().map_err(|_| ()).and_then(|store| {
+        store
+            .release_copying_volumes(&state.config.host_id, Timestamp::now())
+            .map_err(|_| ())
+    });
+    let fleet = match &state.fleet {
+        Some(fleet) => fleet
+            .release_copying_volumes(&state.config.host_id)
+            .await
+            .map(|count| count as usize)
+            .map_err(|_| ()),
+        None => Ok(0),
+    };
+    match (local, fleet) {
+        (Ok(0), Ok(0)) => {}
+        (Ok(local), Ok(fleet)) => {
+            tracing::info!(
+                local,
+                fleet,
+                "released volumes left copying by a stopped taritd"
+            )
+        }
+        _ => tracing::warn!("volumes left copying by a stopped taritd could not be released"),
+    }
+}
+
+/// A volume can be copied only while no VM has it attached.
+async fn ensure_unattached(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
+    let attachments = match &state.fleet {
+        Some(fleet) => fleet
+            .volume_attachment_count(owner, id)
+            .await
+            .map_err(volume_fleet_err)?,
+        None => state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock".into()))?
+            .volume_attachment_count(owner, id)
+            .map_err(store_err)?,
+    };
+    if attachments > 0 {
+        return Err(OrchError::Conflict(format!(
+            "volume {id} is attached to a VM; delete the VM, or use a checkpoint of it, before copying it"
+        )));
+    }
+    Ok(())
+}
+
 async fn create_volume(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
@@ -1550,6 +1735,35 @@ async fn create_volume(
         .into());
     }
     let id = request.id.unwrap_or_else(Uuid::new_v4);
+    let source = match request.source_volume_id {
+        Some(source_id) => {
+            let source = read_volume(&state, &identity.tenant, source_id).await?;
+            if source.provider != request.provider {
+                return Err(OrchError::BadRequest(format!(
+                    "a clone uses its source's provider, {:?}",
+                    source.provider
+                ))
+                .into());
+            }
+            if source.size_bytes != request.size_bytes {
+                return Err(OrchError::BadRequest(format!(
+                    "a clone has its source's size, {} bytes",
+                    source.size_bytes
+                ))
+                .into());
+            }
+            if source.status != VolumeStatus::Available {
+                return Err(OrchError::Conflict(format!(
+                    "volume {source_id} is {}, not available",
+                    source.status.as_str()
+                ))
+                .into());
+            }
+            ensure_unattached(&state, &identity.tenant, source_id).await?;
+            Some(source_id)
+        }
+        None => None,
+    };
     let provider = crate::volume_provider::open(&state.config, &request.provider)?;
     let placement = crate::volume_provider::placement(&state.config, &request.provider)?;
     let capabilities = provider.capabilities();
@@ -1608,9 +1822,23 @@ async fn create_volume(
     }
 
     let size_bytes = persisted.size_bytes;
-    let provider_result = tokio::task::spawn_blocking(move || provider.create(id, size_bytes))
-        .await
-        .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")))?;
+    // While copying, the source is `copying`: it cannot be attached, so no VM
+    // writes to it, and a second copy of it waits for this one to end.
+    if let Some(source) = source {
+        reserve_copy_source(&state, &identity.tenant, source).await?;
+    }
+    let provider_result = tokio::task::spawn_blocking(move || match source {
+        Some(source) => provider.clone_volume(source, id, size_bytes),
+        None => provider.create(id, size_bytes),
+    })
+    .await
+    .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")));
+    if let Some(source) = source {
+        if let Err(error) = release_copy_source(&state, &identity.tenant, source).await {
+            tracing::error!(volume = %source, %error, "volume copy source was not released; a restart releases it");
+        }
+    }
+    let provider_result = provider_result?;
     let record = match provider_result {
         Ok(_) => {
             let authoritative = if persisted.status == VolumeStatus::Available {
@@ -1870,6 +2098,12 @@ pub(crate) async fn delete_volume_local(
         VolumeStatus::Creating => {
             return Err(OrchError::Conflict(format!("volume {id} is creating")).into())
         }
+        VolumeStatus::Copying => {
+            return Err(OrchError::Conflict(format!(
+                "volume {id} is being copied; delete it once the copy ends"
+            ))
+            .into())
+        }
     };
     if state.fleet.is_some() {
         let local = {
@@ -2074,6 +2308,7 @@ async fn create_vm_impl(
     }
     crate::vm_env::validate(&req.env)?;
     crate::labels::validate(&req.labels)?;
+    crate::volume_mounts::validate(&req.volumes)?;
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
     if let (Ok((_, created)), Some(egress)) = (&result, egress) {
