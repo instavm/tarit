@@ -635,6 +635,19 @@ impl Store {
                 WHERE vm_id = NEW.id AND revoked_at IS NULL;
              END;",
         )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_labels (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               labels_json TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS vm_labels_owner ON vm_labels(owner_key);
+             CREATE TRIGGER IF NOT EXISTS delete_labels_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_labels WHERE vm_id = OLD.id AND owner_key = OLD.owner_key;
+             END;",
+        )?;
         // A watermark represents an open live-runtime interval, not VM age.
         // Triggers couple its creation to the durable status publication, across
         // all writers and retries. Paused/suspended VMMs retain their interval.
@@ -2535,6 +2548,92 @@ impl Store {
                 Err(error) => return Err(error),
             }
         }
+        Ok(())
+    }
+
+    /// A VM's labels. Empty when it has none.
+    pub fn get_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT labels_json FROM vm_labels WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match json {
+            None => Ok(Default::default()),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode VM labels: {error}"))),
+        }
+    }
+
+    /// Labels of every labelled VM of one tenant, or of all tenants.
+    pub fn list_vm_labels(
+        &self,
+        owner_key: Option<&str>,
+    ) -> Result<
+        std::collections::HashMap<Uuid, std::collections::BTreeMap<String, String>>,
+        StoreError,
+    > {
+        let mut statement = self.conn.prepare(
+            "SELECT vm_id, labels_json FROM vm_labels WHERE ?1 IS NULL OR owner_key = ?1",
+        )?;
+        let rows = statement.query_map(params![owner_key], |row| {
+            let vm_id: String = row.get(0)?;
+            let json: String = row.get(1)?;
+            let labels = serde_json::from_str(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok((parse_uuid_col(&vm_id, 0)?, labels))
+        })?;
+        rows.collect::<Result<_, _>>().map_err(StoreError::from)
+    }
+
+    /// Replace a VM's labels. An empty map removes them.
+    pub fn set_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        labels: &std::collections::BTreeMap<String, String>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner_key FROM vm_labels WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_some_and(|owner| owner != owner_key) {
+            return Err(StoreError::Conflict(
+                "VM labels belong to another tenant".into(),
+            ));
+        }
+        if labels.is_empty() {
+            self.conn.execute(
+                "DELETE FROM vm_labels WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+            return Ok(());
+        }
+        let json = serde_json::to_string(labels)
+            .map_err(|error| StoreError::Conflict(format!("encode VM labels: {error}")))?;
+        self.conn.execute(
+            "INSERT INTO vm_labels (vm_id, owner_key, labels_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (vm_id) DO UPDATE SET labels_json = excluded.labels_json,
+                                               updated_at = excluded.updated_at",
+            params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
+        )?;
         Ok(())
     }
 
@@ -5040,6 +5139,37 @@ mod tests {
             ));
             assert_eq!(store.get_vm(current.id).unwrap(), current);
         }
+    }
+
+    #[test]
+    fn vm_labels_are_listed_per_tenant_and_kept_until_the_vm_row_goes() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        let other = test_vm(Uuid::new_v4(), "tenant-b");
+        store.insert_vm(&other).unwrap();
+        let labels = std::collections::BTreeMap::from([("team".to_owned(), "a".to_owned())]);
+        store
+            .set_vm_labels("tenant-a", vm.id, &labels, Timestamp::now())
+            .unwrap();
+        store
+            .set_vm_labels("tenant-b", other.id, &labels, Timestamp::now())
+            .unwrap();
+        assert_eq!(store.get_vm_labels("tenant-a", vm.id).unwrap(), labels);
+        assert!(store.get_vm_labels("tenant-b", vm.id).unwrap().is_empty());
+        assert_eq!(store.list_vm_labels(Some("tenant-a")).unwrap().len(), 1);
+        assert_eq!(store.list_vm_labels(None).unwrap().len(), 2);
+        assert!(matches!(
+            store.set_vm_labels("tenant-b", vm.id, &labels, Timestamp::now()),
+            Err(StoreError::Conflict(_))
+        ));
+        // A stopped VM keeps its labels, so its record still says what it was.
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert_eq!(store.get_vm_labels("tenant-a", vm.id).unwrap(), labels);
+        store.delete_vm(vm.id).unwrap();
+        assert!(store.get_vm_labels("tenant-a", vm.id).unwrap().is_empty());
     }
 
     #[test]

@@ -250,6 +250,13 @@ async fn fork_many_reserved(
                 tracing::warn!(vm = %vm.id, %error,
                     "fork child did not inherit its source's idle timeout");
             }
+            if let Err(error) =
+                crate::labels::inherit(state, source.id, source_owner, vm.id, &identity.tenant)
+                    .await
+            {
+                tracing::warn!(vm = %vm.id, %error,
+                    "fork child did not inherit its source's labels");
+            }
         }
     }
     // Each child holds what it needs of the snapshot open, so the snapshot

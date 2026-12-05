@@ -205,6 +205,26 @@ components:
         updated_at:
           type: string
           format: date-time
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+          description: The VM's labels. Absent when it has none.
+    VmLabels:
+      type: object
+      additionalProperties: false
+      required: [labels]
+      properties:
+        labels:
+          type: object
+          maxProperties: 16
+          additionalProperties:
+            type: string
+            maxLength: 255
+          description: |
+            Keys are 1-63 lower-case letters, digits, `.`, `_`, `/` or `-`, starting with a letter or
+            digit. Values are at most 255 bytes without control characters.
+          example: { "user": "u-123", "session": "s-9" }
     BalloonTargetRequest:
       type: object
       additionalProperties: false
@@ -283,6 +303,11 @@ components:
           minimum: 5
           maximum: 2592000
           description: Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+          description: Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`.
     VmVolumeAttachmentRequest:
       type: object
       additionalProperties: false
@@ -844,7 +869,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon, set_vm_labels]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -1139,7 +1164,20 @@ paths:
     get:
       operationId: listVms
       summary: List sandboxes
-      description: User keys list their tenant's live or recoverable VMs; admin keys list all such records. Successfully deleted VMs are not returned.
+      description: |
+        User keys list their tenant's live or recoverable VMs; admin keys list all such records.
+        Successfully deleted VMs are not returned. `label` keeps the VMs that carry a label; given more
+        than once, all must match. In a fleet, every node lists and filters by the same labels.
+      parameters:
+        - name: label
+          in: query
+          description: "`key=value` for that value, or `key` for any value."
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
       responses:
         "200":
           description: VM list
@@ -1216,7 +1254,13 @@ paths:
     delete:
       operationId: deleteVm
       summary: Stop and remove sandbox
-      description: User keys can delete only their tenant's VMs; admin keys can delete any VM.
+      description: |
+        User keys can delete only their tenant's VMs; admin keys can delete any VM.
+
+        With `checkpoint=true` the VM is checkpointed first, as with `POST /v1/vms/{id}/snapshot`
+        and the name `before delete`, and the response carries the checkpoint, from which
+        `POST /v1/restore` starts a new VM. If the checkpoint fails the VM is not deleted. Only the
+        VM's own tenant may ask for one, and only on the node that runs the VM.
       parameters:
         - name: id
           in: path
@@ -1224,7 +1268,32 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: checkpoint
+          in: query
+          schema:
+            type: boolean
+            default: false
       responses:
+        "200":
+          description: Checkpointed, then stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [checkpoint]
+                properties:
+                  checkpoint:
+                    type: object
+                    required: [snapshot_id]
+                    properties:
+                      snapshot_id:
+                        type: string
+                        format: uuid
+                      parent_snapshot_id:
+                        type: string
+                        format: uuid
+                      name:
+                        type: string
         "204":
           description: Stopped
         "401":
@@ -1233,6 +1302,8 @@ paths:
           description: VM belongs to a different tenant
         "404":
           description: VM not found
+        "409":
+          description: A checkpoint was asked for a VM that runs on another node, or the VM cannot be checkpointed now
   /v1/vms/{id}/status:
     get:
       operationId: getVmStatus
@@ -2659,6 +2730,66 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ResolvedEgressPolicy"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/vms/{id}/labels:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmLabels
+      summary: Show a VM's labels
+      responses:
+        "200":
+          description: The VM's labels; empty when it has none
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmLabels"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmLabels
+      summary: Set a VM's labels
+      description: |
+        Replaces the labels `GET /v1/vms?label=key=value` finds the VM by. An empty object removes
+        them. A fork gets its source's labels. A deleted VM keeps them in its record until the record
+        is pruned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VmLabels"
+      responses:
+        "200":
+          description: The VM's labels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmLabels"
+        "400":
+          description: Bad key or value, or too many labels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing or invalid API key
         "403":

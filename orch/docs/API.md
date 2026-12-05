@@ -310,6 +310,7 @@ Defaults from `tarit-types` and `Config`:
 | `cmdline` | default virtio block kernel cmdline when rootfs exists, otherwise `console=ttyS0 panic=1` |
 | `idle_timeout_secs` | unset: never hibernated for being idle. See [Idle timeout](#idle-timeout-v1vmsididle-policy). |
 | `volumes` | none. Up to 15 persistent volumes, each at most once. See [Volumes](#volumes-v1volumes). |
+| `labels` | none. Labels to find the VM by; see [Labels](#labels-v1vmsidlabels). |
 | `egress` | unset. With `TARIT_ENABLE_NET=1` a VM can reach nothing until it has an egress policy; set one here (same form as `PATCH /v1/egress/vm/{id}`) to create the VM with it. An invalid policy is rejected with `400` before anything is created, and if it cannot be applied the new VM is removed and the create fails. |
 
 A fork inherits its source's egress policy. Networked guests get the resolvers
@@ -474,6 +475,13 @@ Response `204`: no body.
 Status codes: `204`, `401`, `403`, `404`, `409`, `500`.
 
 Note: the local SQLite VM row is not deleted. On the owner, a later local `GET` can still find the stopped record. Other nodes generally cannot find it after `fleet_vms` is cleared.
+
+`DELETE /v1/vms/{id}?checkpoint=true` checkpoints the VM first, as
+`POST /v1/vms/{id}/snapshot` would with the name `before delete`, then stops
+it, and answers `200` with `{"checkpoint": {"snapshot_id": "...", "name":
+"before delete", "parent_snapshot_id": "..."}}`. `POST /v1/restore` starts a
+new VM from it. If the checkpoint fails the VM is not deleted. Only the VM's
+own tenant may ask for it, on the node that runs the VM (`409` otherwise).
 
 ### `POST /v1/vms/{id}/pause`
 
@@ -1342,6 +1350,27 @@ a name; addresses from earlier lookups stay listed until they expire.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
 this request is not forwarded between nodes).
+
+### Labels: `/v1/vms/{id}/labels`
+
+Key/value pairs a caller puts on a VM to find it again, for example the user
+or session it serves.
+
+```sh
+api -X PUT -d '{"labels":{"user":"u-123","session":"s-9"}}' "$TARIT_URL/v1/vms/$VM/labels"
+api "$TARIT_URL/v1/vms?label=user=u-123"                    # VMs with that value
+api "$TARIT_URL/v1/vms?label=user=u-123&label=session"      # all selectors must match
+```
+
+- `GET` returns them, `PUT` replaces them, `{}` removes them; set them at
+  create with `labels`. `GET /v1/vms` and `GET /v1/vms/{id}` include them.
+- A fork gets its source's labels. A deleted VM keeps them in its record until
+  the record is pruned.
+- At most 16. Keys are 1-63 lower-case letters, digits, `.`, `_`, `/` or `-`,
+  starting with a letter or digit; values at most 255 bytes without control
+  characters.
+- They are kept by the node that runs the VM. In a fleet, listings do not
+  include them and a `label` filter is refused with `400`.
 
 ### `GET /v1/cluster`
 

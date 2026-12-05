@@ -179,7 +179,9 @@ export interface paths {
         };
         /**
          * List sandboxes
-         * @description User keys list their tenant's live or recoverable VMs; admin keys list all such records. Successfully deleted VMs are not returned.
+         * @description User keys list their tenant's live or recoverable VMs; admin keys list all such records.
+         *     Successfully deleted VMs are not returned. `label` keeps the VMs that carry a label; given more
+         *     than once, all must match. In a fleet, every node lists and filters by the same labels.
          */
         get: operations["listVms"];
         put?: never;
@@ -211,6 +213,11 @@ export interface paths {
         /**
          * Stop and remove sandbox
          * @description User keys can delete only their tenant's VMs; admin keys can delete any VM.
+         *
+         *     With `checkpoint=true` the VM is checkpointed first, as with `POST /v1/vms/{id}/snapshot`
+         *     and the name `before delete`, and the response carries the checkpoint, from which
+         *     `POST /v1/restore` starts a new VM. If the checkpoint fails the VM is not deleted. Only the
+         *     VM's own tenant may ask for one, and only on the node that runs the VM.
          */
         delete: operations["deleteVm"];
         options?: never;
@@ -892,6 +899,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/vms/{id}/labels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Show a VM's labels */
+        get: operations["getVmLabels"];
+        /**
+         * Set a VM's labels
+         * @description Replaces the labels `GET /v1/vms?label=key=value` finds the VM by. An empty object removes
+         *     them. A fork gets its source's labels. A deleted VM keeps them in its record until the record
+         *     is pruned.
+         */
+        put: operations["putVmLabels"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/branches": {
         parameters: {
             query?: never;
@@ -1289,6 +1321,23 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             updated_at: string;
+            /** @description The VM's labels. Absent when it has none. */
+            labels?: {
+                [key: string]: string;
+            };
+        };
+        VmLabels: {
+            /**
+             * @description Keys are 1-63 lower-case letters, digits, `.`, `_`, `/` or `-`, starting with a letter or
+             *     digit. Values are at most 255 bytes without control characters.
+             * @example {
+             *       "user": "u-123",
+             *       "session": "s-9"
+             *     }
+             */
+            labels: {
+                [key: string]: string;
+            };
         };
         BalloonTargetRequest: {
             /**
@@ -1333,6 +1382,10 @@ export interface components {
             };
             /** @description Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`. */
             idle_timeout_secs?: number;
+            /** @description Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`. */
+            labels?: {
+                [key: string]: string;
+            };
         };
         VmVolumeAttachmentRequest: {
             /** Format: uuid */
@@ -1693,7 +1746,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon" | "set_vm_labels";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -2119,7 +2172,10 @@ export interface operations {
     };
     listVms: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description `key=value` for that value, or `key` for any value. */
+                label?: string[];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2264,7 +2320,9 @@ export interface operations {
     };
     deleteVm: {
         parameters: {
-            query?: never;
+            query?: {
+                checkpoint?: boolean;
+            };
             header?: never;
             path: {
                 id: string;
@@ -2273,6 +2331,23 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Checkpointed, then stopped */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        checkpoint: {
+                            /** Format: uuid */
+                            snapshot_id: string;
+                            /** Format: uuid */
+                            parent_snapshot_id?: string;
+                            name?: string;
+                        };
+                    };
+                };
+            };
             /** @description Stopped */
             204: {
                 headers: {
@@ -2296,6 +2371,13 @@ export interface operations {
             };
             /** @description VM not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A checkpoint was asked for a VM that runs on another node, or the VM cannot be checkpointed now */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4565,6 +4647,119 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ResolvedEgressPolicy"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmLabels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's labels; empty when it has none */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmLabels"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putVmLabels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VmLabels"];
+            };
+        };
+        responses: {
+            /** @description The VM's labels */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmLabels"];
+                };
+            };
+            /** @description Bad key or value, or too many labels */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
             /** @description Missing or invalid API key */

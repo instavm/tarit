@@ -148,6 +148,9 @@ pub struct PublicVmRecord {
     pub vcpus: u8,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// The VM's labels, when the node that answered keeps them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 impl From<&VmRecord> for PublicVmRecord {
@@ -161,6 +164,7 @@ impl From<&VmRecord> for PublicVmRecord {
             vcpus: record.vcpus,
             created_at: record.created_at,
             updated_at: record.updated_at,
+            labels: Default::default(),
         }
     }
 }
@@ -889,6 +893,16 @@ pub struct CreateVmRequest {
     /// next request. Never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    /// Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/labels`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmLabels {
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// Shortest and longest idle timeout a VM can be given. Below the minimum a
@@ -1091,6 +1105,7 @@ pub mod audit_action {
     pub const CREATE_VOLUME: &str = "create_volume";
     pub const DELETE_VOLUME: &str = "delete_volume";
     pub const SET_BALLOON: &str = "set_balloon";
+    pub const SET_VM_LABELS: &str = "set_vm_labels";
 }
 
 /// Stable audit outcome values.
