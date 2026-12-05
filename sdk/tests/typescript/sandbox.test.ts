@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CommandFailed, Sandbox, TaritApiError, type ExecEvent } from "../../typescript/src/index.js";
+import { CommandFailed, Sandbox, Secrets, TaritApiError, type ExecEvent } from "../../typescript/src/index.js";
 
 const vmId = "11111111-1111-4111-8111-111111111111";
 const childA = "22222222-2222-4222-8222-222222222222";
@@ -403,6 +403,35 @@ test("setEgress reports a refused policy without retrying", async () => {
   });
   await assert.rejects(sandbox.setEgress(["*.example.com"]), /wildcards/);
   assert.equal(bodies("PUT", `${vmPath}/egress-policy`).length, 1);
+});
+
+test("secrets send only what was given and sandboxes take them at create", async () => {
+  const secret = {
+    name: "openai",
+    version: 1,
+    hosts: ["api.openai.com"],
+    header: "authorization",
+    format: "Bearer {value}",
+    created_at: "2026-08-31T00:00:00Z",
+    updated_at: "2026-08-31T00:00:00Z",
+  };
+  const fake = server({
+    "PUT /v1/secrets/openai": () => json(200, secret),
+    "GET /v1/secrets": () => json(200, { secrets: [secret] }),
+    "DELETE /v1/secrets/gone": () => json(404, { error: "secret not found" }),
+    "POST /v1/vms": () => json(201, vm()),
+    [`PUT ${vmPath}/secrets`]: () => json(200, { secrets: [] }),
+  });
+  const secrets = new Secrets(fake.options);
+  const stored = await secrets.put("openai", "sk-1", { hosts: ["api.openai.com"] });
+  assert.equal(stored.format, "Bearer {value}");
+  assert.deepEqual((await secrets.list()).map((item) => item.name), ["openai"]);
+  await secrets.delete("gone");
+  const sandbox = await Sandbox.create({ ...fake.options, secrets: ["openai"] });
+  assert.deepEqual(await sandbox.setSecrets([]), []);
+  assert.deepEqual(fake.bodies("PUT", "/v1/secrets/openai"), [{ value: "sk-1", hosts: ["api.openai.com"] }]);
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ secrets: ["openai"] }]);
+  assert.deepEqual(fake.bodies("PUT", `${vmPath}/secrets`), [{ secrets: [] }]);
 });
 
 test("an egress exit is chosen at create and can be changed", async () => {

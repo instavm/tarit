@@ -225,7 +225,36 @@ practice:
   (3600) after they were last seen.
 - No wildcards, at most 16 names per policy, and a name never opens a private,
   loopback or link-local address.
-- There is no per-connection log and no proxy.
+- There is no per-connection log.
+
+## Secrets
+
+A sandbox can call an API with a key it never sees. Store the key as a secret
+for its hosts and bind it; the node's egress proxy adds it to the sandbox's
+HTTPS requests to those hosts. The node needs `TARIT_SECRETS_KEY_FILE` (a
+32-byte key file, mode 600).
+
+```python
+from tarit_sdk.sandbox import Sandbox, Secrets
+
+Secrets().put("openai", os.environ["OPENAI_API_KEY"], hosts=["api.openai.com"])
+Secrets().put("anthropic", os.environ["ANTHROPIC_API_KEY"], hosts=["api.anthropic.com"], header="x-api-key")
+
+with Sandbox.create(secrets=["openai"], egress=["api.openai.com:443"]) as sbx:
+    sbx.run("curl -s https://api.openai.com/v1/models")   # no key in the sandbox
+    sbx.set_secrets(["openai", "anthropic"])
+```
+
+```sh
+api -X PUT -d '{"value":"sk-...","hosts":["api.openai.com"]}' "$TARIT_URL/v1/secrets/openai"
+api -X PUT -d '{"secrets":["openai"]}' "$TARIT_URL/v1/vms/$VM/secrets"
+```
+
+Without `header` the secret is sent as `Authorization: Bearer <value>`. The
+guest's curl, Python's `ssl` and Go trust the proxy's CA through the system
+bundle; Node.js needs `NODE_EXTRA_CA_CERTS=/etc/tarit/egress-ca.pem`, and
+`httpx` or `requests` need `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`.
+The details are in [API.md](API.md#secrets-v1secrets-and-v1vmsidsecrets).
 
 ## Check a machine end to end
 
@@ -239,7 +268,7 @@ make build && sudo make guest         # build as your own user, never under sudo
 sudo TARIT_KERNEL=$PWD/guest-assets/vmlinux TARIT_ROOTFS=$PWD/guest-assets/rootfs.ext4 \
   orch/tests/e2e_sandbox.sh
 
-# with networking and the egress stage (needs ip, nft and outbound access)
+# with networking and the egress and secrets stages (needs ip, nft and outbound access)
 sudo TARIT_TEST_ENABLE_NET=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sandbox.sh
 
 # some stages only, keeping the taritd log
@@ -248,7 +277,7 @@ sudo TARIT_TEST_KEEP_DIR=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sand
 
 It prints one line per check and ends with `SANDBOX_E2E_PASS` or
 `SANDBOX_E2E_FAIL` and the failed checks. The stages are `exec`, `files`,
-`checkpoints`, `fork`, `hibernate`, `idle`, `egress` and `exits`.
+`checkpoints`, `fork`, `hibernate`, `idle`, `egress`, `secrets` and `exits`.
 
 To run the same checks against a node that is already up:
 
@@ -261,7 +290,7 @@ TARIT_URL=... TARIT_API_KEY=... uv run --project sdk/python python orch/tests/sa
 - Exec, files, idle policy, the per-VM checkpoint list, rollback, multi-fork
   and the resolved egress view are served by the node that runs the VM. Another
   node answers `409` instead of forwarding.
-- The checkpoint tree is kept per node.
+- The checkpoint tree is kept per node, and so are secrets and their bindings.
 - Rollback is single node only, and not for VMs with data volumes.
 - An idle timeout is not inherited by a fork made on another node, or by a VM
   restored from a snapshot or branch.

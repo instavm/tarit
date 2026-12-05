@@ -939,6 +939,104 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the tenant's secrets
+         * @description Names, hosts and versions. Values are never returned.
+         */
+        get: operations["listSecrets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/secrets/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        /** Show a secret, without its value */
+        get: operations["getSecret"];
+        /**
+         * Store a secret for the egress proxy
+         * @description Stores or replaces a tenant secret and says where it may be sent. A VM bound to the secret
+         *     (`PUT /v1/vms/{id}/secrets`, or `secrets` at create) sends HTTPS requests to the secret's hosts through the
+         *     node's egress proxy, which adds the secret as the given header; the guest never sees it.
+         *     A replacement takes effect on the next request.
+         *
+         *     The value is encrypted with a key held outside the database (`TARIT_SECRETS_KEY_FILE`) and
+         *     is never returned. Without that key this returns 422.
+         */
+        put: operations["putSecret"];
+        post?: never;
+        /**
+         * Delete a secret
+         * @description VMs bound to it keep the name and stop receiving the secret.
+         */
+        delete: operations["deleteSecret"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** List the secrets bound to a VM */
+        get: operations["getVmSecrets"];
+        /**
+         * Bind secrets to a VM
+         * @description Replaces the secrets the egress proxy adds to this VM's HTTPS requests. An empty list
+         *     removes them. Needs orchestrator networking. The secrets must belong to the VM's tenant, and
+         *     no two may share a host. A fork inherits its source's bindings.
+         *
+         *     For a running VM this returns once the binding works: taritd listens on the VM's TAP host
+         *     address, port 443, and writes the guest's `/etc/hosts` so the secrets' hosts resolve to it.
+         *     It also adds the node's egress CA to the guest's CA bundles and to
+         *     `/etc/tarit/egress-ca.pem`. Clients with their own CA list need it too, for example
+         *     `NODE_EXTRA_CA_CERTS=/etc/tarit/egress-ca.pem` for Node.js or
+         *     `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` for Python's `httpx`. A hibernated VM gets
+         *     the same when it next runs.
+         *
+         *     The proxy serves only the bound hosts, and only those the VM's egress policy names for HTTPS
+         *     (`host`, `host:443` or `host:443/tcp`). On every request it checks the stored secret still lists
+         *     the host, the VM is still bound to it, and the policy still allows it, so a rotation, unbinding
+         *     or policy change applies to the next request (`403` otherwise). It checks that each request
+         *     names the TLS connection's host, replaces any header of the secret's name with the secret, and
+         *     sends the
+         *     request to the real host, verified against public roots, at a public address outside the
+         *     operator's denied ranges. It does not follow redirects and does not proxy protocol upgrades
+         *     such as WebSocket. The secret's value is replaced in response headers and in uncompressed
+         *     response bodies. A guest that ignores `/etc/hosts` reaches the host directly, without the
+         *     secret, and only if its egress policy allows it.
+         */
+        put: operations["putVmSecrets"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/branches": {
         parameters: {
             query?: never;
@@ -1299,6 +1397,54 @@ export interface components {
             /** @description Why the last lookup of the host name failed. Addresses from earlier lookups stay allowed until they expire. */
             error?: string;
         };
+        PutSecretRequest: {
+            /** @description The secret, printable ASCII. No response ever contains it. */
+            value: string;
+            /**
+             * @description The only host names the secret is sent to, over HTTPS on port 443: DNS names without
+             *     scheme, port or wildcard.
+             * @example [
+             *       "api.openai.com"
+             *     ]
+             */
+            hosts: string[];
+            /**
+             * @description The request header that carries the secret. Hop-by-hop and framing headers are refused.
+             * @default Authorization
+             * @example x-api-key
+             */
+            header: string;
+            /**
+             * @description The header value, with exactly one `{value}` where the secret goes. When absent,
+             *     `Bearer {value}` for `Authorization` and `{value}` for any other header.
+             * @example token {value}
+             */
+            format?: string;
+        };
+        /** @description A stored secret, without its value. */
+        SecretInfo: {
+            name: string;
+            /**
+             * Format: int64
+             * @description Starts at 1 and goes up with every replacement.
+             */
+            version: number;
+            hosts: string[];
+            /** @description Lower-cased. */
+            header: string;
+            format: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        SecretList: {
+            secrets: components["schemas"]["SecretInfo"][];
+        };
+        VmSecrets: {
+            /** @description Names of the tenant's secrets the egress proxy adds to this VM's HTTPS requests. */
+            secrets: string[];
+        };
         ResolvedEgressPolicy: {
             /** Format: uuid */
             vm_id: string;
@@ -1397,6 +1543,11 @@ export interface components {
         };
         EgressExitList: {
             exits: components["schemas"]["EgressExit"][];
+            /**
+             * @description Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests, as with
+             *     `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
+             */
+            secrets?: string[];
         };
         VmVolumeAttachmentRequest: {
             /** Format: uuid */
@@ -1757,7 +1908,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon" | "set_egress_exit";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon" | "put_secret" | "delete_secret" | "set_vm_secrets" | "set_egress_exit";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -4798,6 +4949,281 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    listSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The tenant's secrets, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretList"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The secret */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretInfo"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such secret */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutSecretRequest"];
+            };
+        };
+        responses: {
+            /** @description The stored secret, without its value */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretInfo"];
+                };
+            };
+            /** @description Bad name, value, host, header or format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Secrets are not enabled on this node */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    deleteSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such secret */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's bound secrets, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmSecrets"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putVmSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VmSecrets"];
+            };
+        };
+        responses: {
+            /** @description The VM's bound secrets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmSecrets"];
+                };
+            };
+            /** @description Unknown secret, two secrets for one host, or no network */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /**
+             * @description The VM runs on another node, or its network was set up by an older taritd; hibernate and
+             *     resume the VM to set it up again
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Secrets are not enabled, or the guest could not be set up */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
             };
         };
     };

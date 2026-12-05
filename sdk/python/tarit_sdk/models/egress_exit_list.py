@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
+
+from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.egress_exit import EgressExit
@@ -18,9 +20,13 @@ class EgressExitList:
     """
     Attributes:
         exits (list[EgressExit]):
+        secrets (list[str] | Unset): Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests, as
+            with
+            `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
     """
 
     exits: list[EgressExit]
+    secrets: list[str] | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -29,6 +35,10 @@ class EgressExitList:
             exits_item = exits_item_data.to_dict()
             exits.append(exits_item)
 
+        secrets: list[str] | Unset = UNSET
+        if not isinstance(self.secrets, Unset):
+            secrets = self.secrets
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -36,6 +46,8 @@ class EgressExitList:
                 "exits": exits,
             }
         )
+        if secrets is not UNSET:
+            field_dict["secrets"] = secrets
 
         return field_dict
 
@@ -51,8 +63,11 @@ class EgressExitList:
 
             exits.append(exits_item)
 
+        secrets = cast(list[str], d.pop("secrets", UNSET))
+
         egress_exit_list = cls(
             exits=exits,
+            secrets=secrets,
         )
 
         egress_exit_list.additional_properties = d

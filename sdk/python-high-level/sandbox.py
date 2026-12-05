@@ -9,8 +9,12 @@
         sbx.run("rm -rf /work")
         sbx.rollback(clean)
 
+Secrets the sandbox should use without seeing them go through ``Secrets`` and
+``Sandbox.create(secrets=[...])``.
+
 The server address and API key come from the arguments, or from ``TARIT_URL``
-and ``TARIT_API_KEY``. ``AsyncSandbox`` has the same methods for asyncio.
+and ``TARIT_API_KEY``. ``AsyncSandbox`` and ``AsyncSecrets`` have the same
+methods for asyncio.
 """
 
 from __future__ import annotations
@@ -175,6 +179,19 @@ class Egress:
 
 
 @dataclass(frozen=True)
+class SecretInfo:
+    """A stored secret, without its value."""
+
+    name: str
+    version: int
+    hosts: tuple[str, ...]
+    header: str
+    format: str
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+@dataclass(frozen=True)
 class SandboxInfo:
     id: UUID
     status: str
@@ -254,6 +271,7 @@ def _create_body(
     image: str | None,
     idle_timeout: int | None,
     egress: Sequence[str] | None,
+    secrets: Sequence[str] | None,
     egress_exit: str | None,
     vm_id: UUID | str | None,
     options: Mapping[str, Any] | None,
@@ -269,6 +287,8 @@ def _create_body(
         body["idle_timeout_secs"] = idle_timeout
     if egress is not None:
         body["egress"] = {"allowlist": list(egress)}
+    if secrets:
+        body["secrets"] = list(secrets)
     if egress_exit is not None:
         body["egress_exit"] = egress_exit
     if vm_id is not None:
@@ -487,6 +507,37 @@ def _egress(body: Mapping[str, Any]) -> Egress:
     )
 
 
+def _secret(body: Mapping[str, Any]) -> SecretInfo:
+    return SecretInfo(
+        name=str(body["name"]),
+        version=int(body["version"]),
+        hosts=tuple(body.get("hosts") or ()),
+        header=str(body["header"]),
+        format=str(body["format"]),
+        created_at=_time(body.get("created_at")),
+        updated_at=_time(body.get("updated_at")),
+    )
+
+
+def _secret_body(value: str, hosts: Sequence[str], header: str | None, format: str | None) -> dict[str, Any]:
+    body: dict[str, Any] = {"value": value, "hosts": list(hosts)}
+    if header is not None:
+        body["header"] = header
+    if format is not None:
+        body["format"] = format
+    return body
+
+
+def _names(body: Mapping[str, Any]) -> list[str]:
+    return [str(name) for name in body.get("secrets", [])]
+
+
+def _secret_path(name: str) -> str:
+    if not name or "/" in name:
+        raise ValueError("bad secret name")
+    return f"/v1/secrets/{name}"
+
+
 # --- synchronous ---
 
 
@@ -613,6 +664,7 @@ class Sandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        secrets: Sequence[str] | None = None,
         egress_exit: str | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
@@ -625,6 +677,8 @@ class Sandbox:
         ``idle_timeout`` hibernates it after that many seconds without use; the next call wakes it.
         ``egress`` is what it may reach (``"pypi.org:443"``, ``"10.0.0.0/8"``, ``"1.1.1.1:53/udp"``);
         without it a networked sandbox reaches nothing. ``options`` are further create fields,
+        such as ``volumes``, sent as given. ``secrets`` names secrets (see :class:`Secrets`) the
+        server adds to the sandbox's HTTPS requests to their hosts; the sandbox never sees them.
         such as ``volumes``, sent as given. ``egress_exit`` is the node's named exit its traffic
         leaves from.
         """
@@ -636,6 +690,7 @@ class Sandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                secrets=secrets,
                 egress_exit=egress_exit,
                 vm_id=id,
                 options=options,
@@ -905,6 +960,16 @@ class Sandbox:
                 break
         return self.egress()
 
+    # secrets
+
+    def secrets(self) -> list[str]:
+        """Names of the secrets the server adds to this sandbox's HTTPS requests."""
+        return _names(_object("get secrets", self._request("GET", "/secrets")))
+
+    def set_secrets(self, secrets: Sequence[str]) -> list[str]:
+        """Replace the bound secrets. An empty list removes them. Returns once they work."""
+        response = self._request("PUT", "/secrets", json={"secrets": list(secrets)}, timeout=LIFECYCLE_TIMEOUT)
+        return _names(_object("set secrets", response))
     def egress_exit(self) -> str | None:
         """The named exit the sandbox's traffic leaves from; ``None`` for the node's default."""
         exit_name: str | None = _object("get egress exit", self._request("GET", "/egress-exit"))["exit"]
@@ -937,6 +1002,63 @@ class Sandbox:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({str(self.id)!r})"
+
+
+class Secrets:
+    """The tenant's secrets for the egress proxy. Values are write-only.
+
+    secrets = Secrets()
+    secrets.put("openai", key, hosts=["api.openai.com"])
+    with Sandbox.create(secrets=["openai"], egress=["api.openai.com:443"]) as sbx:
+        sbx.run("curl -s https://api.openai.com/v1/models")
+    """
+
+    def __init__(
+        self, *, client: TaritClient | None = None, base_url: str | None = None, api_key: str | None = None
+    ) -> None:
+        self.client, self._owns_client = Sandbox._open(client, base_url, api_key)
+
+    @property
+    def _http(self) -> httpx.Client:
+        return self.client.raw.get_httpx_client()
+
+    def put(
+        self,
+        name: str,
+        value: str,
+        *,
+        hosts: Sequence[str],
+        header: str | None = None,
+        format: str | None = None,
+    ) -> SecretInfo:
+        """Store or replace a secret. It is sent only to ``hosts``, over HTTPS.
+
+        Without ``header`` it goes in ``Authorization`` as ``Bearer <value>``. ``format`` places the
+        value in the header, for example ``"token {value}"``.
+        """
+        response = self._http.put(_secret_path(name), json=_secret_body(value, hosts, header, format))
+        return _secret(_object("put secret", response))
+
+    def get(self, name: str) -> SecretInfo:
+        return _secret(_object("get secret", self._http.get(_secret_path(name))))
+
+    def list(self) -> list[SecretInfo]:
+        body = _object("list secrets", self._http.get("/v1/secrets"))
+        return [_secret(item) for item in body.get("secrets", [])]
+
+    def delete(self, name: str) -> None:
+        """Delete a secret. Sandboxes bound to it stop receiving it. A missing secret is not an error."""
+        _empty("delete secret", self._http.delete(_secret_path(name)), 204, 404)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self.client.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
 
 
 # --- asyncio ---
@@ -1044,6 +1166,7 @@ class AsyncSandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        secrets: Sequence[str] | None = None,
         egress_exit: str | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
@@ -1059,6 +1182,7 @@ class AsyncSandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                secrets=secrets,
                 egress_exit=egress_exit,
                 vm_id=id,
                 options=options,
@@ -1274,6 +1398,12 @@ class AsyncSandbox:
                 break
         return await self.egress()
 
+    async def secrets(self) -> list[str]:
+        return _names(_object("get secrets", await self._request("GET", "/secrets")))
+
+    async def set_secrets(self, secrets: Sequence[str]) -> list[str]:
+        response = await self._request("PUT", "/secrets", json={"secrets": list(secrets)}, timeout=LIFECYCLE_TIMEOUT)
+        return _names(_object("set secrets", response))
     async def egress_exit(self) -> str | None:
         exit_name: str | None = _object("get egress exit", await self._request("GET", "/egress-exit"))["exit"]
         return exit_name
@@ -1300,3 +1430,48 @@ class AsyncSandbox:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({str(self.id)!r})"
+
+
+class AsyncSecrets:
+    """Asyncio variant of :class:`Secrets`."""
+
+    def __init__(
+        self, *, client: AsyncTaritClient | None = None, base_url: str | None = None, api_key: str | None = None
+    ) -> None:
+        self.client, self._owns_client = AsyncSandbox._open(client, base_url, api_key)
+
+    @property
+    def _http(self) -> httpx.AsyncClient:
+        return self.client.raw.get_async_httpx_client()
+
+    async def put(
+        self,
+        name: str,
+        value: str,
+        *,
+        hosts: Sequence[str],
+        header: str | None = None,
+        format: str | None = None,
+    ) -> SecretInfo:
+        response = await self._http.put(_secret_path(name), json=_secret_body(value, hosts, header, format))
+        return _secret(_object("put secret", response))
+
+    async def get(self, name: str) -> SecretInfo:
+        return _secret(_object("get secret", await self._http.get(_secret_path(name))))
+
+    async def list(self) -> list[SecretInfo]:
+        body = _object("list secrets", await self._http.get("/v1/secrets"))
+        return [_secret(item) for item in body.get("secrets", [])]
+
+    async def delete(self, name: str) -> None:
+        _empty("delete secret", await self._http.delete(_secret_path(name)), 204, 404)
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self.client.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        await self.close()

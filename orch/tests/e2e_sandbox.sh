@@ -4,7 +4,7 @@
 #
 # Stages: exec, files, checkpoints (snapshot tree and rollback), fork (one and
 # several), hibernate, idle (hibernate when unused), and with networking, egress
-# by host name and a named egress exit.
+# by host name, secrets added by the egress proxy, and a named egress exit.
 #
 # Build first, as your own user (never under sudo):
 #   make build && sudo make guest
@@ -156,6 +156,9 @@ SERVER_ENV=(
 )
 [ -z "$UPLINK" ] || SERVER_ENV+=("TARIT_UPLINK=$UPLINK")
 if [ "$ENABLE_NET" = 1 ]; then
+  # A throwaway vault key for the secrets stage, readable by root only.
+  (umask 077 && head -c 32 /dev/urandom >"$DIR/secrets.key")
+  SERVER_ENV+=("TARIT_SECRETS_KEY_FILE=$DIR/secrets.key")
   # The uplink's own address as a named exit: SNAT to it behaves like the
   # default masquerade, so the exits stage needs no address of its own.
   EXIT_ADDRESS=$(ip -4 -o addr show dev "$UPLINK" | awk '{split($4, a, "/"); print a[1]; exit}')

@@ -889,6 +889,10 @@ pub struct CreateVmRequest {
     /// next request. Never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    /// Names of the tenant's secrets the egress proxy adds to the VM's HTTPS
+    /// requests, as with `PUT /v1/vms/{id}/secrets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
     /// The named egress exit the VM's traffic leaves from, as with
     /// `PUT /v1/vms/{id}/egress-exit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1117,6 +1121,9 @@ pub mod audit_action {
     pub const CREATE_VOLUME: &str = "create_volume";
     pub const DELETE_VOLUME: &str = "delete_volume";
     pub const SET_BALLOON: &str = "set_balloon";
+    pub const PUT_SECRET: &str = "put_secret";
+    pub const DELETE_SECRET: &str = "delete_secret";
+    pub const SET_VM_SECRETS: &str = "set_vm_secrets";
     pub const SET_EGRESS_EXIT: &str = "set_egress_exit";
 }
 
@@ -1192,6 +1199,60 @@ pub struct PeerSnapshotResponse {
 pub fn openssh_sha256_fingerprint(key_blob: &[u8]) -> String {
     let digest = Sha256::digest(key_blob);
     format!("SHA256:{}", general_purpose::STANDARD_NO_PAD.encode(digest))
+}
+
+/// `PUT /v1/secrets/{name}`: store a secret and say where it may be sent.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutSecretRequest {
+    /// The secret. Write-only: no response ever contains it.
+    pub value: String,
+    /// The only host names the secret is sent to, over HTTPS on port 443.
+    pub hosts: Vec<String>,
+    /// The request header that carries it. `Authorization` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// The header value, with `{value}` where the secret goes. When absent,
+    /// `Bearer {value}` for `Authorization` and `{value}` for other headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+impl std::fmt::Debug for PutSecretRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PutSecretRequest")
+            .field("hosts", &self.hosts)
+            .field("header", &self.header)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A stored secret, without its value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretInfo {
+    pub name: String,
+    /// Starts at 1 and goes up with every replacement.
+    pub version: u64,
+    pub hosts: Vec<String>,
+    pub header: String,
+    pub format: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// `GET /v1/secrets`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretList {
+    pub secrets: Vec<SecretInfo>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/secrets`: names of the secrets the egress
+/// proxy adds to the VM's HTTPS requests.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmSecrets {
+    pub secrets: Vec<String>,
 }
 
 /// Live egress policy update (`PATCH /v1/egress/vm/:id`).
