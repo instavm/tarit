@@ -76,6 +76,7 @@ from .vm_record_startup_path import VmRecordStartupPath
 from .vm_record_status import VmRecordStatus
 from .vm_snapshots import VmSnapshots
 from .vm_volume_attachment_request import VmVolumeAttachmentRequest
+from .vm_volume_attachment_request_format import VmVolumeAttachmentRequestFormat
 from .vm_volume_attachment_request_mode import VmVolumeAttachmentRequestMode
 from .volume import Volume
 from .volume_capabilities import VolumeCapabilities
@@ -164,6 +165,7 @@ __all__ = (
     "VmRecordStatus",
     "VmSnapshots",
     "VmVolumeAttachmentRequest",
+    "VmVolumeAttachmentRequestFormat",
     "VmVolumeAttachmentRequestMode",
     "Volume",
     "VolumeCapabilities",

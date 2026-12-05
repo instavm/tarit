@@ -1008,7 +1008,7 @@ Response `201` (or `200` for an identical replay with the same `id`):
     "read_write_once": true,
     "read_write_many": false,
     "snapshots": false,
-    "clones": false
+    "clones": true
   },
   "region": null,
   "zone": null,
@@ -1019,7 +1019,7 @@ Response `201` (or `200` for an identical replay with the same `id`):
 }
 ```
 
-`status` is `creating`, `available`, `deleting` or `error`. `capabilities` is
+`status` is `creating`, `available`, `copying` (being copied into another volume), `deleting` or `error`. `capabilities` is
 what the provider allows; the values above are an example. Host identity,
 device paths and provider locators are never returned.
 
@@ -1031,9 +1031,45 @@ Attach volumes when creating the VM:
 
 `mode` is `read_only` or `read_write`. The guest sees each volume as a virtio
 block device after the root disk, in the order given: `/dev/vdb` for the
-first on the default image. A new volume is raw; make a filesystem on it from
-inside the guest. There is no attach or detach for a running VM. Deleting the
-VM releases its attachments and leaves the volumes.
+first on the default image. A new volume is raw. Give `mount_path` to have it
+mounted there once the VM runs, and `"format": "ext4"` to have a filesystem
+made first when the volume has none (a volume that has one is mounted as it
+is):
+
+```json
+{ "volumes": [{ "volume_id": "uuid", "mode": "read_write", "mount_path": "/workspace", "format": "ext4" }] }
+```
+
+taritd mounts through the guest agent (`blkid`, `mkfs.ext4` and `mount` in
+the guest), read-only for a `read_only` attachment. A VM is stopped without
+unmounting its volumes, so an ext4 volume it wrote may still need its journal
+replayed; a read-only mount of such a volume reads it as of the last journal
+commit, which can miss writes made just before the VM stopped. If a mount fails the VM is
+removed and the create fails. The mount lives in the guest, so a hibernated VM
+has it again when it wakes.
+
+There is no attach or detach for a running VM: the VMM has no device hotplug.
+Deleting the VM releases its attachments and leaves the volumes.
+
+A volume can be copied into a new one with `source_volume_id`, while no VM has
+it attached, so the copy is of one instant. Use it to keep a checkpoint of a
+workspace between sessions:
+
+```json
+{ "name": "workspace-before-upgrade", "size_bytes": 10737418240, "source_volume_id": "uuid" }
+```
+
+The copy has the source's provider and size. While it runs the source is
+`copying`: no VM can attach it and it cannot be deleted, so no write lands
+during the copy, and a second copy of it is refused with `409` until the first
+ends. A source attached to a VM is refused with `409` too. Retrying a create
+with the same `id` is safe: each copy writes its own staging file and only
+one complete copy is ever published. A source left `copying` by a taritd that
+stopped mid-copy is released when taritd starts again. `local_block` copies
+share extents where the filesystem supports reflinks and otherwise copy only
+the written regions. In a fleet, send the copy of a `local_block` volume to
+the host that holds it: another host answers `409` naming it, and records
+nothing.
 
 What a VM with volumes can and cannot do:
 

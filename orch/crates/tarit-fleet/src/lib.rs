@@ -213,6 +213,11 @@ impl PostgresFleet {
              ALTER TABLE fleet_vms ADD COLUMN IF NOT EXISTS rootfs_read_only BOOLEAN NOT NULL DEFAULT FALSE;
              ALTER TABLE fleet_vms ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 1;
              ALTER TABLE fleet_vm_fork_operations ADD COLUMN IF NOT EXISTS target_boot_session_id UUID;
+             -- A volume being copied is 'copying'; databases made before that
+             -- state existed refuse it.
+             ALTER TABLE fleet_volumes DROP CONSTRAINT IF EXISTS fleet_volumes_status_check;
+             ALTER TABLE fleet_volumes ADD CONSTRAINT fleet_volumes_status_check
+               CHECK (status IN ('creating','available','copying','deleting','error'));
              CREATE INDEX IF NOT EXISTS fleet_vms_owner_status ON fleet_vms (owner_key, status);
              CREATE TABLE IF NOT EXISTS fleet_schema_migrations (
                version BIGINT PRIMARY KEY,
@@ -2085,6 +2090,19 @@ impl PostgresFleet {
             .collect()
     }
 
+    /// See `Store::release_copying_volumes`: copies left unfinished by a
+    /// stopped taritd on `host_id`.
+    pub async fn release_copying_volumes(&self, host_id: &str) -> Result<u64, FleetError> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .execute(
+                "UPDATE fleet_volumes SET status = 'available', revision = revision + 1, updated_at = now()
+                  WHERE status = 'copying' AND host_id = $1",
+                &[&host_id],
+            )
+            .await?)
+    }
+
     pub async fn transition_volume(
         &self,
         owner_key: &str,
@@ -3432,7 +3450,7 @@ CREATE TABLE IF NOT EXISTS fleet_volumes (
   provider TEXT NOT NULL,
   storage_class TEXT NOT NULL CHECK (storage_class IN ('block','filesystem','object')),
   size_bytes BIGINT NOT NULL CHECK (size_bytes > 0),
-  status TEXT NOT NULL CHECK (status IN ('creating','available','deleting','error')),
+  status TEXT NOT NULL CHECK (status IN ('creating','available','copying','deleting','error')),
   read_only_many BOOLEAN NOT NULL,
   read_write_once BOOLEAN NOT NULL,
   read_write_many BOOLEAN NOT NULL,
@@ -4755,6 +4773,61 @@ mod tests {
             .execute("DELETE FROM fleet_hosts WHERE host_id = $1", &[&host])
             .await?;
         result
+    }
+
+    #[tokio::test]
+    async fn a_volume_copy_source_is_copying_until_released() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL volume copy test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let suffix = Uuid::new_v4();
+        let owner = format!("copy-owner-{suffix}");
+        let host = format!("copy-host-{suffix}");
+        let mut volume = test_volume(&owner, &host, suffix);
+        volume.status = VolumeStatus::Available;
+        fleet.insert_volume(&volume).await?;
+        let copying = fleet
+            .transition_volume(
+                &owner,
+                volume.id,
+                VolumeTransition {
+                    expected_status: VolumeStatus::Available,
+                    expected_revision: volume.revision,
+                    status: VolumeStatus::Copying,
+                    last_error: None,
+                    updated_at: Timestamp::now(),
+                },
+            )
+            .await?;
+        assert_eq!(copying.status, VolumeStatus::Copying);
+        assert_eq!(
+            fleet.get_volume(&owner, volume.id).await?.status,
+            VolumeStatus::Copying
+        );
+        // A second reservation of the same revision loses.
+        assert!(fleet
+            .transition_volume(
+                &owner,
+                volume.id,
+                VolumeTransition {
+                    expected_status: VolumeStatus::Available,
+                    expected_revision: volume.revision,
+                    status: VolumeStatus::Copying,
+                    last_error: None,
+                    updated_at: Timestamp::now(),
+                },
+            )
+            .await
+            .is_err());
+        // A taritd that stopped mid-copy releases it at startup.
+        assert_eq!(fleet.release_copying_volumes(&host).await?, 1);
+        let released = fleet.get_volume(&owner, volume.id).await?;
+        assert_eq!(released.status, VolumeStatus::Available);
+        assert!(released.revision > copying.revision);
+        Ok(())
     }
 
     #[tokio::test]
