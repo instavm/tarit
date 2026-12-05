@@ -1720,6 +1720,9 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
         tokio::task::spawn_blocking(move || supervisor.set_exit(id, Some(address)))
             .await
             .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
+    } else {
+        // A reused id starts on the default, whatever an earlier VM chose.
+        state.supervisor.forget_exit(id);
     }
     let created = run_supervised_lifecycle(&state, id, move |task| async move {
         create_local_owned(&worker_state, &req, id, &task).await
@@ -2825,6 +2828,14 @@ async fn lock_operation_gate(
 }
 
 pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    stop_local_inner(state, id).await?;
+    // A stopped VM's id can be reused; the next VM with it must not inherit
+    // this one's exit. Hibernation keeps it: that path does not stop.
+    state.supervisor.forget_exit(id);
+    Ok(())
+}
+
+async fn stop_local_inner(state: &AppState, id: Uuid) -> Result<(), OrchError> {
     let policy_owner = vm_get(state, id).ok().and_then(|vm| vm.owner_key);
     // Mark and await the supervisor-owned worker before taking the terminal
     // gate. That worker finishes its current publication operation and either

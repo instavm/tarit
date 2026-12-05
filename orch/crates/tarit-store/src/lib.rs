@@ -2875,16 +2875,28 @@ impl Store {
         now: Timestamp,
     ) -> Result<(), StoreError> {
         match exit {
-            Some(exit) => self.conn.execute(
-                "INSERT INTO vm_egress_exit (vm_id, owner_key, exit, updated_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (vm_id) DO UPDATE SET exit = excluded.exit, updated_at = excluded.updated_at
-                 WHERE vm_egress_exit.owner_key = excluded.owner_key",
-                params![vm_id.to_string(), owner_key, exit, now.to_rfc3339()],
-            )?,
-            None => self.conn.execute(
-                "DELETE FROM vm_egress_exit WHERE vm_id = ?1 AND owner_key = ?2",
-                params![vm_id.to_string(), owner_key],
-            )?,
+            // Only for the tenant's VM while it exists and has not stopped: a
+            // write that loses a race with deletion must not recreate the row.
+            Some(exit) => {
+                let written = self.conn.execute(
+                    "INSERT INTO vm_egress_exit (vm_id, owner_key, exit, updated_at)
+                     SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (
+                       SELECT 1 FROM vms WHERE id = ?1 AND owner_key = ?2
+                         AND status NOT IN ('stopped', 'error'))
+                     ON CONFLICT (vm_id) DO UPDATE SET exit = excluded.exit, updated_at = excluded.updated_at
+                     WHERE vm_egress_exit.owner_key = excluded.owner_key",
+                    params![vm_id.to_string(), owner_key, exit, now.to_rfc3339()],
+                )?;
+                if written == 0 {
+                    return Err(StoreError::NotFound);
+                }
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM vm_egress_exit WHERE vm_id = ?1 AND owner_key = ?2",
+                    params![vm_id.to_string(), owner_key],
+                )?;
+            }
         };
         Ok(())
     }
@@ -5445,9 +5457,10 @@ mod tests {
         );
         assert!(store.get_vm_exit("tenant-b", vm.id).unwrap().is_none());
         // Another tenant cannot move it.
-        store
-            .set_vm_exit("tenant-b", vm.id, Some("static-b"), Timestamp::now())
-            .unwrap();
+        assert!(matches!(
+            store.set_vm_exit("tenant-b", vm.id, Some("static-b"), Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
         assert_eq!(
             store.get_vm_exit("tenant-a", vm.id).unwrap().as_deref(),
             Some("static-a")
@@ -5460,6 +5473,17 @@ mod tests {
         vm.revision += 1;
         store.update_vm(&vm).unwrap();
         assert!(store.list_vm_exits().unwrap().is_empty());
+        // A write that lost a race with the stop does not bring the row back.
+        assert!(matches!(
+            store.set_vm_exit("tenant-a", vm.id, Some("static-a"), Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
+        assert!(store.list_vm_exits().unwrap().is_empty());
+        let unknown = Uuid::new_v4();
+        assert!(matches!(
+            store.set_vm_exit("tenant-a", unknown, Some("static-a"), Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
     }
 
     #[test]
