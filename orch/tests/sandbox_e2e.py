@@ -483,6 +483,34 @@ def stage_egress(run: Run) -> None:
     )
 
 
+def stage_usage(run: Run) -> None:
+    sbx = run.sandbox()
+    run.check(sbx.run("true").ok, "a sandbox runs a command")
+    http = run.client.raw.get_httpx_client()
+
+    def usage(**params: str) -> list[dict[str, Any]]:
+        response = http.get("/v1/usage", params=params)
+        response.raise_for_status()
+        rows: list[dict[str, Any]] = response.json()
+        return rows
+
+    vm = str(sbx.id)
+    # Usage is written as each metering window closes.
+    run.check(
+        wait_for(lambda: any(row.get("vm_runtime_seconds", 0) > 0 for row in usage(vm_id=vm)), 20),
+        "a running sandbox's runtime is metered per VM",
+    )
+    rows = usage(vm_id=vm)
+    run.check(len(rows) == 1 and rows[0].get("vm_id") == vm, "one row, for that VM", rows)
+    run.check(rows[0].get("exec_count", 0) >= 1, "with its command", rows)
+    per_vm = usage(group_by="vm")
+    run.check(any(row.get("vm_id") == vm for row in per_vm), "group_by=vm lists it among the tenant's VMs")
+    by_key = usage()
+    run.check(bool(by_key) and all("vm_id" not in row for row in by_key), "the default stays one row per key", by_key)
+    response = http.get("/v1/usage", params={"group_by": "host"})
+    run.check(response.status_code == 400, "an unknown grouping is refused with 400", response.status_code)
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "files": stage_files,
@@ -490,6 +518,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "fork": stage_fork,
     "hibernate": stage_hibernate,
     "idle": stage_idle,
+    "usage": stage_usage,
     "egress": stage_egress,
 }
 
