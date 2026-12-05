@@ -3072,17 +3072,24 @@ impl Store {
     }
 
     /// The newest cursor held, or 0 when there is none. One index lookup.
+    /// The newest cursor ever issued, kept by SQLite for the AUTOINCREMENT
+    /// key even after retention has removed every event. 0 before the first.
     pub fn newest_vm_event(&self) -> Result<u64, StoreError> {
-        self.edge_vm_event("SELECT seq FROM vm_events ORDER BY seq DESC LIMIT 1")
+        self.edge_vm_event("SELECT seq FROM sqlite_sequence WHERE name = 'vm_events'")
     }
 
-    /// The newest and oldest cursors held, or `(0, 0)` when there are none.
-    /// Two index lookups: MAX and MIN in one query would scan the table.
+    /// The newest cursor ever issued and the oldest one still held. With no
+    /// event held, the oldest is one past the newest: everything issued was
+    /// dropped. `(0, 0)` before the first event. Index and key lookups only:
+    /// MAX and MIN in one query would scan the table.
     pub fn vm_event_bounds(&self) -> Result<(u64, u64), StoreError> {
-        Ok((
-            self.newest_vm_event()?,
-            self.edge_vm_event("SELECT seq FROM vm_events ORDER BY seq ASC LIMIT 1")?,
-        ))
+        let newest = self.newest_vm_event()?;
+        let oldest = self.edge_vm_event("SELECT seq FROM vm_events ORDER BY seq ASC LIMIT 1")?;
+        Ok(match (newest, oldest) {
+            (0, _) => (0, 0),
+            (newest, 0) => (newest, newest.saturating_add(1)),
+            bounds => bounds,
+        })
     }
 
     fn edge_vm_event(&self, query: &str) -> Result<u64, StoreError> {
@@ -6121,6 +6128,10 @@ mod tests {
                 .unwrap(),
             2
         );
+        // With every event dropped, the feed still knows how far it went:
+        // everything through the newest cursor is gone.
+        assert_eq!(store.vm_event_bounds().unwrap(), (newest, newest + 1));
+        assert_eq!(store.newest_vm_event().unwrap(), newest);
     }
 
     #[test]

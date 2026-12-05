@@ -18,7 +18,8 @@ class VmEventPage:
     """
     Attributes:
         events (list[VmEvent]):
-        cursor (int): Where to read on from, the last event's cursor or the one given.
+        cursor (int): Where to read on from: the last event's cursor, or, past dropped events with none after
+            them, the cursor before the oldest kept, or else the one given.
         truncated (bool): Events after the given cursor were dropped by retention before they were read; the page
             starts at the oldest event kept. A reader that keeps state from the feed must rebuild it.
         node (str): The node whose feed this is. Cursors belong to one node's feed; pass this back as `node`

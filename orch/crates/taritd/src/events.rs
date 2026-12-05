@@ -126,6 +126,39 @@ impl Reader {
             .vm_event_bounds()
             .map_err(|error| OrchError::Internal(format!("store: {error}")))
     }
+
+    /// A page after `after` and, when retention dropped events after
+    /// `after`, the cursor just before the oldest event still held, where a
+    /// reader resumes once told. Both come from one look at the store, so
+    /// pruning cannot fall between them.
+    fn page(&self, after: u64, limit: usize) -> Result<(Vec<VmEvent>, Option<u64>), OrchError> {
+        let store = self
+            .state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
+        let (_, oldest) = store
+            .vm_event_bounds()
+            .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
+        let events = store
+            .list_vm_events(self.owner.as_deref(), self.vm_id, after, limit)
+            .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
+        Ok((events, gap(after, oldest)))
+    }
+}
+
+/// When events after `after` were dropped (the oldest held is past the next
+/// one), the cursor just before the oldest held.
+fn gap(after: u64, oldest: u64) -> Option<u64> {
+    (oldest > 0 && after.saturating_add(1) < oldest).then(|| oldest - 1)
+}
+
+/// Cursors are stored as SQLite integers.
+fn cursor(value: u64, name: &str) -> Result<u64, OrchError> {
+    if value > i64::MAX as u64 {
+        return Err(OrchError::BadRequest(format!("{name} is not a cursor")));
+    }
+    Ok(value)
 }
 
 /// `GET /v1/events`.
@@ -169,20 +202,30 @@ pub(crate) async fn list_events(
         owner: (!identity.is_admin()).then(|| identity.tenant.clone()),
         vm_id: query.vm_id,
     };
-    let (newest, oldest) = reader.bounds()?;
+    let resume = resume
+        .map(|value| cursor(value, "Last-Event-ID"))
+        .transpose()?;
+    let after = query
+        .after
+        .map(|value| cursor(value, "after"))
+        .transpose()?;
     // Without a cursor the feed starts now.
-    let after = resume.or(query.after).unwrap_or(newest);
-    let truncated = oldest > 0 && after.saturating_add(1) < oldest;
+    let after = match resume.or(after) {
+        Some(after) => after,
+        None => reader.bounds()?.0,
+    };
     if stream {
-        return Ok(event_stream(reader, after, truncated).into_response());
+        return Ok(event_stream(reader, after).into_response());
     }
     let wait = Duration::from_secs(query.wait_secs.unwrap_or(0).min(MAX_WAIT_SECS)).min(
         Duration::from_millis(state.config.api_request_timeout_ms)
             .saturating_sub(Duration::from_secs(5)),
     );
-    let mut events = reader.read(after, limit)?;
-    if events.is_empty() && !wait.is_zero() {
-        let mut newest = state.events.newest.subscribe();
+    // Subscribed before the first read, so an event that lands between the
+    // read and the wait still wakes it.
+    let mut newest = state.events.newest.subscribe();
+    let (mut events, mut dropped) = reader.page(after, limit)?;
+    if events.is_empty() && dropped.is_none() && !wait.is_zero() {
         let _ = tokio::time::timeout(wait, async {
             loop {
                 if newest.changed().await.is_err() {
@@ -195,9 +238,15 @@ pub(crate) async fn list_events(
             }
         })
         .await;
-        events = reader.read(after, limit)?;
+        (events, dropped) = reader.page(after, limit)?;
     }
-    let cursor = events.last().map_or(after, |event| event.cursor);
+    let truncated = dropped.is_some();
+    // Past the gap, so a reader told of it can go on from here.
+    let cursor = events
+        .last()
+        .map(|event| event.cursor)
+        .or(dropped)
+        .unwrap_or(after);
     Ok(Json(VmEventPage {
         events: events.into_iter().map(info).collect(),
         cursor,
@@ -210,14 +259,12 @@ pub(crate) async fn list_events(
 fn event_stream(
     reader: Reader,
     after: u64,
-    truncated: bool,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     struct Cursor {
         reader: Reader,
         after: u64,
         newest: tokio::sync::watch::Receiver<u64>,
         pending: std::collections::VecDeque<VmEvent>,
-        truncated: bool,
     }
     let newest = reader.state.events.newest.subscribe();
     let start = Cursor {
@@ -225,15 +272,8 @@ fn event_stream(
         after,
         newest,
         pending: Default::default(),
-        truncated,
     };
     let stream = futures_util::stream::unfold(start, |mut cursor| async move {
-        if std::mem::take(&mut cursor.truncated) {
-            let event = Event::default()
-                .event("truncated")
-                .data("events after the given cursor were dropped by retention");
-            return Some((Ok(event), cursor));
-        }
         loop {
             if let Some(event) = cursor.pending.pop_front() {
                 cursor.after = event.cursor;
@@ -242,8 +282,19 @@ fn event_stream(
                 let event = Event::default().id(id).event(EVENT_TYPE).data(data);
                 return Some((Ok(event), cursor));
             }
-            match cursor.reader.read(cursor.after, MAX_LIMIT) {
-                Ok(found) if !found.is_empty() => cursor.pending.extend(found),
+            // Every refill checks for a gap, so a reader that fell behind
+            // retention hears of it before the events past the gap.
+            match cursor.reader.page(cursor.after, MAX_LIMIT) {
+                Ok((found, Some(resume))) => {
+                    // Report once, then go on from past the gap.
+                    cursor.after = resume;
+                    cursor.pending.extend(found);
+                    let event = Event::default()
+                        .event("truncated")
+                        .data("events after the given cursor were dropped by retention");
+                    return Some((Ok(event), cursor));
+                }
+                Ok((found, None)) if !found.is_empty() => cursor.pending.extend(found),
                 Ok(_) => {
                     // The feed moved, or a slow poll to cover a missed wakeup.
                     let _ =
@@ -433,6 +484,47 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_behind_retention_is_told_before_the_events_past_the_gap() {
+        use futures_util::StreamExt;
+        let state = crate::api::tests::test_state();
+        crate::api::tests::test_runtime().block_on(async {
+            let mut one = vm("tenant-a");
+            state.store.lock().unwrap().insert_vm(&one).unwrap();
+            set_status(&state, &mut one, VmStatus::Running);
+            set_status(&state, &mut one, VmStatus::Hibernated);
+            state
+                .store
+                .lock()
+                .unwrap()
+                .prune_vm_events(Timestamp::MIN, 1)
+                .unwrap();
+            let newest = state.store.lock().unwrap().newest_vm_event().unwrap();
+            let reader = Reader {
+                state: state.clone(),
+                owner: Some("tenant-a".into()),
+                vm_id: None,
+            };
+            let mut body = event_stream(reader, 0)
+                .into_response()
+                .into_body()
+                .into_data_stream();
+            let mut text = String::new();
+            while !text.contains(&format!("id: {newest}")) {
+                let frame = tokio::time::timeout(Duration::from_secs(5), body.next())
+                    .await
+                    .expect("the stream sends what it holds")
+                    .expect("the stream stays open")
+                    .unwrap();
+                text.push_str(&String::from_utf8_lossy(&frame));
+            }
+            let truncated = text.find("event: truncated").expect("the gap is reported");
+            let held = text.find(&format!("id: {newest}")).unwrap();
+            assert!(truncated < held, "{text}");
+            assert_eq!(text.matches("event: truncated").count(), 1, "{text}");
+        });
+    }
+
+    #[test]
     fn a_cursor_older_than_retention_is_reported_and_bad_input_refused() {
         let state = crate::api::tests::test_state();
         crate::api::tests::test_runtime().block_on(async {
@@ -452,7 +544,30 @@ mod tests {
             assert_eq!(read.events.len(), 1);
             assert_eq!(read.events[0].status, "hibernated");
             assert!(!read.node.is_empty());
-            for bad in ["limit=0", "limit=1001", "node=some-other-node"] {
+            // Once told, a reader goes on from past the gap.
+            let next = page(&state, &tenant, &format!("after={}", read.cursor)).await;
+            assert!(!next.truncated);
+            // Retention can drop every event; a reader behind is still told,
+            // and a new one starts at the newest cursor ever issued.
+            state
+                .store
+                .lock()
+                .unwrap()
+                .prune_vm_events(Timestamp::now() + time::SignedDuration::seconds(1), 100)
+                .unwrap();
+            let emptied = page(&state, &tenant, "after=1").await;
+            assert!(emptied.truncated);
+            assert!(emptied.events.is_empty());
+            assert_eq!(emptied.cursor, read.cursor);
+            let fresh = page(&state, &tenant, "").await;
+            assert!(!fresh.truncated);
+            assert_eq!(fresh.cursor, read.cursor);
+            for bad in [
+                "limit=0",
+                "limit=1001",
+                "node=some-other-node",
+                "after=9223372036854775808",
+            ] {
                 let query = parse(bad);
                 assert!(list_events(
                     State(state.clone()),

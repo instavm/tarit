@@ -111,8 +111,10 @@ def sync_detailed(
     As JSON, `wait_secs` holds the request until an event arrives or the wait ends. With
     `Accept: text/event-stream` the response is a stream that stays open: each event is an SSE
     event of type `vm.status` whose `id` is its cursor and whose data is the event as JSON, so a
-    client that reconnects with `Last-Event-ID` misses nothing. A stream that starts after
-    dropped events first sends one `truncated` event.
+    client that reconnects with `Last-Event-ID` misses nothing. Whenever a stream finds that
+    events past its position were dropped, at the start or after falling behind, it sends one
+    `truncated` event before the events after the gap. A cursor above 2^63-1 is refused with
+    `400`.
 
     Each node has its own feed; a VM that moves to another node continues in that node's feed.
 
@@ -169,8 +171,10 @@ def sync(
     As JSON, `wait_secs` holds the request until an event arrives or the wait ends. With
     `Accept: text/event-stream` the response is a stream that stays open: each event is an SSE
     event of type `vm.status` whose `id` is its cursor and whose data is the event as JSON, so a
-    client that reconnects with `Last-Event-ID` misses nothing. A stream that starts after
-    dropped events first sends one `truncated` event.
+    client that reconnects with `Last-Event-ID` misses nothing. Whenever a stream finds that
+    events past its position were dropped, at the start or after falling behind, it sends one
+    `truncated` event before the events after the gap. A cursor above 2^63-1 is refused with
+    `400`.
 
     Each node has its own feed; a VM that moves to another node continues in that node's feed.
 
@@ -222,8 +226,10 @@ async def asyncio_detailed(
     As JSON, `wait_secs` holds the request until an event arrives or the wait ends. With
     `Accept: text/event-stream` the response is a stream that stays open: each event is an SSE
     event of type `vm.status` whose `id` is its cursor and whose data is the event as JSON, so a
-    client that reconnects with `Last-Event-ID` misses nothing. A stream that starts after
-    dropped events first sends one `truncated` event.
+    client that reconnects with `Last-Event-ID` misses nothing. Whenever a stream finds that
+    events past its position were dropped, at the start or after falling behind, it sends one
+    `truncated` event before the events after the gap. A cursor above 2^63-1 is refused with
+    `400`.
 
     Each node has its own feed; a VM that moves to another node continues in that node's feed.
 
@@ -278,8 +284,10 @@ async def asyncio(
     As JSON, `wait_secs` holds the request until an event arrives or the wait ends. With
     `Accept: text/event-stream` the response is a stream that stays open: each event is an SSE
     event of type `vm.status` whose `id` is its cursor and whose data is the event as JSON, so a
-    client that reconnects with `Last-Event-ID` misses nothing. A stream that starts after
-    dropped events first sends one `truncated` event.
+    client that reconnects with `Last-Event-ID` misses nothing. Whenever a stream finds that
+    events past its position were dropped, at the start or after falling behind, it sends one
+    `truncated` event before the events after the gap. A cursor above 2^63-1 is refused with
+    `400`.
 
     Each node has its own feed; a VM that moves to another node continues in that node's feed.
 
