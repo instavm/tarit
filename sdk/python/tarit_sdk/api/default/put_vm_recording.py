@@ -84,8 +84,9 @@ def sync_detailed(
     every file write, move, removal and directory creation through `/v1/vms/{id}/files` becomes a
     recording. Commands are newline-delimited JSON (a header with the command, cwd and the names of
     its environment variables, then timestamped output, then the exit code); shells are asciicast
-    v2 with output and input; file operations are one JSON document with the path and size, not the
-    content. What the guest does on its own is not recorded. A fork inherits the setting.
+    v2 with output, and with input only when `pty_input` is set; file operations are one JSON
+    document with the path and size, not the content. What the guest does on its own is not recorded. A
+    fork inherits the setting.
 
     Recordings are capped at 16 MiB each, kept for 7 days and at most 1,000 per VM, and stay
     readable after the VM is deleted until they expire. Recording is best effort: one that cannot
@@ -127,8 +128,9 @@ def sync(
     every file write, move, removal and directory creation through `/v1/vms/{id}/files` becomes a
     recording. Commands are newline-delimited JSON (a header with the command, cwd and the names of
     its environment variables, then timestamped output, then the exit code); shells are asciicast
-    v2 with output and input; file operations are one JSON document with the path and size, not the
-    content. What the guest does on its own is not recorded. A fork inherits the setting.
+    v2 with output, and with input only when `pty_input` is set; file operations are one JSON
+    document with the path and size, not the content. What the guest does on its own is not recorded. A
+    fork inherits the setting.
 
     Recordings are capped at 16 MiB each, kept for 7 days and at most 1,000 per VM, and stay
     readable after the VM is deleted until they expire. Recording is best effort: one that cannot
@@ -165,8 +167,9 @@ async def asyncio_detailed(
     every file write, move, removal and directory creation through `/v1/vms/{id}/files` becomes a
     recording. Commands are newline-delimited JSON (a header with the command, cwd and the names of
     its environment variables, then timestamped output, then the exit code); shells are asciicast
-    v2 with output and input; file operations are one JSON document with the path and size, not the
-    content. What the guest does on its own is not recorded. A fork inherits the setting.
+    v2 with output, and with input only when `pty_input` is set; file operations are one JSON
+    document with the path and size, not the content. What the guest does on its own is not recorded. A
+    fork inherits the setting.
 
     Recordings are capped at 16 MiB each, kept for 7 days and at most 1,000 per VM, and stay
     readable after the VM is deleted until they expire. Recording is best effort: one that cannot
@@ -206,8 +209,9 @@ async def asyncio(
     every file write, move, removal and directory creation through `/v1/vms/{id}/files` becomes a
     recording. Commands are newline-delimited JSON (a header with the command, cwd and the names of
     its environment variables, then timestamped output, then the exit code); shells are asciicast
-    v2 with output and input; file operations are one JSON document with the path and size, not the
-    content. What the guest does on its own is not recorded. A fork inherits the setting.
+    v2 with output, and with input only when `pty_input` is set; file operations are one JSON
+    document with the path and size, not the content. What the guest does on its own is not recorded. A
+    fork inherits the setting.
 
     Recordings are capped at 16 MiB each, kept for 7 days and at most 1,000 per VM, and stay
     readable after the VM is deleted until they expire. Recording is best effort: one that cannot

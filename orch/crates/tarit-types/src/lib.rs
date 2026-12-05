@@ -900,6 +900,11 @@ pub struct CreateVmRequest {
 #[serde(deny_unknown_fields)]
 pub struct RecordingPolicy {
     pub enabled: bool,
+    /// Record what is typed into PTY and SSH sessions, too. Off unless asked
+    /// for: input includes what is typed while the terminal does not echo,
+    /// such as passwords.
+    #[serde(default)]
+    pub pty_input: bool,
 }
 
 /// A recording, in `GET /v1/vms/{id}/recordings`.

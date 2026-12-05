@@ -65,6 +65,8 @@ def sync_detailed(
 ) -> Response[Any]:
     """Delete a recording
 
+     A recording whose file cannot be removed is kept, still listed, and the request fails with `500`.
+
     Args:
         id (UUID):
         recording_id (UUID):
@@ -96,6 +98,8 @@ async def asyncio_detailed(
     client: AuthenticatedClient | Client,
 ) -> Response[Any]:
     """Delete a recording
+
+     A recording whose file cannot be removed is kept, still listed, and the request fails with `500`.
 
     Args:
         id (UUID):

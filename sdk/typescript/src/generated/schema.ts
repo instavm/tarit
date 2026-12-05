@@ -909,8 +909,8 @@ export interface paths {
          *     every file write, move, removal and directory creation through `/v1/vms/{id}/files` becomes a
          *     recording. Commands are newline-delimited JSON (a header with the command, cwd and the names of
          *     its environment variables, then timestamped output, then the exit code); shells are asciicast
-         *     v2 with output and input; file operations are one JSON document with the path and size, not the
-         *     content. What the guest does on its own is not recorded. A fork inherits the setting.
+         *     v2 with output, and with input only when `pty_input` is set; file operations are one JSON
+         *     document with the path and size, not the content. What the guest does on its own is not recorded. A fork inherits the setting.
          *
          *     Recordings are capped at 16 MiB each, kept for 7 days and at most 1,000 per VM, and stay
          *     readable after the VM is deleted until they expire. Recording is best effort: one that cannot
@@ -957,7 +957,10 @@ export interface paths {
         get: operations["downloadVmRecording"];
         put?: never;
         post?: never;
-        /** Delete a recording */
+        /**
+         * Delete a recording
+         * @description A recording whose file cannot be removed is kept, still listed, and the request fails with `500`.
+         */
         delete: operations["deleteVmRecording"];
         options?: never;
         head?: never;
@@ -1413,6 +1416,12 @@ export interface components {
         };
         RecordingPolicy: {
             enabled: boolean;
+            /**
+             * @description Record what is typed into PTY and SSH sessions too. Off unless asked for: input includes
+             *     what is typed while the terminal does not echo, such as passwords. Needs `enabled`.
+             * @default false
+             */
+            pty_input: boolean;
         };
         RecordingInfo: {
             /** Format: uuid */

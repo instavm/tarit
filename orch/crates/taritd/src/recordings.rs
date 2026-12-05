@@ -131,15 +131,7 @@ impl Recorder {
         what: &str,
     ) -> Option<Arc<Self>> {
         let owner = vm.owner_key.as_deref()?;
-        let enabled = state
-            .store
-            .lock()
-            .ok()?
-            .vm_recording_enabled(owner, vm.id)
-            .unwrap_or(false);
-        if !enabled {
-            return None;
-        }
+        policy(state, vm)?;
         match Self::open(state, vm.id, owner, kind, what) {
             Ok(recorder) => Some(Arc::new(recorder)),
             Err(error) => {
@@ -313,6 +305,19 @@ pub(crate) fn tee_exec(
     rx
 }
 
+/// A VM's recording setting: `None` when it is not recorded, else whether
+/// PTY input is recorded too.
+fn policy(state: &AppState, vm: &VmRecord) -> Option<bool> {
+    let owner = vm.owner_key.as_deref()?;
+    state
+        .store
+        .lock()
+        .ok()?
+        .vm_recording(owner, vm.id)
+        .ok()
+        .flatten()
+}
+
 /// Put a recorder between a PTY stream and its user when the VM records.
 /// Returns the stream to use: the VMM's own, or one end of a pair whose other
 /// end is relayed to it frame by frame.
@@ -324,6 +329,7 @@ pub(crate) fn tap_pty(
     rows: u16,
     shell: Option<&str>,
 ) -> Result<std::os::unix::net::UnixStream, OrchError> {
+    let pty_input = policy(state, vm).unwrap_or(false);
     let Some(recorder) = Recorder::start(state, vm, Kind::Pty, shell.unwrap_or("shell")) else {
         return Ok(stream);
     };
@@ -342,7 +348,7 @@ pub(crate) fn tap_pty(
             .map_or(0, |since| since.as_secs()),
         "env": { "SHELL": shell.unwrap_or("") },
     }));
-    tokio::spawn(relay_pty(vmm, relay, recorder));
+    tokio::spawn(relay_pty(vmm, relay, recorder, pty_input));
     Ok(user)
 }
 
@@ -350,6 +356,7 @@ async fn relay_pty(
     vmm: tokio::net::UnixStream,
     user: tokio::net::UnixStream,
     recorder: Arc<Recorder>,
+    pty_input: bool,
 ) {
     use crate::pty::{decode_exit_code, read_vmm_stream_frame, write_vmm_stream_frame};
     use tarit_vmm_client::{TYPE_DATA, TYPE_EXIT, TYPE_RESIZE};
@@ -394,7 +401,9 @@ async fn relay_pty(
             loop {
                 let frame = read_vmm_stream_frame(&mut user_reader).await?;
                 match frame.frame_type {
-                    TYPE_DATA => recorder.json(&serde_json::json!([
+                    // Input only when asked for: it holds what is typed
+                    // without echo, such as passwords.
+                    TYPE_DATA if pty_input => recorder.json(&serde_json::json!([
                         recorder.elapsed(),
                         "i",
                         String::from_utf8_lossy(&frame.payload)
@@ -486,44 +495,54 @@ pub(crate) fn sweep(state: &AppState) {
         }
     };
     for recording in expired {
-        remove(state, &recording);
+        if let Err(error) = remove(state, &recording) {
+            tracing::warn!(recording = %recording.id, %error, "expired recording not removed; the next sweep tries again");
+        }
     }
 }
 
-fn remove(state: &AppState, recording: &RecordingRecord) {
+/// Remove a recording's file, then its row. The row stays when the file
+/// cannot be removed, so the recording is still listed and can be retried.
+fn remove(state: &AppState, recording: &RecordingRecord) -> Result<(), OrchError> {
     if let Some(kind) = Kind::parse(&recording.kind) {
         let path = path_of(state, recording.vm_id, recording.id, kind);
         if let Err(error) = std::fs::remove_file(&path) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(recording = %recording.id, %error, "recording file not removed");
-                return;
+                return Err(OrchError::Internal(format!(
+                    "recording {} could not be removed: {error}",
+                    recording.id
+                )));
             }
         }
     }
-    if let Ok(store) = state.store.lock() {
-        let _ = store.delete_recording(recording.id);
-    }
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .delete_recording(recording.id)
+        .map_err(store_error)
 }
 
 fn store_error(error: tarit_store::StoreError) -> OrchError {
     OrchError::Internal(format!("store: {error}"))
 }
 
-pub(crate) fn set_enabled(
+/// Turn a VM's recording off (`None`), or on with or without PTY input.
+pub(crate) fn set_policy(
     state: &AppState,
     vm_id: Uuid,
     owner: &str,
-    enabled: bool,
+    pty_input: Option<bool>,
 ) -> Result<(), OrchError> {
     state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .set_vm_recording(owner, vm_id, enabled, Timestamp::now())
+        .set_vm_recording(owner, vm_id, pty_input, Timestamp::now())
         .map_err(store_error)
 }
 
-/// A fork records if its source did, within the same tenant.
+/// A fork records as its source does, within the same tenant.
 pub(crate) fn inherit(
     state: &AppState,
     source_id: Uuid,
@@ -538,12 +557,12 @@ pub(crate) fn inherit(
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
-    if store
-        .vm_recording_enabled(source_owner, source_id)
+    if let Some(pty_input) = store
+        .vm_recording(source_owner, source_id)
         .map_err(store_error)?
     {
         store
-            .set_vm_recording(child_owner, child_id, true, Timestamp::now())
+            .set_vm_recording(child_owner, child_id, Some(pty_input), Timestamp::now())
             .map_err(store_error)?;
     }
     Ok(())
@@ -590,13 +609,16 @@ pub(crate) async fn get_policy(
     Path(id): Path<Uuid>,
 ) -> Result<Json<RecordingPolicy>, ApiError> {
     let (_, owner) = local_vm(&state, &identity, id).await?;
-    let enabled = state
+    let policy = state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .vm_recording_enabled(&owner, id)
+        .vm_recording(&owner, id)
         .map_err(store_error)?;
-    Ok(Json(RecordingPolicy { enabled }))
+    Ok(Json(RecordingPolicy {
+        enabled: policy.is_some(),
+        pty_input: policy.unwrap_or(false),
+    }))
 }
 
 /// `PUT /v1/vms/{id}/recording`.
@@ -607,14 +629,25 @@ pub(crate) async fn put_policy(
     Json(request): Json<RecordingPolicy>,
 ) -> Result<Json<RecordingPolicy>, ApiError> {
     let (_, owner) = local_vm(&state, &identity, id).await?;
-    set_enabled(&state, id, &owner, request.enabled)?;
+    if request.pty_input && !request.enabled {
+        return Err(OrchError::BadRequest("pty_input needs enabled".into()).into());
+    }
+    set_policy(
+        &state,
+        id,
+        &owner,
+        request.enabled.then_some(request.pty_input),
+    )?;
     crate::audit::record(
         &state,
         &identity,
         audit_action::SET_VM_RECORDING,
         Some(id),
         audit_outcome::OK,
-        Some(format!("enabled={}", request.enabled)),
+        Some(format!(
+            "enabled={} pty_input={}",
+            request.enabled, request.pty_input
+        )),
     );
     Ok(Json(request))
 }
@@ -701,15 +734,20 @@ pub(crate) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let (_, owner) = local_vm(&state, &identity, id).await?;
     let (recording, _) = find(&state, &owner, id, recording_id)?;
-    remove(&state, &recording);
+    let removed = remove(&state, &recording);
     crate::audit::record(
         &state,
         &identity,
         audit_action::DELETE_RECORDING,
         Some(id),
-        audit_outcome::OK,
+        if removed.is_ok() {
+            audit_outcome::OK
+        } else {
+            audit_outcome::ERROR
+        },
         Some(format!("recording={recording_id}")),
     );
+    removed?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -728,7 +766,7 @@ mod tests {
         let state = crate::api::tests::test_state();
         let vm = vm(&state, "tenant-a");
         assert!(Recorder::start(&state, &vm, Kind::Exec, "true").is_none());
-        set_enabled(&state, vm.id, "tenant-a", true).unwrap();
+        set_policy(&state, vm.id, "tenant-a", Some(false)).unwrap();
         let recorder = Recorder::start(&state, &vm, Kind::Exec, "true").unwrap();
         recorder.line("{}");
         drop(recorder);
@@ -747,7 +785,7 @@ mod tests {
     fn a_recording_stops_at_its_size_limit_and_says_so() {
         let state = crate::api::tests::test_state();
         let vm = vm(&state, "tenant-a");
-        set_enabled(&state, vm.id, "tenant-a", true).unwrap();
+        set_policy(&state, vm.id, "tenant-a", Some(false)).unwrap();
         let recorder = Recorder::start(&state, &vm, Kind::Pty, "bash").unwrap();
         let chunk = "x".repeat(1024 * 1024 - 1);
         for _ in 0..20 {
@@ -768,11 +806,51 @@ mod tests {
         assert!(path.exists(), "a fresh recording is kept");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_recording_whose_file_cannot_be_removed_stays_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = crate::api::tests::test_state();
+        let vm = vm(&state, "tenant-a");
+        set_policy(&state, vm.id, "tenant-a", Some(false)).unwrap();
+        Recorder::start(&state, &vm, Kind::File, "write /x")
+            .unwrap()
+            .finish();
+        let listed = state
+            .store
+            .lock()
+            .unwrap()
+            .list_recordings("tenant-a", vm.id, None, 10)
+            .unwrap();
+        let directory = path_of(&state, vm.id, listed[0].id, Kind::File)
+            .parent()
+            .unwrap()
+            .to_owned();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = remove(&state, &listed[0]);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            // Root removes it anyway; anyone else is refused.
+            assert!(result.is_err());
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_recordings("tenant-a", vm.id, None, 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        remove(&state, &listed[0]).unwrap();
+    }
+
     #[test]
     fn a_command_is_recorded_while_its_events_pass_through() {
         let state = crate::api::tests::test_state();
         let vm = vm(&state, "tenant-a");
-        set_enabled(&state, vm.id, "tenant-a", true).unwrap();
+        set_policy(&state, vm.id, "tenant-a", Some(false)).unwrap();
         let spec = ExecSpec {
             command: Some("echo hi".into()),
             env: vec![("TOKEN".into(), "secret-value".into())],

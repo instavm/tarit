@@ -490,7 +490,7 @@ class SandboxRecordingTests(unittest.TestCase):
         self.assertEqual(content, b'{"t":0}\n')
         listing = next(request for request in server.requests if request.url.path == f"{VM}/recordings")
         self.assertEqual(listing.url.params.get("kind"), "exec")
-        self.assertEqual(server.bodies("PUT", f"{VM}/recording"), [{"enabled": False}])
+        self.assertEqual(server.bodies("PUT", f"{VM}/recording"), [{"enabled": False, "pty_input": False}])
 
 
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):

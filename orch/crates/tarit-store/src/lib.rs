@@ -656,6 +656,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS vm_recording (
                vm_id TEXT PRIMARY KEY NOT NULL,
                owner_key TEXT NOT NULL,
+               pty_input INTEGER NOT NULL DEFAULT 0,
                updated_at TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS recordings (
@@ -674,6 +675,12 @@ impl Store {
              AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
                DELETE FROM vm_recording WHERE vm_id = NEW.id;
              END;",
+        )?;
+        ensure_column(
+            &conn,
+            "vm_recording",
+            "pty_input",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         // A watermark represents an open live-runtime interval, not VM age.
         // Triggers couple its creation to the durable status publication, across
@@ -2578,37 +2585,45 @@ impl Store {
         Ok(())
     }
 
-    /// Whether a VM's activity is recorded.
-    pub fn vm_recording_enabled(&self, owner_key: &str, vm_id: Uuid) -> Result<bool, StoreError> {
+    /// A VM's recording setting: `None` when off, else whether PTY input
+    /// is recorded too.
+    pub fn vm_recording(&self, owner_key: &str, vm_id: Uuid) -> Result<Option<bool>, StoreError> {
         Ok(self
             .conn
             .query_row(
-                "SELECT 1 FROM vm_recording WHERE vm_id = ?1 AND owner_key = ?2",
+                "SELECT pty_input FROM vm_recording WHERE vm_id = ?1 AND owner_key = ?2",
                 params![vm_id.to_string(), owner_key],
-                |_| Ok(()),
+                |row| row.get::<_, i64>(0),
             )
             .optional()?
-            .is_some())
+            .map(|pty_input| pty_input != 0))
     }
 
+    /// Turn recording off (`None`), or on with or without PTY input.
     pub fn set_vm_recording(
         &self,
         owner_key: &str,
         vm_id: Uuid,
-        enabled: bool,
+        pty_input: Option<bool>,
         now: Timestamp,
     ) -> Result<(), StoreError> {
-        if enabled {
-            self.conn.execute(
-                "INSERT INTO vm_recording (vm_id, owner_key, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (vm_id) DO NOTHING",
-                params![vm_id.to_string(), owner_key, now.to_rfc3339()],
-            )?;
-        } else {
-            self.conn.execute(
-                "DELETE FROM vm_recording WHERE vm_id = ?1 AND owner_key = ?2",
-                params![vm_id.to_string(), owner_key],
-            )?;
+        match pty_input {
+            Some(pty_input) => {
+                self.conn.execute(
+                    "INSERT INTO vm_recording (vm_id, owner_key, pty_input, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (vm_id) DO UPDATE SET pty_input = excluded.pty_input,
+                                                       updated_at = excluded.updated_at
+                     WHERE vm_recording.owner_key = excluded.owner_key",
+                    params![vm_id.to_string(), owner_key, pty_input, now.to_rfc3339()],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM vm_recording WHERE vm_id = ?1 AND owner_key = ?2",
+                    params![vm_id.to_string(), owner_key],
+                )?;
+            }
         }
         Ok(())
     }
@@ -5254,12 +5269,16 @@ mod tests {
     fn recordings_are_listed_newest_first_and_expire_by_age_and_count() {
         let store = Store::open(":memory:").unwrap();
         let vm = Uuid::new_v4();
-        assert!(!store.vm_recording_enabled("tenant-a", vm).unwrap());
+        assert_eq!(store.vm_recording("tenant-a", vm).unwrap(), None);
         store
-            .set_vm_recording("tenant-a", vm, true, Timestamp::now())
+            .set_vm_recording("tenant-a", vm, Some(false), Timestamp::now())
             .unwrap();
-        assert!(store.vm_recording_enabled("tenant-a", vm).unwrap());
-        assert!(!store.vm_recording_enabled("tenant-b", vm).unwrap());
+        assert_eq!(store.vm_recording("tenant-a", vm).unwrap(), Some(false));
+        assert_eq!(store.vm_recording("tenant-b", vm).unwrap(), None);
+        store
+            .set_vm_recording("tenant-a", vm, Some(true), Timestamp::now())
+            .unwrap();
+        assert_eq!(store.vm_recording("tenant-a", vm).unwrap(), Some(true));
         let now = Timestamp::now();
         let record = |kind: &str, age_secs: i64| RecordingRecord {
             id: Uuid::new_v4(),
@@ -5318,9 +5337,9 @@ mod tests {
             2
         );
         store
-            .set_vm_recording("tenant-a", vm, false, Timestamp::now())
+            .set_vm_recording("tenant-a", vm, None, Timestamp::now())
             .unwrap();
-        assert!(!store.vm_recording_enabled("tenant-a", vm).unwrap());
+        assert_eq!(store.vm_recording("tenant-a", vm).unwrap(), None);
     }
 
     #[test]

@@ -525,7 +525,23 @@ def stage_recordings(run: Run) -> None:
     events = [json.loads(line) for line in cast[1:]]
     run.check(header.get("version") == 2, "a shell is recorded as asciicast v2", header)
     run.check(any(event[1] == "o" and "from-the-shell" in event[2] for event in events), "with its output", events[:5])
-    run.check(any(event[1] == "i" for event in events), "and its input", events[:5])
+    run.check(not any(event[1] == "i" for event in events), "but not its input unless asked for", events[:5])
+    sbx.set_recording(True, pty_input=True)
+    with_input = sbx.pty()
+    try:
+        with_input.write("echo typed-in; exit\n")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if isinstance(with_input.read(timeout=10), PtyExit):
+                break
+    finally:
+        with_input.close()
+
+    def input_recorded() -> bool:
+        newest = sbx.recordings(kind="pty")[0]
+        return any(json.loads(line)[1] == "i" for line in sbx.recording(newest).decode().splitlines()[1:])
+
+    run.check(wait_for(input_recorded, 10), "with pty_input on, the shell's input is recorded too")
 
     write = next((item for item in kinds["file"] if "/root/recorded.txt" in item.summary), None)
     run.need(write is not None, "the file write is recorded with its path", kinds["file"])

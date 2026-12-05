@@ -1356,7 +1356,7 @@ While it is on, each of these becomes one recording:
 | `kind` | What | Content |
 | --- | --- | --- |
 | `exec` | A command started with `POST /v1/vms/{id}/exec` | NDJSON: a header with the command, argv, cwd and the names (not values) of its environment variables; `{"t": secs, "stdout": text}` and `"stderr"` lines as output arrives; then `{"t": ..., "exit_code": n}` |
-| `pty` | A PTY or SSH session | asciicast v2: output (`"o"`), input (`"i"`), resizes (`"r"`) and the exit code as a marker (`"m"`) |
+| `pty` | A PTY or SSH session | asciicast v2: output (`"o"`), resizes (`"r"`), the exit code as a marker (`"m"`), and input (`"i"`) only with `pty_input` |
 | `file` | A write, move, removal or mkdir through `/v1/vms/{id}/files` | One JSON document: operation, path and size. Not the content. |
 
 ```sh
@@ -1365,15 +1365,21 @@ api "$TARIT_URL/v1/vms/$VM/recordings?kind=pty"            # newest first
 api "$TARIT_URL/v1/vms/$VM/recordings/$REC" > session.cast  # asciinema play session.cast
 ```
 
+- Input typed into a shell is recorded only with `{"enabled": true,
+  "pty_input": true}`: it includes what is typed while the terminal does not
+  echo, such as passwords.
 - A background command's recording ends when it starts; its output goes to
   the guest.
 - What the guest does on its own, outside taritd's API, is not recorded.
 - Each recording is cut at 16 MiB (`truncated`). Recordings are kept for 7
   days and at most 1,000 per VM, and stay readable after the VM is deleted
-  until they expire. `DELETE /v1/vms/{id}/recordings/{rid}` removes one.
+  until they expire. `DELETE /v1/vms/{id}/recordings/{rid}` removes one; if
+  its file cannot be removed the recording stays listed and the request fails
+  with `500`.
 - Recording is best effort: a recording that cannot be written is logged and
   the operation goes on.
 - Recordings are kept by the node that runs the VM, next to its database.
+  They are text transcripts of what passed through taritd, not screen video.
 
 ### `GET /v1/cluster`
 

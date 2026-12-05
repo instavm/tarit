@@ -1726,7 +1726,7 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
         }
     }
     if let (true, Some(owner)) = (recorded, record.owner_key.as_deref()) {
-        if let Err(error) = crate::recordings::set_enabled(&state, record.id, owner, true) {
+        if let Err(error) = crate::recordings::set_policy(&state, record.id, owner, Some(false)) {
             if let Err(cleanup) = stop_local(&state, record.id).await {
                 tracing::error!(vm = %record.id, %cleanup,
                     "failed to remove VM whose recording could not be turned on");

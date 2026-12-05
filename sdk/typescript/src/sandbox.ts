@@ -764,9 +764,10 @@ export class Sandbox {
     return this.egress();
   }
 
-  /** Record what is done in the sandbox from now on, or stop. */
-  async setRecording(enabled: boolean): Promise<void> {
-    await object("set recording", await this.request("PUT", "/recording", { json: { enabled } }));
+  /** Record what is done in the sandbox from now on, or stop. `ptyInput` also records what is typed into shells. */
+  async setRecording(enabled: boolean, options: { ptyInput?: boolean } = {}): Promise<void> {
+    const json = { enabled, pty_input: options.ptyInput ?? false };
+    await object("set recording", await this.request("PUT", "/recording", { json }));
   }
 
   /** Recordings of commands, shells and file operations, newest first. */

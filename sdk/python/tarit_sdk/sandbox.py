@@ -942,9 +942,13 @@ class Sandbox:
 
     # recordings
 
-    def set_recording(self, enabled: bool) -> None:
-        """Record what is done in the sandbox from now on, or stop."""
-        _object("set recording", self._request("PUT", "/recording", json={"enabled": enabled}))
+    def set_recording(self, enabled: bool, *, pty_input: bool = False) -> None:
+        """Record what is done in the sandbox from now on, or stop.
+
+        ``pty_input`` also records what is typed into shells, including text typed without echo.
+        """
+        body = {"enabled": enabled, "pty_input": pty_input}
+        _object("set recording", self._request("PUT", "/recording", json=body))
 
     def recordings(self, *, kind: str | None = None) -> list[Recording]:
         """Recordings of commands, shells and file operations, newest first."""
@@ -1316,8 +1320,9 @@ class AsyncSandbox:
                 break
         return await self.egress()
 
-    async def set_recording(self, enabled: bool) -> None:
-        _object("set recording", await self._request("PUT", "/recording", json={"enabled": enabled}))
+    async def set_recording(self, enabled: bool, *, pty_input: bool = False) -> None:
+        body = {"enabled": enabled, "pty_input": pty_input}
+        _object("set recording", await self._request("PUT", "/recording", json=body))
 
     async def recordings(self, *, kind: str | None = None) -> list[Recording]:
         response = await self._request("GET", "/recordings", params=_recording_params(kind))
