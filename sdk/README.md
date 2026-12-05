@@ -107,6 +107,7 @@ try {
 | `egress_exit()`, `set_egress_exit(name)` | `egressExit()`, `setEgressExit(name)` | The node's named exit (a source address) its traffic leaves from. |
 | `events(after=)`, `follow_events(after=, vm_id=)` | `events({after})`, `followEvents({after, vmId})` | Statuses as sandboxes take them, in order, resumable from a cursor. |
 | `env()`, `set_env({...})` | `env()`, `setEnv({...})` | Variables for every command and shell; a command's own `env` wins. |
+| `set_recording(on)`, `recordings(kind=)`, `recording(r)` | `setRecording(on)`, `recordings({kind})`, `recording(r)` | Recordings of commands, shells and file operations, when on (`record=True` at create). |
 | `pty(...)` | `pty({...})` | Interactive terminal. |
 | `labels()`, `set_labels({...})`, `Sandbox.find(labels)` | `labels()`, `setLabels({...})`, `Sandbox.find(labels)` | Labels to find sandboxes by; forks inherit them. |
 | `delete(checkpoint=)` | `delete({checkpoint})` | Stop and remove the VM; with `checkpoint`, keep a checkpoint and return it. |

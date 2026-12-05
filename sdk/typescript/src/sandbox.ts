@@ -50,6 +50,8 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   env?: Record<string, string>;
   /** Labels `Sandbox.find` finds it by. */
   labels?: Record<string, string>;
+  /** Record its commands, shells and file operations; see `recordings()`. */
+  record?: boolean;
   id?: string;
   /** Further create fields, such as `volumes`, sent as given. */
   options?: Record<string, unknown>;
@@ -231,6 +233,17 @@ export interface FollowEventsOptions extends SandboxConnectionOptions {
   /** Start after this cursor. Now, when omitted. */
   after?: number;
   vmId?: string;
+}
+
+/** One recorded command (`exec`), shell session (`pty`) or file operation (`file`). */
+export interface Recording {
+  id: string;
+  kind: string;
+  summary: string;
+  startedAt: string;
+  endedAt?: string;
+  bytes: number;
+  truncated: boolean;
 }
 
 export interface SandboxInfo {
@@ -730,6 +743,7 @@ export class Sandbox {
     if (options.egressExit !== undefined) body.egress_exit = options.egressExit;
     if (options.env !== undefined && Object.keys(options.env).length > 0) body.env = { ...options.env };
     if (options.labels !== undefined && Object.keys(options.labels).length > 0) body.labels = { ...options.labels };
+    if (options.record) body.record = true;
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
     return new Sandbox(String((await object("create sandbox", response, 201, 200)).id), link);
@@ -1018,6 +1032,34 @@ export class Sandbox {
       await response.body?.cancel().catch(() => undefined);
     }
     return this.egress();
+  }
+
+  /** Record what is done in the sandbox from now on, or stop. `ptyInput` also records what is typed into shells. */
+  async setRecording(enabled: boolean, options: { ptyInput?: boolean } = {}): Promise<void> {
+    const json = { enabled, pty_input: options.ptyInput ?? false };
+    await object("set recording", await this.request("PUT", "/recording", { json }));
+  }
+
+  /** Recordings of commands, shells and file operations, newest first. */
+  async recordings(options: { kind?: "exec" | "pty" | "file" } = {}): Promise<Recording[]> {
+    const body = await object("list recordings", await this.request("GET", "/recordings", { query: { kind: options.kind } }));
+    return (Array.isArray(body.recordings) ? (body.recordings as Json[]) : []).map((item) => ({
+      id: String(item.id),
+      kind: String(item.kind),
+      summary: String(item.summary),
+      startedAt: String(item.started_at),
+      ...(text(item.ended_at) === undefined ? {} : { endedAt: String(item.ended_at) }),
+      bytes: Number(item.bytes),
+      truncated: Boolean(item.truncated),
+    }));
+  }
+
+  /** A recording's content: NDJSON for a command, asciicast v2 for a shell, JSON for a file operation. */
+  async recording(recording: Recording | string): Promise<Uint8Array> {
+    const id = typeof recording === "string" ? recording : recording.id;
+    const response = await this.request("GET", `/recordings/${encodeURIComponent(id)}`);
+    if (response.status !== 200) throw await failure("read recording", response);
+    return new Uint8Array(await response.arrayBuffer());
   }
 
   /** Names of the secrets the server adds to this sandbox's HTTPS requests. */

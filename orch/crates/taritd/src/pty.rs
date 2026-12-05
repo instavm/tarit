@@ -845,14 +845,17 @@ pub(crate) async fn attach_bound_pty(
         None => shell,
     };
     let supervisor = Arc::clone(&state.supervisor);
-    let state = state.clone();
-    tokio::task::spawn_blocking(move || {
+    let check_state = state.clone();
+    let vm = authorised.clone();
+    let shown = shell.clone();
+    let stream = tokio::task::spawn_blocking(move || {
         supervisor.attach_pty(authorised.id, cols, rows, shell, || {
-            ops::ensure_authorised_incarnation(&state, &authorised)
+            ops::ensure_authorised_incarnation(&check_state, &authorised)
         })
     })
     .await
-    .map_err(|e| OrchError::Internal(format!("attach PTY join: {e}")))?
+    .map_err(|e| OrchError::Internal(format!("attach PTY join: {e}")))??;
+    crate::recordings::tap_pty(state, &vm, stream, cols, rows, shown.as_deref())
 }
 
 /// Give the authorised VM's id a live runtime under another owner or
@@ -1019,7 +1022,7 @@ fn truncate_close_reason(reason: &str) -> String {
     reason.chars().take(120).collect()
 }
 
-async fn read_vmm_stream_frame<R>(reader: &mut R) -> Result<PtyStreamFrame, BridgeError>
+pub(crate) async fn read_vmm_stream_frame<R>(reader: &mut R) -> Result<PtyStreamFrame, BridgeError>
 where
     R: AsyncRead + Unpin,
 {
@@ -1038,7 +1041,7 @@ where
     })
 }
 
-async fn write_vmm_stream_frame<W>(
+pub(crate) async fn write_vmm_stream_frame<W>(
     writer: &mut W,
     frame: &PtyStreamFrame,
 ) -> Result<(), BridgeError>
@@ -1078,7 +1081,7 @@ struct ExitPayload {
     exit_code: i32,
 }
 
-fn decode_exit_code(payload: &[u8]) -> Result<i32, BridgeError> {
+pub(crate) fn decode_exit_code(payload: &[u8]) -> Result<i32, BridgeError> {
     serde_json::from_slice::<ExitPayload>(payload)
         .map(|exit| exit.exit_code)
         .map_err(|e| BridgeError::Protocol(format!("invalid exit frame: {e}")))
@@ -1090,7 +1093,7 @@ fn decode_error_message(payload: Vec<u8>) -> Result<String, BridgeError> {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum BridgeError {
+pub(crate) enum BridgeError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 

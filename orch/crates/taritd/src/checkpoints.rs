@@ -289,6 +289,12 @@ async fn fork_many_reserved(
                 tracing::warn!(vm = %vm.id, %error,
                     "fork child did not inherit its source's labels");
             }
+            if let Err(error) =
+                crate::recordings::inherit(state, source.id, source_owner, vm.id, &identity.tenant)
+            {
+                tracing::warn!(vm = %vm.id, %error,
+                    "fork child did not inherit its source's recording");
+            }
         }
     }
     // Each child holds what it needs of the snapshot open, so the snapshot

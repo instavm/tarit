@@ -1708,6 +1708,7 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     if let Some(secs) = idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    let recorded = req.record;
     let labels = req.labels.clone();
     crate::labels::validate(&labels)?;
     let secrets = req.secrets.clone();
@@ -1792,6 +1793,15 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             if let Err(cleanup) = stop_local(&state, record.id).await {
                 tracing::error!(vm = %record.id, %cleanup,
                     "failed to remove VM whose labels could not be stored");
+            }
+            return Err(error);
+        }
+    }
+    if let (true, Some(owner)) = (recorded, record.owner_key.as_deref()) {
+        if let Err(error) = crate::recordings::set_policy(&state, record.id, owner, Some(false)) {
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose recording could not be turned on");
             }
             return Err(error);
         }
@@ -8393,6 +8403,7 @@ mod tests {
             egress_exit: None,
             env: Default::default(),
             labels: Default::default(),
+            record: false,
         };
 
         let by_image = runtime
@@ -9038,6 +9049,7 @@ mod tests {
                 egress_exit: None,
                 env: Default::default(),
                 labels: Default::default(),
+                record: false,
             },
         );
         let id = Uuid::new_v4();
@@ -9078,6 +9090,7 @@ mod tests {
                         egress_exit: None,
                         env: Default::default(),
                         labels: Default::default(),
+                        record: false,
                     },
                 )
                 .await

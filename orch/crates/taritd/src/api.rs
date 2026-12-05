@@ -879,6 +879,15 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/labels",
             get(crate::labels::get_labels).put(crate::labels::put_labels),
         )
+        .route(
+            "/v1/vms/{id}/recording",
+            get(crate::recordings::get_policy).put(crate::recordings::put_policy),
+        )
+        .route("/v1/vms/{id}/recordings", get(crate::recordings::list))
+        .route(
+            "/v1/vms/{id}/recordings/{recording_id}",
+            get(crate::recordings::download).delete(crate::recordings::delete),
+        )
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
             "/v1/shares/{id}",
@@ -3777,6 +3786,16 @@ async fn fork_vm(
             {
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's labels");
+            }
+            if let Err(error) = crate::recordings::inherit(
+                &state,
+                source_id,
+                source_owner,
+                child_id,
+                &identity.tenant,
+            ) {
+                tracing::warn!(vm = %child_id, %error,
+                    "fork child did not inherit its source's recording");
             }
         }
         // The child descends from whatever snapshot its source did.
@@ -7508,6 +7527,7 @@ pub(crate) mod tests {
             egress_exit: None,
             env: Default::default(),
             labels: Default::default(),
+            record: false,
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -8207,6 +8227,7 @@ pub(crate) mod tests {
             egress_exit: None,
             env: Default::default(),
             labels: Default::default(),
+            record: false,
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),

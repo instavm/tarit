@@ -901,6 +901,17 @@ pub struct CreateVmRequest {
     /// `PUT /v1/vms/{id}/egress-exit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_exit: Option<String>,
+    /// Environment variables for every command and shell in the VM, as with
+    /// `PUT /v1/vms/{id}/env`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Record the VM's commands, shells and file operations, as with
+    /// `PUT /v1/vms/{id}/recording`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
 }
 
 /// `GET` and `PUT /v1/vms/{id}/egress-exit`.
@@ -923,10 +934,6 @@ pub struct EgressExit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EgressExitList {
     pub exits: Vec<EgressExit>,
-    /// Environment variables for every command and shell in the VM, as with
-    /// `PUT /v1/vms/{id}/env`.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// `GET` and `PUT /v1/vms/{id}/env`.
@@ -934,9 +941,6 @@ pub struct EgressExitList {
 #[serde(deny_unknown_fields)]
 pub struct VmEnv {
     pub env: std::collections::BTreeMap<String, String>,
-    /// Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// `GET` and `PUT /v1/vms/{id}/labels`.
@@ -944,6 +948,39 @@ pub struct VmEnv {
 #[serde(deny_unknown_fields)]
 pub struct VmLabels {
     pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/recording`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingPolicy {
+    pub enabled: bool,
+    /// Record what is typed into PTY and SSH sessions, too. Off unless asked
+    /// for: input includes what is typed while the terminal does not echo,
+    /// such as passwords.
+    #[serde(default)]
+    pub pty_input: bool,
+}
+
+/// A recording, in `GET /v1/vms/{id}/recordings`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordingInfo {
+    pub id: Uuid,
+    /// `exec`, `pty` or `file`.
+    pub kind: String,
+    pub summary: String,
+    pub started_at: Timestamp,
+    /// Absent while the recording is still being written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Timestamp>,
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
+/// `GET /v1/vms/{id}/recordings`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordingList {
+    pub recordings: Vec<RecordingInfo>,
 }
 
 /// Shortest and longest idle timeout a VM can be given. Below the minimum a
@@ -1182,6 +1219,8 @@ pub mod audit_action {
     pub const SET_EGRESS_EXIT: &str = "set_egress_exit";
     pub const SET_VM_ENV: &str = "set_vm_env";
     pub const SET_VM_LABELS: &str = "set_vm_labels";
+    pub const SET_VM_RECORDING: &str = "set_vm_recording";
+    pub const DELETE_RECORDING: &str = "delete_recording";
 }
 
 /// Stable audit outcome values.

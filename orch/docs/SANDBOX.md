@@ -314,6 +314,19 @@ checkpoint = sbx.delete(checkpoint=True)    # stop it, keep where it was
 later = Sandbox.restore(checkpoint)
 ```
 
+## Recordings
+
+```python
+sbx = Sandbox.create(record=True)
+sbx.run("pytest -q")
+for item in sbx.recordings():                 # newest first
+    print(item.kind, item.summary, item.bytes)
+cast = sbx.recording(sbx.recordings(kind="pty")[0])   # asciicast v2
+```
+
+Commands, PTY and SSH sessions, and file operations through the API are
+recorded; what the guest does on its own is not.
+
 ## Check a machine end to end
 
 `orch/tests/e2e_sandbox.sh` starts a throwaway taritd on a free port, with its
@@ -336,7 +349,7 @@ sudo TARIT_TEST_KEEP_DIR=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sand
 It prints one line per check and ends with `SANDBOX_E2E_PASS` or
 `SANDBOX_E2E_FAIL` and the failed checks. The stages are `exec`, `processes`,
 `files`, `checkpoints`, `fork`, `hibernate`, `idle`, `events`, `env`, `labels`,
-`usage`, `egress`, `secrets` and `exits`.
+`usage`, `recordings`, `egress`, `secrets` and `exits`.
 
 To run the same checks against a node that is already up:
 

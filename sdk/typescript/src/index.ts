@@ -39,6 +39,7 @@ export {
   type PutSecretOptions,
   type RunOptions,
   type SandboxConnectionOptions,
+  type Recording,
   type SandboxInfo,
   type SecretInfo,
   type SpawnOptions,

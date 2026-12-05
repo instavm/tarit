@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -898,6 +899,78 @@ def stage_usage(run: Run) -> None:
     run.check(response.status_code == 400, "an unknown grouping is refused with 400", response.status_code)
 
 
+def stage_recordings(run: Run) -> None:
+    sbx = run.sandbox(record=True)
+    sbx.run("echo recorded-output; exit 3")
+    sbx.files.write("/root/recorded.txt", "hello")
+    pty = sbx.pty()
+    try:
+        pty.write("echo from-the-shell; exit\n")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if isinstance(pty.read(timeout=10), PtyExit):
+                break
+    finally:
+        pty.close()
+
+    def by_kind() -> dict[str, list[Any]]:
+        found: dict[str, list[Any]] = {}
+        for item in sbx.recordings():
+            found.setdefault(item.kind, []).append(item)
+        return found
+
+    # A shell's recording is closed when its relay ends, just after the session.
+    run.check(
+        wait_for(lambda: all(by_kind().get(kind) for kind in ("exec", "pty", "file")), 10),
+        "a command, a shell and a file write are each recorded",
+        by_kind(),
+    )
+    kinds = by_kind()
+    command = next((item for item in kinds.get("exec", []) if "recorded-output" in item.summary), None)
+    run.need(command is not None, "the command's recording names it", kinds.get("exec"))
+    assert command is not None
+    lines = [json.loads(line) for line in sbx.recording(command).decode().splitlines()]
+    run.check(lines[0].get("kind") == "exec", "it starts with a header", lines[:1])
+    run.check(any("recorded-output" in line.get("stdout", "") for line in lines), "holds the output", lines)
+    run.check(lines[-1].get("exit_code") == 3, "and ends with the exit code", lines[-1:])
+
+    shell = kinds["pty"][0]
+    cast = sbx.recording(shell).decode().splitlines()
+    header = json.loads(cast[0])
+    events = [json.loads(line) for line in cast[1:]]
+    run.check(header.get("version") == 2, "a shell is recorded as asciicast v2", header)
+    run.check(any(event[1] == "o" and "from-the-shell" in event[2] for event in events), "with its output", events[:5])
+    run.check(not any(event[1] == "i" for event in events), "but not its input unless asked for", events[:5])
+    sbx.set_recording(True, pty_input=True)
+    with_input = sbx.pty()
+    try:
+        with_input.write("echo typed-in; exit\n")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if isinstance(with_input.read(timeout=10), PtyExit):
+                break
+    finally:
+        with_input.close()
+
+    def input_recorded() -> bool:
+        newest = sbx.recordings(kind="pty")[0]
+        return any(json.loads(line)[1] == "i" for line in sbx.recording(newest).decode().splitlines()[1:])
+
+    run.check(wait_for(input_recorded, 10), "with pty_input on, the shell's input is recorded too")
+
+    write = next((item for item in kinds["file"] if "/root/recorded.txt" in item.summary), None)
+    run.need(write is not None, "the file write is recorded with its path", kinds["file"])
+    assert write is not None
+    document = json.loads(sbx.recording(write))
+    run.check(document.get("operation") == "write" and document.get("bytes") == 5, "with its size", document)
+    run.check("hello" not in json.dumps(document), "but not the file's content", document)
+
+    sbx.set_recording(False)
+    before = len(sbx.recordings())
+    sbx.run("echo not-recorded")
+    run.check(len(sbx.recordings()) == before, "nothing is recorded once it is off")
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "processes": stage_processes,
@@ -910,6 +983,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "env": stage_env,
     "labels": stage_labels,
     "usage": stage_usage,
+    "recordings": stage_recordings,
     "egress": stage_egress,
     "secrets": stage_secrets,
     "exits": stage_exits,
