@@ -54,8 +54,15 @@ pub const FRAME_EXIT: u8 = 19;
 pub const FRAME_OK: u8 = 20;
 /// The operation failed. Payload: errno (4 bytes big-endian), then a message.
 pub const FRAME_ERROR: u8 = 21;
+/// One tracked command's record, as `RECORD_*` fields (see [`ExecRecord`]).
+pub const FRAME_RECORD: u8 = 22;
 
 /// What a session does. The byte value is the first byte of `OPEN`.
+///
+/// The `Exec*` operations other than `Exec` act on tracked commands: background
+/// commands whose exit status and output the agent keeps in a record named by
+/// a host-chosen id ([`FIELD_EXEC_ID`]). An agent that predates them answers
+/// `ERROR` with `ENOSYS` before doing anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SessionOp {
@@ -67,6 +74,24 @@ pub enum SessionOp {
     MakeDir = 6,
     Remove = 7,
     Rename = 8,
+    /// Start a tracked command: the `Exec` fields plus [`FIELD_EXEC_ID`], and
+    /// [`FIELD_PATH`] for a log file that also gets its output. Answers
+    /// `STARTED`, then `OK`.
+    ExecStart = 9,
+    /// With [`FIELD_EXEC_ID`], one `RECORD`, after waiting up to
+    /// [`FIELD_WAIT_MS`] for the command to end; without it, a `RECORD` for
+    /// every command. Then `OK` with the count.
+    ExecInfo = 10,
+    /// A `RECORD`, then standard output from [`FIELD_OFFSET`] as `OUT` and
+    /// standard error from [`FIELD_ERR_OFFSET`] as `ERR`, at most
+    /// [`FIELD_LENGTH`] bytes of each, then `OK`. Waits up to
+    /// [`FIELD_WAIT_MS`] for output past the offsets or the end of the command.
+    ExecRead = 11,
+    /// Send [`FIELD_SIGNAL`] (default `SIGKILL`) to a running command's process
+    /// group. `ESRCH` once it has ended.
+    ExecSignal = 12,
+    /// Kill a running command's process group and remove its record.
+    ExecRemove = 13,
 }
 
 // `OPEN` field tags.
@@ -94,6 +119,37 @@ pub const FIELD_LENGTH: u8 = 10;
 pub const FIELD_UID: u8 = 11;
 /// Numeric group id, 4 bytes big-endian.
 pub const FIELD_GID: u8 = 12;
+/// A tracked command's id: 1 to 64 ASCII letters, digits, `-` or `_`.
+pub const FIELD_EXEC_ID: u8 = 13;
+/// Longest wait, in milliseconds, 4 bytes big-endian. The agent caps it at
+/// five minutes.
+pub const FIELD_WAIT_MS: u8 = 14;
+/// A signal number, 4 bytes big-endian.
+pub const FIELD_SIGNAL: u8 = 15;
+/// Byte offset to read standard error from, 8 bytes big-endian.
+pub const FIELD_ERR_OFFSET: u8 = 16;
+
+// `RECORD` field tags. Numbers are big-endian; the exit code is signed.
+pub const RECORD_ID: u8 = 1;
+pub const RECORD_PID: u8 = 2;
+/// [`ExecState`] as 4 bytes.
+pub const RECORD_STATE: u8 = 3;
+/// Only once the command has ended.
+pub const RECORD_EXIT_CODE: u8 = 4;
+/// Unix time in milliseconds, 8 bytes.
+pub const RECORD_STARTED_MS: u8 = 5;
+/// Only once the command has ended.
+pub const RECORD_ENDED_MS: u8 = 6;
+/// First byte of standard output still kept. Older bytes were dropped.
+pub const RECORD_STDOUT_START: u8 = 7;
+/// Bytes of standard output written so far.
+pub const RECORD_STDOUT_END: u8 = 8;
+pub const RECORD_STDERR_START: u8 = 9;
+pub const RECORD_STDERR_END: u8 = 10;
+/// The command line, cut to 4096 bytes.
+pub const RECORD_COMMAND: u8 = 11;
+/// One argument. Repeated; arguments past the first 4096 bytes are left out.
+pub const RECORD_ARG: u8 = 12;
 
 /// The host sends standard input. Without it the command reads `/dev/null`.
 pub const FLAG_STDIN: u32 = 1 << 0;
@@ -241,6 +297,116 @@ impl DirEntryDecoder {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.pending.is_empty()
+    }
+}
+
+/// Where a tracked command is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecState {
+    Running,
+    Exited,
+    /// The process that watched the command died without recording how it
+    /// ended, for example at the hands of the guest's OOM killer.
+    Lost,
+}
+
+impl ExecState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::Lost => "lost",
+        }
+    }
+}
+
+/// A tracked command's record, decoded from a `RECORD` frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRecord {
+    pub id: String,
+    pub pid: u32,
+    pub state: ExecState,
+    pub exit_code: Option<i32>,
+    pub started_ms: u64,
+    pub ended_ms: Option<u64>,
+    pub stdout_start: u64,
+    pub stdout_end: u64,
+    pub stderr_start: u64,
+    pub stderr_end: u64,
+    pub command: Option<String>,
+    pub argv: Vec<String>,
+}
+
+impl ExecRecord {
+    /// Decode a `RECORD` payload. Unknown fields are skipped, so a newer agent
+    /// can add some.
+    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+        let mut record = Self {
+            id: String::new(),
+            pid: 0,
+            state: ExecState::Running,
+            exit_code: None,
+            started_ms: 0,
+            ended_ms: None,
+            stdout_start: 0,
+            stdout_end: 0,
+            stderr_start: 0,
+            stderr_end: 0,
+            command: None,
+            argv: Vec::new(),
+        };
+        let mut state = None;
+        let mut at = 0;
+        while at < payload.len() {
+            let header = payload
+                .get(at..at + 5)
+                .ok_or("record field header is cut short")?;
+            let len = u32::from_be_bytes(header[1..5].try_into().expect("4 bytes")) as usize;
+            let value = payload
+                .get(at + 5..at + 5 + len)
+                .ok_or("record field value is cut short")?;
+            at += 5 + len;
+            let u32_value = || {
+                decode_u32(value)
+                    .ok_or_else(|| format!("record field {} is not 4 bytes", header[0]))
+            };
+            let u64_value = || {
+                decode_u64(value)
+                    .ok_or_else(|| format!("record field {} is not 8 bytes", header[0]))
+            };
+            let text = || String::from_utf8_lossy(value).into_owned();
+            match header[0] {
+                RECORD_ID => record.id = text(),
+                RECORD_PID => record.pid = u32_value()?,
+                RECORD_STATE => {
+                    state = Some(match u32_value()? {
+                        0 => ExecState::Running,
+                        1 => ExecState::Exited,
+                        2 => ExecState::Lost,
+                        other => return Err(format!("unknown command state {other}")),
+                    });
+                }
+                RECORD_EXIT_CODE => record.exit_code = Some(u32_value()? as i32),
+                RECORD_STARTED_MS => record.started_ms = u64_value()?,
+                RECORD_ENDED_MS => record.ended_ms = Some(u64_value()?),
+                RECORD_STDOUT_START => record.stdout_start = u64_value()?,
+                RECORD_STDOUT_END => record.stdout_end = u64_value()?,
+                RECORD_STDERR_START => record.stderr_start = u64_value()?,
+                RECORD_STDERR_END => record.stderr_end = u64_value()?,
+                RECORD_COMMAND => record.command = Some(text()),
+                RECORD_ARG => record.argv.push(text()),
+                _ => {}
+            }
+        }
+        record.state = state.ok_or("record has no state")?;
+        if record.id.is_empty() {
+            return Err("record has no id".into());
+        }
+        if record.stdout_start > record.stdout_end || record.stderr_start > record.stderr_end {
+            return Err("record output extent is inverted".into());
+        }
+        Ok(record)
     }
 }
 
@@ -393,6 +559,49 @@ mod tests {
         assert_eq!(entries[0].mtime_secs, -5);
         assert_eq!(entries[1].kind, EntryKind::Dir);
         assert_eq!(entries[1].name, b"src");
+    }
+
+    fn field(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        out.extend_from_slice(value);
+        out
+    }
+
+    #[test]
+    fn exec_records_decode_and_reject_malformed_payloads() {
+        let mut payload = Vec::new();
+        payload.extend(field(RECORD_ID, b"abc"));
+        payload.extend(field(RECORD_PID, &42u32.to_be_bytes()));
+        payload.extend(field(RECORD_STATE, &1u32.to_be_bytes()));
+        payload.extend(field(RECORD_EXIT_CODE, &(-1i32).to_be_bytes()));
+        payload.extend(field(RECORD_STARTED_MS, &5u64.to_be_bytes()));
+        payload.extend(field(RECORD_ENDED_MS, &9u64.to_be_bytes()));
+        payload.extend(field(RECORD_STDOUT_START, &2u64.to_be_bytes()));
+        payload.extend(field(RECORD_STDOUT_END, &7u64.to_be_bytes()));
+        payload.extend(field(RECORD_ARG, b"sh"));
+        payload.extend(field(RECORD_ARG, b"-c"));
+        payload.extend(field(200, b"from a newer agent"));
+        let record = ExecRecord::decode(&payload).unwrap();
+        assert_eq!(record.id, "abc");
+        assert_eq!(record.pid, 42);
+        assert_eq!(record.state, ExecState::Exited);
+        assert_eq!(record.exit_code, Some(-1));
+        assert_eq!((record.started_ms, record.ended_ms), (5, Some(9)));
+        assert_eq!((record.stdout_start, record.stdout_end), (2, 7));
+        assert_eq!(record.argv, ["sh", "-c"]);
+        assert_eq!(record.command, None);
+
+        // Cut short, a wrongly sized number, no state, an inverted extent.
+        assert!(ExecRecord::decode(&payload[..payload.len() - 1]).is_err());
+        let mut bad = field(RECORD_ID, b"x");
+        bad.extend(field(RECORD_STATE, &[0, 0]));
+        assert!(ExecRecord::decode(&bad).is_err());
+        assert!(ExecRecord::decode(&field(RECORD_ID, b"x")).is_err());
+        let mut inverted = field(RECORD_ID, b"x");
+        inverted.extend(field(RECORD_STATE, &0u32.to_be_bytes()));
+        inverted.extend(field(RECORD_STDERR_START, &3u64.to_be_bytes()));
+        assert!(ExecRecord::decode(&inverted).is_err());
     }
 
     #[test]

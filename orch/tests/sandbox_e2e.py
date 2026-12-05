@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end check of the sandbox API against a running taritd, through the Python SDK.
 
-It covers what unit tests cannot: commands and files in a real guest, a checkpoint
-tree with in-place rollback, forks of a running VM, hibernate and wake, the idle
-timeout, and (with --net) egress by host name.
+It covers what unit tests cannot: commands and files in a real guest, background
+commands tracked by the guest, a checkpoint tree with in-place rollback, forks of a
+running VM, hibernate and wake, the idle timeout, and (with --net) egress by host name.
 
 Run it on a KVM host with taritd up and an image whose guest agent is from the
 same build as taritd:
@@ -206,6 +206,74 @@ def stage_exec(run: Run) -> None:
     run.check(len(lines) >= 2, "its output is appended to log_path", lines)
     sbx.run(f"kill {pid}")
     run.check(wait_for(lambda: not alive(sbx, pid), 5), "and it can be killed by pid")
+
+
+def stage_processes(run: Run) -> None:
+    sbx = run.sandbox()
+
+    started = time.monotonic()
+    build = sbx.start("echo begin; sleep 2; echo end; echo warn >&2; exit 4")
+    run.check(time.monotonic() - started < 2, "start returns before the command ends")
+    seen: list[tuple[float, Stdout | Stderr]] = []
+    logs = build.logs()
+    while True:
+        try:
+            seen.append((time.monotonic() - started, next(logs)))
+        except StopIteration as stop:
+            final = stop.value
+            break
+    stdout = "".join(chunk.data for _, chunk in seen if isinstance(chunk, Stdout))
+    stderr = "".join(chunk.data for _, chunk in seen if isinstance(chunk, Stderr))
+    run.check((stdout, stderr) == ("begin\nend\n", "warn\n"), "logs carry stdout and stderr", (stdout, stderr))
+    run.check(
+        bool(seen) and seen[0][0] < 1.5,
+        "logs deliver output while the command still runs",
+        [f"{at:.2f}" for at, _ in seen],
+    )
+    run.check(final.status == "exited" and final.exit_code == 4, "logs end with the command's record", final)
+    done = build.wait(timeout=10)
+    run.check(done.exit_code == 4 and done.ended_at is not None, "wait returns the exit code", done)
+    listed = {info.id: info for info in sbx.processes()}
+    run.check(build.id in listed and listed[build.id].command is not None, "the command is listed", listed)
+
+    sleeper = sbx.start(["sleep", "1000"])
+    run.check(sleeper.info().running and sleeper.info().argv == ("sleep", "1000"), "an argument vector is kept")
+    sleeper.kill("TERM")
+    ended = sleeper.wait(timeout=10)
+    run.check(ended.exit_code == 128 + 15, "kill sends the signal it names", ended)
+    run.refused(409, "killing a command that has ended", lambda: sleeper.kill())
+
+    doomed = sbx.start("sleep 1000")
+    pid = doomed.pid
+    doomed.remove()
+    run.check(pid is not None and not alive(sbx, pid), "remove kills a running command")
+    run.refused(404, "a removed command", doomed.info)
+
+    flood = sbx.start("head -c 3000000 /dev/zero | tr '\\000' x")
+    info = flood.wait(timeout=30)
+    run.check(info.stdout_bytes == 3_000_000, "every byte of a large output is counted", info.stdout_bytes)
+    chunk = flood.output(max_bytes=10)
+    run.check(
+        chunk.stdout_offset >= 3_000_000 - 1_200_000 and chunk.stdout == "x" * 10,
+        "a stream keeps only its newest bytes, at their own offsets",
+        (chunk.stdout_offset, chunk.stdout),
+    )
+
+    ticker = sbx.start("for i in 1 2 3 4 5 6; do echo $i; sleep 1; done")
+    sbx.hibernate()
+    run.check(sbx.status == "hibernated", "the sandbox hibernates while a command runs")
+    after = ticker.wait(timeout=60)
+    run.check(after.status == "exited" and after.exit_code == 0, "the command finishes after the wake", after)
+    text = ticker.output().stdout
+    run.check(text == "1\n2\n3\n4\n5\n6\n", "with all of its output", text)
+
+    forked = sbx.start("sleep 3; echo forked")
+    child = sbx.fork()
+    run.adopt(child)
+    in_child = child.process(forked.id).wait(timeout=30)
+    run.check(in_child.exit_code == 0, "a fork has its own copy of a running command", in_child)
+    run.check(child.process(forked.id).output().stdout == "forked\n", "with its own output")
+    run.check(forked.wait(timeout=30).exit_code == 0, "and the parent's copy finishes too")
 
 
 def stage_files(run: Run) -> None:
@@ -485,6 +553,7 @@ def stage_egress(run: Run) -> None:
 
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
+    "processes": stage_processes,
     "files": stage_files,
     "checkpoints": stage_checkpoints,
     "fork": stage_fork,

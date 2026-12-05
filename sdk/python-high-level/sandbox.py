@@ -9,6 +9,11 @@
         sbx.run("rm -rf /work")
         sbx.rollback(clean)
 
+        build = sbx.start("make -C /work")
+        for chunk in build.logs():
+            print(chunk.data, end="")
+        print(build.wait().exit_code)
+
 The server address and API key come from the arguments, or from ``TARIT_URL``
 and ``TARIT_API_KEY``. ``AsyncSandbox`` has the same methods for asyncio.
 """
@@ -18,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import time
 from collections import abc
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from dataclasses import dataclass
@@ -106,6 +112,52 @@ class Exited:
 
 
 ExecEvent = Started | Stdout | Stderr | Exited
+
+ProcessStatus = Literal["running", "exited", "lost"]
+
+
+@dataclass(frozen=True)
+class ProcessInfo:
+    """A background command the sandbox keeps a record of."""
+
+    id: str
+    pid: int
+    """Process id in the guest. The command leads a process group with the same id."""
+    status: ProcessStatus
+    """``lost``: the guest process that watched the command died without recording how it ended."""
+    exit_code: int | None
+    """Exit status, or 128 plus the signal number. ``None`` until the command exits."""
+    started_at: datetime | None
+    ended_at: datetime | None
+    command: str | None
+    argv: tuple[str, ...] | None
+    stdout_bytes: int
+    """Bytes written to standard output so far, including bytes no longer kept."""
+    stderr_bytes: int
+
+    @property
+    def running(self) -> bool:
+        return self.status == "running"
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0
+
+
+@dataclass(frozen=True)
+class ProcessOutput:
+    """Output of a background command from given byte offsets."""
+
+    process: ProcessInfo
+    stdout: str
+    stderr: str
+    stdout_offset: int
+    """Where ``stdout`` starts: later than asked when those bytes were dropped (each stream keeps 1 MiB)."""
+    stdout_next_offset: int
+    stderr_offset: int
+    stderr_next_offset: int
+    complete: bool
+    """The command has ended and there is nothing more to read."""
 
 
 @dataclass(frozen=True)
@@ -484,7 +536,147 @@ def _egress(body: Mapping[str, Any]) -> Egress:
     )
 
 
+# The server waits at most 60 s on a long poll. Asking for less keeps each request well inside
+# proxies' idle timeouts; a wait longer than this is made of several polls.
+PROCESS_POLL = 30.0
+
+
+def _wait_ms(seconds: float) -> int:
+    return max(0, min(int(seconds * 1000), 60_000))
+
+
+def _process_info(body: Mapping[str, Any]) -> ProcessInfo:
+    argv = body.get("argv")
+    return ProcessInfo(
+        id=str(body["exec_id"]),
+        pid=int(body["pid"]),
+        status=body["status"],
+        exit_code=body.get("exit_code"),
+        started_at=_time(body.get("started_at")),
+        ended_at=_time(body.get("ended_at")),
+        command=body.get("command"),
+        argv=None if argv is None else tuple(str(arg) for arg in argv),
+        stdout_bytes=int(body.get("stdout_bytes", 0)),
+        stderr_bytes=int(body.get("stderr_bytes", 0)),
+    )
+
+
+def _process_output(body: Mapping[str, Any]) -> ProcessOutput:
+    return ProcessOutput(
+        process=_process_info(body["exec"]),
+        stdout=str(body.get("stdout", "")),
+        stderr=str(body.get("stderr", "")),
+        stdout_offset=int(body["stdout_offset"]),
+        stdout_next_offset=int(body["stdout_next_offset"]),
+        stderr_offset=int(body["stderr_offset"]),
+        stderr_next_offset=int(body["stderr_next_offset"]),
+        complete=bool(body["complete"]),
+    )
+
+
+def _output_params(stdout_offset: int, stderr_offset: int, wait: float, max_bytes: int | None) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "stdout_offset": stdout_offset,
+        "stderr_offset": stderr_offset,
+        "wait_ms": _wait_ms(wait),
+    }
+    if max_bytes is not None:
+        params["max_bytes"] = max_bytes
+    return params
+
+
+def _started_process(body: Mapping[str, Any]) -> tuple[str, int]:
+    pid = body.get("pid")
+    exec_id = body.get("exec_id")
+    if not isinstance(pid, int):
+        raise TaritApiError("exec", 200, "the server did not report a process id")
+    if not isinstance(exec_id, str):
+        raise TaritApiError(
+            "exec",
+            200,
+            f"the command started as pid {pid}, but this sandbox's guest agent cannot track commands; "
+            "use an image built with the current agent",
+        )
+    return exec_id, pid
+
+
+def _poll_timeout(wait: float) -> httpx.Timeout:
+    return httpx.Timeout(wait + COMMAND_GRACE)
+
+
 # --- synchronous ---
+
+
+class Process:
+    """A background command started with :meth:`Sandbox.start`.
+
+    The guest keeps the command's record, so this handle works across a hibernation and wake, and
+    :meth:`Sandbox.process` rebuilds one from ``id`` in another program.
+    """
+
+    def __init__(self, sandbox: Sandbox, id: str, pid: int | None = None) -> None:
+        self.sandbox = sandbox
+        self.id = id
+        self.pid = pid
+
+    def _request(self, method: str, suffix: str = "", **kwargs: Any) -> httpx.Response:
+        return self.sandbox._request(method, f"/exec/{self.id}{suffix}", **kwargs)
+
+    def _info(self, wait: float) -> ProcessInfo:
+        response = self._request("GET", params={"wait_ms": _wait_ms(wait)}, timeout=_poll_timeout(wait))
+        info = _process_info(_object("get process", response))
+        self.pid = info.pid
+        return info
+
+    def info(self) -> ProcessInfo:
+        return self._info(0.0)
+
+    def wait(self, timeout: float | None = None) -> ProcessInfo:
+        """Wait for the command to end and return its record. Raises ``TimeoutError`` after ``timeout`` seconds."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            left = PROCESS_POLL if deadline is None else min(PROCESS_POLL, deadline - time.monotonic())
+            info = self._info(max(left, 0.0))
+            if not info.running:
+                return info
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"process {self.id} still running after {timeout} s")
+
+    def output(
+        self,
+        *,
+        stdout_offset: int = 0,
+        stderr_offset: int = 0,
+        wait: float = 0.0,
+        max_bytes: int | None = None,
+    ) -> ProcessOutput:
+        """Output from byte offsets. With ``wait``, waits up to that many seconds for more output or the end."""
+        params = _output_params(stdout_offset, stderr_offset, wait, max_bytes)
+        response = self._request("GET", "/output", params=params, timeout=_poll_timeout(wait))
+        return _process_output(_object("process output", response))
+
+    def logs(self, *, stdout_offset: int = 0, stderr_offset: int = 0) -> Generator[Stdout | Stderr, None, ProcessInfo]:
+        """Yield output as it arrives, until the command has ended and all of it was read."""
+        while True:
+            chunk = self.output(stdout_offset=stdout_offset, stderr_offset=stderr_offset, wait=PROCESS_POLL)
+            if chunk.stdout:
+                yield Stdout(chunk.stdout)
+            if chunk.stderr:
+                yield Stderr(chunk.stderr)
+            stdout_offset, stderr_offset = chunk.stdout_next_offset, chunk.stderr_next_offset
+            if chunk.complete:
+                return chunk.process
+
+    def kill(self, signal: int | str = "KILL") -> None:
+        """Send a signal, by number or name such as ``"TERM"``, to the command's process group."""
+        _empty("kill process", self._request("POST", "/kill", json={"signal": signal}))
+
+    def remove(self) -> None:
+        """Kill the command if it runs, and forget it."""
+        _empty("remove process", self._request("DELETE", timeout=COMMAND_GRACE))
+
+    def __repr__(self) -> str:
+        return f"Process({self.id!r}, pid={self.pid})"
 
 
 class Files:
@@ -788,7 +980,8 @@ class Sandbox:
     ) -> int:
         """Start a long-lived command and return its process id without waiting for it.
 
-        Its output is appended to ``log_path`` in the guest, or discarded.
+        Its output is appended to ``log_path`` in the guest. :meth:`start` also returns a handle to
+        its exit code and output.
         """
         body = _exec_body(command, env=env, cwd=cwd, uid=uid, gid=gid)
         body["background"] = True
@@ -798,6 +991,39 @@ class Sandbox:
         if result.pid is None:
             raise TaritApiError("exec", 200, "the server did not report a process id")
         return result.pid
+
+    def start(
+        self,
+        command: Command,
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        log_path: str | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+    ) -> Process:
+        """Start a command in the background and return a handle to wait for it, read its output or kill it.
+
+        The guest keeps its exit code and the newest 1 MiB of each output stream. ``log_path`` also
+        appends the output to that file in the guest.
+        """
+        body = _exec_body(command, env=env, cwd=cwd, uid=uid, gid=gid)
+        body["background"] = True
+        if log_path is not None:
+            body["log_path"] = log_path
+        exec_id, pid = _started_process(
+            _object("exec", self._request("POST", "/exec", json=body, timeout=COMMAND_GRACE))
+        )
+        return Process(self, exec_id, pid)
+
+    def process(self, id: str) -> Process:
+        """A handle to a background command started earlier, by its id."""
+        return Process(self, id)
+
+    def processes(self) -> list[ProcessInfo]:
+        """Every background command the guest keeps a record of, oldest first."""
+        body = _object("list processes", self._request("GET", "/exec"))
+        return [_process_info(item) for item in body.get("commands", [])]
 
     def pty(self, *, shell: str | None = None, cols: int = 80, rows: int = 24) -> PtyConnection:
         """Open an interactive terminal."""
@@ -998,6 +1224,69 @@ class AsyncFiles:
         _empty("move file", response)
 
 
+class AsyncProcess:
+    """A background command started with :meth:`AsyncSandbox.start`. See :class:`Process`."""
+
+    def __init__(self, sandbox: AsyncSandbox, id: str, pid: int | None = None) -> None:
+        self.sandbox = sandbox
+        self.id = id
+        self.pid = pid
+
+    async def _request(self, method: str, suffix: str = "", **kwargs: Any) -> httpx.Response:
+        return await self.sandbox._request(method, f"/exec/{self.id}{suffix}", **kwargs)
+
+    async def _info(self, wait: float) -> ProcessInfo:
+        response = await self._request("GET", params={"wait_ms": _wait_ms(wait)}, timeout=_poll_timeout(wait))
+        info = _process_info(_object("get process", response))
+        self.pid = info.pid
+        return info
+
+    async def info(self) -> ProcessInfo:
+        return await self._info(0.0)
+
+    async def wait(self, timeout: float | None = None) -> ProcessInfo:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            left = PROCESS_POLL if deadline is None else min(PROCESS_POLL, deadline - time.monotonic())
+            info = await self._info(max(left, 0.0))
+            if not info.running:
+                return info
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"process {self.id} still running after {timeout} s")
+
+    async def output(
+        self,
+        *,
+        stdout_offset: int = 0,
+        stderr_offset: int = 0,
+        wait: float = 0.0,
+        max_bytes: int | None = None,
+    ) -> ProcessOutput:
+        params = _output_params(stdout_offset, stderr_offset, wait, max_bytes)
+        response = await self._request("GET", "/output", params=params, timeout=_poll_timeout(wait))
+        return _process_output(_object("process output", response))
+
+    async def logs(self, *, stdout_offset: int = 0, stderr_offset: int = 0) -> AsyncGenerator[Stdout | Stderr, None]:
+        while True:
+            chunk = await self.output(stdout_offset=stdout_offset, stderr_offset=stderr_offset, wait=PROCESS_POLL)
+            if chunk.stdout:
+                yield Stdout(chunk.stdout)
+            if chunk.stderr:
+                yield Stderr(chunk.stderr)
+            stdout_offset, stderr_offset = chunk.stdout_next_offset, chunk.stderr_next_offset
+            if chunk.complete:
+                return
+
+    async def kill(self, signal: int | str = "KILL") -> None:
+        _empty("kill process", await self._request("POST", "/kill", json={"signal": signal}))
+
+    async def remove(self) -> None:
+        _empty("remove process", await self._request("DELETE", timeout=COMMAND_GRACE))
+
+    def __repr__(self) -> str:
+        return f"AsyncProcess({self.id!r}, pid={self.pid})"
+
+
 class AsyncSandbox:
     """Asyncio variant of :class:`Sandbox`, with the same methods."""
 
@@ -1191,6 +1480,31 @@ class AsyncSandbox:
         if result.pid is None:
             raise TaritApiError("exec", 200, "the server did not report a process id")
         return result.pid
+
+    async def start(
+        self,
+        command: Command,
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        log_path: str | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+    ) -> AsyncProcess:
+        body = _exec_body(command, env=env, cwd=cwd, uid=uid, gid=gid)
+        body["background"] = True
+        if log_path is not None:
+            body["log_path"] = log_path
+        response = await self._request("POST", "/exec", json=body, timeout=COMMAND_GRACE)
+        exec_id, pid = _started_process(_object("exec", response))
+        return AsyncProcess(self, exec_id, pid)
+
+    def process(self, id: str) -> AsyncProcess:
+        return AsyncProcess(self, id)
+
+    async def processes(self) -> list[ProcessInfo]:
+        body = _object("list processes", await self._request("GET", "/exec"))
+        return [_process_info(item) for item in body.get("commands", [])]
 
     async def pty(self, *, shell: str | None = None, cols: int = 80, rows: int = 24) -> AsyncPtyConnection:
         return await self.client.open_pty(self.id, shell=shell, cols=cols, rows=rows)

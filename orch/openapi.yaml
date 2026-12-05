@@ -678,10 +678,13 @@ components:
         background:
           type: boolean
           default: false
-          description: Start the command and return once it is running, without waiting for it. It keeps running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be streamed.
+          description: |
+            Start the command and return once it is running, without waiting for it. It keeps running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be streamed.
+
+            The response carries an `exec_id`. Use it with `/v1/vms/{id}/exec/{exec_id}` to wait for the command, read its exit code and output, signal it or remove it. The guest keeps that record, so it is still there after the VM hibernates and wakes, and a fork of the VM gets a copy.
         log_path:
           type: string
-          description: Absolute path a background command's output is appended to. Discarded when absent. Only with `background`.
+          description: Absolute path a background command's output is also appended to. Only with `background`.
         stream:
           type: boolean
           default: false
@@ -711,6 +714,95 @@ components:
         timed_out:
           type: boolean
           description: The command ran past `timeout_ms` and was killed. Output it produced before that is still returned.
+        exec_id:
+          type: [string, "null"]
+          description: Id of a background command, for `/v1/vms/{id}/exec/{exec_id}`. `null` for a command that ran to completion, and for a background command in a VM whose guest agent predates tracked commands.
+    ExecInfo:
+      type: object
+      required: [exec_id, pid, status, exit_code, started_at, ended_at, command, argv, stdout_bytes, stderr_bytes]
+      properties:
+        exec_id:
+          type: string
+        pid:
+          type: integer
+          description: Process id in the guest. The command leads its own process group, which has the same id.
+        status:
+          type: string
+          enum: [running, exited, lost]
+          description: "`lost` means the guest process that watched the command died without recording how it ended, for example at the hands of the guest's OOM killer."
+        exit_code:
+          type: [integer, "null"]
+          description: Exit status, or 128 plus the signal number if a signal ended it. `null` until the command has exited.
+        started_at:
+          type: string
+          format: date-time
+          description: Start time by the guest's clock.
+        ended_at:
+          type: [string, "null"]
+          format: date-time
+        command:
+          type: [string, "null"]
+          description: The command line, cut to 4096 bytes. `null` when the command was given as `argv`.
+        argv:
+          type: [array, "null"]
+          items:
+            type: string
+          description: The argument vector, as far as its first 4096 bytes go. `null` when the command was given as `command`.
+        stdout_bytes:
+          type: integer
+          format: int64
+          description: Bytes written to standard output so far, including bytes no longer kept.
+        stderr_bytes:
+          type: integer
+          format: int64
+    ExecList:
+      type: object
+      required: [commands]
+      properties:
+        commands:
+          type: array
+          description: Oldest first.
+          items:
+            $ref: "#/components/schemas/ExecInfo"
+    ExecOutput:
+      type: object
+      required: [exec, stdout, stderr, stdout_offset, stdout_next_offset, stderr_offset, stderr_next_offset, complete]
+      properties:
+        exec:
+          $ref: "#/components/schemas/ExecInfo"
+        stdout:
+          type: string
+          description: Standard output from `stdout_offset`, with bytes that are not UTF-8 replaced by U+FFFD. While the command runs, a character cut at the end is left for the next read.
+        stderr:
+          type: string
+        stdout_offset:
+          type: integer
+          format: int64
+          description: Byte offset where `stdout` starts. Later than the offset asked for when those bytes were already dropped; each stream keeps its newest 1 MiB.
+        stdout_next_offset:
+          type: integer
+          format: int64
+          description: The `stdout_offset` to ask for next.
+        stderr_offset:
+          type: integer
+          format: int64
+        stderr_next_offset:
+          type: integer
+          format: int64
+        complete:
+          type: boolean
+          description: The command has ended and this response reaches the end of both streams.
+    ExecKillRequest:
+      type: object
+      properties:
+        signal:
+          description: Signal to send to the command's process group, as a number or a name such as `TERM`. Defaults to `KILL`.
+          oneOf:
+            - type: integer
+              minimum: 1
+              maximum: 64
+            - type: string
+              enum: [HUP, INT, QUIT, KILL, USR1, USR2, TERM, CONT, STOP]
     FileEntry:
       type: object
       required: [name, type, size, mode, uid, gid]
@@ -844,7 +936,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, signal_exec, remove_exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -1471,7 +1563,215 @@ paths:
         "422":
           description: The image's guest agent predates this API
         "429":
-          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32), or a background command would exceed the 256 records the guest keeps
+    get:
+      operationId: listVmExecs
+      summary: List background commands
+      description: Every background command the guest still keeps a record of, oldest first. The guest keeps every running command and the 64 most recently finished ones. A hibernated VM is woken first.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The commands
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecList"
+        "404":
+          description: VM not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
+  /v1/vms/{id}/exec/{exec_id}:
+    get:
+      operationId: getVmExec
+      summary: Get a background command
+      description: The command's status and exit code. With `wait_ms`, the answer comes once the command ends or the wait is over, whichever is first.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: exec_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: wait_ms
+          in: query
+          description: Wait up to this long for the command to end. The wait also stops 5 seconds before the server's API request deadline.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 60000
+            default: 0
+      responses:
+        "200":
+          description: The command
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecInfo"
+        "400":
+          description: "`wait_ms` is out of range"
+        "404":
+          description: VM or command not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
+    delete:
+      operationId: deleteVmExec
+      summary: Remove a background command
+      description: Kills the command's process group if it still runs, then removes its record and output.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: exec_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Removed
+        "404":
+          description: VM or command not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
+  /v1/vms/{id}/exec/{exec_id}/output:
+    get:
+      operationId: getVmExecOutput
+      summary: Read a background command's output
+      description: |
+        Standard output and standard error from the given byte offsets, with the command's status. Pass the returned `*_next_offset` values to the next call to read on from where this one ended; with `wait_ms`, a call waits for output past the offsets or for the command to end. Stop when `complete` is true.
+
+        Each stream keeps its newest 1 MiB. When the bytes at an offset have been dropped, the response starts at the oldest byte still kept and says so in `*_offset`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: exec_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: stdout_offset
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: stderr_offset
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: max_bytes
+          in: query
+          description: Most bytes of each stream to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 4194304
+            default: 1048576
+        - name: wait_ms
+          in: query
+          description: Wait up to this long for output past the offsets, or for the command to end. The wait also stops 5 seconds before the server's API request deadline.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 60000
+            default: 0
+      responses:
+        "200":
+          description: The output
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecOutput"
+        "400":
+          description: "`max_bytes` or `wait_ms` is out of range"
+        "404":
+          description: VM or command not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
+  /v1/vms/{id}/exec/{exec_id}/kill:
+    post:
+      operationId: killVmExec
+      summary: Signal a background command
+      description: Sends a signal, `KILL` unless the body names another, to the command's process group. The body may be left out.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: exec_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecKillRequest"
+      responses:
+        "204":
+          description: The signal was sent
+        "400":
+          description: Unknown signal
+        "404":
+          description: VM or command not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: The command has already ended, the VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
   /v1/vms/{id}/files:
     get:
       operationId: readVmFile
