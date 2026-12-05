@@ -35,6 +35,7 @@ from .fork_vm_request import ForkVmRequest
 from .fork_vm_response import ForkVmResponse
 from .get_cluster_response_200 import GetClusterResponse200
 from .get_cluster_response_200_nodes_item import GetClusterResponse200NodesItem
+from .get_usage_group_by import GetUsageGroupBy
 from .get_vm_status_response_200 import GetVmStatusResponse200
 from .get_vm_status_response_200_state import GetVmStatusResponse200State
 from .health_status import HealthStatus
@@ -123,6 +124,7 @@ __all__ = (
     "ForkVmResponse",
     "GetClusterResponse200",
     "GetClusterResponse200NodesItem",
+    "GetUsageGroupBy",
     "GetVmStatusResponse200",
     "GetVmStatusResponse200State",
     "HealthStatus",

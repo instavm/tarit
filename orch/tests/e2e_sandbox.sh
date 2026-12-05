@@ -3,7 +3,7 @@
 # runs tests/sandbox_e2e.py against it through the Python SDK.
 #
 # Stages: exec, files, checkpoints (snapshot tree and rollback), fork (one and
-# several), hibernate, idle (hibernate when unused), and with networking, egress
+# several), hibernate, idle (hibernate when unused), usage, and with networking, egress
 # by host name.
 #
 # Build first, as your own user (never under sudo):
@@ -151,6 +151,7 @@ SERVER_ENV=(
   "TARIT_MAX_VMS=16"
   "TARIT_REAP_ON_SHUTDOWN=true"
   "TARIT_PRODUCTION=0"
+  "TARIT_USAGE_METER_INTERVAL_SECS=2"
   "RUST_LOG=${RUST_LOG:-taritd=info,vmm_core=info}"
   "TMPDIR=$DIR/runtime"
 )
