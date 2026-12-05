@@ -313,9 +313,8 @@ pub(crate) async fn exec_vm(
     let vm = running_local_vm(&state, vm_id, &identity).await?;
     spec.env = crate::vm_env::merge(crate::vm_env::of_vm(&state, &vm).await?, &spec.env);
 
-    let mut spec = spec;
     let started = Instant::now();
-    let (mut events, first) = loop {
+    let (events, first) = loop {
         let session = match AgentSession::open(&state, &vm, spec.to_open()).await {
             Ok(session) => session,
             Err(error) => {
