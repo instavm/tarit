@@ -3137,6 +3137,18 @@ struct ManagedIngress {
 /// `TARIT_DENY_EGRESS_CIDRS` can still be reclaimed;
 /// [`ingress_table_enforces`] checks it against the current list.
 fn parse_managed_ingress_table(listing: &str, alloc: &NetAlloc) -> Option<ManagedIngress> {
+    parse_ingress_table(listing, alloc, true)
+}
+
+/// The same policy for `alloc` after its TAP was deleted, on a kernel that
+/// keeps a netdev base chain without its device instead of dropping it: nft
+/// then lists the hook with no `device` clause. Only teardown may treat that as
+/// the allocation's remains, and only once the TAP is confirmed absent.
+fn parse_unbound_ingress_table(listing: &str, alloc: &NetAlloc) -> Option<ManagedIngress> {
+    parse_ingress_table(listing, alloc, false)
+}
+
+fn parse_ingress_table(listing: &str, alloc: &NetAlloc, bound: bool) -> Option<ManagedIngress> {
     // The source check counts its drops; nft lists the running totals.
     let mut tokens = nft_listing_tokens(listing)?;
     let mut index = 0;
@@ -3156,23 +3168,30 @@ fn parse_managed_ingress_table(listing: &str, alloc: &NetAlloc) -> Option<Manage
     let comment = nft_quote(&ingress_comment(alloc));
     let table = ingress_table_name(alloc.idx);
     let device = nft_quote(&alloc.tap);
+    let mut hook: Vec<String> = vec![
+        "type".into(),
+        "filter".into(),
+        "hook".into(),
+        "ingress".into(),
+    ];
+    if bound {
+        hook.extend(["device".into(), device]);
+    }
     let header = [
         vec!["table".into(), "netdev".into(), table, "{".into()],
         vec!["chain".into(), NFT_INGRESS_CHAIN.into(), "{".into()],
-        vec![
-            "type".into(),
-            "filter".into(),
-            "hook".into(),
-            "ingress".into(),
-            "device".into(),
-            device,
-            "priority".into(),
-            "filter".into(),
-            ";".into(),
-            "policy".into(),
-            "drop".into(),
-            ";".into(),
-        ],
+        [
+            hook,
+            vec![
+                "priority".into(),
+                "filter".into(),
+                ";".into(),
+                "policy".into(),
+                "drop".into(),
+                ";".into(),
+            ],
+        ]
+        .concat(),
     ];
     for expected in &header {
         if !consume_nft_tokens(&tokens, &mut index, expected) {
@@ -3257,13 +3276,15 @@ fn delete_ingress_table_for_alloc(alloc: &NetAlloc) -> Result<usize, OrchError> 
         return Ok(0);
     }
     let listing = command_stdout("nft", &["-a", "list", "table", "netdev", &table])?;
-    // Teardown removes the TAP first, and the kernel drops a netdev base chain
-    // together with its device, leaving this slot's table empty. An empty
-    // table under the slot's reserved name, once the TAP is gone, holds no
-    // policy at all and is the remains of this allocation.
-    let emptied_with_tap =
-        is_empty_netdev_table(&listing, &table) && strict_tap_is_absent(&alloc.tap)?;
-    if !emptied_with_tap && !ingress_table_belongs_to_alloc(&listing, alloc) {
+    // Teardown removes the TAP first. Depending on the kernel, its netdev base
+    // chain then either goes with the device, leaving this slot's table empty,
+    // or stays without a device (Linux 6.8 does this), still holding this
+    // allocation's rules. Once the TAP is gone, either form under the slot's
+    // reserved name is the remains of this allocation and enforces nothing.
+    let left_by_tap = (is_empty_netdev_table(&listing, &table)
+        || parse_unbound_ingress_table(&listing, alloc).is_some())
+        && strict_tap_is_absent(&alloc.tap)?;
+    if !left_by_tap && !ingress_table_belongs_to_alloc(&listing, alloc) {
         tracing::warn!(%table, vm = %alloc.vm_id, tap = %alloc.tap, %listing,
             "ingress table does not match the managed policy; leaving it in place");
         return Err(OrchError::Internal(format!(
@@ -7462,6 +7483,34 @@ esac
             c = ingress_comment(&alloc)
         );
         assert!(ingress_table_belongs_to_alloc(&listing, &alloc));
+    }
+
+    #[test]
+    fn an_ingress_chain_left_without_its_device_is_recognized_only_as_unbound() {
+        // What nft 1.0.2 on Linux 6.8 lists after the TAP is deleted: the
+        // base chain stays, its hook without a device.
+        let alloc = NetAlloc::for_idx(2);
+        let c = ingress_comment(&alloc);
+        let unbound = format!(
+            "table netdev taritd_ingress_2 {{ # handle 8\n\tchain ingress {{ # handle 1\n\t\ttype filter hook ingress priority filter; policy drop;\n\t\tether type arp accept comment \"{c}\" # handle 2\n\t\tip saddr != {g} counter packets 0 bytes 0 drop comment \"{c}\" # handle 3\n\t\tip daddr {h} accept comment \"{c}\" # handle 4\n\t\tip daddr 172.16.0.0/16 drop comment \"{c}\" # handle 7\n\t\tether type ip accept comment \"{c}\" # handle 8\n\t}}\n}}\n",
+            g = alloc.guest_ip,
+            h = alloc.host_ip,
+        );
+        assert!(parse_unbound_ingress_table(&unbound, &alloc).is_some());
+        // A live, enforcing table is always bound to its device.
+        assert!(!ingress_table_belongs_to_alloc(&unbound, &alloc));
+        assert!(!ingress_table_enforces(&unbound, &alloc, &[]));
+        // Another allocation's rules are not this one's remains.
+        assert!(parse_unbound_ingress_table(&unbound, &NetAlloc::for_idx(3)).is_none());
+        let foreign = unbound.replace(&c, "operator rule");
+        assert!(parse_unbound_ingress_table(&foreign, &alloc).is_none());
+        // A bound table is not taken for an unbound one.
+        let bound = unbound.replace(
+            "hook ingress priority",
+            "hook ingress device \"insta2\" priority",
+        );
+        assert!(ingress_table_belongs_to_alloc(&bound, &alloc));
+        assert!(parse_unbound_ingress_table(&bound, &alloc).is_none());
     }
 
     #[test]
