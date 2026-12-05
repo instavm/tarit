@@ -141,7 +141,9 @@ impl EgressProxy {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(PublicResolver {
-                denied: state.config.deny_egress_cidrs.clone(),
+                // The TAP's own denies, built-in ones included: the proxy
+                // connects from the host, past the TAP's guards.
+                denied: crate::net::denied_egress_destinations(&state.config.deny_egress_cidrs),
             }))
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .read_timeout(UPSTREAM_READ_TIMEOUT)
@@ -993,11 +995,14 @@ async fn handle(
 
     let (parts, body) = request.into_parts();
     let head_request = parts.method == hyper::Method::HEAD;
-    let mut headers = forwardable_headers(&parts.headers);
-    headers.remove(&header_name);
-    headers.insert(header_name, header_value);
+    let headers = upstream_headers(&parts.headers, header_name, header_value);
     let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
-    let url = format!("https://{host}{path}");
+    let Some(url) = upstream_url(host, path) else {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "the request does not name its host",
+        );
+    };
     let mut upstream = context.client.request(parts.method, url).headers(headers);
     if !hyper::body::Body::is_end_stream(&body) {
         upstream = upstream.body(reqwest::Body::wrap_stream(
@@ -1018,19 +1023,21 @@ async fn handle(
     let status = response.status();
     let mut headers = forwardable_headers(response.headers());
     redact_headers(&mut headers, &needle);
-    let encoded = headers
-        .get(hyper::header::CONTENT_ENCODING)
-        .is_some_and(|encoding| encoding.as_bytes() != b"identity");
+    // The request asked for identity. A compressed body would carry the
+    // secret past redaction, so one that comes anyway is not passed on.
+    if !inspectable(&headers) {
+        tracing::info!(vm = %context.vm_id, %host, "egress proxy refused an encoded response");
+        return refusal(
+            StatusCode::BAD_GATEWAY,
+            &format!("{host} sent an encoded response the proxy cannot check for the secret"),
+        );
+    }
     let stream = response.bytes_stream();
-    let body = if encoded {
-        Body::from_stream(stream)
-    } else {
-        // Redaction can change the length; the body is sent without one.
-        if !head_request {
-            headers.remove(hyper::header::CONTENT_LENGTH);
-        }
-        Body::from_stream(Redact::new(stream, needle))
-    };
+    // Redaction can change the length; the body is sent without one.
+    if !head_request {
+        headers.remove(hyper::header::CONTENT_LENGTH);
+    }
+    let body = Body::from_stream(Redact::new(stream, needle));
     let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
@@ -1065,6 +1072,40 @@ fn authorize(
         return Err("the VM's egress policy does not allow this host on port 443");
     }
     Ok(())
+}
+
+/// The request headers sent upstream: the guest's forwardable headers, the
+/// secret's header in place of any the guest sent, and identity encoding,
+/// so the response can be checked for the secret.
+fn upstream_headers(guest: &HeaderMap, name: HeaderName, value: HeaderValue) -> HeaderMap {
+    let mut headers = forwardable_headers(guest);
+    headers.remove(&name);
+    headers.insert(name, value);
+    headers.insert(
+        hyper::header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    headers
+}
+
+/// Whether a response body can be searched for the secret as it is.
+fn inspectable(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(hyper::header::CONTENT_ENCODING)
+        .iter()
+        .all(|encoding| {
+            encoding
+                .to_str()
+                .is_ok_and(|encoding| encoding.trim().eq_ignore_ascii_case("identity"))
+        })
+}
+
+/// The upstream URL for `host`, only if the parsed URL still names that DNS
+/// name. A URL parser can turn some host spellings into an IPv4 literal,
+/// which would bypass the resolver's public-address check.
+fn upstream_url(host: &str, path: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(&format!("https://{host}{path}")).ok()?;
+    (url.domain() == Some(host)).then_some(url)
 }
 
 /// Headers that may cross the proxy: no hop-by-hop header, none the
@@ -1278,6 +1319,57 @@ mod tests {
     }
 
     #[test]
+    fn the_upstream_is_asked_for_identity_and_sent_only_the_secret_header() {
+        let mut guest = HeaderMap::new();
+        guest.insert("accept-encoding", HeaderValue::from_static("gzip, br"));
+        guest.insert("authorization", HeaderValue::from_static("guest-made"));
+        guest.insert("x-trace", HeaderValue::from_static("1"));
+        let sent = upstream_headers(
+            &guest,
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer real"),
+        );
+        assert_eq!(sent["accept-encoding"], "identity");
+        assert_eq!(sent.get_all("authorization").iter().count(), 1);
+        assert_eq!(sent["authorization"], "Bearer real");
+        assert_eq!(sent["x-trace"], "1");
+    }
+
+    #[test]
+    fn only_an_unencoded_response_is_passed_on() {
+        let with = |values: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append("content-encoding", HeaderValue::from_static(value));
+            }
+            inspectable(&headers)
+        };
+        assert!(with(&[]));
+        assert!(with(&["identity"]));
+        assert!(with(&["Identity "]));
+        assert!(!with(&["gzip"]));
+        assert!(!with(&["br"]));
+        assert!(!with(&["identity", "gzip"]));
+    }
+
+    #[test]
+    fn a_host_the_url_parser_turns_into_an_address_is_refused() {
+        assert_eq!(
+            upstream_url("api.example.com", "/v1?a=b").map(|url| url.to_string()),
+            Some("https://api.example.com/v1?a=b".to_owned())
+        );
+        for host in [
+            "127.0.0.1",
+            "0x7f.1",
+            "2130706433",
+            "127.1",
+            "evil.com@api.example.com",
+        ] {
+            assert!(upstream_url(host, "/").is_none(), "{host}");
+        }
+    }
+
+    #[test]
     fn hop_by_hop_and_connection_named_headers_do_not_cross() {
         let mut headers = HeaderMap::new();
         for (name, value) in [
@@ -1311,6 +1403,12 @@ mod tests {
 
     #[test]
     fn upstreams_are_public_ipv4_outside_denied_ranges() {
+        // The built-in denies apply even with no operator list.
+        let builtin = crate::net::denied_egress_destinations(&[]);
+        assert!(!allowed_upstream(
+            "168.63.129.16".parse().unwrap(),
+            &builtin
+        ));
         let denied = vec![
             "203.0.113.0/24".parse().unwrap(),
             "8.8.0.0/16".parse().unwrap(),
