@@ -828,6 +828,22 @@ pub(crate) async fn attach_bound_pty(
     rows: u16,
     shell: Option<String>,
 ) -> Result<std::os::unix::net::UnixStream, OrchError> {
+    // The VM's environment goes ahead of the shell; see `crate::vm_env`.
+    let shell = match crate::vm_env::shell_line(
+        &crate::vm_env::of_vm(state, &authorised)?,
+        shell.as_deref(),
+    ) {
+        Some(line) => {
+            validate_shell(Some(&line)).map_err(|_| {
+                OrchError::BadRequest(
+                    "the shell and the VM's environment variables together exceed 4096 bytes"
+                        .into(),
+                )
+            })?;
+            Some(line)
+        }
+        None => shell,
+    };
     let supervisor = Arc::clone(&state.supervisor);
     let state = state.clone();
     tokio::task::spawn_blocking(move || {

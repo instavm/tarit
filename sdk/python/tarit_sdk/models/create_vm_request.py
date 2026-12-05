@@ -10,6 +10,7 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.create_vm_request_egress import CreateVmRequestEgress
+    from ..models.create_vm_request_env import CreateVmRequestEnv
     from ..models.vm_volume_attachment_request import VmVolumeAttachmentRequest
 
 
@@ -38,6 +39,8 @@ class CreateVmRequest:
                 rejected before anything is created; if the policy cannot be applied, the VM is removed and the create fails.
             idle_timeout_secs (int | Unset): Hibernate the VM once nothing has used it for this many seconds; it wakes on
                 the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
+            env (CreateVmRequestEnv | Unset): Environment variables for every command and shell in the VM, as with `PUT
+                /v1/vms/{id}/env`.
     """
 
     id: UUID | Unset = UNSET
@@ -51,6 +54,7 @@ class CreateVmRequest:
     volumes: list[VmVolumeAttachmentRequest] | Unset = UNSET
     egress: CreateVmRequestEgress | Unset = UNSET
     idle_timeout_secs: int | Unset = UNSET
+    env: CreateVmRequestEnv | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         id: str | Unset = UNSET
@@ -84,6 +88,10 @@ class CreateVmRequest:
 
         idle_timeout_secs = self.idle_timeout_secs
 
+        env: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.env, Unset):
+            env = self.env.to_dict()
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -109,12 +117,15 @@ class CreateVmRequest:
             field_dict["egress"] = egress
         if idle_timeout_secs is not UNSET:
             field_dict["idle_timeout_secs"] = idle_timeout_secs
+        if env is not UNSET:
+            field_dict["env"] = env
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.create_vm_request_egress import CreateVmRequestEgress  # noqa: PLC0415
+        from ..models.create_vm_request_env import CreateVmRequestEnv  # noqa: PLC0415
         from ..models.vm_volume_attachment_request import VmVolumeAttachmentRequest  # noqa: PLC0415
 
         d = dict(src_dict)
@@ -157,6 +168,13 @@ class CreateVmRequest:
 
         idle_timeout_secs = d.pop("idle_timeout_secs", UNSET)
 
+        _env = d.pop("env", UNSET)
+        env: CreateVmRequestEnv | Unset
+        if isinstance(_env, Unset):
+            env = UNSET
+        else:
+            env = CreateVmRequestEnv.from_dict(_env)
+
         create_vm_request = cls(
             id=id,
             boot_memory_mib=boot_memory_mib,
@@ -169,6 +187,7 @@ class CreateVmRequest:
             volumes=volumes,
             egress=egress,
             idle_timeout_secs=idle_timeout_secs,
+            env=env,
         )
 
         return create_vm_request
