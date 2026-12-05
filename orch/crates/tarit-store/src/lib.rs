@@ -2576,13 +2576,26 @@ impl Store {
     }
 
     /// Replace a VM's environment variables. An empty map removes them.
+    /// Replace the variables of one VM incarnation: the tenant's VM with
+    /// this id and creation time, while it has not stopped. A write that
+    /// lost a race with deletion gets `NotFound` and leaves nothing for a
+    /// later VM with the same id.
     pub fn set_vm_env(
         &self,
         owner_key: &str,
         vm_id: Uuid,
+        vm_created_at: Timestamp,
         env: &std::collections::BTreeMap<String, String>,
         now: Timestamp,
     ) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current = self.get_vm(vm_id)?;
+        if current.owner_key.as_deref() != Some(owner_key)
+            || current.created_at != vm_created_at
+            || matches!(current.status, VmStatus::Stopped | VmStatus::Error)
+        {
+            return Err(StoreError::NotFound);
+        }
         let owner: Option<String> = self
             .conn
             .query_row(
@@ -2601,16 +2614,17 @@ impl Store {
                 "DELETE FROM vm_env WHERE vm_id = ?1 AND owner_key = ?2",
                 params![vm_id.to_string(), owner_key],
             )?;
-            return Ok(());
+        } else {
+            let json = serde_json::to_string(env)
+                .map_err(|error| StoreError::Conflict(format!("encode VM env: {error}")))?;
+            self.conn.execute(
+                "INSERT INTO vm_env (vm_id, owner_key, env_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (vm_id) DO UPDATE SET env_json = excluded.env_json,
+                                                   updated_at = excluded.updated_at",
+                params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
+            )?;
         }
-        let json = serde_json::to_string(env)
-            .map_err(|error| StoreError::Conflict(format!("encode VM env: {error}")))?;
-        self.conn.execute(
-            "INSERT INTO vm_env (vm_id, owner_key, env_json, updated_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (vm_id) DO UPDATE SET env_json = excluded.env_json,
-                                               updated_at = excluded.updated_at",
-            params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
-        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -5125,17 +5139,29 @@ mod tests {
         store.insert_vm(&vm).unwrap();
         let env = std::collections::BTreeMap::from([("A".to_owned(), "1".to_owned())]);
         store
-            .set_vm_env("tenant-a", vm.id, &env, Timestamp::now())
+            .set_vm_env("tenant-a", vm.id, vm.created_at, &env, Timestamp::now())
             .unwrap();
         assert_eq!(store.get_vm_env("tenant-a", vm.id).unwrap(), env);
         assert!(store.get_vm_env("tenant-b", vm.id).unwrap().is_empty());
         assert!(matches!(
-            store.set_vm_env("tenant-b", vm.id, &env, Timestamp::now()),
-            Err(StoreError::Conflict(_))
+            store.set_vm_env("tenant-b", vm.id, vm.created_at, &env, Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
+        // Another incarnation with the same id is not this one.
+        let earlier = Timestamp::now() - time::SignedDuration::days(1);
+        assert!(matches!(
+            store.set_vm_env("tenant-a", vm.id, earlier, &env, Timestamp::now()),
+            Err(StoreError::NotFound)
         ));
         vm.status = VmStatus::Stopped;
         vm.revision += 1;
         store.update_vm(&vm).unwrap();
+        assert!(store.get_vm_env("tenant-a", vm.id).unwrap().is_empty());
+        // A write that lost a race with the stop leaves nothing behind.
+        assert!(matches!(
+            store.set_vm_env("tenant-a", vm.id, vm.created_at, &env, Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
         assert!(store.get_vm_env("tenant-a", vm.id).unwrap().is_empty());
     }
 

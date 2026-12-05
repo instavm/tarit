@@ -1726,8 +1726,8 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             return Err(error);
         }
     }
-    if let (false, Some(owner)) = (env.is_empty(), record.owner_key.as_deref()) {
-        if let Err(error) = crate::vm_env::set(&state, record.id, owner, &env).await {
+    if !env.is_empty() && record.owner_key.is_some() {
+        if let Err(error) = crate::vm_env::set(&state, &record, &env).await {
             if let Err(cleanup) = stop_local(&state, record.id).await {
                 tracing::error!(vm = %record.id, %cleanup,
                     "failed to remove VM whose environment could not be stored");

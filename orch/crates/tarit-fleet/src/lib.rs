@@ -506,22 +506,29 @@ impl PostgresFleet {
         let client = self.pool.get().await?;
         let json = serde_json::to_string(env)
             .map_err(|error| FleetError::Config(format!("encode VM env: {error}")))?;
+        // Only for a VM the fleet still has for this tenant: a write that
+        // lost a race with deletion must not leave a row for a reused id.
         client
             .execute(
                 "INSERT INTO fleet_vm_env (vm_id, owner_key, env_json, updated_at)
-                 VALUES ($1, $2, $3, now())
+                 SELECT $1, $2, $3, now() WHERE EXISTS (
+                   SELECT 1 FROM fleet_vms
+                    WHERE id = $1 AND owner_key = $2 AND status <> 'stopped')
                  ON CONFLICT (vm_id) DO UPDATE SET env_json = EXCLUDED.env_json,
                                                    updated_at = now()
                  WHERE $4 AND fleet_vm_env.owner_key = EXCLUDED.owner_key",
                 &[&vm_id, &owner_key, &json, &replace],
             )
             .await?;
-        let row = client
-            .query_one(
+        let Some(row) = client
+            .query_opt(
                 "SELECT owner_key FROM fleet_vm_env WHERE vm_id = $1",
                 &[&vm_id],
             )
-            .await?;
+            .await?
+        else {
+            return Err(FleetError::NotFound);
+        };
         if row.get::<_, String>(0) != owner_key {
             return Err(FleetError::Conflict(
                 "VM environment belongs to another tenant".into(),
@@ -4766,8 +4773,15 @@ mod tests {
         let _database_guard = POSTGRES_TEST_LOCK.lock().await;
         let fleet = PostgresFleet::connect(&database_url).await?;
         let owner = format!("env-{}", Uuid::new_v4());
+        let host = format!("env-host-{}", Uuid::new_v4());
         let vm = Uuid::new_v4();
         let env = std::collections::BTreeMap::from([("MODE".to_owned(), "test".to_owned())]);
+        // No fleet VM, no row.
+        assert!(matches!(
+            fleet.set_vm_env(&owner, vm, &env).await,
+            Err(FleetError::NotFound)
+        ));
+        fleet.upsert_vm(&test_vm(vm, &host, &owner)).await?;
         assert_eq!(fleet.get_vm_env(&owner, vm).await?, None);
         fleet.set_vm_env(&owner, vm, &env).await?;
         assert_eq!(fleet.get_vm_env(&owner, vm).await?, Some(env.clone()));
@@ -4781,6 +4795,7 @@ mod tests {
             Some(Default::default())
         );
         let fresh = Uuid::new_v4();
+        fleet.upsert_vm(&test_vm(fresh, &host, &owner)).await?;
         fleet.seed_vm_env(&owner, fresh, &env).await?;
         assert_eq!(fleet.get_vm_env(&owner, fresh).await?, Some(env));
         Ok(())

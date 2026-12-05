@@ -183,28 +183,37 @@ async fn require_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
 }
 
 /// Store a VM's variables on this node and, in a fleet, for every node.
-pub(crate) async fn set(
-    state: &AppState,
-    id: Uuid,
-    owner: &str,
-    env: &Env,
-) -> Result<(), OrchError> {
+/// Only for this incarnation of the VM, while it has not stopped: the node's
+/// copy is checked first, so a write that lost a race with deletion reaches
+/// neither store.
+pub(crate) async fn set(state: &AppState, vm: &VmRecord, env: &Env) -> Result<(), OrchError> {
     validate(env)?;
+    let id = vm.id;
+    let owner = vm
+        .owner_key
+        .as_deref()
+        .ok_or_else(|| OrchError::BadRequest("an admin-owned VM has no environment".into()))?;
+    let gone = || OrchError::NotFound(format!("VM {id} is gone"));
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .set_vm_env(owner, id, vm.created_at, env, Timestamp::now())
+        .map_err(|error| match error {
+            tarit_store::StoreError::NotFound => gone(),
+            error => OrchError::Internal(format!("store: {error}")),
+        })?;
     if let Some(fleet) = &state.fleet {
         fleet
             .set_vm_env(owner, id, env)
             .await
             .map_err(|error| match error {
+                tarit_fleet::FleetError::NotFound => gone(),
                 tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
                 other => OrchError::Internal(format!("fleet env: {other}")),
             })?;
     }
-    state
-        .store
-        .lock()
-        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .set_vm_env(owner, id, env, Timestamp::now())
-        .map_err(|error| OrchError::Internal(format!("store: {error}")))
+    Ok(())
 }
 
 /// A fork has its source's variables, within the same tenant, wherever the
@@ -223,7 +232,8 @@ pub(crate) async fn inherit(
     if env.is_empty() {
         return Ok(());
     }
-    set(state, child_id, child_owner, &env).await
+    let child = crate::ops::get_local(state, child_id)?;
+    set(state, &child, &env).await
 }
 
 /// `GET /v1/vms/{id}/env`.
@@ -248,8 +258,8 @@ pub(crate) async fn put_env(
     Json(request): Json<VmEnv>,
 ) -> Result<Json<VmEnv>, ApiError> {
     require_local(&state, id).await?;
-    let (_, owner) = local_vm(&state, &identity, id)?;
-    set(&state, id, &owner, &request.env).await?;
+    let (vm, _) = local_vm(&state, &identity, id)?;
+    set(&state, &vm, &request.env).await?;
     crate::audit::record(
         &state,
         &identity,
