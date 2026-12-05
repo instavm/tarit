@@ -507,7 +507,12 @@ def stage_exits(run: Run) -> None:
         run.check(f"snat to {address}" in nat_rule(), "its traffic is SNATed to the exit's address", nat_rule())
     else:
         run.note("not root or no nft: NAT rule checks skipped")
-    reach = sbx.run(f"curl -sS -o /dev/null -w '%{{http_code}}' --max-time 20 https://{host}/")
+    # The policy allows only the host on 443, not a resolver: use the
+    # address taritd resolved for it.
+    resolved = next(iter(sbx.egress().rules[0].addresses), "")
+    reach = sbx.run(
+        f"curl -sS -o /dev/null -w '%{{http_code}}' --max-time 20 --resolve {host}:443:{resolved} https://{host}/"
+    )
     run.check(reach.stdout.strip().startswith(("2", "3")), f"it reaches {host} through the exit", reach.stdout)
 
     sbx.set_egress_exit(None)
