@@ -148,6 +148,9 @@ pub struct PublicVmRecord {
     pub vcpus: u8,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// The VM's labels, when the node that answered keeps them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 impl From<&VmRecord> for PublicVmRecord {
@@ -161,6 +164,7 @@ impl From<&VmRecord> for PublicVmRecord {
             vcpus: record.vcpus,
             created_at: record.created_at,
             updated_at: record.updated_at,
+            labels: Default::default(),
         }
     }
 }
@@ -930,6 +934,16 @@ pub struct EgressExitList {
 #[serde(deny_unknown_fields)]
 pub struct VmEnv {
     pub env: std::collections::BTreeMap<String, String>,
+    /// Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/labels`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmLabels {
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// Shortest and longest idle timeout a VM can be given. Below the minimum a
@@ -1139,6 +1153,7 @@ pub mod audit_action {
     pub const SET_VM_SECRETS: &str = "set_vm_secrets";
     pub const SET_EGRESS_EXIT: &str = "set_egress_exit";
     pub const SET_VM_ENV: &str = "set_vm_env";
+    pub const SET_VM_LABELS: &str = "set_vm_labels";
 }
 
 /// Stable audit outcome values.

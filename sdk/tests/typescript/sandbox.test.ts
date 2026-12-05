@@ -562,3 +562,20 @@ test("env is sent at create and can be replaced", async () => {
   assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ env: { CI: "1" } }]);
   assert.deepEqual(fake.bodies("PUT", `${vmPath}/env`), [{ env: {} }]);
 });
+
+test("labels find sandboxes and delete can keep a checkpoint", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    "GET /v1/vms": () => json(200, [{ ...vm(), labels: { user: "u-1" } }]),
+    [`DELETE ${vmPath}`]: () => json(200, { checkpoint: { snapshot_id: "44444444-4444-4444-8444-444444444444", name: "before delete" } }),
+  });
+  const sandbox = await Sandbox.create({ ...fake.options, labels: { user: "u-1" } });
+  const found = await Sandbox.find({ user: "u-1", tier: "free" }, fake.options);
+  assert.deepEqual(found.map((item) => item.labels), [{ user: "u-1" }]);
+  const listing = fake.requests.find((seen) => seen.method === "GET");
+  assert.equal(listing?.path, "/v1/vms");
+  const checkpoint = await sandbox.delete({ checkpoint: true });
+  assert.equal(checkpoint?.name, "before delete");
+  assert.equal(fake.requests.at(-1)?.query.checkpoint, "true");
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ labels: { user: "u-1" } }]);
+});

@@ -30,7 +30,7 @@ import os
 import time
 from collections import abc
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Self
 from uuid import UUID
@@ -275,6 +275,7 @@ class SandboxInfo:
     created_at: datetime | None
     updated_at: datetime | None
     startup_path: str | None = None
+    labels: Mapping[str, str] = field(default_factory=dict)
 
 
 # --- request and response shaping, shared by the sync and async classes ---
@@ -336,6 +337,7 @@ def _info(body: Mapping[str, Any]) -> SandboxInfo:
         created_at=_time(body.get("created_at")),
         updated_at=_time(body.get("updated_at")),
         startup_path=body.get("startup_path"),
+        labels=dict(body.get("labels") or {}),
     )
 
 
@@ -349,6 +351,7 @@ def _create_body(
     secrets: Sequence[str] | None,
     egress_exit: str | None,
     env: Mapping[str, str] | None,
+    labels: Mapping[str, str] | None,
     vm_id: UUID | str | None,
     options: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
@@ -369,6 +372,8 @@ def _create_body(
         body["egress_exit"] = egress_exit
     if env:
         body["env"] = dict(env)
+    if labels:
+        body["labels"] = dict(labels)
     if vm_id is not None:
         body["id"] = str(vm_id)
     return body
@@ -717,6 +722,35 @@ def _event_page(body: Mapping[str, Any]) -> tuple[list[VmEvent], int, str | None
     return events, int(body["cursor"]), node if isinstance(node, str) else None
 
 
+def _label_params(labels: Mapping[str, str] | None) -> httpx.QueryParams:
+    return httpx.QueryParams([("label", f"{key}={value}") for key, value in (labels or {}).items()])
+
+
+def _infos(operation: str, response: httpx.Response) -> list[SandboxInfo]:
+    if response.status_code != 200:
+        raise _fail(operation, response)
+    body: object = response.json()
+    if not isinstance(body, list):
+        raise TaritApiError(operation, response.status_code, "response is not a JSON array")
+    return [_info(item) for item in body]
+
+
+def _deleted(vm_id: UUID, response: httpx.Response) -> Checkpoint | None:
+    if response.status_code == 200:
+        checkpoint = _object("delete sandbox", response)["checkpoint"]
+        return Checkpoint(
+            id=UUID(checkpoint["snapshot_id"]),
+            name=checkpoint.get("name"),
+            parent_id=_uuid(checkpoint.get("parent_snapshot_id")),
+            source_vm_id=vm_id,
+            created_at=None,
+            size_bytes=None,
+            is_head=False,
+        )
+    _empty("delete sandbox", response, 204, 404)
+    return None
+
+
 # --- synchronous ---
 
 
@@ -918,6 +952,7 @@ class Sandbox:
         secrets: Sequence[str] | None = None,
         egress_exit: str | None = None,
         env: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: TaritClient | None = None,
@@ -932,7 +967,7 @@ class Sandbox:
         such as ``volumes``, sent as given. ``secrets`` names secrets (see :class:`Secrets`) the
         server adds to the sandbox's HTTPS requests to their hosts; the sandbox never sees them.
         ``egress_exit`` is the node's named exit its traffic leaves from. ``env`` is given to
-        every command and shell in it.
+        every command and shell in it. ``labels`` let :meth:`find` find it again.
         """
         opened, owned = cls._open(client, base_url, api_key)
         try:
@@ -945,6 +980,7 @@ class Sandbox:
                 secrets=secrets,
                 egress_exit=egress_exit,
                 env=env,
+                labels=labels,
                 vm_id=id,
                 options=options,
             )
@@ -955,6 +991,23 @@ class Sandbox:
                 opened.close()
             raise
         return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+
+    @classmethod
+    def find(
+        cls,
+        labels: Mapping[str, str] | None = None,
+        *,
+        client: TaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> list[SandboxInfo]:
+        """The tenant's sandboxes that carry every one of ``labels``; all of them without."""
+        opened, owned = cls._open(client, base_url, api_key)
+        try:
+            return _infos("find sandboxes", opened.raw.get_httpx_client().get("/v1/vms", params=_label_params(labels)))
+        finally:
+            if owned:
+                opened.close()
 
     @classmethod
     def connect(
@@ -1282,9 +1335,21 @@ class Sandbox:
         """Yield this sandbox's statuses as it takes them; see :func:`follow_events`."""
         return follow_events(after=after, vm_id=self.id, client=self.client)
 
-    def delete(self) -> None:
-        """Stop and remove the sandbox. A sandbox that is already gone is not an error."""
-        _empty("delete sandbox", self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)
+    def labels(self) -> dict[str, str]:
+        return dict(_object("get labels", self._request("GET", "/labels"))["labels"])
+
+    def set_labels(self, labels: Mapping[str, str]) -> dict[str, str]:
+        """Replace the labels :meth:`find` finds the sandbox by. ``{}`` removes them."""
+        return dict(_object("set labels", self._request("PUT", "/labels", json={"labels": dict(labels)}))["labels"])
+
+    def delete(self, *, checkpoint: bool = False) -> Checkpoint | None:
+        """Stop and remove the sandbox. A sandbox that is already gone is not an error.
+
+        With ``checkpoint`` it is checkpointed first, and the checkpoint is returned for
+        :meth:`restore`.
+        """
+        params = {"checkpoint": "true"} if checkpoint else None
+        return _deleted(self.id, self._request("DELETE", "", params=params, timeout=LIFECYCLE_TIMEOUT))
 
     def close(self) -> None:
         """Close the connection this sandbox opened. The sandbox itself keeps running."""
@@ -1562,6 +1627,7 @@ class AsyncSandbox:
         secrets: Sequence[str] | None = None,
         egress_exit: str | None = None,
         env: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: AsyncTaritClient | None = None,
@@ -1579,6 +1645,7 @@ class AsyncSandbox:
                 secrets=secrets,
                 egress_exit=egress_exit,
                 env=env,
+                labels=labels,
                 vm_id=id,
                 options=options,
             )
@@ -1591,6 +1658,23 @@ class AsyncSandbox:
                 await opened.close()
             raise
         return cls(record["id"], opened, owns_client=owned, owns_vm=True)._configured(base_url, api_key)
+
+    @classmethod
+    async def find(
+        cls,
+        labels: Mapping[str, str] | None = None,
+        *,
+        client: AsyncTaritClient | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> list[SandboxInfo]:
+        opened, owned = cls._open(client, base_url, api_key)
+        try:
+            http = opened.raw.get_async_httpx_client()
+            return _infos("find sandboxes", await http.get("/v1/vms", params=_label_params(labels)))
+        finally:
+            if owned:
+                await opened.close()
 
     @classmethod
     async def connect(
@@ -1824,6 +1908,7 @@ class AsyncSandbox:
     async def set_secrets(self, secrets: Sequence[str]) -> list[str]:
         response = await self._request("PUT", "/secrets", json={"secrets": list(secrets)}, timeout=LIFECYCLE_TIMEOUT)
         return _names(_object("set secrets", response))
+
     async def egress_exit(self) -> str | None:
         exit_name: str | None = _object("get egress exit", await self._request("GET", "/egress-exit"))["exit"]
         return exit_name
@@ -1840,8 +1925,16 @@ class AsyncSandbox:
     async def set_env(self, env: Mapping[str, str]) -> dict[str, str]:
         return dict(_object("set env", await self._request("PUT", "/env", json={"env": dict(env)}))["env"])
 
-    async def delete(self) -> None:
-        _empty("delete sandbox", await self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)
+    async def labels(self) -> dict[str, str]:
+        return dict(_object("get labels", await self._request("GET", "/labels"))["labels"])
+
+    async def set_labels(self, labels: Mapping[str, str]) -> dict[str, str]:
+        response = await self._request("PUT", "/labels", json={"labels": dict(labels)})
+        return dict(_object("set labels", response)["labels"])
+
+    async def delete(self, *, checkpoint: bool = False) -> Checkpoint | None:
+        params = {"checkpoint": "true"} if checkpoint else None
+        return _deleted(self.id, await self._request("DELETE", "", params=params, timeout=LIFECYCLE_TIMEOUT))
 
     async def close(self) -> None:
         if self._owns_client:

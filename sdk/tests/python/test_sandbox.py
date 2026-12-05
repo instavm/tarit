@@ -689,6 +689,34 @@ class SandboxEnvTests(unittest.TestCase):
         self.assertEqual(server.bodies("PUT", f"{VM}/env"), [{"env": {}}])
 
 
+class SandboxLabelTests(unittest.TestCase):
+    def test_labels_find_sandboxes_and_delete_can_keep_a_checkpoint(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                "GET /v1/vms": json_response(200, [{**vm(), "labels": {"user": "u-1"}}]),
+                f"PUT {VM}/labels": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"DELETE {VM}": json_response(
+                    200, {"checkpoint": {"snapshot_id": str(SNAPSHOT), "name": "before delete"}}
+                ),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(labels={"user": "u-1"}, client=client)
+            found = Sandbox.find({"user": "u-1", "tier": "free"}, client=client)
+            self.assertEqual(sandbox.set_labels({}), {})
+            checkpoint = sandbox.delete(checkpoint=True)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"labels": {"user": "u-1"}}])
+        listing = next(request for request in server.requests if request.method == "GET")
+        self.assertEqual(listing.url.params.get_list("label"), ["user=u-1", "tier=free"])
+        self.assertEqual([(item.id, dict(item.labels)) for item in found], [(VM_ID, {"user": "u-1"})])
+        self.assertIsNotNone(checkpoint)
+        assert checkpoint is not None
+        self.assertEqual((checkpoint.id, checkpoint.name, checkpoint.source_vm_id), (SNAPSHOT, "before delete", VM_ID))
+        delete = server.requests[-1]
+        self.assertEqual(delete.url.params.get("checkpoint"), "true")
+
+
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):
     async def test_async_secrets_match_the_sync_ones(self) -> None:
         server = Server(

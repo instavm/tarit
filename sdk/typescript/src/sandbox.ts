@@ -48,6 +48,8 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   egressExit?: string;
   /** Variables for every command and shell in the sandbox. */
   env?: Record<string, string>;
+  /** Labels `Sandbox.find` finds it by. */
+  labels?: Record<string, string>;
   id?: string;
   /** Further create fields, such as `volumes`, sent as given. */
   options?: Record<string, unknown>;
@@ -239,6 +241,7 @@ export interface SandboxInfo {
   createdAt: string;
   updatedAt: string;
   startupPath?: string;
+  labels: Record<string, string>;
 }
 
 /** A command exited non-zero or ran out of time. `result` holds its output. */
@@ -352,6 +355,7 @@ function info(body: Json): SandboxInfo {
     createdAt: String(body.created_at),
     updatedAt: String(body.updated_at),
     ...(startupPath === undefined ? {} : { startupPath }),
+    labels: (body.labels as Record<string, string> | undefined) ?? {},
   };
 }
 
@@ -725,9 +729,22 @@ export class Sandbox {
     if (options.secrets?.length) body.secrets = [...options.secrets];
     if (options.egressExit !== undefined) body.egress_exit = options.egressExit;
     if (options.env !== undefined && Object.keys(options.env).length > 0) body.env = { ...options.env };
+    if (options.labels !== undefined && Object.keys(options.labels).length > 0) body.labels = { ...options.labels };
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
     return new Sandbox(String((await object("create sandbox", response, 201, 200)).id), link);
+  }
+
+  /** The tenant's sandboxes that carry every one of `labels`; all of them without. */
+  static async find(labels: Record<string, string> = {}, options: SandboxConnectionOptions = {}): Promise<SandboxInfo[]> {
+    const link = connection(options);
+    const url = new URLSearchParams(Object.entries(labels).map(([key, value]) => ["label", `${key}=${value}`]));
+    const query = url.toString();
+    const response = await send(link, "GET", query ? `/v1/vms?${query}` : "/v1/vms");
+    if (response.status !== 200) throw await failure("find sandboxes", response);
+    const body: unknown = await response.json();
+    if (!Array.isArray(body)) throw new TaritApiError("find sandboxes", response.status, "response is not a JSON array", body);
+    return body.map((item) => info(item as Json));
   }
 
   /** Attach to a sandbox that already exists. */
@@ -1044,9 +1061,37 @@ export class Sandbox {
     return (await object("set env", response)).env as Record<string, string>;
   }
 
-  /** Stop and remove the sandbox. A sandbox that is already gone is not an error. */
-  async delete(): Promise<void> {
-    await empty("delete sandbox", await this.request("DELETE", "", { timeoutMs: LIFECYCLE_TIMEOUT_MS }), 204, 404);
+  async labels(): Promise<Record<string, string>> {
+    return (await object("get labels", await this.request("GET", "/labels"))).labels as Record<string, string>;
+  }
+
+  /** Replace the labels `Sandbox.find` finds the sandbox by. `{}` removes them. */
+  async setLabels(labels: Record<string, string>): Promise<Record<string, string>> {
+    const response = await this.request("PUT", "/labels", { json: { labels } });
+    return (await object("set labels", response)).labels as Record<string, string>;
+  }
+
+  /**
+   * Stop and remove the sandbox. A sandbox that is already gone is not an error.
+   * With `checkpoint` it is checkpointed first, and the checkpoint is returned for `Sandbox.restore`.
+   */
+  async delete(options: { checkpoint?: boolean } = {}): Promise<Checkpoint | undefined> {
+    const response = await this.request("DELETE", "", {
+      timeoutMs: LIFECYCLE_TIMEOUT_MS,
+      ...(options.checkpoint ? { query: { checkpoint: true } } : {}),
+    });
+    if (response.status === 200) {
+      const checkpoint = (await object("delete sandbox", response)).checkpoint as Json;
+      return {
+        id: String(checkpoint.snapshot_id),
+        ...(text(checkpoint.name) === undefined ? {} : { name: String(checkpoint.name) }),
+        ...(text(checkpoint.parent_snapshot_id) === undefined ? {} : { parentId: String(checkpoint.parent_snapshot_id) }),
+        sourceVmId: this.id,
+        isHead: false,
+      };
+    }
+    await empty("delete sandbox", response, 204, 404);
+    return undefined;
   }
 }
 

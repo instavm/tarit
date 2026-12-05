@@ -16,6 +16,7 @@ mod gateway;
 mod idle;
 mod image;
 mod internal;
+mod labels;
 mod metrics;
 mod net;
 mod openapi;
@@ -830,6 +831,14 @@ async fn run_server(
         vm_env::seed_fleet(&fleet, &store, &owned)
             .await
             .context("publish this node's VM environments to the fleet")?;
+        let owned: Vec<_> = persisted_vms
+            .iter()
+            .filter(|vm| owned_vm_ids.contains(&vm.id))
+            .cloned()
+            .collect();
+        labels::seed_fleet(&fleet, &store, &owned)
+            .await
+            .context("publish this node's VM labels to the fleet")?;
         let fleet_sync = spawn_fleet_sync(
             Arc::clone(&fleet),
             Arc::clone(&store),

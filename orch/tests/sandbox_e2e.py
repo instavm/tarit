@@ -817,6 +817,37 @@ def stage_env(run: Run) -> None:
     run.refused(400, "a variable name that is not an identifier", lambda: sbx.set_env({"1BAD": "x"}))
 
 
+def stage_labels(run: Run) -> None:
+    tag = uuid.uuid4().hex[:12]
+    sbx = run.sandbox(labels={"e2e": tag, "role": "parent"})
+    run.check(sbx.labels() == {"e2e": tag, "role": "parent"}, "a sandbox starts with its labels", sbx.labels())
+    found = Sandbox.find({"e2e": tag}, client=run.client)
+    run.check([item.id for item in found] == [sbx.id], "find returns it by label", found)
+    run.check(dict(found[0].labels) == {"e2e": tag, "role": "parent"}, "with its labels", found)
+
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.labels() == sbx.labels(), "a fork inherits the labels", child.labels())
+    child.set_labels({"e2e": tag, "role": "child"})
+    by_role = Sandbox.find({"e2e": tag, "role": "child"}, client=run.client)
+    run.check([item.id for item in by_role] == [child.id], "every given label must match", by_role)
+    run.check(len(Sandbox.find({"e2e": tag}, client=run.client)) == 2, "a key alone matches both")
+    run.refused(400, "a label key with upper-case letters", lambda: sbx.set_labels({"Bad": "x"}))
+
+    child.run("echo kept > /root/kept")
+    checkpoint = child.delete(checkpoint=True)
+    run.sandboxes.remove(child)
+    run.need(checkpoint is not None, "a delete can keep a checkpoint", checkpoint)
+    assert checkpoint is not None
+    run.remember(checkpoint)
+    run.check(checkpoint.name == "before delete", "named for what it is", checkpoint)
+    run.check(child.id not in [item.id for item in Sandbox.find({"e2e": tag}, client=run.client)], "the VM is gone")
+    restored = Sandbox.restore(checkpoint, client=run.client)
+    run.adopt(restored)
+    shown = restored.run("cat /root/kept").stdout.strip()
+    run.check(shown == "kept", "and a new sandbox starts from the checkpoint", shown)
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "processes": stage_processes,
@@ -827,6 +858,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "idle": stage_idle,
     "events": stage_events,
     "env": stage_env,
+    "labels": stage_labels,
     "egress": stage_egress,
     "secrets": stage_secrets,
     "exits": stage_exits,
