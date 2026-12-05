@@ -283,6 +283,25 @@ components:
           minimum: 5
           maximum: 2592000
           description: Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
+        env:
+          type: object
+          additionalProperties:
+            type: string
+          description: Environment variables for every command and shell in the VM, as with `PUT /v1/vms/{id}/env`.
+    VmEnv:
+      type: object
+      additionalProperties: false
+      required: [env]
+      properties:
+        env:
+          type: object
+          maxProperties: 64
+          additionalProperties:
+            type: string
+          description: |
+            Names are letters, digits and `_`, not starting with a digit. The `export` statements they
+            make, quoting included, total at most 3 KiB.
+          example: { "CI": "1", "NODE_EXTRA_CA_CERTS": "/etc/tarit/egress-ca.pem" }
     VmVolumeAttachmentRequest:
       type: object
       additionalProperties: false
@@ -844,7 +863,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon, set_vm_env]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -2659,6 +2678,70 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ResolvedEgressPolicy"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/vms/{id}/env:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmEnv
+      summary: Show a VM's environment variables
+      responses:
+        "200":
+          description: The VM's variables; empty when it has none
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEnv"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmEnv
+      summary: Set a VM's environment variables
+      description: |
+        Replaces the variables given to every command started with `POST /v1/vms/{id}/exec` and to
+        every PTY and SSH shell opened afterwards. A command's own `env` wins over the VM's. Running
+        commands and shells keep what they had. An empty object removes them. Works on a hibernated VM
+        without waking it. A fork gets its source's variables.
+
+        taritd keeps the variables and adds them to each request; nothing is written into the guest.
+        They are not secret: the guest sees them and this API returns them.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VmEnv"
+      responses:
+        "200":
+          description: The VM's variables
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEnv"
+        "400":
+          description: Bad name or value, or too many or too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing or invalid API key
         "403":

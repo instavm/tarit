@@ -286,7 +286,7 @@ pub(crate) async fn exec_vm(
     headers: HeaderMap,
     Json(request): Json<ExecRequest>,
 ) -> Result<Response, ApiError> {
-    let (spec, timeout, stream) = request.into_spec()?;
+    let (mut spec, timeout, stream) = request.into_spec()?;
     let stream = stream || wants_event_stream(&headers);
     if stream && spec.background {
         return Err(bad_request("a background command cannot be streamed").into());
@@ -306,6 +306,7 @@ pub(crate) async fn exec_vm(
         .into());
     }
     let vm = running_local_vm(&state, vm_id, &identity).await?;
+    spec.env = crate::vm_env::merge(crate::vm_env::of_vm(&state, &vm).await?, &spec.env);
 
     let session = match AgentSession::open(&state, &vm, spec.to_open()).await {
         Ok(session) => session,

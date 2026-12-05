@@ -474,6 +474,83 @@ impl PostgresFleet {
         rows.iter().map(row_to_vm).collect()
     }
 
+    /// Replace a VM's environment variables for the whole fleet. An empty
+    /// map is kept as a row, so it overrides an older copy on some node.
+    pub async fn set_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), FleetError> {
+        self.write_vm_env(owner_key, vm_id, env, true).await
+    }
+
+    /// Publish a node's variables for a VM the fleet has none for. Used once
+    /// at startup for VMs given variables before they were kept in the fleet.
+    pub async fn seed_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), FleetError> {
+        self.write_vm_env(owner_key, vm_id, env, false).await
+    }
+
+    async fn write_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        env: &std::collections::BTreeMap<String, String>,
+        replace: bool,
+    ) -> Result<(), FleetError> {
+        let client = self.pool.get().await?;
+        let json = serde_json::to_string(env)
+            .map_err(|error| FleetError::Config(format!("encode VM env: {error}")))?;
+        client
+            .execute(
+                "INSERT INTO fleet_vm_env (vm_id, owner_key, env_json, updated_at)
+                 VALUES ($1, $2, $3, now())
+                 ON CONFLICT (vm_id) DO UPDATE SET env_json = EXCLUDED.env_json,
+                                                   updated_at = now()
+                 WHERE $4 AND fleet_vm_env.owner_key = EXCLUDED.owner_key",
+                &[&vm_id, &owner_key, &json, &replace],
+            )
+            .await?;
+        let row = client
+            .query_one(
+                "SELECT owner_key FROM fleet_vm_env WHERE vm_id = $1",
+                &[&vm_id],
+            )
+            .await?;
+        if row.get::<_, String>(0) != owner_key {
+            return Err(FleetError::Conflict(
+                "VM environment belongs to another tenant".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A VM's environment variables as the fleet has them, or `None` when the
+    /// fleet has no record of them.
+    pub async fn get_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, FleetError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT env_json FROM fleet_vm_env WHERE vm_id = $1 AND owner_key = $2",
+                &[&vm_id, &owner_key],
+            )
+            .await?;
+        row.map(|row| {
+            serde_json::from_str(&row.get::<_, String>(0))
+                .map_err(|error| FleetError::Config(format!("decode VM env: {error}")))
+        })
+        .transpose()
+    }
+
     pub async fn get_vm(&self, id: Uuid) -> Result<VmRecord, FleetError> {
         let client = self.pool.get().await?;
         let row = client
@@ -1974,6 +2051,8 @@ impl PostgresFleet {
                 &[&vm.id, &Timestamp::now().to_rfc3339()],
             )
             .await?;
+            tx.execute("DELETE FROM fleet_vm_env WHERE vm_id = $1", &[&vm.id])
+                .await?;
         }
         tx.execute(
             "DELETE FROM fleet_vms WHERE id = $1 AND created_at = $2",
@@ -3264,6 +3343,12 @@ impl PostgresFleet {
 }
 
 const FLEET_SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS fleet_vm_env (
+  vm_id UUID PRIMARY KEY,
+  owner_key TEXT NOT NULL,
+  env_json TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS fleet_hosts (
   host_id TEXT PRIMARY KEY,
   boot_session_id UUID,
@@ -4670,6 +4755,35 @@ mod tests {
             )
             .await?;
         result
+    }
+
+    #[tokio::test]
+    async fn vm_env_is_shared_by_the_fleet_and_owned_by_one_tenant() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL env test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let owner = format!("env-{}", Uuid::new_v4());
+        let vm = Uuid::new_v4();
+        let env = std::collections::BTreeMap::from([("MODE".to_owned(), "test".to_owned())]);
+        assert_eq!(fleet.get_vm_env(&owner, vm).await?, None);
+        fleet.set_vm_env(&owner, vm, &env).await?;
+        assert_eq!(fleet.get_vm_env(&owner, vm).await?, Some(env.clone()));
+        assert_eq!(fleet.get_vm_env("someone-else", vm).await?, None);
+        assert!(fleet.set_vm_env("someone-else", vm, &env).await.is_err());
+        // Clearing keeps a row, and a startup seed does not bring old values back.
+        fleet.set_vm_env(&owner, vm, &Default::default()).await?;
+        fleet.seed_vm_env(&owner, vm, &env).await?;
+        assert_eq!(
+            fleet.get_vm_env(&owner, vm).await?,
+            Some(Default::default())
+        );
+        let fresh = Uuid::new_v4();
+        fleet.seed_vm_env(&owner, fresh, &env).await?;
+        assert_eq!(fleet.get_vm_env(&owner, fresh).await?, Some(env));
+        Ok(())
     }
 
     #[tokio::test]

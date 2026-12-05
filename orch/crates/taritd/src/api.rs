@@ -833,6 +833,10 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/egress-policy/resolved",
             get(crate::egress_names::get_resolved_egress),
         )
+        .route(
+            "/v1/vms/{id}/env",
+            get(crate::vm_env::get_env).put(crate::vm_env::put_env),
+        )
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
             "/v1/shares/{id}",
@@ -2002,6 +2006,7 @@ async fn create_vm_impl(
     if let Some(secs) = req.idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    crate::vm_env::validate(&req.env)?;
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
     if let (Ok((_, created)), Some(egress)) = (&result, egress) {
@@ -3593,6 +3598,22 @@ async fn fork_vm(
             ) {
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's idle timeout");
+            }
+        }
+        // The environment comes from the fleet when the source runs on
+        // another node.
+        if let Some(source_owner) = source.owner_key.as_deref() {
+            if let Err(error) = crate::vm_env::inherit(
+                &state,
+                source_id,
+                source_owner,
+                child_id,
+                &identity.tenant,
+            )
+            .await
+            {
+                tracing::warn!(vm = %child_id, %error,
+                    "fork child did not inherit its source's environment");
             }
         }
         // The child descends from whatever snapshot its source did.
@@ -7302,6 +7323,7 @@ pub(crate) mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            env: Default::default(),
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -7997,6 +8019,7 @@ pub(crate) mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            env: Default::default(),
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),

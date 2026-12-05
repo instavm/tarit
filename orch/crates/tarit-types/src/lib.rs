@@ -889,6 +889,17 @@ pub struct CreateVmRequest {
     /// next request. Never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    /// Environment variables for every command and shell in the VM, as with
+    /// `PUT /v1/vms/{id}/env`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/env`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmEnv {
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// Shortest and longest idle timeout a VM can be given. Below the minimum a
@@ -1091,6 +1102,7 @@ pub mod audit_action {
     pub const CREATE_VOLUME: &str = "create_volume";
     pub const DELETE_VOLUME: &str = "delete_volume";
     pub const SET_BALLOON: &str = "set_balloon";
+    pub const SET_VM_ENV: &str = "set_vm_env";
 }
 
 /// Stable audit outcome values.

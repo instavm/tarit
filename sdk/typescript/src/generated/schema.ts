@@ -892,6 +892,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/vms/{id}/env": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Show a VM's environment variables */
+        get: operations["getVmEnv"];
+        /**
+         * Set a VM's environment variables
+         * @description Replaces the variables given to every command started with `POST /v1/vms/{id}/exec` and to
+         *     every PTY and SSH shell opened afterwards. A command's own `env` wins over the VM's. Running
+         *     commands and shells keep what they had. An empty object removes them. Works on a hibernated VM
+         *     without waking it. A fork gets its source's variables.
+         *
+         *     taritd keeps the variables and adds them to each request; nothing is written into the guest.
+         *     They are not secret: the guest sees them and this API returns them.
+         */
+        put: operations["putVmEnv"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/branches": {
         parameters: {
             query?: never;
@@ -1333,6 +1362,23 @@ export interface components {
             };
             /** @description Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`. */
             idle_timeout_secs?: number;
+            /** @description Environment variables for every command and shell in the VM, as with `PUT /v1/vms/{id}/env`. */
+            env?: {
+                [key: string]: string;
+            };
+        };
+        VmEnv: {
+            /**
+             * @description Names are letters, digits and `_`, not starting with a digit. The `export` statements they
+             *     make, quoting included, total at most 3 KiB.
+             * @example {
+             *       "CI": "1",
+             *       "NODE_EXTRA_CA_CERTS": "/etc/tarit/egress-ca.pem"
+             *     }
+             */
+            env: {
+                [key: string]: string;
+            };
         };
         VmVolumeAttachmentRequest: {
             /** Format: uuid */
@@ -1693,7 +1739,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon" | "set_vm_env";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -4565,6 +4611,119 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ResolvedEgressPolicy"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmEnv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's variables; empty when it has none */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEnv"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putVmEnv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VmEnv"];
+            };
+        };
+        responses: {
+            /** @description The VM's variables */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEnv"];
+                };
+            };
+            /** @description Bad name or value, or too many or too large */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
             /** @description Missing or invalid API key */

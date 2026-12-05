@@ -39,6 +39,8 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   idleTimeoutSecs?: number;
   /** What the sandbox may reach: `"pypi.org:443"`, `"10.0.0.0/8"`, `"1.1.1.1:53/udp"`. Nothing, when omitted. */
   egress?: readonly string[];
+  /** Variables for every command and shell in the sandbox. */
+  env?: Record<string, string>;
   id?: string;
   /** Further create fields, such as `volumes`, sent as given. */
   options?: Record<string, unknown>;
@@ -512,6 +514,7 @@ export class Sandbox {
     if (options.image !== undefined) body.image = options.image;
     if (options.idleTimeoutSecs !== undefined) body.idle_timeout_secs = options.idleTimeoutSecs;
     if (options.egress !== undefined) body.egress = { allowlist: [...options.egress] };
+    if (options.env !== undefined && Object.keys(options.env).length > 0) body.env = { ...options.env };
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
     return new Sandbox(String((await object("create sandbox", response, 201, 200)).id), link);
@@ -748,6 +751,17 @@ export class Sandbox {
       await response.body?.cancel().catch(() => undefined);
     }
     return this.egress();
+  }
+
+  /** Variables given to every command and shell in the sandbox. */
+  async env(): Promise<Record<string, string>> {
+    return (await object("get env", await this.request("GET", "/env"))).env as Record<string, string>;
+  }
+
+  /** Replace them. Commands and shells started afterwards get the new ones; `{}` removes them. */
+  async setEnv(env: Record<string, string>): Promise<Record<string, string>> {
+    const response = await this.request("PUT", "/env", { json: { env } });
+    return (await object("set env", response)).env as Record<string, string>;
   }
 
   /** Stop and remove the sandbox. A sandbox that is already gone is not an error. */

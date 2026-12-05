@@ -457,6 +457,23 @@ class SandboxEgressTests(unittest.TestCase):
         self.assertEqual(len(server.bodies("PUT", f"{VM}/egress-policy")), 1)
 
 
+class SandboxEnvTests(unittest.TestCase):
+    def test_env_is_sent_at_create_and_can_be_replaced(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"PUT {VM}/env": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"GET {VM}/env": json_response(200, {"env": {"CI": "1"}}),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(env={"CI": "1"}, client=client)
+            self.assertEqual(sandbox.env(), {"CI": "1"})
+            self.assertEqual(sandbox.set_env({}), {})
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"env": {"CI": "1"}}])
+        self.assertEqual(server.bodies("PUT", f"{VM}/env"), [{"env": {}}])
+
+
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_async_sandbox_has_the_same_behaviour(self) -> None:
         body = sse(
