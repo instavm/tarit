@@ -1124,7 +1124,7 @@ Status codes: `200`, `401`, `403`, `404`, `500`.
 
 Run a command in a VM and return its output, or stream it. This is the endpoint to use for new integrations; `POST /v1/execute` remains for callers that depend on execution records.
 
-Differences from `/v1/execute`: the command takes an environment, a working directory, a user and standard input; standard output and error are separate; output can be streamed; a command can be started in the background; any number of commands run in one VM at once (up to `TARIT_AGENT_SESSIONS_PER_VM`, default 32); and a running command does not block a snapshot, fork or hibernate of the VM. A hibernated VM is woken first. No execution record is stored.
+Differences from `/v1/execute`: the command takes an environment, a working directory, a user and standard input; standard output and error are separate; output can be streamed; a command can be started in the background; any number of commands run in one VM at once (up to `TARIT_AGENT_SESSIONS_PER_VM`, default 32); and a running command does not block a snapshot, fork or hibernate of the VM. A hibernated VM is woken first. taritd stores no execution record; the guest keeps one for a background command.
 
 Request. Every field is optional except that exactly one of `command` and `argv` is given:
 
@@ -1149,7 +1149,7 @@ Request. Every field is optional except that exactly one of `command` and `argv`
 - `timeout_ms` defaults to `30000`, at most `3600000`. A buffered request must also fit the API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default `180000`); a streamed or background one need not.
 - The command leads its own process group. The whole group is killed on timeout, or when a streaming client disconnects.
 - After the command exits, output from processes it left running is collected until they are quiet for 250 ms, at most 2 s. `server &` therefore returns, but the server is killed with the group when the request ends. To leave a process running, set `background`.
-- `background: true` returns as soon as the command has started, with `pid` set and `exit_code: null`. Its output is appended to `log_path`, or discarded. It takes no standard input, is not subject to `timeout_ms`, and is not counted against the per-VM limit once started.
+- `background: true` returns as soon as the command has started, with `pid` and `exec_id` set and `exit_code: null`. It takes no standard input, is not subject to `timeout_ms`, and is not counted against the per-VM limit once started. The guest keeps its exit code and the newest 1 MiB of each output stream; read them with [background commands](#background-commands-v1vmsidexecexec_id). `log_path` also appends its output to that file. With a guest agent that predates tracked commands, the command runs untracked and `exec_id` is `null`.
 
 Response `200`, buffered:
 
@@ -1196,9 +1196,51 @@ Status codes:
 | `404` | VM not found, or `cwd` does not exist. |
 | `409` | VM is not running and could not be woken, or it runs on another node. |
 | `422` | The image's guest agent predates this endpoint. |
-| `429` | The VM already runs its limit of concurrent commands and file transfers. |
+| `429` | The VM already runs its limit of concurrent commands and file transfers, or a background command would exceed the 256 records the guest keeps. |
 
 Exec and file requests are served by the node that runs the VM and are not forwarded between fleet nodes; a request to another node returns `409`.
+
+### Background commands: `/v1/vms/{id}/exec/{exec_id}`
+
+A command started with `background: true` is tracked by the guest agent under its `exec_id`. The record lives in the guest's `/run` (tmpfs), not in taritd, so it survives a taritd restart and a hibernation and wake, and a fork of the VM gets its own copy of the record and of the running command. A reboot of the guest clears it. The guest keeps every running command and the 64 most recently finished ones.
+
+| Request | Does |
+| --- | --- |
+| `GET /v1/vms/{id}/exec` | `{"commands": [ExecInfo, ...]}`, oldest first. |
+| `GET /v1/vms/{id}/exec/{exec_id}?wait_ms=` | `ExecInfo`. With `wait_ms` (at most `60000`), answers once the command ends or the wait is over. |
+| `GET /v1/vms/{id}/exec/{exec_id}/output?stdout_offset=&stderr_offset=&max_bytes=&wait_ms=` | Output from byte offsets, at most `max_bytes` (default 1 MiB, at most 4 MiB) of each stream. With `wait_ms`, waits for output past the offsets or for the end. |
+| `POST /v1/vms/{id}/exec/{exec_id}/kill` | Signal the command's process group: `{"signal": "TERM"}` or a number; `KILL` when the body is empty. `204`; `409` once the command has ended. |
+| `DELETE /v1/vms/{id}/exec/{exec_id}` | Kill the group if the command runs, then remove the record. `204`. |
+
+`ExecInfo`:
+
+```json
+{
+  "exec_id": "4f0c…",
+  "pid": 1287,
+  "status": "exited",
+  "exit_code": 0,
+  "started_at": "2026-12-04T10:00:00.120Z",
+  "ended_at": "2026-12-04T10:03:12.004Z",
+  "command": "npm test",
+  "argv": null,
+  "stdout_bytes": 48211,
+  "stderr_bytes": 0
+}
+```
+
+`status` is `running`, `exited`, or `lost` when the guest process that watched the command died without recording its end (for example, killed by the guest's OOM killer). Times are by the guest's clock.
+
+The output response carries `exec` (an `ExecInfo`), `stdout` and `stderr`, and for each stream `*_offset` (where the returned text starts) and `*_next_offset` (the offset to ask for next). `complete` is true once the command has ended and the response reaches the end of both streams. Each stream keeps its newest 1 MiB; older bytes are dropped but offsets do not move, so a read from a dropped offset starts at the oldest kept byte and says so in `*_offset`. While the command runs, a UTF-8 character cut at the end is left for the next read.
+
+To follow a command, call the output endpoint with `wait_ms` and the previous `*_next_offset` values until `complete` is true:
+
+```sh
+curl -H "X-API-Key: $KEY" \
+  "http://127.0.0.1:8080/v1/vms/$VM/exec/$EXEC/output?stdout_offset=0&stderr_offset=0&wait_ms=30000"
+```
+
+A wait holds an API request slot and ends 5 s before the API request deadline. These requests wake a hibernated VM, count as use of the VM for the idle timeout while they run, are served only by the node that runs the VM (`409` elsewhere), and need a guest agent with tracked commands (`422` otherwise). A command running in the guest does not by itself count as use: a VM whose only activity is a background command can still hibernate when idle, and the command resumes on wake.
 
 ### Files: `/v1/vms/{id}/files`
 

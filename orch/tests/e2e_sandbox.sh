@@ -2,7 +2,7 @@
 # Real-KVM check of the sandbox API: starts a throwaway single-node taritd and
 # runs tests/sandbox_e2e.py against it through the Python SDK.
 #
-# Stages: exec, files, checkpoints (snapshot tree and rollback), fork (one and
+# Stages: exec, processes (background commands), files, checkpoints (snapshot tree and rollback), fork (one and
 # several), hibernate, idle (hibernate when unused), and with networking, egress
 # by host name.
 #

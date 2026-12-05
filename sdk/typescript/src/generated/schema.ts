@@ -298,7 +298,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * List background commands
+         * @description Every background command the guest still keeps a record of, oldest first. The guest keeps every running command and the 64 most recently finished ones. A hibernated VM is woken first.
+         */
+        get: operations["listVmExecs"];
         put?: never;
         /**
          * Run a command in a VM
@@ -319,6 +323,72 @@ export interface paths {
          *     (at most 2 seconds), so `server &` returns promptly; use `background` to start a long-lived process.
          */
         post: operations["execVm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/exec/{exec_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a background command
+         * @description The command's status and exit code. With `wait_ms`, the answer comes once the command ends or the wait is over, whichever is first.
+         */
+        get: operations["getVmExec"];
+        put?: never;
+        post?: never;
+        /**
+         * Remove a background command
+         * @description Kills the command's process group if it still runs, then removes its record and output.
+         */
+        delete: operations["deleteVmExec"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/exec/{exec_id}/output": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a background command's output
+         * @description Standard output and standard error from the given byte offsets, with the command's status. Pass the returned `*_next_offset` values to the next call to read on from where this one ended; with `wait_ms`, a call waits for output past the offsets or for the command to end. Stop when `complete` is true.
+         *
+         *     Each stream keeps its newest 1 MiB. When the bytes at an offset have been dropped, the response starts at the oldest byte still kept and says so in `*_offset`.
+         */
+        get: operations["getVmExecOutput"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/exec/{exec_id}/kill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Signal a background command
+         * @description Sends a signal, `KILL` unless the body names another, to the command's process group. The body may be left out.
+         */
+        post: operations["killVmExec"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1590,10 +1660,12 @@ export interface components {
             gid?: number;
             /**
              * @description Start the command and return once it is running, without waiting for it. It keeps running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be streamed.
+             *
+             *     The response carries an `exec_id`. Use it with `/v1/vms/{id}/exec/{exec_id}` to wait for the command, read its exit code and output, signal it or remove it. The guest keeps that record, so it is still there after the VM hibernates and wakes, and a fork of the VM gets a copy.
              * @default false
              */
             background: boolean;
-            /** @description Absolute path a background command's output is appended to. Discarded when absent. Only with `background`. */
+            /** @description Absolute path a background command's output is also appended to. Only with `background`. */
             log_path?: string;
             /**
              * @description Send output as server-sent events while the command runs. `Accept: text/event-stream` selects the same.
@@ -1615,6 +1687,68 @@ export interface components {
             pid: number | null;
             /** @description The command ran past `timeout_ms` and was killed. Output it produced before that is still returned. */
             timed_out: boolean;
+            /** @description Id of a background command, for `/v1/vms/{id}/exec/{exec_id}`. `null` for a command that ran to completion, and for a background command in a VM whose guest agent predates tracked commands. */
+            exec_id?: string | null;
+        };
+        ExecInfo: {
+            exec_id: string;
+            /** @description Process id in the guest. The command leads its own process group, which has the same id. */
+            pid: number;
+            /**
+             * @description `lost` means the guest process that watched the command died without recording how it ended, for example at the hands of the guest's OOM killer.
+             * @enum {string}
+             */
+            status: "running" | "exited" | "lost";
+            /** @description Exit status, or 128 plus the signal number if a signal ended it. `null` until the command has exited. */
+            exit_code: number | null;
+            /**
+             * Format: date-time
+             * @description Start time by the guest's clock.
+             */
+            started_at: string;
+            /** Format: date-time */
+            ended_at: string | null;
+            /** @description The command line, cut to 4096 bytes. `null` when the command was given as `argv`. */
+            command: string | null;
+            /** @description The argument vector, as far as its first 4096 bytes go. `null` when the command was given as `command`. */
+            argv: string[] | null;
+            /**
+             * Format: int64
+             * @description Bytes written to standard output so far, including bytes no longer kept.
+             */
+            stdout_bytes: number;
+            /** Format: int64 */
+            stderr_bytes: number;
+        };
+        ExecList: {
+            /** @description Oldest first. */
+            commands: components["schemas"]["ExecInfo"][];
+        };
+        ExecOutput: {
+            exec: components["schemas"]["ExecInfo"];
+            /** @description Standard output from `stdout_offset`, with bytes that are not UTF-8 replaced by U+FFFD. While the command runs, a character cut at the end is left for the next read. */
+            stdout: string;
+            stderr: string;
+            /**
+             * Format: int64
+             * @description Byte offset where `stdout` starts. Later than the offset asked for when those bytes were already dropped; each stream keeps its newest 1 MiB.
+             */
+            stdout_offset: number;
+            /**
+             * Format: int64
+             * @description The `stdout_offset` to ask for next.
+             */
+            stdout_next_offset: number;
+            /** Format: int64 */
+            stderr_offset: number;
+            /** Format: int64 */
+            stderr_next_offset: number;
+            /** @description The command has ended and this response reaches the end of both streams. */
+            complete: boolean;
+        };
+        ExecKillRequest: {
+            /** @description Signal to send to the command's process group, as a number or a name such as `TERM`. Defaults to `KILL`. */
+            signal?: number | ("HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "CONT" | "STOP");
         };
         FileEntry: {
             /** @description Name within the listed directory. Empty in a stat result. */
@@ -1693,7 +1827,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "signal_exec" | "remove_exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -2591,6 +2725,63 @@ export interface operations {
             };
         };
     };
+    listVmExecs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The commands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecList"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     execVm: {
         parameters: {
             query?: never;
@@ -2658,8 +2849,271 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32), or a background command would exceed the 256 records the guest keeps */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmExec: {
+        parameters: {
+            query?: {
+                /** @description Wait up to this long for the command to end. The wait also stops 5 seconds before the server's API request deadline. */
+                wait_ms?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The command */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecInfo"];
+                };
+            };
+            /** @description `wait_ms` is out of range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or command not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteVmExec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or command not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmExecOutput: {
+        parameters: {
+            query?: {
+                stdout_offset?: number;
+                stderr_offset?: number;
+                /** @description Most bytes of each stream to return. */
+                max_bytes?: number;
+                /** @description Wait up to this long for output past the offsets, or for the command to end. The wait also stops 5 seconds before the server's API request deadline. */
+                wait_ms?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The output */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecOutput"];
+                };
+            };
+            /** @description `max_bytes` or `wait_ms` is out of range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or command not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    killVmExec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ExecKillRequest"];
+            };
+        };
+        responses: {
+            /** @description The signal was sent */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown signal */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or command not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The command has already ended, the VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

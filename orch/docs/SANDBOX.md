@@ -77,13 +77,30 @@ api -N -H 'Accept: text/event-stream' -d '{"command":"for i in 1 2 3; do echo $i
 
 Leaving the loop, or closing the connection, kills the command.
 
-A process that should outlive the request:
+A command that should outlive the request runs in the background. The guest
+keeps its exit code and the newest 1 MiB of each output stream, so you can come
+back to it later, from another program, after the sandbox hibernated and woke,
+or in a fork:
 
 ```python
-pid = sbx.spawn("python3 -m http.server 8000", cwd="/work", log_path="/tmp/http.log")
-print(sbx.files.read_text("/tmp/http.log"))
-sbx.run(f"kill {pid}")
+build = sbx.start("make -j4", cwd="/work")
+for chunk in build.logs():                 # until it ends and all output is read
+    print(chunk.data, end="")
+print(build.wait().exit_code)
+
+server = sbx.start("python3 -m http.server 8000", cwd="/work")
+same = sbx.process(server.id)              # a handle from the id alone
+same.kill("TERM")
+[(p.id, p.status, p.exit_code) for p in sbx.processes()]
 ```
+
+```sh
+EXEC=$(api -d '{"command":"sleep 5; echo done","background":true}' "$TARIT_URL/v1/vms/$VM/exec" | jq -r .exec_id)
+api "$TARIT_URL/v1/vms/$VM/exec/$EXEC?wait_ms=30000"
+api "$TARIT_URL/v1/vms/$VM/exec/$EXEC/output"
+```
+
+`spawn` starts a command the same way and returns only its pid.
 
 ## Files
 
@@ -247,8 +264,8 @@ sudo TARIT_TEST_KEEP_DIR=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sand
 ```
 
 It prints one line per check and ends with `SANDBOX_E2E_PASS` or
-`SANDBOX_E2E_FAIL` and the failed checks. The stages are `exec`, `files`,
-`checkpoints`, `fork`, `hibernate`, `idle` and `egress`.
+`SANDBOX_E2E_FAIL` and the failed checks. The stages are `exec`, `processes`,
+`files`, `checkpoints`, `fork`, `hibernate`, `idle` and `egress`.
 
 To run the same checks against a node that is already up:
 
@@ -267,3 +284,7 @@ TARIT_URL=... TARIT_API_KEY=... uv run --project sdk/python python orch/tests/sa
   restored from a snapshot or branch.
 - A buffered `exec` cannot run longer than `TARIT_API_REQUEST_TIMEOUT_MS`
   (180 s). Stream it or start it in the background.
+- A background command does not by itself count as use of the sandbox: one
+  whose only activity is a background command hibernates when its idle timeout
+  passes, and the command carries on after the wake. Reading its status or
+  output counts as use.

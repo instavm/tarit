@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use tarit_proto::agent::{
     decode_u32, decode_u64, SessionError, SessionOp, SessionOpen, FIELD_ARG, FIELD_COMMAND,
-    FIELD_CWD, FIELD_ENV, FIELD_FLAGS, FIELD_GID, FIELD_PATH, FIELD_UID, FLAG_DETACH, FLAG_STDIN,
-    FRAME_DATA, FRAME_END, FRAME_ERR, FRAME_ERROR, FRAME_EXIT, FRAME_OK, FRAME_OPEN, FRAME_OUT,
-    FRAME_STARTED, MAX_SESSION_FRAME_LEN, SESSION_CHUNK_LEN,
+    FIELD_CWD, FIELD_ENV, FIELD_EXEC_ID, FIELD_FLAGS, FIELD_GID, FIELD_PATH, FIELD_UID,
+    FLAG_DETACH, FLAG_STDIN, FRAME_DATA, FRAME_END, FRAME_ERR, FRAME_ERROR, FRAME_EXIT, FRAME_OK,
+    FRAME_OPEN, FRAME_OUT, FRAME_STARTED, MAX_SESSION_FRAME_LEN, SESSION_CHUNK_LEN,
 };
 use tarit_types::{OrchError, VmRecord};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -37,7 +37,9 @@ const EXEC_EVENT_BUFFER: usize = 64;
 // the host this daemon was built for.
 const EPERM: u32 = 1;
 const ENOENT: u32 = 2;
+const ESRCH: u32 = 3;
 const E2BIG: u32 = 7;
+const EAGAIN: u32 = 11;
 const EACCES: u32 = 13;
 const EEXIST: u32 = 17;
 const ENOTDIR: u32 = 20;
@@ -176,7 +178,11 @@ pub(crate) fn guest_error(payload: &[u8]) -> OrchError {
     match error.errno {
         ENOENT => OrchError::NotFound(message),
         EPERM | EACCES => OrchError::Forbidden(message),
-        EEXIST | ENOTEMPTY | EROFS => OrchError::Conflict(message),
+        EEXIST | ENOTEMPTY | EROFS | ESRCH => OrchError::Conflict(message),
+        EAGAIN => OrchError::Overloaded {
+            message,
+            retry_after_secs: 1,
+        },
         ENOTDIR | EISDIR | EINVAL | ENAMETOOLONG | E2BIG | ELOOP => OrchError::BadRequest(message),
         ENOSPC | ENOSYS => OrchError::Unprocessable(message),
         // No errno: the VMM or the agent refused the session itself.
@@ -272,11 +278,22 @@ pub(crate) struct ExecSpec {
     pub(crate) background: bool,
     /// Where a background command's output goes. Discarded when absent.
     pub(crate) log_path: Option<String>,
+    /// Track a background command under this id, so its status and output
+    /// can be read later. See [`SessionOp::ExecStart`].
+    pub(crate) exec_id: Option<String>,
 }
 
 impl ExecSpec {
     pub(crate) fn to_open(&self) -> SessionOpen {
-        let mut open = SessionOpen::new(SessionOp::Exec);
+        let tracked = self.background && self.exec_id.is_some();
+        let mut open = SessionOpen::new(if tracked {
+            SessionOp::ExecStart
+        } else {
+            SessionOp::Exec
+        });
+        if let (true, Some(id)) = (tracked, &self.exec_id) {
+            open = open.text(FIELD_EXEC_ID, id);
+        }
         if let Some(command) = &self.command {
             open = open.text(FIELD_COMMAND, command);
         }
@@ -294,7 +311,9 @@ impl ExecSpec {
             flags |= FLAG_STDIN;
         }
         if self.background {
-            flags |= FLAG_DETACH;
+            if !tracked {
+                flags |= FLAG_DETACH;
+            }
             if let Some(path) = &self.log_path {
                 open = open.text(FIELD_PATH, path);
             }
@@ -316,12 +335,21 @@ impl ExecSpec {
 /// `Failed` are final.
 #[derive(Debug)]
 pub(crate) enum ExecEvent {
-    Started { pid: u32 },
+    Started {
+        pid: u32,
+    },
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
-    Exited { exit_code: i32, duration_ms: u64 },
-    TimedOut { duration_ms: u64 },
+    Exited {
+        exit_code: i32,
+        duration_ms: u64,
+    },
+    TimedOut {
+        duration_ms: u64,
+    },
     Failed(OrchError),
+    /// The agent does not know tracked commands and started nothing.
+    TrackingUnsupported,
 }
 
 /// Run the session's command and report its progress on the returned
@@ -339,6 +367,7 @@ pub(crate) fn spawn_exec(
         spec.stdin.clone()
     };
     let background = spec.background;
+    let tracked = spec.background && spec.exec_id.is_some();
     tokio::spawn(async move {
         let AgentSession {
             mut reader,
@@ -386,8 +415,13 @@ pub(crate) fn spawn_exec(
                     None => break Some(malformed("EXIT")),
                 },
                 Ok(Some((FRAME_ERROR, payload))) => {
-                    break Some(ExecEvent::Failed(guest_error(&payload)))
+                    if tracked && !got_reply && SessionError::decode(&payload).errno == ENOSYS {
+                        break Some(ExecEvent::TrackingUnsupported);
+                    }
+                    break Some(ExecEvent::Failed(guest_error(&payload)));
                 }
+                // A tracked command's start ends with OK once it runs.
+                Ok(Some((FRAME_OK, _))) if tracked && got_reply => break None,
                 Ok(Some(_)) => continue,
                 // A background command's session ends once it has started.
                 Ok(None) if background && got_reply => break None,
