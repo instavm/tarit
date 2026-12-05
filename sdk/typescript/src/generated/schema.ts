@@ -1339,6 +1339,18 @@ export interface components {
             volume_id: string;
             /** @enum {string} */
             mode: "read_only" | "read_write";
+            /**
+             * @description Mount the volume at this absolute path in the guest once the VM runs (read-only for a
+             *     `read_only` attachment). The create fails, and leaves no VM, if the mount fails.
+             * @example /workspace
+             */
+            mount_path?: string;
+            /**
+             * @description With `mount_path`, make this filesystem first when `blkid` finds none on the volume, as on
+             *     a new volume. A volume that has one is mounted as it is. Needs `read_write`.
+             * @enum {string}
+             */
+            format?: "ext4";
         };
         VolumeCapabilities: {
             read_only_many: boolean;
@@ -1427,6 +1439,13 @@ export interface components {
              * @enum {string}
              */
             provider: "local_block" | "nfs_v4_1_block";
+            /**
+             * Format: uuid
+             * @description Start as a copy of this volume of the same tenant and provider, for a provider whose
+             *     `clones` capability is true. No VM may have the source attached, so the copy is of one
+             *     instant; `size_bytes` must be the source's size. Refused with `409` while it is attached.
+             */
+            source_volume_id?: string;
         };
         RestoreRequest: {
             /** @description Grow guest-visible RAM to this total within the snapshot reserved maximum. Requires a live hotplug-ready snapshot; shrinking is rejected. */

@@ -808,6 +808,10 @@ pub struct CreateVolumeRequest {
     pub size_bytes: u64,
     #[serde(default = "default_local_block_provider")]
     pub provider: String,
+    /// Start as a copy of this volume of the same tenant, which no VM may
+    /// have attached. `size_bytes` must be its size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_volume_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -839,6 +843,12 @@ impl VolumeAttachmentMode {
 pub struct VmVolumeAttachmentRequest {
     pub volume_id: Uuid,
     pub mode: VolumeAttachmentMode,
+    /// Mount the volume here in the guest once the VM runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<String>,
+    /// Make this filesystem first if the volume has none. Only `ext4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

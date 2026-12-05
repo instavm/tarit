@@ -294,6 +294,18 @@ components:
         mode:
           type: string
           enum: [read_only, read_write]
+        mount_path:
+          type: string
+          description: |
+            Mount the volume at this absolute path in the guest once the VM runs (read-only for a
+            `read_only` attachment). The create fails, and leaves no VM, if the mount fails.
+          example: /workspace
+        format:
+          type: string
+          enum: [ext4]
+          description: |
+            With `mount_path`, make this filesystem first when `blkid` finds none on the volume, as on
+            a new volume. A volume that has one is mounted as it is. Needs `read_write`.
     VolumeCapabilities:
       type: object
       additionalProperties: false
@@ -435,6 +447,13 @@ components:
           type: string
           enum: [local_block, nfs_v4_1_block]
           default: local_block
+        source_volume_id:
+          type: string
+          format: uuid
+          description: |
+            Start as a copy of this volume of the same tenant and provider, for a provider whose
+            `clones` capability is true. No VM may have the source attached, so the copy is of one
+            instant; `size_bytes` must be the source's size. Refused with `409` while it is attached.
     RestoreRequest:
       type: object
       required: [snapshot_id]

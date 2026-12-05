@@ -28,6 +28,7 @@ mod shares;
 mod ssh_keys;
 mod supervisor;
 mod usage;
+mod volume_mounts;
 mod volume_provider;
 mod warmpool;
 

@@ -1475,6 +1475,44 @@ pub(crate) fn volume_fleet_err(error: tarit_fleet::FleetError) -> OrchError {
     }
 }
 
+async fn read_volume(state: &AppState, owner: &str, id: Uuid) -> Result<VolumeRecord, OrchError> {
+    let found = match &state.fleet {
+        Some(fleet) => fleet
+            .get_volume(owner, id)
+            .await
+            .map_err(volume_fleet_err)?,
+        None => state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock".into()))?
+            .get_volume(owner, id)
+            .map_err(store_err)?,
+    };
+    Ok(found)
+}
+
+/// A volume can be copied only while no VM has it attached.
+async fn ensure_unattached(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
+    let attachments = match &state.fleet {
+        Some(fleet) => fleet
+            .volume_attachment_count(owner, id)
+            .await
+            .map_err(volume_fleet_err)?,
+        None => state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock".into()))?
+            .volume_attachment_count(owner, id)
+            .map_err(store_err)?,
+    };
+    if attachments > 0 {
+        return Err(OrchError::Conflict(format!(
+            "volume {id} is attached to a VM; delete the VM, or use a checkpoint of it, before copying it"
+        )));
+    }
+    Ok(())
+}
+
 async fn create_volume(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
@@ -1495,6 +1533,35 @@ async fn create_volume(
         .into());
     }
     let id = request.id.unwrap_or_else(Uuid::new_v4);
+    let source = match request.source_volume_id {
+        Some(source_id) => {
+            let source = read_volume(&state, &identity.tenant, source_id).await?;
+            if source.provider != request.provider {
+                return Err(OrchError::BadRequest(format!(
+                    "a clone uses its source's provider, {:?}",
+                    source.provider
+                ))
+                .into());
+            }
+            if source.size_bytes != request.size_bytes {
+                return Err(OrchError::BadRequest(format!(
+                    "a clone has its source's size, {} bytes",
+                    source.size_bytes
+                ))
+                .into());
+            }
+            if source.status != VolumeStatus::Available {
+                return Err(OrchError::Conflict(format!(
+                    "volume {source_id} is {}, not available",
+                    source.status.as_str()
+                ))
+                .into());
+            }
+            ensure_unattached(&state, &identity.tenant, source_id).await?;
+            Some(source_id)
+        }
+        None => None,
+    };
     let provider = crate::volume_provider::open(&state.config, &request.provider)?;
     let placement = crate::volume_provider::placement(&state.config, &request.provider)?;
     let capabilities = provider.capabilities();
@@ -1553,9 +1620,22 @@ async fn create_volume(
     }
 
     let size_bytes = persisted.size_bytes;
-    let provider_result = tokio::task::spawn_blocking(move || provider.create(id, size_bytes))
-        .await
-        .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")))?;
+    let mut provider_result = tokio::task::spawn_blocking(move || match source {
+        Some(source) => provider.clone_volume(source, id, size_bytes),
+        None => provider.create(id, size_bytes),
+    })
+    .await
+    .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")))?;
+    // A VM that attached the source while it was copied may have written to
+    // it; that copy is not a point-in-time copy, so it is not kept.
+    if let (Ok(_), Some(source)) = (&provider_result, source) {
+        if let Err(error) = ensure_unattached(&state, &identity.tenant, source).await {
+            let provider = crate::volume_provider::open(&state.config, &request.provider)?;
+            let _ = tokio::task::spawn_blocking(move || provider.delete(id)).await;
+            provider_result = Err(tarit_volume::VolumeError::Busy);
+            tracing::warn!(volume = %id, %source, %error, "volume clone discarded: its source was attached during the copy");
+        }
+    }
     let record = match provider_result {
         Ok(_) => {
             let authoritative = if persisted.status == VolumeStatus::Available {
@@ -2002,6 +2082,7 @@ async fn create_vm_impl(
     if let Some(secs) = req.idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    crate::volume_mounts::validate(&req.volumes)?;
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
     if let (Ok((_, created)), Some(egress)) = (&result, egress) {
