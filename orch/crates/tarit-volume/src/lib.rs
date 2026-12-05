@@ -525,7 +525,8 @@ fn copy_sparse(from: &File, to: &File, len: u64) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         // FICLONE: the whole file as shared extents, on btrfs and XFS.
-        const FICLONE: libc::c_ulong = 0x4004_9409;
+        // The request type is c_ulong on glibc and c_int on musl.
+        const FICLONE: libc::Ioctl = 0x4004_9409;
         // SAFETY: both descriptors are open files this function borrows.
         if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) } == 0 {
             return Ok(());
