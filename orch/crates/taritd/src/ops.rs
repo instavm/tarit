@@ -1710,13 +1710,30 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     }
     let secrets = req.secrets.clone();
     let egress_exit = req.egress_exit.clone();
+    // The exit is the network's from its first packet: recorded before the
+    // VM boots, so its TAP is set up with the exit's NAT rule. A create with
+    // an exit is never served from the warm pool, whose VMs already have a
+    // network.
     if let Some(exit) = &egress_exit {
-        crate::egress_exits::address(&state, exit)?;
+        let address = crate::egress_exits::address(&state, exit)?;
+        let supervisor = Arc::clone(&state.supervisor);
+        tokio::task::spawn_blocking(move || supervisor.set_exit(id, Some(address)))
+            .await
+            .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
     }
-    let record = run_supervised_lifecycle(&state, id, move |task| async move {
+    let created = run_supervised_lifecycle(&state, id, move |task| async move {
         create_local_owned(&worker_state, &req, id, &task).await
     })
-    .await?;
+    .await;
+    let record = match created {
+        Ok(record) => record,
+        Err(error) => {
+            if egress_exit.is_some() {
+                let _ = state.supervisor.set_exit(id, None);
+            }
+            return Err(error);
+        }
+    };
     // The policy lives on the node that runs the VM, which is this one
     // whether the request arrived here or was placed here by a peer.
     if let (Some(secs), Some(owner)) = (idle_timeout_secs, record.owner_key.as_deref()) {
@@ -1802,7 +1819,11 @@ async fn warm_pool_spawn_config(
     state: &AppState,
     req: &CreateVmRequest,
 ) -> Result<Option<VmSpawnConfig>, OrchError> {
-    if !state.config.warm_pool.enabled || req.id.is_some() || !req.volumes.is_empty() {
+    if !state.config.warm_pool.enabled
+        || req.id.is_some()
+        || !req.volumes.is_empty()
+        || req.egress_exit.is_some()
+    {
         return Ok(None);
     }
     if req.image.is_none() {

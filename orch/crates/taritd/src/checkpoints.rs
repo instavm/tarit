@@ -131,6 +131,9 @@ pub(crate) async fn fork_many(
         .into());
     }
     let children = (0..count).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+    if let Some(source_owner) = source.owner_key.as_deref() {
+        crate::egress_exits::prepare_children(state, source.id, source_owner, &children);
+    }
     // One reservation per child: the request is admitted only if the tenant
     // has room for all of them.
     let mut reserved = Vec::with_capacity(children.len());

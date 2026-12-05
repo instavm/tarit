@@ -3458,6 +3458,11 @@ async fn fork_vm(
         operation.target_boot_session_id = Some(state.config.host_session_id);
         operation.updated_at = now;
     }
+    // A child of a source on this node has the source's exit before it
+    // restores, so its first packet leaves from it.
+    if let (None, Some(source_owner)) = (&remote_source, source.owner_key.as_deref()) {
+        crate::egress_exits::prepare_children(&state, source_id, source_owner, &[child_id]);
+    }
     let claim_started = Instant::now();
     claim_fork_operation(&state, &identity, &operation).await?;
     let operation_claim_us = elapsed_micros(claim_started);

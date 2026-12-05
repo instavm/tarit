@@ -1446,15 +1446,20 @@ api -X PUT -d '{"exit":"static-a"}' "$TARIT_URL/v1/vms/$VM/egress-exit"
 api -X PUT -d '{"exit":null}' "$TARIT_URL/v1/vms/$VM/egress-exit"   # back to the default
 ```
 
-- Choose one at create with `egress_exit`, or later with `PUT`. A running VM's
-  new connections leave from the new address once the request returns;
-  connections already open keep the address they started with. A hibernated
-  VM uses it when it wakes, and a fork uses its source's.
+- Choose one at create with `egress_exit`, or later with `PUT`. A VM created
+  with an exit, and a fork of a VM on one, has it before it boots, so its
+  first packet leaves from it; such a create is never served from the warm
+  pool. A running VM's new connections leave from a new exit once the request
+  returns; connections already open keep the address they started with. A
+  hibernated VM uses it when it wakes.
 - The VM's NAT rule becomes `snat to <address>` instead of `masquerade`.
   Routing, the uplink and the egress policy are unchanged: an exit decides
   where traffic comes from, not what it may reach.
+- The egress proxy opens a VM's credentialed connections from the same exit
+  address, so a vendor sees one address for both kinds of call.
 - taritd refuses to start if an exit's address is not on the uplink. A VM that
-  names an exit the node no longer has uses the default address.
+  names an exit the node no longer has gets no network, rather than the
+  default address, until it is given an exit the node has.
 - Names are 1-32 lower-case letters, digits and `-`. Exits are per node, and
   requests for a VM on another node get `409`.
 

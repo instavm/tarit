@@ -141,8 +141,10 @@ pub struct NetProvisioner {
     /// process rather than risk reusing a slot after a failed free.
     fail_closed: AtomicBool,
     retry_cursor: AtomicU32,
-    /// Exit address each VM should use, consulted when its network is set up.
-    exits: Mutex<HashMap<Uuid, std::net::Ipv4Addr>>,
+    /// Exit address each VM should use, consulted when its network is set
+    /// up. `None`: the VM names an exit this node does not have, and gets no
+    /// network rather than the default address.
+    exits: Mutex<HashMap<Uuid, Option<std::net::Ipv4Addr>>>,
 }
 
 #[derive(Default)]
@@ -280,14 +282,39 @@ impl NetProvisioner {
     pub fn set_desired_exit(&self, vm_id: Uuid, exit: Option<std::net::Ipv4Addr>) {
         if let Ok(mut exits) = self.exits.lock() {
             match exit {
-                Some(exit) => exits.insert(vm_id, exit),
+                Some(exit) => exits.insert(vm_id, Some(exit)),
                 None => exits.remove(&vm_id),
             };
         }
     }
 
-    fn desired_exit(&self, vm_id: Uuid) -> Option<std::net::Ipv4Addr> {
-        self.exits.lock().ok()?.get(&vm_id).copied()
+    /// The VM names an exit this node does not have: set up no network for
+    /// it until it is given one that exists.
+    pub fn block_exit(&self, vm_id: Uuid) {
+        if let Ok(mut exits) = self.exits.lock() {
+            exits.insert(vm_id, None);
+        }
+    }
+
+    fn desired_exit(&self, vm_id: Uuid) -> Result<Option<std::net::Ipv4Addr>, OrchError> {
+        match self
+            .exits
+            .lock()
+            .map_err(|_| OrchError::Internal("net exits lock poisoned".into()))?
+            .get(&vm_id)
+        {
+            None => Ok(None),
+            Some(Some(exit)) => Ok(Some(*exit)),
+            Some(None) => Err(OrchError::Conflict(format!(
+                "VM {vm_id} names an egress exit this node does not have; give it an existing \
+                 exit (PUT /v1/vms/{vm_id}/egress-exit) before it can have a network"
+            ))),
+        }
+    }
+
+    /// The exit address a provisioned VM's traffic uses now.
+    pub fn applied_exit(&self, alloc: &NetAlloc) -> Option<std::net::Ipv4Addr> {
+        self.egress_policy_for(alloc).ok()?.exit
     }
 
     /// Move a running VM's traffic to another exit by replacing its NAT rule.
@@ -379,8 +406,8 @@ impl NetProvisioner {
                 .inner
                 .lock()
                 .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?;
+            let exit = self.desired_exit(vm_id)?;
             let alloc = inner.allocate(vm_id)?;
-            let exit = self.desired_exit(vm_id);
             inner.replace_egress_policy(
                 &alloc,
                 EgressPolicy {
@@ -5309,6 +5336,41 @@ esac
         ));
         assert!(validate_complete_masquerade_policy(&alloc, "eth0", Some(exit), &other).is_err());
         validate_taritd_nat_chain(&snat).unwrap();
+    }
+
+    #[test]
+    fn a_vm_whose_exit_is_gone_gets_no_network_until_it_has_one() {
+        let provisioner = NetProvisioner {
+            inner: Mutex::new(SlotAllocator::empty()),
+            network_transactions: NetworkTransactionLock::default(),
+            state_path: std::env::temp_dir().join(format!("tarit-exit-{}.json", Uuid::new_v4())),
+            uplink: "eth0".into(),
+            quota: VmNetQuotaConfig::default(),
+            denied_destinations: denied_egress_destinations(&[]),
+            recovered_tap_owners: HashMap::new(),
+            fail_closed: AtomicBool::new(false),
+            retry_cursor: AtomicU32::new(0),
+            exits: Mutex::new(HashMap::new()),
+        };
+        let vm = Uuid::new_v4();
+        let exit: std::net::Ipv4Addr = "203.0.113.7".parse().unwrap();
+        assert_eq!(provisioner.desired_exit(vm).unwrap(), None);
+        provisioner.set_desired_exit(vm, Some(exit));
+        assert_eq!(provisioner.desired_exit(vm).unwrap(), Some(exit));
+        provisioner.block_exit(vm);
+        assert!(matches!(
+            provisioner.desired_exit(vm),
+            Err(OrchError::Conflict(_))
+        ));
+        // Provisioning refuses before it allocates anything.
+        assert!(provisioner
+            .provision_with_owner_and_policy(vm, None, &[], false)
+            .is_err());
+        assert!(provisioner.inner.lock().unwrap().by_vm.is_empty());
+        provisioner.set_desired_exit(vm, Some(exit));
+        assert_eq!(provisioner.desired_exit(vm).unwrap(), Some(exit));
+        provisioner.set_desired_exit(vm, None);
+        assert_eq!(provisioner.desired_exit(vm).unwrap(), None);
     }
 
     #[test]

@@ -9196,6 +9196,20 @@ impl VmmSupervisor {
         }
     }
 
+    /// The VM names an exit this node does not have: it gets no network.
+    pub(crate) fn block_exit(&self, id: Uuid) {
+        if let Some(provisioner) = self.net.as_ref() {
+            provisioner.block_exit(id);
+        }
+    }
+
+    /// The exit address a running VM's traffic leaves from, if not the
+    /// node's default.
+    pub(crate) fn applied_exit(&self, id: Uuid) -> Option<std::net::Ipv4Addr> {
+        let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
+        self.net.as_ref()?.applied_exit(&alloc)
+    }
+
     /// Record the exit a VM uses, and move a running VM's traffic to it.
     pub(crate) fn set_exit(
         &self,

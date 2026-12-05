@@ -7,7 +7,11 @@
 //! traffic; routing, the uplink and every egress rule stay as they are.
 //! Changing a running VM's exit replaces that one rule in a single nft
 //! transaction; connections already open keep the address they started
-//! with.
+//! with. A new VM, and a fork child, has its exit before it boots, so its
+//! first packet leaves from it; a VM whose exit the node no longer has gets
+//! no network rather than the default address. The egress proxy opens its
+//! upstream connections from the same address, so a VM's direct and
+//! credentialed calls come from one IP.
 
 use crate::api::{ensure_vm_access, ApiError, AppState};
 use crate::config::ApiIdentity;
@@ -67,8 +71,33 @@ pub(crate) fn load(state: &AppState) {
                     tracing::warn!(vm = %vm_id, exit = %name, %error, "egress exit not applied");
                 }
             }
-            None => tracing::warn!(vm = %vm_id, exit = %name,
-                "VM names an egress exit this node no longer has; it uses the default"),
+            None => {
+                tracing::warn!(vm = %vm_id, exit = %name,
+                    "VM names an egress exit this node no longer has; it gets no network until it is given one");
+                state.supervisor.block_exit(vm_id);
+            }
+        }
+    }
+}
+
+/// Give fork children their source's exit before they restore, so their
+/// first packet leaves from it.
+pub(crate) fn prepare_children(state: &AppState, source_id: Uuid, owner: &str, children: &[Uuid]) {
+    let exit = match state.store.lock() {
+        Ok(store) => store.get_vm_exit(owner, source_id).ok().flatten(),
+        Err(_) => None,
+    };
+    let Some(name) = exit else {
+        return;
+    };
+    for child in children {
+        match state.config.egress_exits.get(&name) {
+            Some(address) => {
+                if let Err(error) = state.supervisor.set_exit(*child, Some(*address)) {
+                    tracing::warn!(vm = %child, %error, "fork child's egress exit not prepared");
+                }
+            }
+            None => state.supervisor.block_exit(*child),
         }
     }
 }
