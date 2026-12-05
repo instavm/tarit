@@ -15,6 +15,7 @@ from .create_vm_request import CreateVmRequest
 from .create_vm_request_egress import CreateVmRequestEgress
 from .create_volume_request import CreateVolumeRequest
 from .create_volume_request_provider import CreateVolumeRequestProvider
+from .download_vm_recording_response_200 import DownloadVmRecordingResponse200
 from .egress_policy import EgressPolicy
 from .error_body import ErrorBody
 from .exec_request import ExecRequest
@@ -44,6 +45,7 @@ from .idle_policy import IdlePolicy
 from .idle_policy_request import IdlePolicyRequest
 from .list_pty_sessions_response_200 import ListPtySessionsResponse200
 from .list_ssh_keys_response_200 import ListSshKeysResponse200
+from .list_vm_recordings_kind import ListVmRecordingsKind
 from .make_dir_request import MakeDirRequest
 from .move_file_request import MoveFileRequest
 from .patch_vm_egress_policy_body import PatchVmEgressPolicyBody
@@ -52,6 +54,10 @@ from .probe_status import ProbeStatus
 from .probe_status_checks import ProbeStatusChecks
 from .probe_status_status import ProbeStatusStatus
 from .pty_session_response import PtySessionResponse
+from .recording_info import RecordingInfo
+from .recording_info_kind import RecordingInfoKind
+from .recording_list import RecordingList
+from .recording_policy import RecordingPolicy
 from .resize_pty_session_body import ResizePtySessionBody
 from .resize_pty_session_response_200 import ResizePtySessionResponse200
 from .resolved_egress_policy import ResolvedEgressPolicy
@@ -103,6 +109,7 @@ __all__ = (
     "CreateVmRequestEgress",
     "CreateVolumeRequest",
     "CreateVolumeRequestProvider",
+    "DownloadVmRecordingResponse200",
     "EgressPolicy",
     "ErrorBody",
     "ExecRequest",
@@ -132,6 +139,7 @@ __all__ = (
     "IdlePolicyRequest",
     "ListPtySessionsResponse200",
     "ListSshKeysResponse200",
+    "ListVmRecordingsKind",
     "MakeDirRequest",
     "MoveFileRequest",
     "PatchVmEgressPolicyBody",
@@ -140,6 +148,10 @@ __all__ = (
     "ProbeStatusChecks",
     "ProbeStatusStatus",
     "PtySessionResponse",
+    "RecordingInfo",
+    "RecordingInfoKind",
+    "RecordingList",
+    "RecordingPolicy",
     "ResizePtySessionBody",
     "ResizePtySessionResponse200",
     "ResolvedEgressPolicy",

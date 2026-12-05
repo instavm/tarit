@@ -29,6 +29,7 @@ export {
   type IdleStatus,
   type RunOptions,
   type SandboxConnectionOptions,
+  type Recording,
   type SandboxInfo,
   type SpawnOptions,
   type WriteFileOptions,

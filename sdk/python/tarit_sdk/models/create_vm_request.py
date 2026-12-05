@@ -38,6 +38,8 @@ class CreateVmRequest:
                 rejected before anything is created; if the policy cannot be applied, the VM is removed and the create fails.
             idle_timeout_secs (int | Unset): Hibernate the VM once nothing has used it for this many seconds; it wakes on
                 the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
+            record (bool | Unset): Record the VM's commands, shells and file operations, as with `PUT
+                /v1/vms/{id}/recording`. Default: False.
     """
 
     id: UUID | Unset = UNSET
@@ -51,6 +53,7 @@ class CreateVmRequest:
     volumes: list[VmVolumeAttachmentRequest] | Unset = UNSET
     egress: CreateVmRequestEgress | Unset = UNSET
     idle_timeout_secs: int | Unset = UNSET
+    record: bool | Unset = False
 
     def to_dict(self) -> dict[str, Any]:
         id: str | Unset = UNSET
@@ -84,6 +87,8 @@ class CreateVmRequest:
 
         idle_timeout_secs = self.idle_timeout_secs
 
+        record = self.record
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -109,6 +114,8 @@ class CreateVmRequest:
             field_dict["egress"] = egress
         if idle_timeout_secs is not UNSET:
             field_dict["idle_timeout_secs"] = idle_timeout_secs
+        if record is not UNSET:
+            field_dict["record"] = record
 
         return field_dict
 
@@ -157,6 +164,8 @@ class CreateVmRequest:
 
         idle_timeout_secs = d.pop("idle_timeout_secs", UNSET)
 
+        record = d.pop("record", UNSET)
+
         create_vm_request = cls(
             id=id,
             boot_memory_mib=boot_memory_mib,
@@ -169,6 +178,7 @@ class CreateVmRequest:
             volumes=volumes,
             egress=egress,
             idle_timeout_secs=idle_timeout_secs,
+            record=record,
         )
 
         return create_vm_request

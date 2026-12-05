@@ -889,6 +889,43 @@ pub struct CreateVmRequest {
     /// next request. Never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    /// Record the VM's commands, shells and file operations, as with
+    /// `PUT /v1/vms/{id}/recording`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/recording`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingPolicy {
+    pub enabled: bool,
+    /// Record what is typed into PTY and SSH sessions, too. Off unless asked
+    /// for: input includes what is typed while the terminal does not echo,
+    /// such as passwords.
+    #[serde(default)]
+    pub pty_input: bool,
+}
+
+/// A recording, in `GET /v1/vms/{id}/recordings`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordingInfo {
+    pub id: Uuid,
+    /// `exec`, `pty` or `file`.
+    pub kind: String,
+    pub summary: String,
+    pub started_at: Timestamp,
+    /// Absent while the recording is still being written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Timestamp>,
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
+/// `GET /v1/vms/{id}/recordings`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordingList {
+    pub recordings: Vec<RecordingInfo>,
 }
 
 /// Shortest and longest idle timeout a VM can be given. Below the minimum a
@@ -1091,6 +1128,8 @@ pub mod audit_action {
     pub const CREATE_VOLUME: &str = "create_volume";
     pub const DELETE_VOLUME: &str = "delete_volume";
     pub const SET_BALLOON: &str = "set_balloon";
+    pub const SET_VM_RECORDING: &str = "set_vm_recording";
+    pub const DELETE_RECORDING: &str = "delete_recording";
 }
 
 /// Stable audit outcome values.
