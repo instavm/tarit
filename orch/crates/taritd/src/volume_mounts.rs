@@ -6,7 +6,9 @@
 //! `/dev/vdb`. taritd runs one shell command per mount through the guest
 //! agent; with `format`, a volume on which `blkid` finds no filesystem gets
 //! one first. The mount lives in the guest, so a hibernated VM has it again
-//! when it wakes.
+//! when it wakes. A read-only mount of an ext4 volume whose journal still
+//! needs replaying (its last VM stopped without unmounting it) reads the
+//! volume as of its last journal commit.
 
 use crate::agent_session::{spawn_exec, AgentSession, ExecEvent, ExecSpec};
 use crate::api::AppState;
@@ -22,7 +24,13 @@ if [ -n "$TARIT_FORMAT" ] && ! blkid "$TARIT_DEVICE" >/dev/null 2>&1; then
   "mkfs.$TARIT_FORMAT" -q "$TARIT_DEVICE"
 fi
 mkdir -p "$TARIT_MOUNT_PATH"
-mount -o "$TARIT_MOUNT_OPTIONS" "$TARIT_DEVICE" "$TARIT_MOUNT_PATH"
+if ! mount -o "$TARIT_MOUNT_OPTIONS" "$TARIT_DEVICE" "$TARIT_MOUNT_PATH"; then
+  # An ext4 volume last used by a VM that stopped without unmounting has a
+  # journal to replay, which a read-only device cannot do. Read it as of
+  # its last commit instead.
+  [ "$TARIT_MOUNT_OPTIONS" = ro ] || exit 1
+  mount -o ro,noload "$TARIT_DEVICE" "$TARIT_MOUNT_PATH"
+fi
 "#;
 
 /// Check what a create asks to mount before anything is created.

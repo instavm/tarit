@@ -506,7 +506,7 @@ def stage_volumes(run: Run) -> None:
     sbx = run.sandbox(options={"volumes": [mount]})
     fstype = sbx.run("findmnt -n -o FSTYPE /workspace").stdout.strip()
     run.check(fstype == "ext4", "a new volume is formatted and mounted at its mount_path", fstype)
-    run.check(sbx.run("echo kept > /workspace/note").ok, "and is writable")
+    run.check(sbx.run("echo kept > /workspace/note && sync").ok, "and is writable")
     attached = create_volume(f"e2e-{tag}-early", volume)
     run.check(attached.status_code == 409, "a volume that a VM has attached is not copied", attached.text)
 

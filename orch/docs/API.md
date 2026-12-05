@@ -1041,7 +1041,10 @@ is):
 ```
 
 taritd mounts through the guest agent (`blkid`, `mkfs.ext4` and `mount` in
-the guest), read-only for a `read_only` attachment. If a mount fails the VM is
+the guest), read-only for a `read_only` attachment. A VM is stopped without
+unmounting its volumes, so an ext4 volume it wrote may still need its journal
+replayed; a read-only mount of such a volume reads it as of the last journal
+commit, which can miss writes made just before the VM stopped. If a mount fails the VM is
 removed and the create fails. The mount lives in the guest, so a hibernated VM
 has it again when it wakes.
 
