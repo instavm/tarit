@@ -1722,7 +1722,7 @@ Status codes: `200`, `401`, `403`, `500`.
 
 Aggregated per-key usage stats from the primary store, or from the node's local outbox when no fleet database is configured. Admins see every key; a non-admin key sees only its own. Query parameters: `from`, `to` (RFC3339; default last 30 days), `api_key_id` (admin only), `group_by` (`key`, the default, or `vm`) and `vm_id` (one VM; implies `group_by=vm`).
 
-With `group_by=vm` each row also has `vm_id`, so usage can be charged per sandbox. Every runtime window records the VM's vCPU count and configured memory when it is written, and each row sums them: `vcpu_seconds` and `memory_mib_seconds`, which stay correct after the VM is deleted or its shape changed. Runtime written before shapes were recorded is in `unshaped_runtime_seconds` and not in those sums. Usage is written as each metering window closes, so a running VM's current window is not counted yet.
+Usage belongs to the key that caused it: a VM's runtime to the key that created it, a command to the key that ran it. With `group_by=vm` there is one row per key and VM, each with `vm_id`, so usage can be charged per sandbox. A VM that two keys used, such as one an admin ran a command in, has a row for each key, and the VM's usage is their sum. Every runtime window records the VM's vCPU count and configured memory when it is written, and each row sums them: `vcpu_seconds` and `memory_mib_seconds`, which stay correct after the VM is deleted or its shape changed. Runtime written before shapes were recorded is in `unshaped_runtime_seconds` and not in those sums. Usage is written as each metering window closes, so a running VM's current window is not counted yet.
 
 ```json
 [

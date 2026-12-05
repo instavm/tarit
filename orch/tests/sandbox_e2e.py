@@ -864,7 +864,9 @@ def stage_usage(run: Run) -> None:
     vm = str(sbx.id)
     # Usage is written as each metering window closes.
     run.check(
-        wait_for(lambda: any(row.get("vm_runtime_seconds", 0) > 0 for row in usage(vm_id=vm)), 20),
+        # A node not started by e2e_sandbox.sh meters every 30 s by default, and a fleet
+        # flushes within 10 s more.
+        wait_for(lambda: any(row.get("vm_runtime_seconds", 0) > 0 for row in usage(vm_id=vm)), 60),
         "a running sandbox's runtime is metered per VM",
     )
     rows = usage(vm_id=vm)
