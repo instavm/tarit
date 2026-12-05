@@ -34,7 +34,7 @@ class VmRecord:
             updated_at (datetime.datetime):
             startup_path (VmRecordStartupPath | Unset): Definitive lifecycle branch used to start this VM. Absent only on
                 legacy records.
-            labels (VmRecordLabels | Unset): The VM's labels. Absent when it has none, and in a fleet listing.
+            labels (VmRecordLabels | Unset): The VM's labels. Absent when it has none.
     """
 
     id: UUID

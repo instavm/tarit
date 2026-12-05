@@ -2652,15 +2652,8 @@ async fn list_vms(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Result<Json<Vec<PublicVmRecord>>, ApiError> {
     let selectors = crate::labels::selectors(query.as_deref())?;
+    let mut labels = crate::labels::all_visible(&state, &identity).await?;
     if let Some(fleet) = &state.fleet {
-        if !selectors.is_empty() {
-            return Err(OrchError::BadRequest(
-                "label filters are not available in a fleet yet: labels are kept by the node \
-                 that runs each VM"
-                    .into(),
-            )
-            .into());
-        }
         let owner_filter = (!identity.is_admin()).then_some(identity.tenant.as_str());
         let vms = fleet
             .list_vms(owner_filter)
@@ -2669,11 +2662,14 @@ async fn list_vms(
         return Ok(Json(
             vms.into_iter()
                 .filter(|vm| vm.status != VmStatus::Stopped)
-                .map(PublicVmRecord::from)
+                .map(|vm| PublicVmRecord {
+                    labels: labels.remove(&vm.id).unwrap_or_default(),
+                    ..PublicVmRecord::from(vm)
+                })
+                .filter(|vm| crate::labels::matches_all(&selectors, &vm.labels))
                 .collect(),
         ));
     }
-    let mut labels = crate::labels::all_visible(&state, &identity)?;
     let vms = state
         .vm_cache
         .read()
@@ -2703,7 +2699,7 @@ async fn get_vm(
             let vm = ops::get_local(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
             Ok(Json(PublicVmRecord {
-                labels: crate::labels::of_vm(&state, &vm)?,
+                labels: crate::labels::of_vm(&state, &vm).await?,
                 ..PublicVmRecord::from(vm)
             }))
         }
@@ -2712,7 +2708,10 @@ async fn get_vm(
             let vm = tokio::task::spawn_blocking(move || peer.get_remote(&rpc, id, &identity))
                 .await
                 .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
-            Ok(Json(PublicVmRecord::from(vm)))
+            Ok(Json(PublicVmRecord {
+                labels: crate::labels::of_vm(&state, &vm).await?,
+                ..PublicVmRecord::from(vm)
+            }))
         }
     }
 }
@@ -3663,13 +3662,18 @@ async fn fork_vm(
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's idle timeout");
             }
+        }
+        // Labels come from the fleet when the source runs on another node.
+        if let Some(source_owner) = source.owner_key.as_deref() {
             if let Err(error) = crate::labels::inherit(
                 &state,
                 source_id,
                 source_owner,
                 child_id,
                 &identity.tenant,
-            ) {
+            )
+            .await
+            {
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's labels");
             }

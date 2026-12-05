@@ -181,7 +181,7 @@ export interface paths {
          * List sandboxes
          * @description User keys list their tenant's live or recoverable VMs; admin keys list all such records.
          *     Successfully deleted VMs are not returned. `label` keeps the VMs that carry a label; given more
-         *     than once, all must match. In a fleet, labels are not listed and a `label` filter is refused.
+         *     than once, all must match. In a fleet, every node lists and filters by the same labels.
          */
         get: operations["listVms"];
         put?: never;
@@ -1321,7 +1321,7 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             updated_at: string;
-            /** @description The VM's labels. Absent when it has none, and in a fleet listing. */
+            /** @description The VM's labels. Absent when it has none. */
             labels?: {
                 [key: string]: string;
             };

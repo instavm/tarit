@@ -11,7 +11,7 @@ T = TypeVar("T", bound="VmRecordLabels")
 
 @_attrs_define
 class VmRecordLabels:
-    """The VM's labels. Absent when it has none, and in a fleet listing."""
+    """The VM's labels. Absent when it has none."""
 
     additional_properties: dict[str, str] = _attrs_field(init=False, factory=dict)
 

@@ -252,6 +252,7 @@ async fn fork_many_reserved(
             }
             if let Err(error) =
                 crate::labels::inherit(state, source.id, source_owner, vm.id, &identity.tenant)
+                    .await
             {
                 tracing::warn!(vm = %vm.id, %error,
                     "fork child did not inherit its source's labels");

@@ -1,7 +1,9 @@
 //! Labels: short key/value pairs a caller puts on a VM to find it again,
 //! for example the user or session it belongs to. `GET /v1/vms?label=k=v`
 //! lists the VMs that carry them, and a fork gets its source's labels.
-//! Labels are kept by the node that runs the VM, with the VM's record.
+//! Labels are kept with the VM's record on the node that runs it and, in a
+//! fleet, in the fleet database, so listings, wakes on another node and
+//! forks of a source on another node see the same labels.
 
 use crate::api::{ensure_vm_access, ApiError, AppState};
 use crate::config::ApiIdentity;
@@ -142,12 +144,19 @@ fn store_error(error: tarit_store::StoreError) -> OrchError {
     OrchError::Internal(format!("store: {error}"))
 }
 
-/// Labels of every VM the caller may list on this node.
-pub(crate) fn all_visible(
+/// Labels of every VM the caller may list: from the fleet when there is
+/// one, so every node answers the same, else from this node.
+pub(crate) async fn all_visible(
     state: &AppState,
     identity: &ApiIdentity,
 ) -> Result<std::collections::HashMap<Uuid, Labels>, OrchError> {
     let owner = (!identity.is_admin()).then_some(identity.tenant.as_str());
+    if let Some(fleet) = &state.fleet {
+        return fleet
+            .list_vm_labels(owner)
+            .await
+            .map_err(|error| OrchError::Internal(format!("fleet labels: {error}")));
+    }
     state
         .store
         .lock()
@@ -156,25 +165,72 @@ pub(crate) fn all_visible(
         .map_err(store_error)
 }
 
-pub(crate) fn of_vm(state: &AppState, vm: &VmRecord) -> Result<Labels, OrchError> {
+/// A VM's labels. In a fleet the fleet's copy is authoritative, since the
+/// VM may have been relabelled while it ran on another node; this node's copy
+/// serves when there is no fleet or the fleet has none.
+pub(crate) async fn of_vm(state: &AppState, vm: &VmRecord) -> Result<Labels, OrchError> {
     let Some(owner) = vm.owner_key.as_deref() else {
         return Ok(Labels::new());
     };
+    lookup(state, owner, vm.id).await
+}
+
+async fn lookup(state: &AppState, owner: &str, id: Uuid) -> Result<Labels, OrchError> {
+    if let Some(fleet) = &state.fleet {
+        let labels = fleet
+            .get_vm_labels(owner, id)
+            .await
+            .map_err(|error| OrchError::Internal(format!("fleet labels: {error}")))?;
+        if let Some(labels) = labels {
+            return Ok(labels);
+        }
+    }
     state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .get_vm_labels(owner, vm.id)
+        .get_vm_labels(owner, id)
         .map_err(store_error)
 }
 
-pub(crate) fn set(
+/// Publish the labels this node holds for its VMs that the fleet has none
+/// for, so VMs labelled before labels were kept in the fleet list the same
+/// from every node.
+pub(crate) async fn seed_fleet(
+    fleet: &tarit_fleet::PostgresFleet,
+    store: &std::sync::Mutex<tarit_store::Store>,
+    vms: &[VmRecord],
+) -> anyhow::Result<()> {
+    let local = store
+        .lock()
+        .map_err(|_| anyhow::anyhow!("store lock poisoned"))?
+        .list_vm_labels(None)?;
+    for vm in vms {
+        let (Some(owner), Some(labels)) = (vm.owner_key.as_deref(), local.get(&vm.id)) else {
+            continue;
+        };
+        fleet.seed_vm_labels(owner, vm.id, labels).await?;
+    }
+    Ok(())
+}
+
+/// Store a VM's labels on this node and, in a fleet, for every node.
+pub(crate) async fn set(
     state: &AppState,
     id: Uuid,
     owner: &str,
     labels: &Labels,
 ) -> Result<(), OrchError> {
     validate(labels)?;
+    if let Some(fleet) = &state.fleet {
+        fleet
+            .set_vm_labels(owner, id, labels)
+            .await
+            .map_err(|error| match error {
+                tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
+                other => OrchError::Internal(format!("fleet labels: {other}")),
+            })?;
+    }
     state
         .store
         .lock()
@@ -183,8 +239,9 @@ pub(crate) fn set(
         .map_err(store_error)
 }
 
-/// A fork has its source's labels, within the same tenant.
-pub(crate) fn inherit(
+/// A fork has its source's labels, within the same tenant, wherever the
+/// source runs.
+pub(crate) async fn inherit(
     state: &AppState,
     source_id: Uuid,
     source_owner: &str,
@@ -194,19 +251,11 @@ pub(crate) fn inherit(
     if source_owner != child_owner {
         return Ok(());
     }
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
-    let labels = store
-        .get_vm_labels(source_owner, source_id)
-        .map_err(store_error)?;
+    let labels = lookup(state, source_owner, source_id).await?;
     if labels.is_empty() {
         return Ok(());
     }
-    store
-        .set_vm_labels(child_owner, child_id, &labels, Timestamp::now())
-        .map_err(store_error)
+    set(state, child_id, child_owner, &labels).await
 }
 
 async fn local_vm(
@@ -238,7 +287,7 @@ pub(crate) async fn get_labels(
 ) -> Result<Json<VmLabels>, ApiError> {
     let (vm, _) = local_vm(&state, &identity, id).await?;
     Ok(Json(VmLabels {
-        labels: of_vm(&state, &vm)?,
+        labels: of_vm(&state, &vm).await?,
     }))
 }
 
@@ -250,7 +299,7 @@ pub(crate) async fn put_labels(
     Json(request): Json<VmLabels>,
 ) -> Result<Json<VmLabels>, ApiError> {
     let (_, owner) = local_vm(&state, &identity, id).await?;
-    set(&state, id, &owner, &request.labels)?;
+    set(&state, id, &owner, &request.labels).await?;
     crate::audit::record(
         &state,
         &identity,

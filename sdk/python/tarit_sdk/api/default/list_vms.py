@@ -74,7 +74,7 @@ def sync_detailed(
 
      User keys list their tenant's live or recoverable VMs; admin keys list all such records.
     Successfully deleted VMs are not returned. `label` keeps the VMs that carry a label; given more
-    than once, all must match. In a fleet, labels are not listed and a `label` filter is refused.
+    than once, all must match. In a fleet, every node lists and filters by the same labels.
 
     Args:
         label (list[str] | Unset):
@@ -107,7 +107,7 @@ def sync(
 
      User keys list their tenant's live or recoverable VMs; admin keys list all such records.
     Successfully deleted VMs are not returned. `label` keeps the VMs that carry a label; given more
-    than once, all must match. In a fleet, labels are not listed and a `label` filter is refused.
+    than once, all must match. In a fleet, every node lists and filters by the same labels.
 
     Args:
         label (list[str] | Unset):
@@ -135,7 +135,7 @@ async def asyncio_detailed(
 
      User keys list their tenant's live or recoverable VMs; admin keys list all such records.
     Successfully deleted VMs are not returned. `label` keeps the VMs that carry a label; given more
-    than once, all must match. In a fleet, labels are not listed and a `label` filter is refused.
+    than once, all must match. In a fleet, every node lists and filters by the same labels.
 
     Args:
         label (list[str] | Unset):
@@ -166,7 +166,7 @@ async def asyncio(
 
      User keys list their tenant's live or recoverable VMs; admin keys list all such records.
     Successfully deleted VMs are not returned. `label` keeps the VMs that carry a label; given more
-    than once, all must match. In a fleet, labels are not listed and a `label` filter is refused.
+    than once, all must match. In a fleet, every node lists and filters by the same labels.
 
     Args:
         label (list[str] | Unset):

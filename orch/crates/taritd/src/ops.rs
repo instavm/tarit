@@ -1727,7 +1727,7 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
         }
     }
     if let (false, Some(owner)) = (labels.is_empty(), record.owner_key.as_deref()) {
-        if let Err(error) = crate::labels::set(&state, record.id, owner, &labels) {
+        if let Err(error) = crate::labels::set(&state, record.id, owner, &labels).await {
             if let Err(cleanup) = stop_local(&state, record.id).await {
                 tracing::error!(vm = %record.id, %cleanup,
                     "failed to remove VM whose labels could not be stored");
