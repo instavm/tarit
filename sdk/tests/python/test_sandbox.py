@@ -340,9 +340,8 @@ class SandboxProcessTests(unittest.TestCase):
 
     def test_wait_gives_up_after_its_timeout(self) -> None:
         server = Server({f"GET {VM}/exec/e1": json_response(200, process_info())})
-        with server.client() as client:
-            with self.assertRaises(TimeoutError):
-                Sandbox(VM_ID, client).process("e1").wait(timeout=0)
+        with server.client() as client, self.assertRaises(TimeoutError):
+            Sandbox(VM_ID, client).process("e1").wait(timeout=0)
 
     def test_start_reports_an_agent_that_cannot_track_commands(self) -> None:
         server = Server({f"POST {VM}/exec": json_response(200, exec_result(exit_code=None, pid=5, exec_id=None))})
