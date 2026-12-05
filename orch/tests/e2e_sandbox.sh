@@ -4,7 +4,7 @@
 #
 # Stages: exec, files, checkpoints (snapshot tree and rollback), fork (one and
 # several), hibernate, idle (hibernate when unused), and with networking, egress
-# by host name.
+# by host name and secrets added by the egress proxy.
 #
 # Build first, as your own user (never under sudo):
 #   make build && sudo make guest
@@ -155,6 +155,11 @@ SERVER_ENV=(
   "TMPDIR=$DIR/runtime"
 )
 [ -z "$UPLINK" ] || SERVER_ENV+=("TARIT_UPLINK=$UPLINK")
+if [ "$ENABLE_NET" = 1 ]; then
+  # A throwaway vault key for the secrets stage, readable by root only.
+  (umask 077 && head -c 32 /dev/urandom >"$DIR/secrets.key")
+  SERVER_ENV+=("TARIT_SECRETS_KEY_FILE=$DIR/secrets.key")
+fi
 setsid env "${SERVER_ENV[@]}" "$TARITD" serve >>"$DIR/taritd.log" 2>&1 &
 TARITD_PID=$!
 
