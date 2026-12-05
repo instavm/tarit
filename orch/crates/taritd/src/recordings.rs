@@ -118,6 +118,9 @@ pub(crate) struct Recorder {
     file: Mutex<Option<std::io::BufWriter<std::fs::File>>>,
     written: AtomicU64,
     truncated: AtomicBool,
+    /// A write or the final flush failed: the file holds less than was
+    /// recorded, and is published as truncated with its size on disk.
+    failed: AtomicBool,
     finished: AtomicBool,
 }
 
@@ -185,6 +188,7 @@ impl Recorder {
             file: Mutex::new(Some(std::io::BufWriter::new(file))),
             written: AtomicU64::new(0),
             truncated: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
         })
     }
@@ -205,12 +209,19 @@ impl Recorder {
             return;
         };
         if let Some(writer) = file.as_mut() {
-            if writer
+            match writer
                 .write_all(text.as_bytes())
                 .and_then(|()| writer.write_all(b"\n"))
-                .is_ok()
             {
-                self.written.fetch_add(size, Ordering::Relaxed);
+                Ok(()) => {
+                    self.written.fetch_add(size, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    // Stop here: later lines would follow a gap.
+                    tracing::warn!(recording = %self.id, %error, "recording could not be written; it ends here");
+                    self.failed.store(true, Ordering::Relaxed);
+                    *file = None;
+                }
             }
         }
     }
@@ -224,19 +235,28 @@ impl Recorder {
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
         }
+        let mut on_disk = None;
         if let Ok(mut file) = self.file.lock() {
             if let Some(mut writer) = file.take() {
-                let _ = writer.flush();
+                if let Err(error) = writer.flush() {
+                    tracing::warn!(recording = %self.id, %error, "recording could not be written in full");
+                    self.failed.store(true, Ordering::Relaxed);
+                }
+                on_disk = writer.get_ref().metadata().ok().map(|meta| meta.len());
             }
         }
+        // A failed recording reports what reached the disk, not what was
+        // buffered, and is marked truncated.
+        let failed = self.failed.load(Ordering::Relaxed);
+        let bytes = if failed {
+            on_disk.unwrap_or(0)
+        } else {
+            self.written.load(Ordering::Relaxed)
+        };
+        let truncated = failed || self.truncated.load(Ordering::Relaxed);
         let result = self.state.store.lock().map_err(|_| ()).and_then(|store| {
             store
-                .finish_recording(
-                    self.id,
-                    Timestamp::now(),
-                    self.written.load(Ordering::Relaxed),
-                    self.truncated.load(Ordering::Relaxed),
-                )
+                .finish_recording(self.id, Timestamp::now(), bytes, truncated)
                 .map_err(|_| ())
         });
         if result.is_err() {
@@ -856,6 +876,31 @@ mod tests {
             );
         }
         remove(&state, &listed[0]).unwrap();
+    }
+
+    #[test]
+    fn a_recording_that_cannot_be_written_is_published_as_truncated_with_its_real_size() {
+        let state = crate::api::tests::test_state();
+        let vm = vm(&state, "tenant-a");
+        set_policy(&state, vm.id, "tenant-a", Some(false)).unwrap();
+        let recorder = Recorder::start(&state, &vm, Kind::Exec, "true").unwrap();
+        // A descriptor that refuses writes stands in for a full disk: the
+        // line stays buffered and the final flush fails.
+        let read_only =
+            std::fs::File::open(path_of(&state, vm.id, recorder.id, Kind::Exec)).unwrap();
+        *recorder.file.lock().unwrap() = Some(std::io::BufWriter::new(read_only));
+        recorder.line("{\"t\":0,\"stdout\":\"hello\"}");
+        recorder.finish();
+        let listed = state
+            .store
+            .lock()
+            .unwrap()
+            .list_recordings("tenant-a", vm.id, None, 10)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].truncated, "{:?}", listed[0]);
+        assert_eq!(listed[0].bytes, 0);
+        assert!(listed[0].ended_at.is_some());
     }
 
     #[test]

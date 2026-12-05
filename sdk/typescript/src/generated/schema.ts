@@ -1268,7 +1268,12 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** Download a recording */
+        /**
+         * Download a recording
+         * @description The recording as stored: newline-delimited JSON for a command, asciicast v2 for a PTY or
+         *     SSH session, one JSON object for a file operation. Several JSON documents in one body, so
+         *     clients should read it as bytes.
+         */
         get: operations["downloadVmRecording"];
         put?: never;
         post?: never;
@@ -1914,7 +1919,10 @@ export interface components {
             ended_at?: string;
             /** Format: int64 */
             bytes: number;
-            /** @description Content past the 16 MiB limit was dropped. */
+            /**
+             * @description The recording stops early: content past the 16 MiB limit was dropped, or the node could
+             *     not write it in full (then `bytes` is what reached its disk).
+             */
             truncated: boolean;
         };
         RecordingList: {
@@ -6513,7 +6521,7 @@ export interface operations {
                 content: {
                     "application/x-ndjson": string;
                     "application/x-asciicast": string;
-                    "application/json": Record<string, never>;
+                    "application/json": string;
                 };
             };
             /** @description Missing or invalid API key */
