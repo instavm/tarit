@@ -308,6 +308,12 @@ test("an empty label map overrides labels in options", async () => {
   assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ labels: {} }]);
 });
 
+test("an empty env overrides env in options", async () => {
+  const fake = server({ "POST /v1/vms": () => json(201, vm()) });
+  await Sandbox.create({ ...fake.options, env: {}, options: { env: { OLD: "1" } } });
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ env: {} }]);
+});
+
 test("files round trip", async () => {
   const entry = { name: "a.txt", type: "file", size: 5, mode: "0644", uid: 0, gid: 0, modified_at: now };
   const stored = new Map<string, Uint8Array<ArrayBuffer>>();

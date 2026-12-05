@@ -385,7 +385,7 @@ def _create_body(
         body["secrets"] = list(secrets)
     if egress_exit is not None:
         body["egress_exit"] = egress_exit
-    if env:
+    if env is not None:
         body["env"] = dict(env)
     if labels is not None:
         body["labels"] = dict(labels)

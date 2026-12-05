@@ -748,7 +748,7 @@ export class Sandbox {
     if (options.egress !== undefined) body.egress = { allowlist: [...options.egress] };
     if (options.secrets !== undefined) body.secrets = [...options.secrets];
     if (options.egressExit !== undefined) body.egress_exit = options.egressExit;
-    if (options.env !== undefined && Object.keys(options.env).length > 0) body.env = { ...options.env };
+    if (options.env !== undefined) body.env = { ...options.env };
     if (options.labels !== undefined) body.labels = { ...options.labels };
     if (options.record) body.record = true;
     if (options.id !== undefined) body.id = options.id;
