@@ -871,6 +871,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/egress-exits", get(crate::egress_exits::list))
         .route("/v1/events", get(crate::events::list_events))
+        .route(
+            "/v1/vms/{id}/env",
+            get(crate::vm_env::get_env).put(crate::vm_env::put_env),
+        )
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
             "/v1/shares/{id}",
@@ -2055,6 +2059,7 @@ async fn create_vm_impl(
     if let Some(exit) = &req.egress_exit {
         crate::egress_exits::address(state, exit)?;
     }
+    crate::vm_env::validate(&req.env)?;
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
     if let (Ok((_, created)), Some(egress)) = (&result, egress) {
@@ -3673,6 +3678,22 @@ async fn fork_vm(
             {
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's egress exit");
+            }
+        }
+        // The environment comes from the fleet when the source runs on
+        // another node.
+        if let Some(source_owner) = source.owner_key.as_deref() {
+            if let Err(error) = crate::vm_env::inherit(
+                &state,
+                source_id,
+                source_owner,
+                child_id,
+                &identity.tenant,
+            )
+            .await
+            {
+                tracing::warn!(vm = %child_id, %error,
+                    "fork child did not inherit its source's environment");
             }
         }
         // The child descends from whatever snapshot its source did.
@@ -7384,6 +7405,7 @@ pub(crate) mod tests {
             idle_timeout_secs: None,
             secrets: Vec::new(),
             egress_exit: None,
+            env: Default::default(),
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -8081,6 +8103,7 @@ pub(crate) mod tests {
             idle_timeout_secs: None,
             secrets: Vec::new(),
             egress_exit: None,
+            env: Default::default(),
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),

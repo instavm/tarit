@@ -41,7 +41,7 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
-from tarit_sdk.high_level import TaritApiError, TaritClient
+from tarit_sdk.high_level import PtyData, PtyExit, TaritApiError, TaritClient
 from tarit_sdk.sandbox import (
     Checkpoint,
     Exited,
@@ -784,6 +784,39 @@ def stage_events(run: Run) -> None:
     run.check(again == cursors[1:], "a cursor resumes exactly after itself", again)
 
 
+def stage_env(run: Run) -> None:
+    sbx = run.sandbox(env={"TARIT_E2E": "from the vm", "QUOTED": "it's $HOME; `x`"})
+    run.check(sbx.env() == {"TARIT_E2E": "from the vm", "QUOTED": "it's $HOME; `x`"}, "a sandbox starts with its env")
+    shown = sbx.run('printf \'%s|%s\' "$TARIT_E2E" "$QUOTED"').stdout
+    run.check(shown == "from the vm|it's $HOME; `x`", "a command gets it, exactly", shown)
+    shown = sbx.run('printf %s "$TARIT_E2E"', env={"TARIT_E2E": "from the command"}).stdout
+    run.check(shown == "from the command", "a command's own env wins", shown)
+
+    pty = sbx.pty()
+    try:
+        pty.write("printf '<%s>' \"$TARIT_E2E\"; exit\n")
+        output = b""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            message = pty.read(timeout=10)
+            if isinstance(message, PtyData):
+                output += message.data
+            elif isinstance(message, PtyExit):
+                break
+        run.check(b"<from the vm>" in output, "a PTY shell gets it too", output[-300:])
+    finally:
+        pty.close()
+
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.env() == sbx.env(), "a fork inherits it", child.env())
+    sbx.hibernate()
+    run.check(sbx.set_env({"OTHER": "1"}) == {"OTHER": "1"}, "it can be replaced while the sandbox sleeps")
+    shown = sbx.run('printf \'%s|%s\' "${TARIT_E2E-unset}" "$OTHER"').stdout
+    run.check(shown == "unset|1", "and the next command gets only the new one", shown)
+    run.refused(400, "a variable name that is not an identifier", lambda: sbx.set_env({"1BAD": "x"}))
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "processes": stage_processes,
@@ -793,6 +826,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "hibernate": stage_hibernate,
     "idle": stage_idle,
     "events": stage_events,
+    "env": stage_env,
     "egress": stage_egress,
     "secrets": stage_secrets,
     "exits": stage_exits,

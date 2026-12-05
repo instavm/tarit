@@ -33,6 +33,7 @@ mod supervisor;
 mod tracked_exec;
 mod usage;
 mod vault;
+mod vm_env;
 mod volume_provider;
 mod warmpool;
 
@@ -821,6 +822,14 @@ async fn run_server(
         if interrupted > 0 {
             tracing::warn!(interrupted, "marked interrupted global executions failed");
         }
+        let owned: Vec<_> = persisted_vms
+            .iter()
+            .filter(|vm| owned_vm_ids.contains(&vm.id))
+            .cloned()
+            .collect();
+        vm_env::seed_fleet(&fleet, &store, &owned)
+            .await
+            .context("publish this node's VM environments to the fleet")?;
         let fleet_sync = spawn_fleet_sync(
             Arc::clone(&fleet),
             Arc::clone(&store),

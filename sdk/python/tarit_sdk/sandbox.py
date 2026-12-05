@@ -306,6 +306,7 @@ def _create_body(
     image: str | None,
     idle_timeout: int | None,
     egress: Sequence[str] | None,
+    env: Mapping[str, str] | None,
     vm_id: UUID | str | None,
     options: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
@@ -320,6 +321,8 @@ def _create_body(
         body["idle_timeout_secs"] = idle_timeout
     if egress is not None:
         body["egress"] = {"allowlist": list(egress)}
+    if env:
+        body["env"] = dict(env)
     if vm_id is not None:
         body["id"] = str(vm_id)
     return body
@@ -802,6 +805,7 @@ class Sandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: TaritClient | None = None,
@@ -813,7 +817,7 @@ class Sandbox:
         ``idle_timeout`` hibernates it after that many seconds without use; the next call wakes it.
         ``egress`` is what it may reach (``"pypi.org:443"``, ``"10.0.0.0/8"``, ``"1.1.1.1:53/udp"``);
         without it a networked sandbox reaches nothing. ``options`` are further create fields,
-        such as ``volumes``, sent as given.
+        such as ``volumes``, sent as given. ``env`` is given to every command and shell in it.
         """
         opened, owned = cls._open(client, base_url, api_key)
         try:
@@ -823,6 +827,7 @@ class Sandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                env=env,
                 vm_id=id,
                 options=options,
             )
@@ -1125,6 +1130,16 @@ class Sandbox:
                 break
         return self.egress()
 
+    # environment
+
+    def env(self) -> dict[str, str]:
+        """Variables given to every command and shell in the sandbox."""
+        return dict(_object("get env", self._request("GET", "/env"))["env"])
+
+    def set_env(self, env: Mapping[str, str]) -> dict[str, str]:
+        """Replace them. Commands and shells started afterwards get the new ones; ``{}`` removes them."""
+        return dict(_object("set env", self._request("PUT", "/env", json={"env": dict(env)}))["env"])
+
     # teardown
 
     def delete(self) -> None:
@@ -1318,6 +1333,7 @@ class AsyncSandbox:
         image: str | None = None,
         idle_timeout: int | None = None,
         egress: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: AsyncTaritClient | None = None,
@@ -1332,6 +1348,7 @@ class AsyncSandbox:
                 image=image,
                 idle_timeout=idle_timeout,
                 egress=egress,
+                env=env,
                 vm_id=id,
                 options=options,
             )
@@ -1570,6 +1587,12 @@ class AsyncSandbox:
                 _object("set egress policy", response)
                 break
         return await self.egress()
+
+    async def env(self) -> dict[str, str]:
+        return dict(_object("get env", await self._request("GET", "/env"))["env"])
+
+    async def set_env(self, env: Mapping[str, str]) -> dict[str, str]:
+        return dict(_object("set env", await self._request("PUT", "/env", json={"env": dict(env)}))["env"])
 
     async def delete(self) -> None:
         _empty("delete sandbox", await self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)

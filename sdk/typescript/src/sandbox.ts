@@ -46,6 +46,8 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   secrets?: readonly string[];
   /** The node's named exit its traffic leaves from; see `GET /v1/egress-exits`. */
   egressExit?: string;
+  /** Variables for every command and shell in the sandbox. */
+  env?: Record<string, string>;
   id?: string;
   /** Further create fields, such as `volumes`, sent as given. */
   options?: Record<string, unknown>;
@@ -722,6 +724,7 @@ export class Sandbox {
     if (options.egress !== undefined) body.egress = { allowlist: [...options.egress] };
     if (options.secrets?.length) body.secrets = [...options.secrets];
     if (options.egressExit !== undefined) body.egress_exit = options.egressExit;
+    if (options.env !== undefined && Object.keys(options.env).length > 0) body.env = { ...options.env };
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
     return new Sandbox(String((await object("create sandbox", response, 201, 200)).id), link);
@@ -1028,6 +1031,17 @@ export class Sandbox {
   /** This sandbox's statuses as it takes them; see `followEvents`. */
   events(options: { after?: number } = {}): AsyncGenerator<VmEvent> {
     return followLink(this.link, options.after, this.id);
+  }
+
+  /** Variables given to every command and shell in the sandbox. */
+  async env(): Promise<Record<string, string>> {
+    return (await object("get env", await this.request("GET", "/env"))).env as Record<string, string>;
+  }
+
+  /** Replace them. Commands and shells started afterwards get the new ones; `{}` removes them. */
+  async setEnv(env: Record<string, string>): Promise<Record<string, string>> {
+    const response = await this.request("PUT", "/env", { json: { env } });
+    return (await object("set env", response)).env as Record<string, string>;
   }
 
   /** Stop and remove the sandbox. A sandbox that is already gone is not an error. */

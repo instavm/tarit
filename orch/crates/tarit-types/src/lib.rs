@@ -919,6 +919,17 @@ pub struct EgressExit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EgressExitList {
     pub exits: Vec<EgressExit>,
+    /// Environment variables for every command and shell in the VM, as with
+    /// `PUT /v1/vms/{id}/env`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/env`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmEnv {
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// Shortest and longest idle timeout a VM can be given. Below the minimum a
@@ -1127,6 +1138,7 @@ pub mod audit_action {
     pub const DELETE_SECRET: &str = "delete_secret";
     pub const SET_VM_SECRETS: &str = "set_vm_secrets";
     pub const SET_EGRESS_EXIT: &str = "set_egress_exit";
+    pub const SET_VM_ENV: &str = "set_vm_env";
 }
 
 /// Stable audit outcome values.

@@ -348,6 +348,7 @@ def _create_body(
     egress: Sequence[str] | None,
     secrets: Sequence[str] | None,
     egress_exit: str | None,
+    env: Mapping[str, str] | None,
     vm_id: UUID | str | None,
     options: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
@@ -366,6 +367,8 @@ def _create_body(
         body["secrets"] = list(secrets)
     if egress_exit is not None:
         body["egress_exit"] = egress_exit
+    if env:
+        body["env"] = dict(env)
     if vm_id is not None:
         body["id"] = str(vm_id)
     return body
@@ -914,6 +917,7 @@ class Sandbox:
         egress: Sequence[str] | None = None,
         secrets: Sequence[str] | None = None,
         egress_exit: str | None = None,
+        env: Mapping[str, str] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: TaritClient | None = None,
@@ -927,8 +931,8 @@ class Sandbox:
         without it a networked sandbox reaches nothing. ``options`` are further create fields,
         such as ``volumes``, sent as given. ``secrets`` names secrets (see :class:`Secrets`) the
         server adds to the sandbox's HTTPS requests to their hosts; the sandbox never sees them.
-        such as ``volumes``, sent as given. ``egress_exit`` is the node's named exit its traffic
-        leaves from.
+        ``egress_exit`` is the node's named exit its traffic leaves from. ``env`` is given to
+        every command and shell in it.
         """
         opened, owned = cls._open(client, base_url, api_key)
         try:
@@ -940,6 +944,7 @@ class Sandbox:
                 egress=egress,
                 secrets=secrets,
                 egress_exit=egress_exit,
+                env=env,
                 vm_id=id,
                 options=options,
             )
@@ -1261,6 +1266,16 @@ class Sandbox:
         """Send new connections from another exit; ``None`` for the node's default."""
         _object("set egress exit", self._request("PUT", "/egress-exit", json={"exit": exit_name}))
 
+    # environment
+
+    def env(self) -> dict[str, str]:
+        """Variables given to every command and shell in the sandbox."""
+        return dict(_object("get env", self._request("GET", "/env"))["env"])
+
+    def set_env(self, env: Mapping[str, str]) -> dict[str, str]:
+        """Replace them. Commands and shells started afterwards get the new ones; ``{}`` removes them."""
+        return dict(_object("set env", self._request("PUT", "/env", json={"env": dict(env)}))["env"])
+
     # teardown
 
     def events(self, *, after: int | None = None) -> Generator[VmEvent, None, None]:
@@ -1546,6 +1561,7 @@ class AsyncSandbox:
         egress: Sequence[str] | None = None,
         secrets: Sequence[str] | None = None,
         egress_exit: str | None = None,
+        env: Mapping[str, str] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: AsyncTaritClient | None = None,
@@ -1562,6 +1578,7 @@ class AsyncSandbox:
                 egress=egress,
                 secrets=secrets,
                 egress_exit=egress_exit,
+                env=env,
                 vm_id=id,
                 options=options,
             )
@@ -1816,6 +1833,12 @@ class AsyncSandbox:
 
     def events(self, *, after: int | None = None) -> AsyncGenerator[VmEvent, None]:
         return afollow_events(after=after, vm_id=self.id, client=self.client)
+
+    async def env(self) -> dict[str, str]:
+        return dict(_object("get env", await self._request("GET", "/env"))["env"])
+
+    async def set_env(self, env: Mapping[str, str]) -> dict[str, str]:
+        return dict(_object("set env", await self._request("PUT", "/env", json={"env": dict(env)}))["env"])
 
     async def delete(self) -> None:
         _empty("delete sandbox", await self._request("DELETE", "", timeout=LIFECYCLE_TIMEOUT), 204, 404)

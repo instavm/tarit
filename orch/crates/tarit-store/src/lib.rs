@@ -765,6 +765,22 @@ impl Store {
                        NEW.updated_at);
              END;",
         )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_env (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               env_json TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_env_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_env WHERE vm_id = NEW.id AND owner_key = OLD.owner_key;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_env_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_env WHERE vm_id = OLD.id AND owner_key = OLD.owner_key;
+             END;",
+        )?;
         // A watermark represents an open live-runtime interval, not VM age.
         // Triggers couple its creation to the durable status publication, across
         // all writers and retries. Paused/suspended VMMs retain their interval.
@@ -3015,6 +3031,66 @@ impl Store {
             params![u64_to_sql_i64(keep)?],
         )?;
         Ok(by_age + by_count)
+    }
+
+    /// A VM's environment variables. Empty when it has none.
+    pub fn get_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT env_json FROM vm_env WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match json {
+            None => Ok(Default::default()),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode VM env: {error}"))),
+        }
+    }
+
+    /// Replace a VM's environment variables. An empty map removes them.
+    pub fn set_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        env: &std::collections::BTreeMap<String, String>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner_key FROM vm_env WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_some_and(|owner| owner != owner_key) {
+            return Err(StoreError::Conflict(
+                "VM env belongs to another tenant".into(),
+            ));
+        }
+        if env.is_empty() {
+            self.conn.execute(
+                "DELETE FROM vm_env WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+            return Ok(());
+        }
+        let json = serde_json::to_string(env)
+            .map_err(|error| StoreError::Conflict(format!("encode VM env: {error}")))?;
+        self.conn.execute(
+            "INSERT INTO vm_env (vm_id, owner_key, env_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (vm_id) DO UPDATE SET env_json = excluded.env_json,
+                                               updated_at = excluded.updated_at",
+            params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
+        )?;
+        Ok(())
     }
 
     pub fn delete_vm(&self, id: Uuid) -> Result<(), StoreError> {
@@ -5657,6 +5733,27 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn vm_env_belongs_to_one_tenant_and_goes_with_the_vm() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        let env = std::collections::BTreeMap::from([("A".to_owned(), "1".to_owned())]);
+        store
+            .set_vm_env("tenant-a", vm.id, &env, Timestamp::now())
+            .unwrap();
+        assert_eq!(store.get_vm_env("tenant-a", vm.id).unwrap(), env);
+        assert!(store.get_vm_env("tenant-b", vm.id).unwrap().is_empty());
+        assert!(matches!(
+            store.set_vm_env("tenant-b", vm.id, &env, Timestamp::now()),
+            Err(StoreError::Conflict(_))
+        ));
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert!(store.get_vm_env("tenant-a", vm.id).unwrap().is_empty());
     }
 
     #[test]

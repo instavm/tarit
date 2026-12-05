@@ -106,6 +106,7 @@ try {
 | `Secrets().put / get / list / delete` | `new Secrets().put / get / list / delete` | The tenant's secrets: a value, the hosts it may go to, and the header that carries it. Values are write-only. |
 | `egress_exit()`, `set_egress_exit(name)` | `egressExit()`, `setEgressExit(name)` | The node's named exit (a source address) its traffic leaves from. |
 | `events(after=)`, `follow_events(after=, vm_id=)` | `events({after})`, `followEvents({after, vmId})` | Statuses as sandboxes take them, in order, resumable from a cursor. |
+| `env()`, `set_env({...})` | `env()`, `setEnv({...})` | Variables for every command and shell; a command's own `env` wins. |
 | `pty(...)` | `pty({...})` | Interactive terminal. |
 | `delete()` | `delete()` | Stop and remove the VM. |
 

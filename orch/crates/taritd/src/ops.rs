@@ -1709,6 +1709,8 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
         crate::idle::validate_idle_timeout(secs)?;
     }
     let secrets = req.secrets.clone();
+    let env = req.env.clone();
+    crate::vm_env::validate(&env)?;
     let egress_exit = req.egress_exit.clone();
     // The exit is the network's from its first packet: recorded before the
     // VM boots, so its TAP is set up with the exit's NAT rule. A create with
@@ -1770,6 +1772,15 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             if let Err(cleanup) = stop_local(&state, record.id).await {
                 tracing::error!(vm = %record.id, %cleanup,
                     "failed to remove VM whose egress exit could not be applied");
+            }
+            return Err(error);
+        }
+    }
+    if let (false, Some(owner)) = (env.is_empty(), record.owner_key.as_deref()) {
+        if let Err(error) = crate::vm_env::set(&state, record.id, owner, &env).await {
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose environment could not be stored");
             }
             return Err(error);
         }
@@ -8369,6 +8380,7 @@ mod tests {
             idle_timeout_secs: None,
             secrets: Vec::new(),
             egress_exit: None,
+            env: Default::default(),
         };
 
         let by_image = runtime
@@ -9012,6 +9024,7 @@ mod tests {
                 idle_timeout_secs: None,
                 secrets: Vec::new(),
                 egress_exit: None,
+                env: Default::default(),
             },
         );
         let id = Uuid::new_v4();
@@ -9050,6 +9063,7 @@ mod tests {
                         idle_timeout_secs: None,
                         secrets: Vec::new(),
                         egress_exit: None,
+                        env: Default::default(),
                     },
                 )
                 .await

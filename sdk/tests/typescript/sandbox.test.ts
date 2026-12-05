@@ -549,3 +549,16 @@ test("a gap in the event feed throws with where to resume", async () => {
     (error: unknown) => error instanceof EventsTruncated && error.after === 39,
   );
 });
+
+test("env is sent at create and can be replaced", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    [`PUT ${vmPath}/env`]: () => json(200, { env: {} }),
+    [`GET ${vmPath}/env`]: () => json(200, { env: { CI: "1" } }),
+  });
+  const sandbox = await Sandbox.create({ ...fake.options, env: { CI: "1" } });
+  assert.deepEqual(await sandbox.env(), { CI: "1" });
+  assert.deepEqual(await sandbox.setEnv({}), {});
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ env: { CI: "1" } }]);
+  assert.deepEqual(fake.bodies("PUT", `${vmPath}/env`), [{ env: {} }]);
+});

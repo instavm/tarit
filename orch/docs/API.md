@@ -312,6 +312,7 @@ Defaults from `tarit-types` and `Config`:
 | `volumes` | none. Up to 15 persistent volumes, each at most once. See [Volumes](#volumes-v1volumes). |
 | `secrets` | none. Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests; see [Secrets](#secrets-v1secrets-and-v1vmsidsecrets). If they cannot be bound the new VM is removed and the create fails. |
 | `egress_exit` | unset: the node's default address. A named egress exit the VM's traffic leaves from; see [Egress exits](#egress-exits-v1egress-exits-and-v1vmsidegress-exit). |
+| `env` | none. Environment variables for every command and shell in the VM; see [Environment](#environment-v1vmsidenv). |
 | `egress` | unset. With `TARIT_ENABLE_NET=1` a VM can reach nothing until it has an egress policy; set one here (same form as `PATCH /v1/egress/vm/{id}`) to create the VM with it. An invalid policy is rejected with `400` before anything is created, and if it cannot be applied the new VM is removed and the create fails. |
 
 A fork inherits its source's egress policy. Networked guests get the resolvers
@@ -1551,6 +1552,32 @@ api -H 'Accept: text/event-stream' "$TARIT_URL/v1/events"   # a stream, from now
   different feed. An admin key reads every tenant's
   VMs. Each node has its own feed, so a VM that moves to another node
   continues in that node's feed.
+
+### Environment: `/v1/vms/{id}/env`
+
+Variables given to every command started with `POST /v1/vms/{id}/exec` and to
+every PTY and SSH shell. A command's own `env` wins over the VM's.
+
+```json
+PUT /v1/vms/{id}/env
+{ "env": { "CI": "1", "PIP_INDEX_URL": "https://pypi.internal/simple" } }
+```
+
+- `GET` returns them, `PUT` replaces them, `{}` removes them. Set them at
+  create with `env`. A fork gets its source's variables.
+- Commands and shells started afterwards get the new values; running ones keep
+  theirs. Setting them does not wake a hibernated VM.
+- Names are letters, digits and `_`, not starting with a digit. At most 64,
+  and the `export` statements they make, quoting included, total at most
+  3 KiB.
+- taritd keeps them and adds them to each request; nothing is written into
+  the guest. A shell gets them as `export` statements run ahead of it, so a
+  PTY's `shell` and the variables together must fit in 4096 bytes. The older
+  `POST /v1/execute` does not apply them.
+- They are not secret: the guest sees them and the API returns them.
+
+Status codes: `200`, `400`, `401`, `403`, `404`, `409` (the VM runs on another
+node; this request is not forwarded between nodes).
 
 ### `GET /v1/cluster`
 
