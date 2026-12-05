@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -58,6 +59,7 @@ class Run:
         self.args = args
         self.sandboxes: list[Sandbox] = []
         self.checkpoints: list[Checkpoint] = []
+        self.volumes: list[str] = []
         self.failures: list[str] = []
         self.stage = ""
         self.checks = 0
@@ -483,6 +485,54 @@ def stage_egress(run: Run) -> None:
     )
 
 
+def stage_volumes(run: Run) -> None:
+    http = run.client.raw.get_httpx_client()
+    tag = uuid.uuid4().hex[:8]
+    size = 64 * 1024 * 1024
+
+    def create_volume(name: str, source: str | None = None) -> Any:
+        body: dict[str, Any] = {"name": name, "size_bytes": size}
+        if source is not None:
+            body["source_volume_id"] = source
+        return http.post("/v1/volumes", json=body, timeout=190.0)
+
+    response = create_volume(f"e2e-{tag}")
+    run.need(response.status_code == 201, "a volume is created", response.text)
+    volume = response.json()["id"]
+    run.volumes.append(volume)
+    run.check(response.json()["capabilities"]["clones"] is True, "local volumes can be cloned", response.json())
+
+    mount = {"volume_id": volume, "mode": "read_write", "mount_path": "/workspace", "format": "ext4"}
+    sbx = run.sandbox(options={"volumes": [mount]})
+    fstype = sbx.run("findmnt -n -o FSTYPE /workspace").stdout.strip()
+    run.check(fstype == "ext4", "a new volume is formatted and mounted at its mount_path", fstype)
+    run.check(sbx.run("echo kept > /workspace/note").ok, "and is writable")
+    attached = create_volume(f"e2e-{tag}-early", volume)
+    run.check(attached.status_code == 409, "a volume that a VM has attached is not copied", attached.text)
+
+    sbx.delete()
+    run.sandboxes.remove(sbx)
+    response = create_volume(f"e2e-{tag}-copy", volume)
+    run.need(response.status_code == 201, "once detached it is copied", response.text)
+    copy = response.json()["id"]
+    run.volumes.append(copy)
+    reader = run.sandbox(options={"volumes": [{"volume_id": copy, "mode": "read_only", "mount_path": "/data"}]})
+    shown = reader.run("cat /data/note").stdout.strip()
+    run.check(shown == "kept", "the copy holds what was written, already formatted", shown)
+    run.check(not reader.run("touch /data/new").ok, "a read-only attachment is mounted read-only")
+
+    before = run.vm_count()
+    run.refused(
+        400,
+        "a relative mount_path",
+        lambda: Sandbox.create(
+            options={"volumes": [{"volume_id": copy, "mode": "read_only", "mount_path": "data"}]},
+            client=run.client,
+        ),
+    )
+    run.check(run.vm_count() == before, "leaves no sandbox behind")
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "files": stage_files,
@@ -490,6 +540,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "fork": stage_fork,
     "hibernate": stage_hibernate,
     "idle": stage_idle,
+    "volumes": stage_volumes,
     "egress": stage_egress,
 }
 
@@ -501,6 +552,10 @@ def cleanup(run: Run) -> None:
         except Exception as error:  # noqa: BLE001 - report and keep cleaning
             print(f"  warning: could not delete sandbox {sandbox.id}: {error}", flush=True)
     http = run.client.raw.get_httpx_client()
+    for volume in reversed(run.volumes):
+        response = http.delete(f"/v1/volumes/{volume}", timeout=190.0)
+        if response.status_code not in (204, 404):
+            print(f"  warning: could not delete volume {volume}: HTTP {response.status_code}", flush=True)
     for checkpoint in reversed(run.checkpoints):
         response = http.delete(f"/v1/snapshots/{checkpoint.id}", timeout=190.0)
         if response.status_code not in (204, 404):
