@@ -814,14 +814,27 @@ components:
           format: date-time
     UsageSummary:
       type: object
-      required: [api_key_id, owner_key, vm_runtime_seconds, exec_count, exec_duration_ms]
+      required: [api_key_id, owner_key, vm_runtime_seconds, vcpu_seconds, memory_mib_seconds, unshaped_runtime_seconds, exec_count, exec_duration_ms]
       properties:
         api_key_id:
           type: string
         owner_key:
           type: string
+        vm_id:
+          type: string
+          format: uuid
+          description: The VM, when usage is grouped per VM.
         vm_runtime_seconds:
           type: number
+        vcpu_seconds:
+          type: number
+          description: Runtime seconds times the VM's vCPU count, from the shape each runtime window recorded.
+        memory_mib_seconds:
+          type: number
+          description: Runtime seconds times the VM's configured memory in MiB, likewise.
+        unshaped_runtime_seconds:
+          type: number
+          description: Runtime from windows written before shapes were recorded; not in the two sums above.
         exec_count:
           type: integer
         exec_duration_ms:
@@ -3279,8 +3292,19 @@ paths:
   /v1/usage:
     get:
       operationId: getUsage
-      summary: Aggregated usage stats per API key
-      description: Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+      summary: Aggregated usage stats per API key or per VM
+      description: |
+        Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from
+        the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
+        every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+
+        Usage belongs to the key that caused it: a VM's runtime to the key that created it, a command
+        to the key that ran it. `group_by=vm` gives one row per key and VM, with `vm_id`, so usage can
+        be charged per sandbox; a VM that two keys used has a row for each, and its usage is their sum.
+        Each runtime window records the VM's vCPU count and configured memory when it is written, so
+        `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
+        Usage is written when each metering window closes, so the current window of a running VM is not
+        included yet.
       parameters:
         - name: from
           in: query
@@ -3302,6 +3326,21 @@ paths:
           schema:
             type: string
           description: Admin only; filter to one API key id.
+        - name: group_by
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [key, vm]
+            default: key
+          description: One row per API key, or one per VM.
+        - name: vm_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: One VM's usage. Implies `group_by=vm`.
       responses:
         "200":
           description: Usage summaries
@@ -3311,6 +3350,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/UsageSummary"
+        "400":
+          description: "`group_by` is neither `key` nor `vm`"
         "401":
           description: Missing or invalid API key
         "500":
