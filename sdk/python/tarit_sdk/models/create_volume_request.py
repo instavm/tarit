@@ -23,8 +23,11 @@ class CreateVolumeRequest:
         provider (CreateVolumeRequestProvider | Unset):  Default: 'local_block'.
         source_volume_id (UUID | Unset): Start as a copy of this volume of the same tenant and provider, for a provider
             whose
-            `clones` capability is true. No VM may have the source attached, so the copy is of one
-            instant; `size_bytes` must be the source's size. Refused with `409` while it is attached.
+            `clones` capability is true. `size_bytes` must be the source's size. The source must be
+            `available` with no VM attached; for the whole copy it is `copying`, which no VM can attach
+            and no request can delete, so the copy is of one instant. Refused with `409` while it is
+            attached or being copied. Retrying with the same `id` is safe: concurrent copies into one
+            volume publish one complete copy.
     """
 
     name: str

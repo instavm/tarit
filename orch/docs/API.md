@@ -1019,7 +1019,7 @@ Response `201` (or `200` for an identical replay with the same `id`):
 }
 ```
 
-`status` is `creating`, `available`, `deleting` or `error`. `capabilities` is
+`status` is `creating`, `available`, `copying` (being copied into another volume), `deleting` or `error`. `capabilities` is
 what the provider allows; the values above are an example. Host identity,
 device paths and provider locators are never returned.
 
@@ -1059,10 +1059,15 @@ workspace between sessions:
 { "name": "workspace-before-upgrade", "size_bytes": 10737418240, "source_volume_id": "uuid" }
 ```
 
-The copy has the source's provider and size. `local_block` copies share
-extents where the filesystem supports reflinks and otherwise copy only the
-written regions. A source attached to a VM is refused with `409`; one attached
-while the copy runs makes the copy fail and end in `error`.
+The copy has the source's provider and size. While it runs the source is
+`copying`: no VM can attach it and it cannot be deleted, so no write lands
+during the copy, and a second copy of it is refused with `409` until the first
+ends. A source attached to a VM is refused with `409` too. Retrying a create
+with the same `id` is safe: each copy writes its own staging file and only
+one complete copy is ever published. A source left `copying` by a taritd that
+stopped mid-copy is released when taritd starts again. `local_block` copies
+share extents where the filesystem supports reflinks and otherwise copy only
+the written regions.
 
 What a VM with volumes can and cannot do:
 

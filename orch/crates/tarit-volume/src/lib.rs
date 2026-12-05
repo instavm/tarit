@@ -341,9 +341,20 @@ impl BlockVolumeProvider for LocalBlockProvider {
             Err(VolumeError::NotFound) => {}
             Err(error) => return Err(error),
         }
+        // One copy into a destination at a time in this process; the
+        // no-replace publish below also settles a race between processes.
+        let _serial = clone_lock(target);
+        match self.open_existing(&path, true, Some(size_bytes)) {
+            Ok(_) => return Ok(done),
+            Err(VolumeError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
         let from = self.open_existing(&self.path(source), true, Some(size_bytes))?;
-        let staging = self.root.join(format!("{target}.block.cloning"));
-        let _ = fs::remove_file(&staging);
+        // A name of its own, so no other copy can remove or publish it.
+        let staging = self.root.join(format!(
+            "{target}.block.cloning-{}",
+            Uuid::new_v4().simple()
+        ));
         let mut options = OpenOptions::new();
         options
             .read(true)
@@ -355,12 +366,20 @@ impl BlockVolumeProvider for LocalBlockProvider {
         let copied = (|| -> io::Result<()> {
             copy_sparse(&from, &to, size_bytes)?;
             to.sync_all()?;
-            // Rename only a complete copy into the volume's name.
-            fs::rename(&staging, &path)?;
+            // Publish only a complete copy, and never over an existing one:
+            // link fails if the destination exists.
+            fs::hard_link(&staging, &path)?;
+            fs::remove_file(&staging)?;
             sync_directory(&self.root)
         })();
         if let Err(error) = copied {
             let _ = fs::remove_file(&staging);
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                // Another copy published first; it is a complete copy.
+                return self
+                    .open_existing(&path, true, Some(size_bytes))
+                    .map(|_| done);
+            }
             return Err(error.into());
         }
         validate_owned_file(&to, Some(size_bytes))?;
@@ -465,6 +484,37 @@ fn validate_owned_file(file: &File, expected_size: Option<u64>) -> Result<(), Vo
         return Err(VolumeError::Conflict);
     }
     Ok(())
+}
+
+/// Serializes copies into one destination within this process.
+fn clone_lock(target: Uuid) -> CloneGuard {
+    let mut active = CLONES_ACTIVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while active.contains(&target) {
+        active = CLONES_RELEASED
+            .wait(active)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    active.push(target);
+    CloneGuard { target }
+}
+
+static CLONES_ACTIVE: std::sync::Mutex<Vec<Uuid>> = std::sync::Mutex::new(Vec::new());
+static CLONES_RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+
+struct CloneGuard {
+    target: Uuid,
+}
+
+impl Drop for CloneGuard {
+    fn drop(&mut self) {
+        let mut active = CLONES_ACTIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.retain(|target| *target != self.target);
+        CLONES_RELEASED.notify_all();
+    }
 }
 
 /// Copy `len` bytes, sharing extents where the filesystem can (a reflink)
@@ -583,7 +633,58 @@ mod tests {
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .ends_with(".cloning")));
+            .contains(".cloning")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_copies_into_one_destination_publish_one_complete_copy() {
+        let root = test_root("clone-race");
+        let provider =
+            LocalBlockProvider::open(&root, "host-a", 64 * MIN_BLOCK_VOLUME_BYTES).unwrap();
+        let size = 16 * MIN_BLOCK_VOLUME_BYTES;
+        let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
+        provider.create(source, size).unwrap();
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(provider.path(source))
+                .unwrap();
+            for block in 0..16u64 {
+                file.seek(SeekFrom::Start(block * MIN_BLOCK_VOLUME_BYTES))
+                    .unwrap();
+                file.write_all(&[block as u8 + 1; 4096]).unwrap();
+            }
+        }
+        let results = std::thread::scope(|scope| {
+            let workers = (0..6)
+                .map(|_| scope.spawn(|| provider.clone_volume(source, target, size)))
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        let mut copy = Vec::new();
+        File::open(provider.path(target))
+            .unwrap()
+            .read_to_end(&mut copy)
+            .unwrap();
+        for block in 0..16u64 {
+            let at = (block * MIN_BLOCK_VOLUME_BYTES) as usize;
+            assert!(
+                copy[at..at + 4096]
+                    .iter()
+                    .all(|byte| *byte == block as u8 + 1),
+                "block {block}"
+            );
+        }
+        assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".cloning")));
         fs::remove_dir_all(root).unwrap();
     }
 

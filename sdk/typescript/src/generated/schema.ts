@@ -1371,7 +1371,7 @@ export interface components {
             /** Format: uint64 */
             size_bytes: number;
             /** @enum {string} */
-            status: "creating" | "available" | "deleting" | "error";
+            status: "creating" | "available" | "copying" | "deleting" | "error";
             capabilities: components["schemas"]["VolumeCapabilities"];
             region?: string | null;
             zone?: string | null;
@@ -1442,8 +1442,11 @@ export interface components {
             /**
              * Format: uuid
              * @description Start as a copy of this volume of the same tenant and provider, for a provider whose
-             *     `clones` capability is true. No VM may have the source attached, so the copy is of one
-             *     instant; `size_bytes` must be the source's size. Refused with `409` while it is attached.
+             *     `clones` capability is true. `size_bytes` must be the source's size. The source must be
+             *     `available` with no VM attached; for the whole copy it is `copying`, which no VM can attach
+             *     and no request can delete, so the copy is of one instant. Refused with `409` while it is
+             *     attached or being copied. Retrying with the same `id` is safe: concurrent copies into one
+             *     volume publish one complete copy.
              */
             source_volume_id?: string;
         };

@@ -970,6 +970,7 @@ async fn run_server(
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
     let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
     let egress_refresher = egress_names::spawn_refresher(state.clone(), shutdown_rx.clone());
+    api::release_unfinished_copies(&state).await;
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 

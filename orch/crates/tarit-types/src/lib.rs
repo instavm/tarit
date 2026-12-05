@@ -706,6 +706,9 @@ impl VolumeStorageClass {
 pub enum VolumeStatus {
     Creating,
     Available,
+    /// Being copied into a new volume: it cannot be attached or deleted
+    /// until the copy ends.
+    Copying,
     Deleting,
     Error,
 }
@@ -715,6 +718,7 @@ impl VolumeStatus {
         match self {
             Self::Creating => "creating",
             Self::Available => "available",
+            Self::Copying => "copying",
             Self::Deleting => "deleting",
             Self::Error => "error",
         }
@@ -724,6 +728,7 @@ impl VolumeStatus {
         match value {
             "creating" => Some(Self::Creating),
             "available" => Some(Self::Available),
+            "copying" => Some(Self::Copying),
             "deleting" => Some(Self::Deleting),
             "error" => Some(Self::Error),
             _ => None,

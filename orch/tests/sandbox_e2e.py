@@ -490,10 +490,12 @@ def stage_volumes(run: Run) -> None:
     tag = uuid.uuid4().hex[:8]
     size = 64 * 1024 * 1024
 
-    def create_volume(name: str, source: str | None = None) -> Any:
+    def create_volume(name: str, source: str | None = None, volume_id: str | None = None) -> Any:
         body: dict[str, Any] = {"name": name, "size_bytes": size}
         if source is not None:
             body["source_volume_id"] = source
+        if volume_id is not None:
+            body["id"] = volume_id
         return http.post("/v1/volumes", json=body, timeout=190.0)
 
     response = create_volume(f"e2e-{tag}")
@@ -512,10 +514,28 @@ def stage_volumes(run: Run) -> None:
 
     sbx.delete()
     run.sandboxes.remove(sbx)
-    response = create_volume(f"e2e-{tag}-copy", volume)
-    run.need(response.status_code == 201, "once detached it is copied", response.text)
-    copy = response.json()["id"]
+    # Retries of one copy, sent together, as a client that timed out would.
+    copy = str(uuid.uuid4())
     run.volumes.append(copy)
+    answers: list[Any] = []
+    workers = [
+        threading.Thread(target=lambda: answers.append(create_volume(f"e2e-{tag}-copy", volume, copy)))
+        for _ in range(4)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    codes = sorted(answer.status_code for answer in answers)
+    run.check(
+        any(code in (200, 201) for code in codes) and all(code in (200, 201, 409) for code in codes),
+        "concurrent retries of one copy succeed or are told to retry",
+        codes,
+    )
+    response = create_volume(f"e2e-{tag}-copy", volume, copy)
+    run.need(response.status_code in (200, 201), "once detached it is copied", response.text)
+    state = http.get(f"/v1/volumes/{volume}").json()["status"]
+    run.check(state == "available", "and the source is available again", state)
     reader = run.sandbox(options={"volumes": [{"volume_id": copy, "mode": "read_only", "mount_path": "/data"}]})
     shown = reader.run("cat /data/note").stdout.strip()
     run.check(shown == "kept", "the copy holds what was written, already formatted", shown)
