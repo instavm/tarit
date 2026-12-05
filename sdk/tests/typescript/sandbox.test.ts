@@ -286,6 +286,15 @@ test("start returns a handle that waits, reads and kills", async () => {
   );
 });
 
+test("a process id that could leave its path is refused", async () => {
+  const { sandbox, requests } = await connected({});
+  for (const bad of [`../../${vmId}`, "", "a/b", "x".repeat(65), "e1?x=1"]) {
+    assert.throws(() => sandbox.process(bad), TypeError, bad);
+  }
+  assert.equal(sandbox.process("e1-A_9").id, "e1-A_9");
+  assert.deepEqual(requests, []);
+});
+
 test("start reports an agent that cannot track commands", async () => {
   const { sandbox } = await connected({
     [`POST ${vmPath}/exec`]: () => json(200, execResult({ exit_code: null, pid: 5, exec_id: null })),

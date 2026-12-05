@@ -436,7 +436,12 @@ export class Process {
     private readonly request: (method: string, suffix: string, options?: RequestOptions) => Promise<Response>,
     readonly id: string,
     public pid: number | null = null,
-  ) {}
+  ) {
+    // The guest agent's grammar for a command id, checked before it goes into a URL path.
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      throw new TypeError(`bad process id ${JSON.stringify(id)}: use 1-64 letters, digits, '-' or '_'`);
+    }
+  }
 
   private send(method: string, suffix: string, options?: RequestOptions): Promise<Response> {
     return this.request(method, `/exec/${encodeURIComponent(this.id)}${suffix}`, options);
