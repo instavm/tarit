@@ -3068,6 +3068,7 @@ dependencies = [
  "libc",
  "rcgen",
  "reqwest",
+ "ring",
  "russh",
  "rustls",
  "rustls-pki-types",
@@ -3091,6 +3092,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

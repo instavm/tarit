@@ -1708,10 +1708,32 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     if let Some(secs) = idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
-    let record = run_supervised_lifecycle(&state, id, move |task| async move {
+    let secrets = req.secrets.clone();
+    let egress_exit = req.egress_exit.clone();
+    // The exit is the network's from its first packet: recorded before the
+    // VM boots, so its TAP is set up with the exit's NAT rule. A create with
+    // an exit is never served from the warm pool, whose VMs already have a
+    // network.
+    if let Some(exit) = &egress_exit {
+        let address = crate::egress_exits::address(&state, exit)?;
+        let supervisor = Arc::clone(&state.supervisor);
+        tokio::task::spawn_blocking(move || supervisor.set_exit(id, Some(address)))
+            .await
+            .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
+    }
+    let created = run_supervised_lifecycle(&state, id, move |task| async move {
         create_local_owned(&worker_state, &req, id, &task).await
     })
-    .await?;
+    .await;
+    let record = match created {
+        Ok(record) => record,
+        Err(error) => {
+            if egress_exit.is_some() {
+                let _ = state.supervisor.set_exit(id, None);
+            }
+            return Err(error);
+        }
+    };
     // The policy lives on the node that runs the VM, which is this one
     // whether the request arrived here or was placed here by a peer.
     if let (Some(secs), Some(owner)) = (idle_timeout_secs, record.owner_key.as_deref()) {
@@ -1720,6 +1742,34 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             if let Err(cleanup) = stop_local(&state, record.id).await {
                 tracing::error!(vm = %record.id, %cleanup,
                     "failed to remove VM whose idle timeout could not be stored");
+            }
+            return Err(error);
+        }
+    }
+    if !secrets.is_empty() {
+        let bound = match record.owner_key.as_deref() {
+            Some(owner) => crate::vault::bind(&state, record.id, owner, &secrets)
+                .await
+                .map(drop),
+            None => Err(OrchError::BadRequest(
+                "an admin-owned VM has no tenant secrets".into(),
+            )),
+        };
+        if let Err(error) = bound {
+            // All or nothing: never leave a VM running without the secrets the
+            // caller asked for.
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose secrets could not be bound");
+            }
+            return Err(error);
+        }
+    }
+    if let (Some(exit), Some(owner)) = (egress_exit.as_deref(), record.owner_key.as_deref()) {
+        if let Err(error) = crate::egress_exits::set(&state, record.id, owner, Some(exit)).await {
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose egress exit could not be applied");
             }
             return Err(error);
         }
@@ -1769,7 +1819,11 @@ async fn warm_pool_spawn_config(
     state: &AppState,
     req: &CreateVmRequest,
 ) -> Result<Option<VmSpawnConfig>, OrchError> {
-    if !state.config.warm_pool.enabled || req.id.is_some() || !req.volumes.is_empty() {
+    if !state.config.warm_pool.enabled
+        || req.id.is_some()
+        || !req.volumes.is_empty()
+        || req.egress_exit.is_some()
+    {
         return Ok(None);
     }
     if req.image.is_none() {
@@ -8313,6 +8367,8 @@ mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            secrets: Vec::new(),
+            egress_exit: None,
         };
 
         let by_image = runtime
@@ -8954,6 +9010,8 @@ mod tests {
                 volumes: Vec::new(),
                 egress: None,
                 idle_timeout_secs: None,
+                secrets: Vec::new(),
+                egress_exit: None,
             },
         );
         let id = Uuid::new_v4();
@@ -8990,6 +9048,8 @@ mod tests {
                         volumes: Vec::new(),
                         egress: None,
                         idle_timeout_secs: None,
+                        secrets: Vec::new(),
+                        egress_exit: None,
                     },
                 )
                 .await
@@ -9268,6 +9328,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -9333,6 +9394,8 @@ mod tests {
                 activity: Default::default(),
                 agent_limits: Default::default(),
                 egress_names: Default::default(),
+                vault: Default::default(),
+                egress_proxy: Default::default(),
                 supervisor,
                 scheduler,
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

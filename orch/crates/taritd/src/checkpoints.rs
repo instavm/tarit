@@ -131,6 +131,9 @@ pub(crate) async fn fork_many(
         .into());
     }
     let children = (0..count).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+    if let Some(source_owner) = source.owner_key.as_deref() {
+        crate::egress_exits::prepare_children(state, source.id, source_owner, &children);
+    }
     // One reservation per child: the request is admitted only if the tenant
     // has room for all of them.
     let mut reserved = Vec::with_capacity(children.len());
@@ -249,6 +252,28 @@ async fn fork_many_reserved(
             ) {
                 tracing::warn!(vm = %vm.id, %error,
                     "fork child did not inherit its source's idle timeout");
+            }
+            if let Err(error) = crate::egress_proxy::inherit_credentials(
+                state,
+                source.id,
+                source_owner,
+                vm.id,
+                &identity.tenant,
+            ) {
+                tracing::warn!(vm = %vm.id, %error,
+                    "fork child did not inherit its source's credentials");
+            }
+            if let Err(error) = crate::egress_exits::inherit(
+                state,
+                source.id,
+                source_owner,
+                vm.id,
+                &identity.tenant,
+            )
+            .await
+            {
+                tracing::warn!(vm = %vm.id, %error,
+                    "fork child did not inherit its source's egress exit");
             }
         }
     }

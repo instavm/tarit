@@ -145,6 +145,85 @@ components:
         error:
           type: string
           description: Why the last lookup of the host name failed. Addresses from earlier lookups stay allowed until they expire.
+    PutSecretRequest:
+      type: object
+      additionalProperties: false
+      required: [value, hosts]
+      properties:
+        value:
+          type: string
+          minLength: 1
+          maxLength: 8192
+          writeOnly: true
+          description: The secret, printable ASCII. No response ever contains it.
+        hosts:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            type: string
+          description: |
+            The only host names the secret is sent to, over HTTPS on port 443: DNS names without
+            scheme, port or wildcard.
+          example: [api.openai.com]
+        header:
+          type: string
+          default: Authorization
+          description: The request header that carries the secret. Hop-by-hop and framing headers are refused.
+          example: x-api-key
+        format:
+          type: string
+          maxLength: 256
+          description: |
+            The header value, with exactly one `{value}` where the secret goes. When absent,
+            `Bearer {value}` for `Authorization` and `{value}` for any other header.
+          example: "token {value}"
+    SecretInfo:
+      type: object
+      required: [name, version, hosts, header, format, created_at, updated_at]
+      description: A stored secret, without its value.
+      properties:
+        name:
+          type: string
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Starts at 1 and goes up with every replacement.
+        hosts:
+          type: array
+          items:
+            type: string
+        header:
+          type: string
+          description: Lower-cased.
+        format:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SecretList:
+      type: object
+      required: [secrets]
+      properties:
+        secrets:
+          type: array
+          items:
+            $ref: "#/components/schemas/SecretInfo"
+    VmSecrets:
+      type: object
+      additionalProperties: false
+      required: [secrets]
+      properties:
+        secrets:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+          description: Names of the tenant's secrets the egress proxy adds to this VM's HTTPS requests.
     ResolvedEgressPolicy:
       type: object
       additionalProperties: false
@@ -283,6 +362,43 @@ components:
           minimum: 5
           maximum: 2592000
           description: Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
+        egress_exit:
+          type: string
+          description: The named egress exit the VM's traffic leaves from, as with `PUT /v1/vms/{id}/egress-exit`.
+    VmEgressExit:
+      type: object
+      additionalProperties: false
+      required: [exit]
+      properties:
+        exit:
+          type: [string, "null"]
+          description: A name from `GET /v1/egress-exits`, or `null` for the node's default address.
+    EgressExit:
+      type: object
+      required: [name, address]
+      properties:
+        name:
+          type: string
+        address:
+          type: string
+          format: ipv4
+          description: The source address traffic through this exit has.
+    EgressExitList:
+      type: object
+      required: [exits]
+      properties:
+        exits:
+          type: array
+          items:
+            $ref: "#/components/schemas/EgressExit"
+        secrets:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+          description: |
+            Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests, as with
+            `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
     VmVolumeAttachmentRequest:
       type: object
       additionalProperties: false
@@ -936,7 +1052,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, signal_exec, remove_exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, signal_exec, remove_exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon, put_secret, delete_secret, set_vm_secrets, set_egress_exit]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -2967,6 +3083,262 @@ paths:
           description: VM not found
         "409":
           description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/egress-exits:
+    get:
+      operationId: listEgressExits
+      summary: List the node's named egress exits
+      description: |
+        The source addresses the operator gave this node (`TARIT_EGRESS_EXITS`). A VM on an exit sends
+        its traffic from that address, so a third party can allowlist it. Empty when none are set.
+      responses:
+        "200":
+          description: The node's exits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EgressExitList"
+        "401":
+          description: Missing or invalid API key
+  /v1/vms/{id}/egress-exit:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmEgressExit
+      summary: Show which exit a VM's traffic leaves from
+      responses:
+        "200":
+          description: The VM's exit; `null` for the node's default address
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEgressExit"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmEgressExit
+      summary: Choose the exit a VM's traffic leaves from
+      description: |
+        A running VM's new connections leave from the exit's address as soon as this returns;
+        connections already open keep the address they started with. A hibernated VM uses it when it
+        wakes. A VM created with `egress_exit`, and a fork of a VM on an exit, has it before it boots.
+        The egress proxy opens the VM's credentialed connections from the same address. A VM whose exit
+        the node no longer has gets no network until it is given one. The VM's egress policy still
+        decides what it may reach. Needs orchestrator networking.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VmEgressExit"
+      responses:
+        "200":
+          description: The VM's exit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEgressExit"
+        "400":
+          description: No such exit on this node, or no orchestrator networking
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node, or is stopped
+  /v1/secrets:
+    get:
+      operationId: listSecrets
+      summary: List the tenant's secrets
+      description: Names, hosts and versions. Values are never returned.
+      responses:
+        "200":
+          description: The tenant's secrets, by name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecretList"
+        "401":
+          description: Missing or invalid API key
+  /v1/secrets/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    put:
+      operationId: putSecret
+      summary: Store a secret for the egress proxy
+      description: |
+        Stores or replaces a tenant secret and says where it may be sent. A VM bound to the secret
+        (`PUT /v1/vms/{id}/secrets`, or `secrets` at create) sends HTTPS requests to the secret's hosts through the
+        node's egress proxy, which adds the secret as the given header; the guest never sees it.
+        A replacement takes effect on the next request.
+
+        The value is encrypted with a key held outside the database (`TARIT_SECRETS_KEY_FILE`) and
+        is never returned. Without that key this returns 422.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutSecretRequest"
+      responses:
+        "200":
+          description: The stored secret, without its value
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecretInfo"
+        "400":
+          description: Bad name, value, host, header or format
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
+        "422":
+          description: Secrets are not enabled on this node
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+    get:
+      operationId: getSecret
+      summary: Show a secret, without its value
+      responses:
+        "200":
+          description: The secret
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecretInfo"
+        "401":
+          description: Missing or invalid API key
+        "404":
+          description: No such secret
+    delete:
+      operationId: deleteSecret
+      summary: Delete a secret
+      description: VMs bound to it keep the name and stop receiving the secret.
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          description: Missing or invalid API key
+        "404":
+          description: No such secret
+  /v1/vms/{id}/secrets:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmSecrets
+      summary: List the secrets bound to a VM
+      responses:
+        "200":
+          description: The VM's bound secrets, by name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmSecrets"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmSecrets
+      summary: Bind secrets to a VM
+      description: |
+        Replaces the secrets the egress proxy adds to this VM's HTTPS requests. An empty list
+        removes them. Needs orchestrator networking. The secrets must belong to the VM's tenant, and
+        no two may share a host. A fork inherits its source's bindings.
+
+        For a running VM this returns once the binding works: taritd listens on the VM's TAP host
+        address, port 443, and writes the guest's `/etc/hosts` so the secrets' hosts resolve to it.
+        It also adds the node's egress CA to the guest's CA bundles and to
+        `/etc/tarit/egress-ca.pem`. Clients with their own CA list need it too, for example
+        `NODE_EXTRA_CA_CERTS=/etc/tarit/egress-ca.pem` for Node.js or
+        `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` for Python's `httpx`. A hibernated VM gets
+        the same when it next runs.
+
+        The proxy serves only the bound hosts, and only those the VM's egress policy names for HTTPS
+        (`host`, `host:443` or `host:443/tcp`). On every request it checks the stored secret still lists
+        the host, the VM is still bound to it, and the policy still allows it, so a rotation, unbinding
+        or policy change applies to the next request (`403` otherwise). It checks that each request
+        names the TLS connection's host, replaces any header of the secret's name with the secret, and
+        sends the
+        request to the real host, verified against public roots, at a public address outside the
+        operator's denied ranges. It does not follow redirects and does not proxy protocol upgrades
+        such as WebSocket. The secret's value is replaced in response headers and in uncompressed
+        response bodies. A guest that ignores `/etc/hosts` reaches the host directly, without the
+        secret, and only if its egress policy allows it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VmSecrets"
+      responses:
+        "200":
+          description: The VM's bound secrets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmSecrets"
+        "400":
+          description: Unknown secret, two secrets for one host, or no network
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: |
+            The VM runs on another node, or its network was set up by an older taritd; hibernate and
+            resume the VM to set it up again
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "422":
+          description: Secrets are not enabled, or the guest could not be set up
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /v1/branches:
     get:
       operationId: listBranches

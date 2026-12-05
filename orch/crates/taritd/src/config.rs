@@ -915,6 +915,9 @@ pub struct Config {
     /// Every TAP drops them, with the built-in guards, before routing or DNAT
     /// and whatever the VM's egress allowlist says.
     pub deny_egress_cidrs: Vec<Ipv4Net>,
+    /// Named egress exits (`TARIT_EGRESS_EXITS`, `name=address,...`): extra
+    /// IPv4 addresses on the uplink that a VM's traffic can leave from.
+    pub egress_exits: std::collections::BTreeMap<String, std::net::Ipv4Addr>,
     /// Request read-only guest mount semantics (`ro` kernel cmdline). The host
     /// always opens the base image immutably and gives each VM a private CoW
     /// overlay, regardless of this setting. Env TARIT_ROOTFS_READONLY.
@@ -1200,6 +1203,10 @@ impl Config {
             bail!("TARIT_DENY_EGRESS_CIDRS requires TARIT_ENABLE_NET=1");
         }
         validate_guest_dns_not_denied(&guest_dns, &deny_egress_cidrs)?;
+        let egress_exits = parse_egress_exits(std::env::var("TARIT_EGRESS_EXITS").ok().as_deref())?;
+        if !egress_exits.is_empty() && !enable_net {
+            bail!("TARIT_EGRESS_EXITS requires TARIT_ENABLE_NET=1");
+        }
 
         let rootfs_read_only = env_bool_checked("TARIT_ROOTFS_READONLY", false)?;
 
@@ -1374,6 +1381,7 @@ impl Config {
             enable_net,
             guest_dns,
             deny_egress_cidrs,
+            egress_exits,
             rootfs_read_only,
             require_post_fork_hook: env_bool_checked("TARIT_REQUIRE_POST_FORK_HOOK", false)?,
             metrics_expose_tenant_labels,
@@ -1442,6 +1450,7 @@ impl fmt::Debug for Config {
             .field("enable_net", &self.enable_net)
             .field("guest_dns", &self.guest_dns)
             .field("deny_egress_cidrs", &self.deny_egress_cidrs)
+            .field("egress_exits", &self.egress_exits)
             .field("rootfs_read_only", &self.rootfs_read_only)
             .field(
                 "metrics_expose_tenant_labels",
@@ -1812,6 +1821,50 @@ fn parse_guest_dns(value: Option<&str>) -> Result<Vec<String>> {
 /// have no IPv6 path (each TAP drops every frame that is not ARP or IPv4), so
 /// only IPv4 is accepted. A network with host bits set is rejected rather than
 /// silently widened or narrowed.
+/// `name=address,...`. Names are 1-32 lower-case letters, digits and `-`;
+/// addresses are unicast IPv4, each used once.
+fn parse_egress_exits(
+    value: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, std::net::Ipv4Addr>> {
+    let mut exits = std::collections::BTreeMap::new();
+    for entry in value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some((name, address)) = entry.split_once('=') else {
+            bail!("TARIT_EGRESS_EXITS entry {entry:?} is not name=address");
+        };
+        let (name, address) = (name.trim(), address.trim());
+        let valid_name = !name.is_empty()
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid_name {
+            bail!("TARIT_EGRESS_EXITS name {name:?}: use 1-32 lower-case letters, digits or '-'");
+        }
+        let address: std::net::Ipv4Addr = address.parse().with_context(|| {
+            format!("TARIT_EGRESS_EXITS {name}: {address:?} is not an IPv4 address")
+        })?;
+        if address.is_unspecified()
+            || address.is_loopback()
+            || address.is_multicast()
+            || address.is_broadcast()
+        {
+            bail!("TARIT_EGRESS_EXITS {name}: {address} cannot be a source address");
+        }
+        if exits.values().any(|existing| *existing == address) {
+            bail!("TARIT_EGRESS_EXITS lists {address} twice");
+        }
+        if exits.insert(name.to_owned(), address).is_some() {
+            bail!("TARIT_EGRESS_EXITS lists {name} twice");
+        }
+    }
+    Ok(exits)
+}
+
 fn parse_deny_egress_cidrs(value: Option<&str>) -> Result<Vec<Ipv4Net>> {
     const MAX_DENY_EGRESS_CIDRS: usize = 64;
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -3374,6 +3427,26 @@ mod tests {
         assert!(error
             .to_string()
             .contains("TARIT_VM_JAIL_NETWORK_NAMESPACE=1"));
+    }
+
+    #[test]
+    fn egress_exits_are_named_unique_ipv4_addresses() {
+        assert!(parse_egress_exits(None).unwrap().is_empty());
+        let exits = parse_egress_exits(Some(" static-a=203.0.113.7 , b2=198.51.100.9")).unwrap();
+        assert_eq!(exits.len(), 2);
+        assert_eq!(exits["static-a"].to_string(), "203.0.113.7");
+        for bad in [
+            "noequals",
+            "Upper=203.0.113.7",
+            "a=not-an-ip",
+            "a=0.0.0.0",
+            "a=127.0.0.1",
+            "a=203.0.113.7,b=203.0.113.7",
+            "a=203.0.113.7,a=203.0.113.8",
+            "a=2001:db8::1",
+        ] {
+            assert!(parse_egress_exits(Some(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

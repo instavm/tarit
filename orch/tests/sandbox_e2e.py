@@ -3,7 +3,8 @@
 
 It covers what unit tests cannot: commands and files in a real guest, background
 commands tracked by the guest, a checkpoint tree with in-place rollback, forks of a
-running VM, hibernate and wake, the idle timeout, and (with --net) egress by host name.
+running VM, hibernate and wake, the idle timeout, and (with --net) egress by host name
+and secrets added by the egress proxy.
 
 Run it on a KVM host with taritd up and an image whose guest agent is from the
 same build as taritd:
@@ -12,8 +13,9 @@ same build as taritd:
         uv run --project sdk/python python orch/tests/sandbox_e2e.py
 
     ... sandbox_e2e.py --only exec,files      # some stages
-    ... sandbox_e2e.py --net                  # also egress; needs TARIT_ENABLE_NET=1
-                                              # on the server and outbound access
+    ... sandbox_e2e.py --net                  # also egress and secrets; needs TARIT_ENABLE_NET=1
+                                              # and TARIT_SECRETS_KEY_FILE on the server, and
+                                              # outbound access
     ... sandbox_e2e.py --keep                 # leave VMs and checkpoints for inspection
 
 `orch/tests/e2e_sandbox.sh` starts a throwaway taritd and runs this against it.
@@ -28,18 +30,23 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 from tarit_sdk.high_level import TaritApiError, TaritClient
 from tarit_sdk.sandbox import (
     Checkpoint,
     Exited,
     Sandbox,
+    Secrets,
     Started,
     Stderr,
     Stdout,
@@ -58,6 +65,7 @@ class Run:
         self.args = args
         self.sandboxes: list[Sandbox] = []
         self.checkpoints: list[Checkpoint] = []
+        self.secrets: list[str] = []
         self.failures: list[str] = []
         self.stage = ""
         self.checks = 0
@@ -551,6 +559,196 @@ def stage_egress(run: Run) -> None:
     )
 
 
+REDACTED = "[redacted by tarit]"
+
+
+def stage_secrets(run: Run) -> None:
+    url = run.args.echo_url
+    host = urlsplit(url).hostname or ""
+    secrets = Secrets(client=run.client)
+    name = f"e2e-{uuid.uuid4().hex[:8]}"
+    token = f"tarit-e2e-{uuid.uuid4().hex}"
+    run.secrets.append(name)
+    info = secrets.put(name, token, hosts=[host], header="X-Tarit-E2e", format="tok {value}")
+    run.check(info.version == 1 and info.hosts == (host,), "a secret is stored", info)
+    run.check(token not in repr(secrets.list()) + repr(secrets.get(name)), "no response carries its value")
+
+    # The policy allows the host and no resolver: the guest finds the host
+    # only through /etc/hosts, that is through the proxy.
+    sbx = run.sandbox(secrets=[name], egress=[f"{host}:443"])
+    run.check(sbx.secrets() == [name], "a sandbox is created with the secret bound", sbx.secrets())
+    hosts = sbx.run("cat /etc/hosts").stdout
+    line = next((entry for entry in hosts.splitlines() if entry.endswith(f" {host}")), "")
+    run.need(bool(line), f"the guest resolves {host} to its proxy", hosts)
+    proxy = line.split()[0]
+    run.check(sbx.files.exists("/etc/tarit/egress-ca.pem"), "and has the egress CA")
+
+    def fetch(sandbox: Sandbox, extra: str = "") -> Any:
+        return sandbox.run(f"curl -sS --max-time 20 -H 'X-Tarit-E2e: from-guest' {extra} {url}", timeout=40)
+
+    result = fetch(sbx)
+    run.need(result.ok, "the guest reaches the host through the proxy, over verified TLS", result.stderr)
+    run.check(
+        f"tok {REDACTED}" in result.stdout,
+        "the upstream got the secret in place of the guest's header",
+        result.stdout[:400],
+    )
+    run.check(token not in result.stdout and "from-guest" not in result.stdout, "and the guest never saw the value")
+    run.check(not sbx.run(f"grep -rqs {token} /etc /run /tmp /root").ok, "nor is it anywhere in the guest's files")
+
+    status = sbx.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 -H 'Host: example.com' {url}")
+    run.check(status.stdout.strip() == "421", "a request naming another host is refused with 421", status.stdout)
+    unbound = sbx.run(f"curl -sS --max-time 10 --resolve example.com:443:{proxy} https://example.com/")
+    run.check(not unbound.ok, "the proxy offers no TLS for a host without a bound secret", unbound.stdout[:200])
+
+    sbx.set_egress([])
+    denied = sbx.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {url}")
+    run.check(denied.stdout.strip() == "403", "a host the egress policy no longer allows gets 403", denied.stdout)
+    sbx.set_egress([f"{host}:443"])
+    moved = f"other-{uuid.uuid4().hex[:6]}.example.com"
+    secrets.put(name, token, hosts=[moved], header="X-Tarit-E2e", format="tok {value}")
+    moved_status = sbx.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {url}").stdout.strip()
+    run.check(moved_status in ("403", "000"), "a secret rotated away from the host is not sent to it", moved_status)
+    rotated = f"tarit-e2e-{uuid.uuid4().hex}"
+    secrets.put(name, rotated, hosts=[host], header="X-Tarit-E2e", format="tok {value}")
+    # The host came back to the secret: the guest gets its hosts entry again
+    # within a reconcile tick. Only the current value is redacted, so a
+    # redacted echo means the new one was sent.
+    run.check(
+        wait_for(lambda: f"tok {REDACTED}" in fetch(sbx).stdout, 15),
+        "a replaced secret is used once its host is back",
+    )
+
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.secrets() == [name], "a fork inherits the binding", child.secrets())
+    run.check(wait_for(lambda: f"tok {REDACTED}" in fetch(child).stdout, 20), "and uses it through its own proxy")
+
+    sbx.hibernate()
+    run.check(wait_for(lambda: f"tok {REDACTED}" in fetch(sbx).stdout, 20), "the binding works again after a wake")
+
+    run.check(sbx.set_secrets([]) == [], "a binding can be removed")
+    run.check(f" {host}" not in sbx.run("cat /etc/hosts").stdout, "which removes the guest's hosts entry")
+    run.check(not fetch(sbx).ok, "after which the host is out of reach")
+
+    secrets.delete(name)
+    run.secrets.remove(name)
+    run.check(wait_for(lambda: f"tok {REDACTED}" not in fetch(child).stdout, 15), "a deleted secret is no longer sent")
+
+    run.refused(400, "binding an unknown secret", lambda: sbx.set_secrets(["no-such-secret"]))
+    before = run.vm_count()
+    run.refused(
+        400,
+        "creating a sandbox with an unknown secret",
+        lambda: Sandbox.create(secrets=["no-such-secret"], client=run.client),
+    )
+    run.check(run.vm_count() == before, "leaves no sandbox behind")
+
+
+def stage_exits(run: Run) -> None:
+    http = run.client.raw.get_httpx_client()
+    exits = http.get("/v1/egress-exits").json()["exits"]
+    run.need(bool(exits), "the node lists its egress exits", exits)
+    name, address = exits[0]["name"], exits[0]["address"]
+    host = run.args.egress_host
+    sbx = run.sandbox(egress=[f"{host}:443"], egress_exit=name)
+    run.check(sbx.egress_exit() == name, "a sandbox is created on an exit", sbx.egress_exit())
+
+    def nat_rule() -> str:
+        listing = subprocess.run(
+            ["nft", "list", "chain", "ip", "taritd_nat", "post"], capture_output=True, text=True, check=False
+        ).stdout
+        # The guest's address is in its own NAT rule only.
+        guest = sbx.run("ip -4 -o addr show dev eth0 | awk '{split($4, a, \"/\"); print a[1]}'").stdout.strip()
+        return next((line.strip() for line in listing.splitlines() if f"saddr {guest} " in line), "")
+
+    can_read_nft = os.geteuid() == 0 and shutil.which("nft") is not None
+    if can_read_nft:
+        run.check(f"snat to {address}" in nat_rule(), "its traffic is SNATed to the exit's address", nat_rule())
+    else:
+        run.note("not root or no nft: NAT rule checks skipped")
+    # The policy allows only the host on 443, not a resolver: use the
+    # address taritd resolved for it.
+    resolved = next(iter(sbx.egress().rules[0].addresses), "")
+    reach = sbx.run(
+        f"curl -sS -o /dev/null -w '%{{http_code}}' --max-time 20 --resolve {host}:443:{resolved} https://{host}/"
+    )
+    run.check(reach.stdout.strip().startswith(("2", "3")), f"it reaches {host} through the exit", reach.stdout)
+
+    sbx.set_egress_exit(None)
+    run.check(sbx.egress_exit() is None, "it can go back to the default")
+    if can_read_nft:
+        run.check(
+            nat_rule().endswith("masquerade") or " masquerade " in nat_rule(),
+            "with a masquerade rule again",
+            nat_rule(),
+        )
+    sbx.set_egress_exit(name)
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.egress_exit() == name, "a fork leaves from its source's exit", child.egress_exit())
+    sbx.hibernate()
+    sbx.resume()
+    run.check(sbx.egress_exit() == name, "and so does a sandbox after a wake")
+    if can_read_nft:
+        run.check(f"snat to {address}" in nat_rule(), "with the exit's rule on its new network", nat_rule())
+    run.refused(400, "an exit the node does not have", lambda: sbx.set_egress_exit("no-such-exit"))
+    wire_check_exit(run, exits)
+
+
+def outgoing_syns(uplink: str, action: Callable[[], object]) -> list[tuple[str, str]]:
+    """(source, destination) addresses of TCP SYNs to port 443 leaving the uplink during `action`."""
+    capture = subprocess.Popen(
+        ["tcpdump", "-n", "-l", "-i", uplink, "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn and dst port 443"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    time.sleep(1.5)
+    try:
+        action()
+        time.sleep(1.5)
+    finally:
+        capture.terminate()
+    output, _ = capture.communicate(timeout=10)
+    syns = []
+    for line in output.splitlines():
+        # "12:00:00.000 IP 192.168.1.9.40000 > 1.2.3.4.443: Flags [S], ..."
+        parts = line.split()
+        if "IP" in parts and ">" in parts:
+            at = parts.index(">")
+            source, destination = parts[at - 1].rsplit(".", 1)[0], parts[at + 1].rstrip(":").rsplit(".", 1)[0]
+            syns.append((source, destination))
+    return syns
+
+
+def wire_check_exit(run: Run, exits: list[dict[str, Any]]) -> None:
+    """With an exit other than the host's address, look at the packets that leave the host."""
+    default = os.environ.get("SANDBOX_E2E_DEFAULT_ADDRESS", "")
+    uplink = os.environ.get("SANDBOX_E2E_UPLINK", "")
+    second = next((item for item in exits if item["address"] != default), None)
+    if second is None or not uplink or os.geteuid() != 0 or shutil.which("tcpdump") is None:
+        run.note("no second exit address, not root, or no tcpdump: wire checks skipped")
+        return
+    name, address = second["name"], second["address"]
+    host = urlsplit(run.args.echo_url).hostname or ""
+    secrets = Secrets(client=run.client)
+    secret = f"e2e-exit-{uuid.uuid4().hex[:8]}"
+    run.secrets.append(secret)
+    secrets.put(secret, "exit-token", hosts=[host], header="X-Tarit-E2e")
+    sbx = run.sandbox(egress=[f"{host}:443"], egress_exit=name, secrets=[secret])
+    resolved = next(iter(sbx.egress().rules[0].addresses), "")
+    direct = f"curl -sS -o /dev/null --max-time 20 --resolve {host}:443:{resolved} https://{host}/"
+    syns = outgoing_syns(uplink, lambda: sbx.run(direct, timeout=40))
+    sources = {source for source, destination in syns if destination == resolved}
+    run.check(sources == {address}, f"a direct call leaves the host from exit {name} ({address})", syns)
+    through_proxy = f"curl -sS -o /dev/null --max-time 20 {run.args.echo_url}"
+    syns = outgoing_syns(uplink, lambda: sbx.run(through_proxy, timeout=40))
+    from_host = [source for source, _ in syns if source == default]
+    run.check(any(source == address for source, _ in syns), "and so does a credentialed call through the proxy", syns)
+    run.check(not from_host, "neither leaves from the host's default address", syns)
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "processes": stage_processes,
@@ -560,7 +758,10 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "hibernate": stage_hibernate,
     "idle": stage_idle,
     "egress": stage_egress,
+    "secrets": stage_secrets,
+    "exits": stage_exits,
 }
+NET_STAGES = ("egress", "secrets", "exits")
 
 
 def cleanup(run: Run) -> None:
@@ -574,6 +775,10 @@ def cleanup(run: Run) -> None:
         response = http.delete(f"/v1/snapshots/{checkpoint.id}", timeout=190.0)
         if response.status_code not in (204, 404):
             print(f"  warning: could not delete checkpoint {checkpoint.id}: HTTP {response.status_code}", flush=True)
+    for name in run.secrets:
+        response = http.delete(f"/v1/secrets/{name}")
+        if response.status_code not in (204, 404):
+            print(f"  warning: could not delete secret {name}: HTTP {response.status_code}", flush=True)
 
 
 def main() -> int:
@@ -581,17 +786,22 @@ def main() -> int:
     parser.add_argument("--url", default=os.environ.get("TARIT_URL"), help="server address (TARIT_URL)")
     parser.add_argument("--api-key", default=os.environ.get("TARIT_API_KEY"), help="tenant API key (TARIT_API_KEY)")
     parser.add_argument("--only", help="comma-separated stages: " + ",".join(STAGES))
-    parser.add_argument("--net", action="store_true", help="also run the egress stage")
+    parser.add_argument("--net", action="store_true", help="also run the egress, secrets and exits stages")
     parser.add_argument("--keep", action="store_true", help="do not delete what the run created")
     parser.add_argument("--memory-mib", type=int, help="memory of the sandboxes; the server default when omitted")
     parser.add_argument("--image", help="image of the sandboxes; the server default when omitted")
     parser.add_argument("--egress-host", default="example.com", help="a public HTTPS host for the egress stage")
     parser.add_argument("--blocked-address", default="1.1.1.1", help="a public address serving 443, not --egress-host")
+    parser.add_argument(
+        "--echo-url",
+        default="https://httpbin.org/headers",
+        help="an HTTPS URL that answers with the request's headers, for the secrets stage",
+    )
     args = parser.parse_args()
     if not args.url or not args.api_key:
         parser.error("set TARIT_URL and TARIT_API_KEY, or pass --url and --api-key")
 
-    selected = args.only.split(",") if args.only else [name for name in STAGES if name != "egress" or args.net]
+    selected = args.only.split(",") if args.only else [name for name in STAGES if name not in NET_STAGES or args.net]
     unknown = [name for name in selected if name not in STAGES]
     if unknown:
         parser.error(f"unknown stage {unknown[0]!r}; choose from {', '.join(STAGES)}")

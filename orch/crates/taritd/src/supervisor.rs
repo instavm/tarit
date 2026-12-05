@@ -3915,6 +3915,7 @@ impl VmmSupervisor {
                 &config.deny_egress_cidrs,
             )?;
             tracing::info!(uplink = provisioner.uplink(), "per-VM networking enabled");
+            crate::net::check_exits_on_uplink(provisioner.uplink(), &config.egress_exits)?;
             Some(provisioner)
         } else {
             None
@@ -9178,6 +9179,64 @@ impl VmmSupervisor {
 
     /// The address rules currently installed for a running VM, as the
     /// network layer recorded them. `None` without provisioned networking.
+    /// The provisioned network of a running VM, if it has one.
+    pub(crate) fn net_alloc(&self, id: Uuid) -> Option<crate::net::NetAlloc> {
+        self.running.lock().ok()?.get(&id)?.net.clone()
+    }
+
+    /// Whether the TAP of this allocation accepts egress-proxy connections.
+    /// A TAP provisioned by an older taritd does not.
+    pub(crate) fn has_egress_proxy_rule(
+        &self,
+        alloc: &crate::net::NetAlloc,
+    ) -> Result<bool, OrchError> {
+        match self.net.as_ref() {
+            Some(provisioner) => provisioner.has_egress_proxy_rule(alloc),
+            None => Ok(false),
+        }
+    }
+
+    /// The VM names an exit this node does not have: it gets no network.
+    pub(crate) fn block_exit(&self, id: Uuid) {
+        if let Some(provisioner) = self.net.as_ref() {
+            provisioner.block_exit(id);
+        }
+    }
+
+    /// The exit address a running VM's traffic leaves from, if not the
+    /// node's default.
+    pub(crate) fn applied_exit(&self, id: Uuid) -> Option<std::net::Ipv4Addr> {
+        let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
+        self.net.as_ref()?.applied_exit(&alloc)
+    }
+
+    /// Record the exit a VM uses, and move a running VM's traffic to it.
+    pub(crate) fn set_exit(
+        &self,
+        id: Uuid,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), OrchError> {
+        let Some(provisioner) = self.net.as_ref() else {
+            return match exit {
+                Some(_) => Err(OrchError::BadRequest(
+                    "egress exits need orchestrator networking (TARIT_ENABLE_NET=1)".into(),
+                )),
+                None => Ok(()),
+            };
+        };
+        provisioner.set_desired_exit(id, exit);
+        let alloc = self
+            .running
+            .lock()
+            .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))?
+            .get(&id)
+            .and_then(|vm| vm.net.clone());
+        match alloc {
+            Some(alloc) => provisioner.apply_exit(&alloc, exit),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn applied_egress(&self, id: Uuid) -> Option<Vec<String>> {
         let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
         self.net.as_ref()?.applied_egress(&alloc)
@@ -11434,6 +11493,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -11987,6 +12047,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
