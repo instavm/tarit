@@ -363,6 +363,14 @@ class SandboxProcessTests(unittest.TestCase):
             Sandbox(VM_ID, client).start("sleep 9")
 
 
+class SandboxLabelOverrideTests(unittest.TestCase):
+    def test_an_empty_label_map_overrides_labels_in_options(self) -> None:
+        server = Server({"POST /v1/vms": json_response(201, vm())})
+        with server.client() as client:
+            Sandbox.create(client=client, labels={}, options={"labels": {"user": "old"}})
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"labels": {}}])
+
+
 class SandboxFileTests(unittest.TestCase):
     def test_files_round_trip(self) -> None:
         entry = {"name": "a.txt", "type": "file", "size": 5, "mode": "0644", "uid": 0, "gid": 0, "modified_at": NOW}

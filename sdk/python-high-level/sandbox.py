@@ -387,7 +387,7 @@ def _create_body(
         body["egress_exit"] = egress_exit
     if env:
         body["env"] = dict(env)
-    if labels:
+    if labels is not None:
         body["labels"] = dict(labels)
     if record:
         body["record"] = True
