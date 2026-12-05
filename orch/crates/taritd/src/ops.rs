@@ -1708,6 +1708,10 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     if let Some(secs) = idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    let egress_exit = req.egress_exit.clone();
+    if let Some(exit) = &egress_exit {
+        crate::egress_exits::address(&state, exit)?;
+    }
     let record = run_supervised_lifecycle(&state, id, move |task| async move {
         create_local_owned(&worker_state, &req, id, &task).await
     })
@@ -1720,6 +1724,15 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             if let Err(cleanup) = stop_local(&state, record.id).await {
                 tracing::error!(vm = %record.id, %cleanup,
                     "failed to remove VM whose idle timeout could not be stored");
+            }
+            return Err(error);
+        }
+    }
+    if let (Some(exit), Some(owner)) = (egress_exit.as_deref(), record.owner_key.as_deref()) {
+        if let Err(error) = crate::egress_exits::set(&state, record.id, owner, Some(exit)).await {
+            if let Err(cleanup) = stop_local(&state, record.id).await {
+                tracing::error!(vm = %record.id, %cleanup,
+                    "failed to remove VM whose egress exit could not be applied");
             }
             return Err(error);
         }
@@ -8313,6 +8326,7 @@ mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            egress_exit: None,
         };
 
         let by_image = runtime
@@ -8954,6 +8968,7 @@ mod tests {
                 volumes: Vec::new(),
                 egress: None,
                 idle_timeout_secs: None,
+                egress_exit: None,
             },
         );
         let id = Uuid::new_v4();
@@ -8990,6 +9005,7 @@ mod tests {
                         volumes: Vec::new(),
                         egress: None,
                         idle_timeout_secs: None,
+                        egress_exit: None,
                     },
                 )
                 .await
@@ -9268,6 +9284,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,

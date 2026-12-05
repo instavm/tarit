@@ -889,6 +889,32 @@ pub struct CreateVmRequest {
     /// next request. Never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    /// The named egress exit the VM's traffic leaves from, as with
+    /// `PUT /v1/vms/{id}/egress-exit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_exit: Option<String>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/egress-exit`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmEgressExit {
+    /// A name from `GET /v1/egress-exits`, or `null` for the node's default.
+    pub exit: Option<String>,
+}
+
+/// One of the node's named egress exits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EgressExit {
+    pub name: String,
+    /// The source address traffic through it has on the uplink.
+    pub address: std::net::Ipv4Addr,
+}
+
+/// `GET /v1/egress-exits`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressExitList {
+    pub exits: Vec<EgressExit>,
 }
 
 /// Shortest and longest idle timeout a VM can be given. Below the minimum a
@@ -1091,6 +1117,7 @@ pub mod audit_action {
     pub const CREATE_VOLUME: &str = "create_volume";
     pub const DELETE_VOLUME: &str = "delete_volume";
     pub const SET_BALLOON: &str = "set_balloon";
+    pub const SET_EGRESS_EXIT: &str = "set_egress_exit";
 }
 
 /// Stable audit outcome values.

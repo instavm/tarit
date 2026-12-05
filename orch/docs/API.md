@@ -310,6 +310,7 @@ Defaults from `tarit-types` and `Config`:
 | `cmdline` | default virtio block kernel cmdline when rootfs exists, otherwise `console=ttyS0 panic=1` |
 | `idle_timeout_secs` | unset: never hibernated for being idle. See [Idle timeout](#idle-timeout-v1vmsididle-policy). |
 | `volumes` | none. Up to 15 persistent volumes, each at most once. See [Volumes](#volumes-v1volumes). |
+| `egress_exit` | unset: the node's default address. A named egress exit the VM's traffic leaves from; see [Egress exits](#egress-exits-v1egress-exits-and-v1vmsidegress-exit). |
 | `egress` | unset. With `TARIT_ENABLE_NET=1` a VM can reach nothing until it has an egress policy; set one here (same form as `PATCH /v1/egress/vm/{id}`) to create the VM with it. An invalid policy is rejected with `400` before anything is created, and if it cannot be applied the new VM is removed and the create fails. |
 
 A fork inherits its source's egress policy. Networked guests get the resolvers
@@ -1342,6 +1343,35 @@ a name; addresses from earlier lookups stay listed until they expire.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
 this request is not forwarded between nodes).
+
+### Egress exits: `/v1/egress-exits` and `/v1/vms/{id}/egress-exit`
+
+An operator can give a node extra IPv4 addresses on its uplink and name them:
+
+```sh
+TARIT_EGRESS_EXITS="static-a=203.0.113.7,static-b=203.0.113.8"
+```
+
+A VM on an exit sends its traffic from that address, so a customer can give a
+third party one stable address to allowlist.
+
+```sh
+api "$TARIT_URL/v1/egress-exits"        # {"exits":[{"name":"static-a","address":"203.0.113.7"}, ...]}
+api -X PUT -d '{"exit":"static-a"}' "$TARIT_URL/v1/vms/$VM/egress-exit"
+api -X PUT -d '{"exit":null}' "$TARIT_URL/v1/vms/$VM/egress-exit"   # back to the default
+```
+
+- Choose one at create with `egress_exit`, or later with `PUT`. A running VM's
+  new connections leave from the new address once the request returns;
+  connections already open keep the address they started with. A hibernated
+  VM uses it when it wakes, and a fork uses its source's.
+- The VM's NAT rule becomes `snat to <address>` instead of `masquerade`.
+  Routing, the uplink and the egress policy are unchanged: an exit decides
+  where traffic comes from, not what it may reach.
+- taritd refuses to start if an exit's address is not on the uplink. A VM that
+  names an exit the node no longer has uses the default address.
+- Names are 1-32 lower-case letters, digits and `-`. Exits are per node, and
+  requests for a VM on another node get `409`.
 
 ### `GET /v1/cluster`
 
