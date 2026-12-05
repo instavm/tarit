@@ -34,6 +34,13 @@ const NFT_FWD_CHAIN: &str = "vm_egress";
 /// Filter/input chain that rejects guest-initiated traffic to the host while
 /// preserving only stateful replies to host-initiated flows.
 const NFT_INPUT_CHAIN: &str = "vm_input";
+/// Socket mark of taritd's egress-proxy listeners. Each TAP's input chain
+/// accepts new connections to its host address on [`EGRESS_PROXY_PORT`] only
+/// when the receiving socket carries this mark, so no other host service on
+/// that port becomes reachable from a guest.
+pub(crate) const EGRESS_PROXY_MARK: u32 = 0x5441_5249;
+/// Port of the egress proxy on each TAP's host address.
+pub(crate) const EGRESS_PROXY_PORT: u16 = 443;
 /// Each TAP gets its own netdev table so teardown can atomically remove its
 /// ingress base chain without touching another VM's filter.
 const NFT_INGRESS_TABLE_PREFIX: &str = "taritd_ingress_";
@@ -253,6 +260,17 @@ impl NetProvisioner {
             ));
         }
         Ok(provisioner)
+    }
+
+    /// Whether this allocation's TAP has the egress-proxy input accept.
+    pub fn has_egress_proxy_rule(&self, alloc: &NetAlloc) -> Result<bool, OrchError> {
+        let listing = command_stdout(
+            "nft",
+            &["-a", "list", "chain", "ip", NFT_TABLE, NFT_INPUT_CHAIN],
+        )?;
+        Ok(allocation_rules(NFT_INPUT_CHAIN, &listing, alloc)?
+            .iter()
+            .any(|(_, role, _)| *role == SecurityRuleRole::InputProxyAccept))
     }
 
     pub fn uplink(&self) -> &str {
@@ -2281,6 +2299,7 @@ fn tap_provision_argv(
             "comment".into(),
             input_comment.clone(),
         ],
+        input_proxy_argv(alloc, &interface, &input_comment),
         vec![
             "nft".into(),
             "add".into(),
@@ -2296,6 +2315,30 @@ fn tap_provision_argv(
         ],
     ]);
     argv
+}
+
+/// The guest may open connections to its TAP's host address on the egress
+/// proxy port, and only to a socket taritd marked as an egress-proxy listener.
+/// Without such a listener the packet matches nothing here and is dropped.
+fn input_proxy_argv(alloc: &NetAlloc, interface: &str, comment: &str) -> Vec<String> {
+    let mut argv: Vec<String> = ["nft", "add", "rule", "ip", NFT_TABLE, NFT_INPUT_CHAIN]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    argv.extend(
+        input_proxy_rule_text(interface, alloc)
+            .split_whitespace()
+            .map(String::from),
+    );
+    argv.extend(["comment".into(), comment.to_owned()]);
+    argv
+}
+
+fn input_proxy_rule_text(interface: &str, alloc: &NetAlloc) -> String {
+    format!(
+        "iifname {interface} ip saddr {} ip daddr {} tcp dport {EGRESS_PROXY_PORT} socket mark {EGRESS_PROXY_MARK:#010x} accept",
+        alloc.guest_ip, alloc.host_ip
+    )
 }
 
 fn traffic_control_argv(alloc: &NetAlloc, quota: &VmNetQuotaConfig) -> Vec<Vec<String>> {
@@ -4025,6 +4068,26 @@ fn validate_security_rule_order(
                     )));
                 }
             }
+            if let (Some(source), Some(proxy)) = (
+                last(&[SecurityRuleRole::InputSourceGuard]),
+                first(&[SecurityRuleRole::InputProxyAccept]),
+            ) {
+                if source > proxy {
+                    return Err(OrchError::Internal(format!(
+                        "net: refusing activation: {tap} input source guard follows the egress proxy accept"
+                    )));
+                }
+            }
+            if let (Some(proxy), Some(deny)) = (
+                last(&[SecurityRuleRole::InputProxyAccept]),
+                first(&[SecurityRuleRole::InputDeny]),
+            ) {
+                if proxy > deny {
+                    return Err(OrchError::Internal(format!(
+                        "net: refusing activation: {tap} input default deny precedes the egress proxy accept"
+                    )));
+                }
+            }
         }
         _ => unreachable!("security chain validated above"),
     }
@@ -4386,6 +4449,28 @@ fn validate_complete_input_policy(alloc: &NetAlloc, listing: &str) -> Result<(),
             alloc.tap
         )));
     }
+    // A TAP provisioned before the egress proxy existed has no proxy rule.
+    let proxies = rules
+        .iter()
+        .filter(|(_, role, _)| *role == SecurityRuleRole::InputProxyAccept)
+        .map(|(index, _, _)| *index)
+        .collect::<Vec<_>>();
+    match proxies.as_slice() {
+        [] => {}
+        [proxy] if source < *proxy && *proxy < deny => {}
+        [_] => {
+            return Err(OrchError::Internal(format!(
+                "net: refusing activation: {} has a misordered egress proxy accept",
+                alloc.tap
+            )))
+        }
+        _ => {
+            return Err(OrchError::Internal(format!(
+                "net: refusing activation: {} has duplicate egress proxy accepts",
+                alloc.tap
+            )))
+        }
+    }
     Ok(())
 }
 
@@ -4400,6 +4485,7 @@ enum SecurityRuleRole {
     InputSourceGuard,
     InputStateful,
     InputDeny,
+    InputProxyAccept,
     EgressStateful,
     EgressAllow,
     EgressDeny,
@@ -4474,6 +4560,11 @@ fn valid_taritd_security_rule(
         }
         (NFT_INPUT_CHAIN, TaritdNftRuleKind::Input) if rule == format!("iifname {tap} drop") => {
             Some(SecurityRuleRole::InputDeny)
+        }
+        (NFT_INPUT_CHAIN, TaritdNftRuleKind::Input)
+            if rule == input_proxy_rule_text(&tap, &alloc) =>
+        {
+            Some(SecurityRuleRole::InputProxyAccept)
         }
         (NFT_FWD_CHAIN, TaritdNftRuleKind::Egress)
             if rule
@@ -5372,6 +5463,33 @@ esac
                     "comment",
                     "\"taritd-input slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
                 ]),
+                // Only a socket taritd marked as an egress-proxy listener
+                // can take a new connection from the guest.
+                argv(&[
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    "taritd_nat",
+                    "vm_input",
+                    "iifname",
+                    "\"insta0\"",
+                    "ip",
+                    "saddr",
+                    "172.16.0.2",
+                    "ip",
+                    "daddr",
+                    "172.16.0.1",
+                    "tcp",
+                    "dport",
+                    "443",
+                    "socket",
+                    "mark",
+                    "0x54415249",
+                    "accept",
+                    "comment",
+                    "\"taritd-input slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                ]),
                 argv(&[
                     "nft",
                     "add",
@@ -5387,6 +5505,64 @@ esac
                 ]),
             ]
         );
+    }
+
+    #[test]
+    fn the_input_chain_accepts_one_egress_proxy_rule_between_return_accept_and_deny() {
+        let alloc = NetAlloc::for_idx(3);
+        let tag = |line: &str| {
+            format!(
+                "{line} comment \"taritd-input slot=3 vm=00000000-0000-0000-0000-000000000000 tap=insta3\""
+            )
+        };
+        let source =
+            tag("iifname \"insta3\" ip saddr != 172.16.0.14 counter packets 0 bytes 0 drop");
+        let stateful = tag("iifname \"insta3\" ct state established,related accept");
+        let proxy = tag(
+            "iifname \"insta3\" ip saddr 172.16.0.14 ip daddr 172.16.0.13 tcp dport 443 socket mark 0x54415249 accept",
+        );
+        let deny = tag("iifname \"insta3\" drop");
+        let listing = |rules: &[&str]| rules.join("\n");
+        // A TAP from before the egress proxy, and one with it.
+        validate_complete_input_policy(&alloc, &listing(&[&source, &stateful, &deny])).unwrap();
+        validate_complete_input_policy(&alloc, &listing(&[&source, &stateful, &proxy, &deny]))
+            .unwrap();
+        validate_taritd_security_chain(
+            NFT_INPUT_CHAIN,
+            &listing(&[&source, &stateful, &proxy, &deny]),
+        )
+        .unwrap();
+        // After the default deny it would never match; twice is not a shape
+        // taritd writes.
+        assert!(validate_complete_input_policy(
+            &alloc,
+            &listing(&[&source, &stateful, &deny, &proxy])
+        )
+        .is_err());
+        assert!(validate_taritd_security_chain(
+            NFT_INPUT_CHAIN,
+            &listing(&[&source, &stateful, &deny, &proxy])
+        )
+        .is_err());
+        assert!(validate_complete_input_policy(
+            &alloc,
+            &listing(&[&source, &stateful, &proxy, &proxy, &deny])
+        )
+        .is_err());
+        // The same accept without the socket mark, or toward another port,
+        // is not a rule taritd recognizes.
+        for forged in [
+            tag("iifname \"insta3\" ip saddr 172.16.0.14 ip daddr 172.16.0.13 tcp dport 443 accept"),
+            tag(
+                "iifname \"insta3\" ip saddr 172.16.0.14 ip daddr 172.16.0.13 tcp dport 22 socket mark 0x54415249 accept",
+            ),
+        ] {
+            assert!(validate_taritd_security_chain(
+                NFT_INPUT_CHAIN,
+                &listing(&[&source, &stateful, &forged, &deny])
+            )
+            .is_err());
+        }
     }
 
     #[test]
