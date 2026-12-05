@@ -19,7 +19,6 @@ from .create_volume_request import CreateVolumeRequest
 from .create_volume_request_provider import CreateVolumeRequestProvider
 from .delete_vm_response_200 import DeleteVmResponse200
 from .delete_vm_response_200_checkpoint import DeleteVmResponse200Checkpoint
-from .download_vm_recording_response_200 import DownloadVmRecordingResponse200
 from .egress_exit import EgressExit
 from .egress_exit_list import EgressExitList
 from .egress_policy import EgressPolicy
@@ -141,7 +140,6 @@ __all__ = (
     "CreateVolumeRequestProvider",
     "DeleteVmResponse200",
     "DeleteVmResponse200Checkpoint",
-    "DownloadVmRecordingResponse200",
     "EgressExit",
     "EgressExitList",
     "EgressPolicy",
