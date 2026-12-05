@@ -28,6 +28,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -483,6 +485,51 @@ def stage_egress(run: Run) -> None:
     )
 
 
+def stage_exits(run: Run) -> None:
+    http = run.client.raw.get_httpx_client()
+    exits = http.get("/v1/egress-exits").json()["exits"]
+    run.need(bool(exits), "the node lists its egress exits", exits)
+    name, address = exits[0]["name"], exits[0]["address"]
+    host = run.args.egress_host
+    sbx = run.sandbox(egress=[f"{host}:443"], egress_exit=name)
+    run.check(sbx.egress_exit() == name, "a sandbox is created on an exit", sbx.egress_exit())
+
+    def nat_rule() -> str:
+        listing = subprocess.run(
+            ["nft", "list", "chain", "ip", "taritd_nat", "post"], capture_output=True, text=True, check=False
+        ).stdout
+        # The guest's address is in its own NAT rule only.
+        guest = sbx.run("ip -4 -o addr show dev eth0 | awk '{split($4, a, \"/\"); print a[1]}'").stdout.strip()
+        return next((line.strip() for line in listing.splitlines() if f"saddr {guest} " in line), "")
+
+    can_read_nft = os.geteuid() == 0 and shutil.which("nft") is not None
+    if can_read_nft:
+        run.check(f"snat to {address}" in nat_rule(), "its traffic is SNATed to the exit's address", nat_rule())
+    else:
+        run.note("not root or no nft: NAT rule checks skipped")
+    reach = sbx.run(f"curl -sS -o /dev/null -w '%{{http_code}}' --max-time 20 https://{host}/")
+    run.check(reach.stdout.strip().startswith(("2", "3")), f"it reaches {host} through the exit", reach.stdout)
+
+    sbx.set_egress_exit(None)
+    run.check(sbx.egress_exit() is None, "it can go back to the default")
+    if can_read_nft:
+        run.check(
+            nat_rule().endswith("masquerade") or " masquerade " in nat_rule(),
+            "with a masquerade rule again",
+            nat_rule(),
+        )
+    sbx.set_egress_exit(name)
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.egress_exit() == name, "a fork leaves from its source's exit", child.egress_exit())
+    sbx.hibernate()
+    sbx.resume()
+    run.check(sbx.egress_exit() == name, "and so does a sandbox after a wake")
+    if can_read_nft:
+        run.check(f"snat to {address}" in nat_rule(), "with the exit's rule on its new network", nat_rule())
+    run.refused(400, "an exit the node does not have", lambda: sbx.set_egress_exit("no-such-exit"))
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "files": stage_files,
@@ -491,6 +538,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "hibernate": stage_hibernate,
     "idle": stage_idle,
     "egress": stage_egress,
+    "exits": stage_exits,
 }
 
 
@@ -512,7 +560,7 @@ def main() -> int:
     parser.add_argument("--url", default=os.environ.get("TARIT_URL"), help="server address (TARIT_URL)")
     parser.add_argument("--api-key", default=os.environ.get("TARIT_API_KEY"), help="tenant API key (TARIT_API_KEY)")
     parser.add_argument("--only", help="comma-separated stages: " + ",".join(STAGES))
-    parser.add_argument("--net", action="store_true", help="also run the egress stage")
+    parser.add_argument("--net", action="store_true", help="also run the egress and exits stages")
     parser.add_argument("--keep", action="store_true", help="do not delete what the run created")
     parser.add_argument("--memory-mib", type=int, help="memory of the sandboxes; the server default when omitted")
     parser.add_argument("--image", help="image of the sandboxes; the server default when omitted")
@@ -522,7 +570,9 @@ def main() -> int:
     if not args.url or not args.api_key:
         parser.error("set TARIT_URL and TARIT_API_KEY, or pass --url and --api-key")
 
-    selected = args.only.split(",") if args.only else [name for name in STAGES if name != "egress" or args.net]
+    selected = (
+        args.only.split(",") if args.only else [name for name in STAGES if name not in ("egress", "exits") or args.net]
+    )
     unknown = [name for name in selected if name not in STAGES]
     if unknown:
         parser.error(f"unknown stage {unknown[0]!r}; choose from {', '.join(STAGES)}")

@@ -4,7 +4,7 @@
 #
 # Stages: exec, files, checkpoints (snapshot tree and rollback), fork (one and
 # several), hibernate, idle (hibernate when unused), and with networking, egress
-# by host name.
+# by host name and a named egress exit.
 #
 # Build first, as your own user (never under sudo):
 #   make build && sudo make guest
@@ -155,6 +155,12 @@ SERVER_ENV=(
   "TMPDIR=$DIR/runtime"
 )
 [ -z "$UPLINK" ] || SERVER_ENV+=("TARIT_UPLINK=$UPLINK")
+if [ "$ENABLE_NET" = 1 ]; then
+  # The uplink's own address as a named exit: SNAT to it behaves like the
+  # default masquerade, so the exits stage needs no address of its own.
+  EXIT_ADDRESS=$(ip -4 -o addr show dev "$UPLINK" | awk '{split($4, a, "/"); print a[1]; exit}')
+  [ -z "$EXIT_ADDRESS" ] || SERVER_ENV+=("TARIT_EGRESS_EXITS=uplink=$EXIT_ADDRESS")
+fi
 setsid env "${SERVER_ENV[@]}" "$TARITD" serve >>"$DIR/taritd.log" 2>&1 &
 TARITD_PID=$!
 
