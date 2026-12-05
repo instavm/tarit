@@ -295,6 +295,16 @@ def process_output(stdout: str, start: int, complete: bool, **info: object) -> d
 
 
 class SandboxProcessTests(unittest.TestCase):
+    def test_a_process_id_that_could_leave_its_path_is_refused(self) -> None:
+        server = Server({})
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            for bad in [f"../../{VM_ID}", "", "a/b", "x" * 65, "e1?x=1", "%2e%2e"]:
+                with self.assertRaises(ValueError, msg=bad):
+                    sandbox.process(bad)
+            self.assertEqual(sandbox.process("e1-A_9").id, "e1-A_9")
+        self.assertEqual(server.requests, [])
+
     def test_start_returns_a_handle_that_waits_reads_and_kills(self) -> None:
         polls = iter([process_info(), process_info(status="exited", exit_code=2, ended_at=NOW)])
         chunks = iter(

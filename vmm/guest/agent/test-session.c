@@ -439,6 +439,25 @@ static void test_tracked_exec(const char *dir) {
     o = run(&b);
     assert(o->failed && o->error == (uint32_t)ESRCH);
 
+    /* While a handler holds the record, the monitor neither publishes the
+     * exit nor reaps the command, so its process group id stays taken. */
+    o = tracked_start("held", "sleep 0.3");
+    assert(o->ok);
+    pid_t held_pid = (pid_t)o->pid;
+    int held = lock_exec_record("held");
+    assert(held >= 0);
+    sleep_us(900000);
+    o = tracked_info("held", 0);
+    assert(record_u64(o, SESSION_RECORD_STATE) == EXEC_RUNNING);
+    assert(kill(held_pid, 0) == 0);
+    close(held);
+    o = tracked_info("held", 5000);
+    assert(record_u64(o, SESSION_RECORD_STATE) == EXEC_EXITED);
+    for (int i = 0; i < 100 && kill(held_pid, 0) == 0; i++) {
+        sleep_us(10000);
+    }
+    assert(kill(held_pid, 0) < 0 && errno == ESRCH);
+
     /* Removing a running command kills its group and drops its record. */
     o = tracked_start("doomed", "sleep 30");
     assert(o->ok);
@@ -480,7 +499,7 @@ static void test_tracked_exec(const char *dir) {
     /* Every record is listed. */
     open_begin(&b, SESSION_OP_EXEC_INFO);
     o = run(&b);
-    assert(o->ok && o->ok_value == 5 && o->records == 5);
+    assert(o->ok && o->ok_value == 6 && o->records == 6);
 
     /* Refusals: a bad or reused id, and a command that cannot start, which
      * leaves no record behind. */
@@ -498,7 +517,7 @@ static void test_tracked_exec(const char *dir) {
     assert(o->failed && o->error == (uint32_t)ENOENT);
 
     /* Clean up. */
-    const char *ids[] = { "one", "late", "sleeper", "big", "argv" };
+    const char *ids[] = { "one", "late", "sleeper", "held", "big", "argv" };
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
         tracked_begin(&b, SESSION_OP_EXEC_REMOVE, ids[i]);
         o = run(&b);

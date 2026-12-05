@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -3231,6 +3232,32 @@ static int exec_record_path(char out[PATH_MAX], const char *id, const char *name
     return 0;
 }
 
+/* The record's lock orders a signal against the monitor reaping the
+ * command. The monitor holds it from writing the status until the child is
+ * reaped; a handler holds it while it reads the state and signals. So a
+ * handler that sees the command running signals a process group whose
+ * leader is not yet reaped, whose id cannot have been reused. Returns the
+ * descriptor to close to unlock, or -1. */
+static int lock_exec_record(const char *id) {
+    char path[PATH_MAX];
+    if (exec_record_path(path, id, NULL) < 0) {
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    while (flock(fd, LOCK_EX) < 0) {
+        if (errno != EINTR) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+    }
+    return fd;
+}
+
 static uint64_t realtime_ms(void) {
     struct timespec now;
     if (clock_gettime(CLOCK_REALTIME, &now) < 0) {
@@ -3658,6 +3685,8 @@ static void exec_monitor(int report_fd, const struct session_request *req, const
         (void)kill(-pid, SIGKILL);
         exit_code = wait_for_child(pid);
     }
+    /* Held until _exit: no handler signals between the status and the reap. */
+    (void)lock_exec_record(id);
     char status[64];
     int status_len = snprintf(status, sizeof(status), "%d %llu\n", exit_code,
                               (unsigned long long)realtime_ms());
@@ -3892,37 +3921,46 @@ static void session_exec_read(int fd, const struct session_request *req) {
 }
 
 static void session_exec_signal(int fd, const struct session_request *req) {
-    struct exec_record rec;
-    if (load_exec_record(req->exec_id, &rec) < 0) {
-        send_session_error(fd, ENOENT, "no such command");
-        return;
-    }
     int signo = req->has_signal ? (int)req->signal : SIGKILL;
     if (signo < 1 || signo > 64) {
         send_session_error(fd, EINVAL, "signal");
         return;
     }
-    if (rec.state != EXEC_RUNNING) {
+    int lock = lock_exec_record(req->exec_id);
+    struct exec_record rec;
+    if (lock < 0 || load_exec_record(req->exec_id, &rec) < 0) {
+        close_if_open(&lock);
+        send_session_error(fd, ENOENT, "no such command");
+        return;
+    }
+    bool running = rec.state == EXEC_RUNNING;
+    int err = running && kill(-(pid_t)rec.pid, signo) < 0 ? errno : 0;
+    close_if_open(&lock);
+    if (!running) {
         send_session_error(fd, ESRCH, "the command has already ended");
-        return;
+    } else if (err != 0) {
+        send_session_error(fd, err, "signal the command");
+    } else {
+        send_session_ok(fd, 0);
     }
-    if (kill(-(pid_t)rec.pid, signo) < 0) {
-        send_session_error(fd, errno, "signal the command");
-        return;
-    }
-    send_session_ok(fd, 0);
 }
 
 /* Kill a running command's process group, wait briefly for its monitor to
  * finish the record, and remove the record. */
 static void session_exec_remove(int fd, const struct session_request *req) {
+    int lock = lock_exec_record(req->exec_id);
     struct exec_record rec;
-    if (load_exec_record(req->exec_id, &rec) < 0) {
+    if (lock < 0 || load_exec_record(req->exec_id, &rec) < 0) {
+        close_if_open(&lock);
         send_session_error(fd, ENOENT, "no such command");
         return;
     }
     if (rec.state == EXEC_RUNNING) {
         (void)kill(-(pid_t)rec.pid, SIGKILL);
+    }
+    /* The monitor needs the lock to finish the record. */
+    close_if_open(&lock);
+    if (rec.state == EXEC_RUNNING) {
         uint64_t deadline = session_now_ms() + EXEC_REMOVE_WAIT_MS;
         while (load_exec_record(req->exec_id, &rec) == 0 && rec.state == EXEC_RUNNING &&
                session_now_ms() < deadline && exec_wait_tick(fd)) {

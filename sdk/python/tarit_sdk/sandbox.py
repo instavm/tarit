@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import time
 from collections import abc
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
@@ -792,6 +793,17 @@ def _content(operation: str, response: httpx.Response) -> bytes:
 # --- synchronous ---
 
 
+# The guest agent's grammar for a command id. Checked before the id goes into a URL path, where
+# "../" would otherwise reach another endpoint, such as the sandbox's own DELETE.
+_PROCESS_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _process_id(id: str) -> str:
+    if not isinstance(id, str) or not _PROCESS_ID.fullmatch(id):
+        raise ValueError(f"bad process id {id!r}: use 1-64 letters, digits, '-' or '_'")
+    return id
+
+
 class Process:
     """A background command started with :meth:`Sandbox.start`.
 
@@ -801,7 +813,7 @@ class Process:
 
     def __init__(self, sandbox: Sandbox, id: str, pid: int | None = None) -> None:
         self.sandbox = sandbox
-        self.id = id
+        self.id = _process_id(id)
         self.pid = pid
 
     def _request(self, method: str, suffix: str = "", **kwargs: Any) -> httpx.Response:
@@ -1597,7 +1609,7 @@ class AsyncProcess:
 
     def __init__(self, sandbox: AsyncSandbox, id: str, pid: int | None = None) -> None:
         self.sandbox = sandbox
-        self.id = id
+        self.id = _process_id(id)
         self.pid = pid
 
     async def _request(self, method: str, suffix: str = "", **kwargs: Any) -> httpx.Response:
