@@ -994,7 +994,7 @@ class Secrets:
 
     secrets = Secrets()
     secrets.put("openai", key, hosts=["api.openai.com"])
-    with Sandbox.create(secrets=["openai"]) as sbx:
+    with Sandbox.create(secrets=["openai"], egress=["api.openai.com:443"]) as sbx:
         sbx.run("curl -s https://api.openai.com/v1/models")
     """
 

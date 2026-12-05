@@ -240,7 +240,7 @@ from tarit_sdk.sandbox import Sandbox, Secrets
 Secrets().put("openai", os.environ["OPENAI_API_KEY"], hosts=["api.openai.com"])
 Secrets().put("anthropic", os.environ["ANTHROPIC_API_KEY"], hosts=["api.anthropic.com"], header="x-api-key")
 
-with Sandbox.create(secrets=["openai"]) as sbx:
+with Sandbox.create(secrets=["openai"], egress=["api.openai.com:443"]) as sbx:
     sbx.run("curl -s https://api.openai.com/v1/models")   # no key in the sandbox
     sbx.set_secrets(["openai", "anthropic"])
 ```

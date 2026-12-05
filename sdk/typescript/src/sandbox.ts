@@ -797,7 +797,7 @@ export class Sandbox {
  * The tenant's secrets for the egress proxy. Values are write-only.
  *
  *     await new Secrets().put("openai", key, { hosts: ["api.openai.com"] });
- *     const sbx = await Sandbox.create({ secrets: ["openai"] });
+ *     const sbx = await Sandbox.create({ secrets: ["openai"], egress: ["api.openai.com:443"] });
  */
 export class Secrets {
   private readonly link: Connection;

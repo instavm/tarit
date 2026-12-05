@@ -502,9 +502,9 @@ def stage_secrets(run: Run) -> None:
     run.check(info.version == 1 and info.hosts == (host,), "a secret is stored", info)
     run.check(token not in repr(secrets.list()) + repr(secrets.get(name)), "no response carries its value")
 
-    # The sandbox may reach nothing by its own egress policy: the proxy is the
-    # only way to the secret's host.
-    sbx = run.sandbox(secrets=[name])
+    # The policy allows the host and no resolver: the guest finds the host
+    # only through /etc/hosts, that is through the proxy.
+    sbx = run.sandbox(secrets=[name], egress=[f"{host}:443"])
     run.check(sbx.secrets() == [name], "a sandbox is created with the secret bound", sbx.secrets())
     hosts = sbx.run("cat /etc/hosts").stdout
     line = next((entry for entry in hosts.splitlines() if entry.endswith(f" {host}")), "")
@@ -530,6 +530,14 @@ def stage_secrets(run: Run) -> None:
     unbound = sbx.run(f"curl -sS --max-time 10 --resolve example.com:443:{proxy} https://example.com/")
     run.check(not unbound.ok, "the proxy offers no TLS for a host without a bound secret", unbound.stdout[:200])
 
+    sbx.set_egress([])
+    denied = sbx.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {url}")
+    run.check(denied.stdout.strip() == "403", "a host the egress policy no longer allows gets 403", denied.stdout)
+    sbx.set_egress([f"{host}:443"])
+    moved = f"other-{uuid.uuid4().hex[:6]}.example.com"
+    secrets.put(name, token, hosts=[moved], header="X-Tarit-E2e", format="tok {value}")
+    moved_status = sbx.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {url}").stdout.strip()
+    run.check(moved_status in ("403", "000"), "a secret rotated away from the host is not sent to it", moved_status)
     rotated = f"tarit-e2e-{uuid.uuid4().hex}"
     secrets.put(name, rotated, hosts=[host], header="X-Tarit-E2e", format="tok {value}")
     # Only the current value is redacted, so a redacted echo means the new one was sent.

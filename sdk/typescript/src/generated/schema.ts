@@ -970,8 +970,12 @@ export interface paths {
          *     `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` for Python's `httpx`. A hibernated VM gets
          *     the same when it next runs.
          *
-         *     The proxy serves only the bound hosts. It checks that each request names the TLS
-         *     connection's host, replaces any header of the secret's name with the secret, and sends the
+         *     The proxy serves only the bound hosts, and only those the VM's egress policy names for HTTPS
+         *     (`host`, `host:443` or `host:443/tcp`). On every request it checks the stored secret still lists
+         *     the host, the VM is still bound to it, and the policy still allows it, so a rotation, unbinding
+         *     or policy change applies to the next request (`403` otherwise). It checks that each request
+         *     names the TLS connection's host, replaces any header of the secret's name with the secret, and
+         *     sends the
          *     request to the real host, verified against public roots, at a public address outside the
          *     operator's denied ranges. It does not follow redirects and does not proxy protocol upgrades
          *     such as WebSocket. The secret's value is replaced in response headers and in uncompressed

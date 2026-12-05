@@ -1409,9 +1409,13 @@ How it works, for a running VM bound to secrets:
 - The secret's exact value is replaced with `[redacted by tarit]` in response
   headers and in response bodies without a `Content-Encoding`. A compressed
   body is passed through as it is.
-- Bound hosts are reachable through the proxy whatever the VM's egress policy
-  says. A guest that ignores `/etc/hosts` reaches a host directly, without the
-  secret, and only if its egress policy allows it.
+- A bound host must also be in the VM's egress policy for HTTPS (`host`,
+  `host:443` or `host:443/tcp`); the egress policy stays the one place that
+  says what a VM may reach. On every request the proxy checks the stored
+  secret still lists the host, the VM is still bound to it, and the policy
+  still allows it, so a rotation, unbinding or policy change applies to the
+  next request (`403` otherwise). A guest that ignores `/etc/hosts` reaches a
+  host directly, without the secret, as its egress policy allows.
 
 Values are encrypted with AES-256-GCM under a key derived from the key file,
 which holds 32 bytes (raw, hex or base64) and must not be readable by group or

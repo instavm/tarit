@@ -17,8 +17,11 @@
 //! Redirects are returned to the guest, not followed, and the secret's exact
 //! value is replaced in response headers and in uncompressed response bodies.
 //!
-//! A guest that ignores `/etc/hosts` reaches the real host directly, without
-//! the secret, and only if its egress allowlist permits it.
+//! A bound host must also be in the VM's egress policy for HTTPS (`host`,
+//! `host:443` or `host:443/tcp`); the proxy checks that, the secret's hosts
+//! and the VM's binding on every request. A guest that ignores
+//! `/etc/hosts` reaches the real host directly, without the secret, and
+//! only if its egress policy permits it.
 
 use crate::api::AppState;
 use crate::net::{NetAlloc, EGRESS_PROXY_PORT};
@@ -939,16 +942,32 @@ async fn handle(
     else {
         return refusal(StatusCode::FORBIDDEN, "the VM is gone");
     };
-    let secret = match context
+    // Decide on what is stored now, not on the cached routes: a secret
+    // rotated to drop this host, an unbinding, or an egress policy change
+    // must stop the next request, before any new value is sent.
+    let current = context
         .state
         .store
         .lock()
         .map_err(|_| ())
-        .and_then(|store| store.get_secret(&owner, &name).map_err(|_| ()))
-    {
-        Ok(Some(secret)) => secret,
-        _ => return refusal(StatusCode::FORBIDDEN, "the bound secret no longer exists"),
+        .and_then(|store| {
+            let secret = store.get_secret(&owner, &name).map_err(|_| ())?;
+            let bound = store
+                .get_vm_credentials(&owner, context.vm_id)
+                .map_err(|_| ())?;
+            let allowlist = store
+                .get_egress_policy(&owner, context.vm_id)
+                .map_err(|_| ())?
+                .map(|policy| policy.allowlist)
+                .unwrap_or_default();
+            Ok((secret, bound, allowlist))
+        });
+    let Ok((Some(secret), bound, allowlist)) = current else {
+        return refusal(StatusCode::FORBIDDEN, "the bound secret no longer exists");
     };
+    if let Err(why) = authorize(host, &name, &secret.spec.hosts, &bound, &allowlist) {
+        return refusal(StatusCode::FORBIDDEN, why);
+    }
     let value = match context.state.vault.open_secret(&secret) {
         Ok(value) => value,
         Err(error) => {
@@ -1016,6 +1035,36 @@ async fn handle(
     *out.status_mut() = status;
     *out.headers_mut() = headers;
     out
+}
+
+/// Whether `secret` may be sent to `host` for this VM right now: the secret
+/// still lists the host, the VM is still bound to it, and the VM's egress
+/// policy names the host for HTTPS.
+fn authorize(
+    host: &str,
+    secret: &str,
+    secret_hosts: &[String],
+    bound: &[String],
+    allowlist: &[String],
+) -> Result<(), &'static str> {
+    if !secret_hosts.iter().any(|allowed| allowed == host) {
+        return Err("the secret is no longer for this host");
+    }
+    if !bound.iter().any(|name| name == secret) {
+        return Err("the secret is no longer bound to this VM");
+    }
+    let allowed = crate::egress_names::domain_rules(allowlist)
+        .iter()
+        .any(|rule| {
+            rule.name == host
+                && rule
+                    .port
+                    .is_none_or(|(port, proto)| port == 443 && proto == "tcp")
+        });
+    if !allowed {
+        return Err("the VM's egress policy does not allow this host on port 443");
+    }
+    Ok(())
 }
 
 /// Headers that may cross the proxy: no hop-by-hop header, none the
@@ -1175,6 +1224,57 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "a [redacted by tarit] b [redacted by tarit] c TO"
         );
+    }
+
+    #[test]
+    fn a_secret_goes_only_where_it_is_listed_bound_and_allowed() {
+        let hosts = vec!["api.example.com".to_owned()];
+        let bound = vec!["llm".to_owned()];
+        let names = |rules: &[&str]| {
+            rules
+                .iter()
+                .map(|rule| (*rule).to_owned())
+                .collect::<Vec<_>>()
+        };
+        for rules in [
+            &["api.example.com"][..],
+            &["api.example.com:443"],
+            &["api.example.com:443/tcp"],
+        ] {
+            assert_eq!(
+                authorize("api.example.com", "llm", &hosts, &bound, &names(rules)),
+                Ok(())
+            );
+        }
+        // Rotated to other hosts, unbound, or not in the egress policy.
+        assert!(authorize(
+            "api.example.com",
+            "llm",
+            &["other.example.com".into()],
+            &bound,
+            &names(&["api.example.com"])
+        )
+        .is_err());
+        assert!(authorize(
+            "api.example.com",
+            "llm",
+            &hosts,
+            &[],
+            &names(&["api.example.com"])
+        )
+        .is_err());
+        for rules in [
+            &[][..],
+            &["api.example.com:80"],
+            &["api.example.com:443/udp"],
+            &["other.example.com"],
+            &["0.0.0.0/0:443"],
+        ] {
+            assert!(
+                authorize("api.example.com", "llm", &hosts, &bound, &names(rules)).is_err(),
+                "{rules:?}"
+            );
+        }
     }
 
     #[test]
