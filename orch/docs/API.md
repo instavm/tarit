@@ -310,6 +310,7 @@ Defaults from `tarit-types` and `Config`:
 | `cmdline` | default virtio block kernel cmdline when rootfs exists, otherwise `console=ttyS0 panic=1` |
 | `idle_timeout_secs` | unset: never hibernated for being idle. See [Idle timeout](#idle-timeout-v1vmsididle-policy). |
 | `volumes` | none. Up to 15 persistent volumes, each at most once. See [Volumes](#volumes-v1volumes). |
+| `secrets` | none. Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests; see [Secrets](#secrets-v1secrets-and-v1vmsidsecrets). If they cannot be bound the new VM is removed and the create fails. |
 | `egress` | unset. With `TARIT_ENABLE_NET=1` a VM can reach nothing until it has an egress policy; set one here (same form as `PATCH /v1/egress/vm/{id}`) to create the VM with it. An invalid policy is rejected with `400` before anything is created, and if it cannot be applied the new VM is removed and the create fails. |
 
 A fork inherits its source's egress policy. Networked guests get the resolvers
@@ -1342,6 +1343,90 @@ a name; addresses from earlier lookups stay listed until they expire.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
 this request is not forwarded between nodes).
+
+### Secrets: `/v1/secrets` and `/v1/vms/{id}/secrets`
+
+A secret is a value the egress proxy adds to a VM's HTTPS requests to the
+secret's own hosts, so the guest uses it without ever holding it. Secrets
+belong to the caller's tenant and need `TARIT_SECRETS_KEY_FILE` on the node
+(`422` otherwise) and `TARIT_ENABLE_NET=1`.
+
+| Request | Effect |
+| --- | --- |
+| `PUT /v1/secrets/{name}` | Store or replace a secret. `200` with its metadata. |
+| `GET /v1/secrets` | The tenant's secrets, by name, without values. |
+| `GET /v1/secrets/{name}` | One secret, without its value. `404` if there is none. |
+| `DELETE /v1/secrets/{name}` | `204`. Bound VMs keep the name and stop receiving the secret. |
+| `PUT /v1/vms/{id}/secrets` | Replace the VM's bound secrets; `[]` removes them. |
+| `GET /v1/vms/{id}/secrets` | The VM's bound secrets. |
+
+```json
+PUT /v1/secrets/openai
+{ "value": "sk-...", "hosts": ["api.openai.com"] }
+
+PUT /v1/secrets/github
+{ "value": "ghp_...", "hosts": ["api.github.com"], "format": "token {value}" }
+
+PUT /v1/secrets/anthropic
+{ "value": "sk-ant-...", "hosts": ["api.anthropic.com"], "header": "x-api-key" }
+
+PUT /v1/vms/{id}/secrets
+{ "secrets": ["openai", "github"] }
+```
+
+`header` is `Authorization` when absent. `format` places the value in the
+header with exactly one `{value}`; when absent it is `Bearer {value}` for
+`Authorization` and `{value}` for any other header. Names are 1-64 letters,
+digits, `_`, `-` or `.`. A secret has 1-8 hosts, which are DNS names without
+scheme, port or wildcard; its value is printable ASCII of at most 8 KiB. A VM
+can be bound to at most 16 secrets, of its own tenant, and no two of them may
+share a host. A fork inherits its source's bindings. Responses carry a
+`version` that starts at 1 and goes up with every replacement; no response
+contains a value, and audit events name secrets without their values.
+
+How it works, for a running VM bound to secrets:
+
+- taritd listens on the VM's TAP host address, port 443. The socket is bound to
+  the TAP and marked, and the TAP's input chain accepts guest connections on
+  that port only to a socket with that mark, so no other host service becomes
+  reachable from the guest.
+- taritd writes the guest's `/etc/hosts` so the secrets' hosts resolve to that
+  address, and adds the node's egress CA to `/etc/tarit/egress-ca.pem`, to the
+  CA bundles under `/etc/ssl` and `/etc/pki`, and to
+  `/usr/local/share/ca-certificates`. Clients with their own CA list need it
+  pointed out, for example `NODE_EXTRA_CA_CERTS=/etc/tarit/egress-ca.pem` for
+  Node.js, or `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` for Python's
+  `httpx` and `requests`. `PUT /v1/vms/{id}/secrets` returns once this is done;
+  a hibernated VM gets it when it next runs, and a restored or forked one
+  within a second of running.
+- The proxy terminates TLS only for a bound host, with a certificate the egress
+  CA issues for it. It refuses a request that names another host (`421`) and
+  protocol upgrades such as WebSocket (`501`). It removes any header of the
+  secret's name the guest sent, adds the secret, and sends the request over
+  HTTP/1.1 to the real host, verified against public roots, at a public IPv4
+  address outside `TARIT_DENY_EGRESS_CIDRS`. Redirects are returned to the
+  guest, not followed.
+- The secret's exact value is replaced with `[redacted by tarit]` in response
+  headers and in response bodies without a `Content-Encoding`. A compressed
+  body is passed through as it is.
+- A bound host must also be in the VM's egress policy for HTTPS (`host`,
+  `host:443` or `host:443/tcp`); the egress policy stays the one place that
+  says what a VM may reach. On every request the proxy checks the stored
+  secret still lists the host, the VM is still bound to it, and the policy
+  still allows it, so a rotation, unbinding or policy change applies to the
+  next request (`403` otherwise). A guest that ignores `/etc/hosts` reaches a
+  host directly, without the secret, as its egress policy allows.
+
+Values are encrypted with AES-256-GCM under a key derived from the key file,
+which holds 32 bytes (raw, hex or base64) and must not be readable by group or
+others. A copy of the database does not reveal a value without the key file;
+anyone in control of the taritd process or host can read every secret. The CA
+key is sealed the same way, so every taritd on the node issues certificates
+the node's guests already trust.
+
+Limits: secrets and bindings live on the node that stores them, and requests
+for a VM on another node get `409`. A VM whose network was set up by a taritd
+from before the egress proxy gets `409` until it is hibernated and resumed.
 
 ### `GET /v1/cluster`
 

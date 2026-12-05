@@ -135,6 +135,42 @@ pub struct Store {
     conn: Connection,
 }
 
+/// An encrypted value: AEAD nonce and ciphertext with its tag.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedValue {
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+}
+
+impl std::fmt::Debug for SealedValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedValue")
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where and how a secret is sent. Stored in the clear: it is policy, not
+/// the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretSpec {
+    pub hosts: Vec<String>,
+    pub header: String,
+    pub format: String,
+}
+
+/// A tenant's secret as stored.
+#[derive(Debug, Clone)]
+pub struct StoredSecret {
+    pub owner_key: String,
+    pub name: String,
+    pub version: u64,
+    pub sealed: SealedValue,
+    pub spec: SecretSpec,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmQuotaReservationOutcome {
     Reserved,
@@ -633,6 +669,44 @@ impl Store {
                UPDATE shares SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE vm_id = NEW.id AND revoked_at IS NULL;
+             END;",
+        )?;
+        // Secret values are stored only as AES-256-GCM ciphertext under a key
+        // that is never in this database; see taritd's vault module.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS secrets (
+               owner_key TEXT NOT NULL,
+               name TEXT NOT NULL,
+               version INTEGER NOT NULL CHECK (version > 0),
+               nonce BLOB NOT NULL,
+               ciphertext BLOB NOT NULL,
+               hosts_json TEXT NOT NULL,
+               header TEXT NOT NULL,
+               format TEXT NOT NULL,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL,
+               PRIMARY KEY (owner_key, name)
+             );
+             CREATE TABLE IF NOT EXISTS vm_credentials (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               secrets_json TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS egress_ca (
+               id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+               cert_pem TEXT NOT NULL,
+               nonce BLOB NOT NULL,
+               key_ciphertext BLOB NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_credentials_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_credentials WHERE vm_id = NEW.id AND owner_key = OLD.owner_key;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_credentials_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_credentials WHERE vm_id = OLD.id AND owner_key = OLD.owner_key;
              END;",
         )?;
         // A watermark represents an open live-runtime interval, not VM age.
@@ -1684,6 +1758,233 @@ impl Store {
         let rows = statement.query_map([], row_to_egress_policy)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// Insert or replace a tenant's secret. The version starts at 1 and goes
+    /// up by one with every replacement; `seal` gets the version the row will
+    /// have, so the ciphertext can be bound to it.
+    pub fn put_secret(
+        &self,
+        owner_key: &str,
+        name: &str,
+        spec: &SecretSpec,
+        now: Timestamp,
+        seal: impl FnOnce(u64) -> Result<SealedValue, String>,
+    ) -> Result<StoredSecret, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT version, created_at FROM secrets WHERE owner_key = ?1 AND name = ?2",
+                params![owner_key, name],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let (version, created_at) = match current {
+            Some((version, created_at)) => {
+                let version = sql_i64_to_u64(version, 0, "invalid secret version")?
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Conflict("secret version overflow".into()))?;
+                (version, parse_ts(&created_at)?)
+            }
+            None => (1, now),
+        };
+        let sealed = seal(version).map_err(StoreError::Conflict)?;
+        let hosts_json = serde_json::to_string(&spec.hosts)
+            .map_err(|error| StoreError::Conflict(format!("encode secret hosts: {error}")))?;
+        tx.execute(
+            "INSERT INTO secrets (owner_key, name, version, nonce, ciphertext, hosts_json,
+                                  header, format, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (owner_key, name) DO UPDATE SET
+               version = excluded.version, nonce = excluded.nonce,
+               ciphertext = excluded.ciphertext, hosts_json = excluded.hosts_json,
+               header = excluded.header, format = excluded.format,
+               updated_at = excluded.updated_at",
+            params![
+                owner_key,
+                name,
+                u64_to_sql_i64(version)?,
+                sealed.nonce,
+                sealed.ciphertext,
+                hosts_json,
+                spec.header,
+                spec.format,
+                created_at.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(StoredSecret {
+            owner_key: owner_key.to_owned(),
+            name: name.to_owned(),
+            version,
+            sealed,
+            spec: spec.clone(),
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    pub fn get_secret(
+        &self,
+        owner_key: &str,
+        name: &str,
+    ) -> Result<Option<StoredSecret>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT owner_key, name, version, nonce, ciphertext, hosts_json, header, format,
+                        created_at, updated_at
+                 FROM secrets WHERE owner_key = ?1 AND name = ?2",
+                params![owner_key, name],
+                row_to_secret,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// A tenant's secrets, by name.
+    pub fn list_secrets(&self, owner_key: &str) -> Result<Vec<StoredSecret>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT owner_key, name, version, nonce, ciphertext, hosts_json, header, format,
+                    created_at, updated_at
+             FROM secrets WHERE owner_key = ?1 ORDER BY name",
+        )?;
+        let rows = statement.query_map(params![owner_key], row_to_secret)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Delete a secret. VMs bound to it keep the name and stop receiving it.
+    pub fn delete_secret(&self, owner_key: &str, name: &str) -> Result<(), StoreError> {
+        match self.conn.execute(
+            "DELETE FROM secrets WHERE owner_key = ?1 AND name = ?2",
+            params![owner_key, name],
+        )? {
+            0 => Err(StoreError::NotFound),
+            _ => Ok(()),
+        }
+    }
+
+    /// The secrets bound to a VM, by name. Empty when none are.
+    pub fn get_vm_credentials(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Vec<String>, StoreError> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT secrets_json FROM vm_credentials WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match json {
+            None => Ok(Vec::new()),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode VM credentials: {error}"))),
+        }
+    }
+
+    /// Replace the secrets bound to a VM. An empty list removes the row.
+    pub fn set_vm_credentials(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        secrets: &[String],
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        if secrets.is_empty() {
+            self.conn.execute(
+                "DELETE FROM vm_credentials WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+            return Ok(());
+        }
+        let json = serde_json::to_string(secrets)
+            .map_err(|error| StoreError::Conflict(format!("encode VM credentials: {error}")))?;
+        let owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner_key FROM vm_credentials WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_some_and(|owner| owner != owner_key) {
+            return Err(StoreError::Conflict(
+                "VM credentials belong to another tenant".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO vm_credentials (vm_id, owner_key, secrets_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (vm_id) DO UPDATE SET
+               secrets_json = excluded.secrets_json, updated_at = excluded.updated_at",
+            params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Every VM with bound secrets: `(vm_id, owner_key, secret names)`.
+    pub fn list_vm_credentials(&self) -> Result<Vec<(Uuid, String, Vec<String>)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id, owner_key, secrets_json FROM vm_credentials")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            let json: String = row.get(2)?;
+            let secrets = serde_json::from_str::<Vec<String>>(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok((
+                parse_uuid_col(&vm_id, 0)?,
+                row.get::<_, String>(1)?,
+                secrets,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// The node's egress CA: certificate PEM and the sealed private key.
+    pub fn get_egress_ca(&self) -> Result<Option<(String, SealedValue)>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT cert_pem, nonce, key_ciphertext FROM egress_ca WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        SealedValue {
+                            nonce: row.get(1)?,
+                            ciphertext: row.get(2)?,
+                        },
+                    ))
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Store the node's egress CA unless one exists. Returns the stored one,
+    /// which is the existing CA when another writer got there first.
+    pub fn insert_egress_ca(
+        &self,
+        cert_pem: &str,
+        key: &SealedValue,
+        now: Timestamp,
+    ) -> Result<(String, SealedValue), StoreError> {
+        self.conn.execute(
+            "INSERT INTO egress_ca (id, cert_pem, nonce, key_ciphertext, created_at)
+             VALUES (1, ?1, ?2, ?3, ?4) ON CONFLICT (id) DO NOTHING",
+            params![cert_pem, key.nonce, key.ciphertext, now.to_rfc3339()],
+        )?;
+        self.get_egress_ca()?.ok_or(StoreError::NotFound)
     }
 
     /// Persist a desired policy with compare-and-swap semantics. A missing row
@@ -3860,6 +4161,31 @@ fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
         && left.region == right.region
         && left.zone == right.zone
         && left.generation == right.generation
+}
+
+fn row_to_secret(row: &rusqlite::Row<'_>) -> Result<StoredSecret, rusqlite::Error> {
+    let hosts_json: String = row.get(5)?;
+    let hosts = serde_json::from_str(&hosts_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let created_at: String = row.get(8)?;
+    let updated_at: String = row.get(9)?;
+    Ok(StoredSecret {
+        owner_key: row.get(0)?,
+        name: row.get(1)?,
+        version: sql_i64_to_u64(row.get(2)?, 2, "invalid secret version")?,
+        sealed: SealedValue {
+            nonce: row.get(3)?,
+            ciphertext: row.get(4)?,
+        },
+        spec: SecretSpec {
+            hosts,
+            header: row.get(6)?,
+            format: row.get(7)?,
+        },
+        created_at: parse_ts(&created_at)?,
+        updated_at: parse_ts(&updated_at)?,
+    })
 }
 
 fn row_to_egress_policy(row: &rusqlite::Row<'_>) -> Result<EgressPolicyRecord, rusqlite::Error> {
@@ -6604,6 +6930,96 @@ mod tests {
         ));
         store.set_idle_timeout("tenant-a", vm, None, now).unwrap();
         assert!(store.list_idle_timeouts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn secrets_are_tenant_scoped_and_versioned_and_seal_with_their_version() {
+        let store = Store::open(":memory:").unwrap();
+        let spec = SecretSpec {
+            hosts: vec!["api.example.com".into()],
+            header: "authorization".into(),
+            format: "Bearer {value}".into(),
+        };
+        let sealed = |version: u64| SealedValue {
+            nonce: vec![version as u8; 12],
+            ciphertext: vec![1, 2, 3],
+        };
+        let first = store
+            .put_secret("tenant-a", "llm", &spec, Timestamp::now(), |version| {
+                Ok(sealed(version))
+            })
+            .unwrap();
+        assert_eq!(first.version, 1);
+        let mut seen = 0;
+        let second = store
+            .put_secret("tenant-a", "llm", &spec, Timestamp::now(), |version| {
+                seen = version;
+                Ok(sealed(version))
+            })
+            .unwrap();
+        assert_eq!((second.version, seen), (2, 2));
+        assert_eq!(second.created_at, first.created_at);
+        let read = store.get_secret("tenant-a", "llm").unwrap().unwrap();
+        assert_eq!(read.version, 2);
+        assert_eq!(read.sealed, sealed(2));
+        assert_eq!(read.spec, spec);
+        assert!(store.get_secret("tenant-b", "llm").unwrap().is_none());
+        assert!(store.list_secrets("tenant-b").unwrap().is_empty());
+        assert_eq!(store.list_secrets("tenant-a").unwrap().len(), 1);
+        // A failed seal stores nothing.
+        assert!(store
+            .put_secret("tenant-a", "other", &spec, Timestamp::now(), |_| Err(
+                "no".into()
+            ))
+            .is_err());
+        assert!(store.get_secret("tenant-a", "other").unwrap().is_none());
+        assert!(matches!(
+            store.delete_secret("tenant-b", "llm"),
+            Err(StoreError::NotFound)
+        ));
+        store.delete_secret("tenant-a", "llm").unwrap();
+        assert!(store.get_secret("tenant-a", "llm").unwrap().is_none());
+    }
+
+    #[test]
+    fn vm_credentials_belong_to_one_tenant_and_go_with_the_vm() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = Uuid::new_v4();
+        let now = Timestamp::now();
+        assert!(store.get_vm_credentials("tenant-a", vm).unwrap().is_empty());
+        store
+            .set_vm_credentials("tenant-a", vm, &["llm".into(), "git".into()], now)
+            .unwrap();
+        assert_eq!(
+            store.get_vm_credentials("tenant-a", vm).unwrap(),
+            ["llm", "git"]
+        );
+        assert!(store.get_vm_credentials("tenant-b", vm).unwrap().is_empty());
+        assert!(matches!(
+            store.set_vm_credentials("tenant-b", vm, &["x".into()], now),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(store.list_vm_credentials().unwrap().len(), 1);
+        store.set_vm_credentials("tenant-a", vm, &[], now).unwrap();
+        assert!(store.list_vm_credentials().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_first_egress_ca_written_is_the_one_kept() {
+        let store = Store::open(":memory:").unwrap();
+        assert!(store.get_egress_ca().unwrap().is_none());
+        let key = |byte| SealedValue {
+            nonce: vec![byte; 12],
+            ciphertext: vec![byte; 40],
+        };
+        let first = store
+            .insert_egress_ca("PEM-A", &key(1), Timestamp::now())
+            .unwrap();
+        let second = store
+            .insert_egress_ca("PEM-B", &key(2), Timestamp::now())
+            .unwrap();
+        assert_eq!(first, ("PEM-A".to_owned(), key(1)));
+        assert_eq!(second, first);
     }
 
     #[test]
