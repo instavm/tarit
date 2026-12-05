@@ -84,8 +84,11 @@ def sync_detailed(
      Stores or replaces a tenant secret and says where it may be sent. A VM bound to the secret
     (`PUT /v1/vms/{id}/secrets`, or `secrets` at create) sends HTTPS requests to the secret's hosts
     through the
-    node's egress proxy, which adds the secret as the given header; the guest never sees it.
-    A replacement takes effect on the next request.
+    node's egress proxy, which adds the secret as the given header; the guest is never given it.
+    The proxy asks the host for unencoded responses, refuses an encoded one (`502`), and
+    replaces the secret's exact value in what it returns. A host that sends the value back in
+    another form, such as base64, passes it to the guest: bind a secret only to hosts you trust
+    not to echo it. A replacement takes effect on the next request.
 
     The value is encrypted with a key held outside the database (`TARIT_SECRETS_KEY_FILE`) and
     is never returned. Without that key this returns 422.
@@ -125,8 +128,11 @@ def sync(
      Stores or replaces a tenant secret and says where it may be sent. A VM bound to the secret
     (`PUT /v1/vms/{id}/secrets`, or `secrets` at create) sends HTTPS requests to the secret's hosts
     through the
-    node's egress proxy, which adds the secret as the given header; the guest never sees it.
-    A replacement takes effect on the next request.
+    node's egress proxy, which adds the secret as the given header; the guest is never given it.
+    The proxy asks the host for unencoded responses, refuses an encoded one (`502`), and
+    replaces the secret's exact value in what it returns. A host that sends the value back in
+    another form, such as base64, passes it to the guest: bind a secret only to hosts you trust
+    not to echo it. A replacement takes effect on the next request.
 
     The value is encrypted with a key held outside the database (`TARIT_SECRETS_KEY_FILE`) and
     is never returned. Without that key this returns 422.
@@ -161,8 +167,11 @@ async def asyncio_detailed(
      Stores or replaces a tenant secret and says where it may be sent. A VM bound to the secret
     (`PUT /v1/vms/{id}/secrets`, or `secrets` at create) sends HTTPS requests to the secret's hosts
     through the
-    node's egress proxy, which adds the secret as the given header; the guest never sees it.
-    A replacement takes effect on the next request.
+    node's egress proxy, which adds the secret as the given header; the guest is never given it.
+    The proxy asks the host for unencoded responses, refuses an encoded one (`502`), and
+    replaces the secret's exact value in what it returns. A host that sends the value back in
+    another form, such as base64, passes it to the guest: bind a secret only to hosts you trust
+    not to echo it. A replacement takes effect on the next request.
 
     The value is encrypted with a key held outside the database (`TARIT_SECRETS_KEY_FILE`) and
     is never returned. Without that key this returns 422.
@@ -200,8 +209,11 @@ async def asyncio(
      Stores or replaces a tenant secret and says where it may be sent. A VM bound to the secret
     (`PUT /v1/vms/{id}/secrets`, or `secrets` at create) sends HTTPS requests to the secret's hosts
     through the
-    node's egress proxy, which adds the secret as the given header; the guest never sees it.
-    A replacement takes effect on the next request.
+    node's egress proxy, which adds the secret as the given header; the guest is never given it.
+    The proxy asks the host for unencoded responses, refuses an encoded one (`502`), and
+    replaces the secret's exact value in what it returns. A host that sends the value back in
+    another form, such as base64, passes it to the guest: bind a secret only to hosts you trust
+    not to echo it. A replacement takes effect on the next request.
 
     The value is encrypted with a key held outside the database (`TARIT_SECRETS_KEY_FILE`) and
     is never returned. Without that key this returns 422.

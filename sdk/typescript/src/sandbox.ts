@@ -206,6 +206,7 @@ interface RequestOptions {
   body?: BodyInit;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  redirect?: RequestRedirect;
 }
 
 function connection(options: SandboxConnectionOptions): Connection {
@@ -233,6 +234,7 @@ async function send(link: Connection, method: string, path: string, options: Req
     headers,
     signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
   };
+  if (options.redirect !== undefined) init.redirect = options.redirect;
   if (options.json !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(options.json);
@@ -536,7 +538,7 @@ export class Sandbox {
     if (options.image !== undefined) body.image = options.image;
     if (options.idleTimeoutSecs !== undefined) body.idle_timeout_secs = options.idleTimeoutSecs;
     if (options.egress !== undefined) body.egress = { allowlist: [...options.egress] };
-    if (options.secrets?.length) body.secrets = [...options.secrets];
+    if (options.secrets !== undefined) body.secrets = [...options.secrets];
     if (options.egressExit !== undefined) body.egress_exit = options.egressExit;
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
@@ -825,7 +827,9 @@ export class Secrets {
     const body: Json = { value, hosts: [...options.hosts] };
     if (options.header !== undefined) body.header = options.header;
     if (options.format !== undefined) body.format = options.format;
-    return secretOf(await object("put secret", await send(this.link, "PUT", secretPath(name), { json: body })));
+    // A redirect would replay the plaintext value to wherever it points.
+    const response = await send(this.link, "PUT", secretPath(name), { json: body, redirect: "error" });
+    return secretOf(await object("put secret", response));
   }
 
   async get(name: string): Promise<SecretInfo> {
@@ -844,6 +848,10 @@ export class Secrets {
 }
 
 function secretPath(name: string): string {
+  // The server's grammar for a secret name.
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) {
+    throw new TypeError(`bad secret name ${JSON.stringify(name)}: use 1-64 letters, digits, '_', '-' or '.', starting with a letter or digit`);
+  }
   return `/v1/secrets/${encodeURIComponent(name)}`;
 }
 

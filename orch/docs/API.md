@@ -1407,9 +1407,15 @@ How it works, for a running VM bound to secrets:
   HTTP/1.1 to the real host, verified against public roots, at a public IPv4
   address outside `TARIT_DENY_EGRESS_CIDRS`. Redirects are returned to the
   guest, not followed.
-- The secret's exact value is replaced with `[redacted by tarit]` in response
-  headers and in response bodies without a `Content-Encoding`. A compressed
-  body is passed through as it is.
+- The proxy sends `Accept-Encoding: identity` upstream and refuses (`502`) a
+  response with any other `Content-Encoding`, which it could not search. The
+  secret's exact value is replaced with `[redacted by tarit]` in response
+  headers and bodies. Only the exact value is: a host that returns it in
+  another form, such as base64 or URL-encoded, passes it to the guest. Bind a
+  secret only to hosts trusted not to echo it.
+- Upstream addresses are checked against the same denies as the VM's TAP,
+  built-in ones included, and a host name the URL parser would read as an
+  IPv4 address is refused.
 - A bound host must also be in the VM's egress policy for HTTPS (`host`,
   `host:443` or `host:443/tcp`); the egress policy stays the one place that
   says what a VM may reach. On every request the proxy checks the stored

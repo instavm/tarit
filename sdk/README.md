@@ -100,7 +100,7 @@ try {
 | `hibernate()`, `resume()`, `pause()`, `info()` | same | Lifecycle. |
 | `idle()`, `set_idle_timeout(secs)` | `idle()`, `setIdleTimeout(secs)` | Idle hibernation policy. |
 | `egress()`, `set_egress([...])` | `egress()`, `setEgress([...])` | Egress policy, with what each host name resolves to. |
-| `secrets()`, `set_secrets([...])` | `secrets()`, `setSecrets([...])` | Secrets the egress proxy adds to the VM's HTTPS requests; the VM never sees them. |
+| `secrets()`, `set_secrets([...])` | `secrets()`, `setSecrets([...])` | Secrets the egress proxy adds to the VM's HTTPS requests; the VM is never given them. |
 | `Secrets().put / get / list / delete` | `new Secrets().put / get / list / delete` | The tenant's secrets: a value, the hosts it may go to, and the header that carries it. Values are write-only. |
 | `egress_exit()`, `set_egress_exit(name)` | `egressExit()`, `setEgressExit(name)` | The node's named exit (a source address) its traffic leaves from. |
 | `pty(...)` | `pty({...})` | Interactive terminal. |

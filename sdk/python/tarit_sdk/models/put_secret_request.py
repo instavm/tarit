@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Any, TypeVar, cast
 
 from attrs import define as _attrs_define
+from attrs import field as _attrs_field
 
 from ..types import UNSET, Unset
 
@@ -18,16 +19,18 @@ class PutSecretRequest:
         hosts (list[str]): The only host names the secret is sent to, over HTTPS on port 443: DNS names without
             scheme, port or wildcard.
              Example: ['api.openai.com'].
-        header (str | Unset): The request header that carries the secret. Hop-by-hop and framing headers are refused.
-            Default: 'Authorization'. Example: x-api-key.
+        header (str | Unset): The request header that carries the secret; `Authorization` when absent. Hop-by-hop and
+            framing headers are refused.
+             Example: x-api-key.
         format_ (str | Unset): The header value, with exactly one `{value}` where the secret goes. When absent,
             `Bearer {value}` for `Authorization` and `{value}` for any other header.
              Example: token {value}.
     """
 
-    value: str
+    # Never in the repr: logging the request must not print the secret.
+    value: str = _attrs_field(repr=False)
     hosts: list[str]
-    header: str | Unset = "Authorization"
+    header: str | Unset = UNSET
     format_: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
