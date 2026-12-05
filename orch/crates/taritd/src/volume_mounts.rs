@@ -33,6 +33,23 @@ if ! mount -o "$TARIT_MOUNT_OPTIONS" "$TARIT_DEVICE" "$TARIT_MOUNT_PATH"; then
 fi
 "#;
 
+/// A mount path in one spelling: absolute, without empty or `.` parts, and
+/// not `/` itself. `None` for a relative path, one with `..` or NUL, or one
+/// that names the root (`/.`, `//`).
+pub(crate) fn normalize_mount_path(path: &str) -> Option<String> {
+    if !path.starts_with('/') || path.len() > 4096 || path.contains('\0') {
+        return None;
+    }
+    let parts = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>();
+    if parts.is_empty() || parts.contains(&"..") {
+        return None;
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
 /// Check what a create asks to mount before anything is created.
 pub(crate) fn validate(volumes: &[VmVolumeAttachmentRequest]) -> Result<(), OrchError> {
     let mut paths = Vec::new();
@@ -55,22 +72,17 @@ pub(crate) fn validate(volumes: &[VmVolumeAttachmentRequest]) -> Result<(), Orch
             }
         }
         if let Some(path) = &volume.mount_path {
-            let valid = path.starts_with('/')
-                && path != "/"
-                && path.len() <= 4096
-                && !path.contains('\0')
-                && !path.split('/').any(|part| part == "..");
-            if !valid {
+            let Some(normal) = normalize_mount_path(path) else {
                 return Err(OrchError::BadRequest(format!(
                     "bad mount_path {path:?}: give an absolute path other than /, without '..'"
                 )));
-            }
-            if paths.contains(&path) {
+            };
+            if paths.contains(&normal) {
                 return Err(OrchError::BadRequest(format!(
-                    "two volumes ask for mount_path {path:?}"
+                    "two volumes ask for mount_path {normal:?}"
                 )));
             }
-            paths.push(path);
+            paths.push(normal);
         }
     }
     Ok(())
@@ -91,9 +103,11 @@ pub(crate) async fn mount_all(
     volumes: &[VmVolumeAttachmentRequest],
 ) -> Result<(), OrchError> {
     for (index, volume) in volumes.iter().enumerate() {
-        let Some(path) = &volume.mount_path else {
+        let Some(path) = volume.mount_path.as_deref() else {
             continue;
         };
+        let path = normalize_mount_path(path)
+            .ok_or_else(|| OrchError::BadRequest(format!("bad mount_path {path:?}")))?;
         let device = device(index)
             .ok_or_else(|| OrchError::BadRequest("too many volumes to mount".into()))?;
         let options = match volume.mode {
@@ -182,6 +196,9 @@ mod tests {
         for bad in [
             vec![attachment(ReadWrite, Some("relative"), None)],
             vec![attachment(ReadWrite, Some("/"), None)],
+            vec![attachment(ReadWrite, Some("/."), None)],
+            vec![attachment(ReadWrite, Some("///"), None)],
+            vec![attachment(ReadWrite, Some("/./."), None)],
             vec![attachment(ReadWrite, Some("/a/../etc"), None)],
             vec![attachment(ReadWrite, None, Some("ext4"))],
             vec![attachment(ReadWrite, Some("/w"), Some("ntfs"))],
@@ -190,9 +207,21 @@ mod tests {
                 attachment(ReadWrite, Some("/w"), None),
                 attachment(ReadOnly, Some("/w"), None),
             ],
+            vec![
+                attachment(ReadWrite, Some("/workspace"), None),
+                attachment(ReadOnly, Some("/workspace/"), None),
+            ],
+            vec![
+                attachment(ReadWrite, Some("/a/./b"), None),
+                attachment(ReadOnly, Some("//a//b"), None),
+            ],
         ] {
             assert!(validate(&bad).is_err(), "{bad:?}");
         }
+        assert_eq!(
+            normalize_mount_path("//workspace/./src/").as_deref(),
+            Some("/workspace/src")
+        );
     }
 
     #[test]

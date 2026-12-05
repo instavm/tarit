@@ -1079,7 +1079,9 @@ with the same `id` is safe: each copy writes its own staging file and only
 one complete copy is ever published. A source left `copying` by a taritd that
 stopped mid-copy is released when taritd starts again. `local_block` copies
 share extents where the filesystem supports reflinks and otherwise copy only
-the written regions.
+the written regions. In a fleet, send the copy of a `local_block` volume to
+the host that holds it: another host answers `409` naming it, and records
+nothing.
 
 What a VM with volumes can and cannot do:
 

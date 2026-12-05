@@ -1764,6 +1764,17 @@ async fn create_volume(
                 .into());
             }
             ensure_unattached(&state, &identity.tenant, source_id).await?;
+            // The copy runs on this node with this node's provider. A
+            // volume pinned to another host is not here to copy; until a
+            // copy is forwarded, refuse it before anything is recorded.
+            if let Some(host) = crate::volume_provider::placement_target(&state.config, &source)? {
+                if host != state.config.host_id {
+                    return Err(OrchError::Conflict(format!(
+                        "volume {source_id} is on host {host}; send the copy to that host"
+                    ))
+                    .into());
+                }
+            }
             Some(source_id)
         }
         None => None,

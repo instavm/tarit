@@ -720,7 +720,8 @@ components:
             `clones` capability is true. `size_bytes` must be the source's size. The source must be
             `available` with no VM attached; for the whole copy it is `copying`, which no VM can attach
             and no request can delete, so the copy is of one instant. Refused with `409` while it is
-            attached or being copied. Retrying with the same `id` is safe: concurrent copies into one
+            attached or being copied. A `local_block` source is copied by the host that holds it;
+            another host answers `409`. Retrying with the same `id` is safe: concurrent copies into one
             volume publish one complete copy.
     RestoreRequest:
       type: object
