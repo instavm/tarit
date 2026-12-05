@@ -644,7 +644,7 @@ def outgoing_syns(uplink: str, action: Callable[[], object]) -> list[tuple[str, 
     output, _ = capture.communicate(timeout=10)
     syns = []
     for line in output.splitlines():
-        # "12:00:00.000 IP 192.168.1.9.40000 > 1.2.3.4.443: Flags [S], ..."
+        # "12:00:00.000 IP 192.0.2.9.40000 > 1.2.3.4.443: Flags [S], ..."
         parts = line.split()
         if "IP" in parts and ">" in parts:
             at = parts.index(">")

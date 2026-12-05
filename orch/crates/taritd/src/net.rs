@@ -5375,12 +5375,12 @@ esac
 
     #[test]
     fn uplink_addresses_come_from_ip_json() {
-        let listing = r#"[{"ifname":"eth0","addr_info":[{"family":"inet","local":"192.168.1.72","prefixlen":24},{"family":"inet6","local":"fe80::1"},{"family":"inet","local":"203.0.113.7","prefixlen":32}]}]"#;
+        let listing = r#"[{"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.72","prefixlen":24},{"family":"inet6","local":"fe80::1"},{"family":"inet","local":"203.0.113.7","prefixlen":32}]}]"#;
         let held = uplink_addresses(listing).unwrap();
         assert_eq!(
             held,
             [
-                "192.168.1.72".parse::<std::net::Ipv4Addr>().unwrap(),
+                "192.0.2.72".parse::<std::net::Ipv4Addr>().unwrap(),
                 "203.0.113.7".parse().unwrap()
             ]
         );
