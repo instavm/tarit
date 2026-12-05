@@ -1240,8 +1240,16 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Aggregated usage stats per API key
-         * @description Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+         * Aggregated usage stats per API key or per VM
+         * @description Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from
+         *     the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
+         *     every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+         *
+         *     `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Each
+         *     runtime window records the VM's vCPU count and configured memory when it is written, so
+         *     `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
+         *     Usage is written when each metering window closes, so the current window of a running VM is not
+         *     included yet.
          */
         get: operations["getUsage"];
         put?: never;
@@ -1887,7 +1895,18 @@ export interface components {
         UsageSummary: {
             api_key_id: string;
             owner_key: string;
+            /**
+             * Format: uuid
+             * @description The VM, when usage is grouped per VM.
+             */
+            vm_id?: string;
             vm_runtime_seconds: number;
+            /** @description Runtime seconds times the VM's vCPU count, from the shape each runtime window recorded. */
+            vcpu_seconds: number;
+            /** @description Runtime seconds times the VM's configured memory in MiB, likewise. */
+            memory_mib_seconds: number;
+            /** @description Runtime from windows written before shapes were recorded; not in the two sums above. */
+            unshaped_runtime_seconds: number;
             exec_count: number;
             exec_duration_ms: number;
         };
@@ -6151,6 +6170,10 @@ export interface operations {
                 to?: string;
                 /** @description Admin only; filter to one API key id. */
                 api_key_id?: string;
+                /** @description One row per API key, or one per VM. */
+                group_by?: "key" | "vm";
+                /** @description One VM's usage. Implies `group_by=vm`. */
+                vm_id?: string;
             };
             header?: never;
             path?: never;
@@ -6166,6 +6189,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["UsageSummary"][];
                 };
+            };
+            /** @description `group_by` is neither `key` nor `vm` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Missing or invalid API key */
             401: {

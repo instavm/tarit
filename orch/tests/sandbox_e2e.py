@@ -848,6 +848,56 @@ def stage_labels(run: Run) -> None:
     run.check(shown == "kept", "and a new sandbox starts from the checkpoint", shown)
 
 
+def stage_usage(run: Run) -> None:
+    sbx = run.sandbox()
+    run.check(sbx.run("true").ok, "a sandbox runs a command")
+    http = run.client.raw.get_httpx_client()
+
+    def usage(**params: str) -> list[dict[str, Any]]:
+        response = http.get("/v1/usage", params=params)
+        response.raise_for_status()
+        rows: list[dict[str, Any]] = response.json()
+        return rows
+
+    vm = str(sbx.id)
+    # Usage is written as each metering window closes.
+    run.check(
+        wait_for(lambda: any(row.get("vm_runtime_seconds", 0) > 0 for row in usage(vm_id=vm)), 20),
+        "a running sandbox's runtime is metered per VM",
+    )
+    rows = usage(vm_id=vm)
+    run.check(len(rows) == 1 and rows[0].get("vm_id") == vm, "one row, for that VM", rows)
+    run.check(rows[0].get("exec_count", 0) >= 1, "with its command", rows)
+    shape = sbx.info()
+    seconds = rows[0]["vm_runtime_seconds"]
+    run.check(
+        abs(rows[0]["vcpu_seconds"] - seconds * shape.vcpus) < 1e-6
+        and abs(rows[0]["memory_mib_seconds"] - seconds * shape.memory_mib) < 1e-3
+        and rows[0]["unshaped_runtime_seconds"] == 0,
+        "and with the VM's shape in vCPU and memory time",
+        rows,
+    )
+    sbx.hibernate()
+    sbx.resume()
+    sbx.delete()
+    run.sandboxes.remove(sbx)
+    wait_for(lambda: usage(vm_id=vm)[0]["vm_runtime_seconds"] > seconds, 10)
+    after = usage(vm_id=vm)
+    run.check(
+        after[0]["vm_runtime_seconds"] > seconds
+        and abs(after[0]["vcpu_seconds"] - after[0]["vm_runtime_seconds"] * shape.vcpus) < 1e-6
+        and abs(after[0]["memory_mib_seconds"] - after[0]["vm_runtime_seconds"] * shape.memory_mib) < 1e-3,
+        "hibernate, resume and delete keep the shape in every window",
+        after,
+    )
+    per_vm = usage(group_by="vm")
+    run.check(any(row.get("vm_id") == vm for row in per_vm), "group_by=vm lists it among the tenant's VMs")
+    by_key = usage()
+    run.check(bool(by_key) and all("vm_id" not in row for row in by_key), "the default stays one row per key", by_key)
+    response = http.get("/v1/usage", params={"group_by": "host"})
+    run.check(response.status_code == 400, "an unknown grouping is refused with 400", response.status_code)
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "processes": stage_processes,
@@ -859,6 +909,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "events": stage_events,
     "env": stage_env,
     "labels": stage_labels,
+    "usage": stage_usage,
     "egress": stage_egress,
     "secrets": stage_secrets,
     "exits": stage_exits,

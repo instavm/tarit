@@ -1086,6 +1086,13 @@ pub struct UsageEvent {
     pub window_start: Timestamp,
     pub window_end: Timestamp,
     pub created_at: Timestamp,
+    /// The VM's configured memory during a `VmRuntime` window. Absent on
+    /// events written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    /// The VM's vCPU count during a `VmRuntime` window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u8>,
 }
 
 /// Aggregated usage stats per API key over a time range.
@@ -1093,9 +1100,30 @@ pub struct UsageEvent {
 pub struct UsageSummary {
     pub api_key_id: String,
     pub owner_key: String,
+    /// The VM, when usage is summed per VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_id: Option<Uuid>,
     pub vm_runtime_seconds: f64,
+    /// Runtime seconds times vCPUs, from the shape each window recorded.
+    pub vcpu_seconds: f64,
+    /// Runtime seconds times configured memory in MiB.
+    pub memory_mib_seconds: f64,
+    /// Runtime seconds from windows that recorded no shape (written before
+    /// shapes were); not in the two sums above.
+    pub unshaped_runtime_seconds: f64,
     pub exec_count: i64,
     pub exec_duration_ms: i64,
+}
+
+/// What a usage summary covers and how it is grouped.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsageFilter<'a> {
+    /// One API key, or every key.
+    pub api_key_id: Option<&'a str>,
+    /// One VM, or every VM.
+    pub vm_id: Option<Uuid>,
+    /// One row per VM instead of one per key.
+    pub per_vm: bool,
 }
 
 /// An audited action taken through the orchestrator, attributed to an API key.
