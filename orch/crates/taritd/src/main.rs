@@ -27,6 +27,7 @@ mod share_gateway;
 mod shares;
 mod ssh_keys;
 mod supervisor;
+mod tracked_exec;
 mod usage;
 mod volume_provider;
 mod warmpool;

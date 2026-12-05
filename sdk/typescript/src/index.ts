@@ -17,6 +17,7 @@ export {
 } from "./tarit.js";
 export {
   CommandFailed,
+  Process,
   Sandbox,
   SandboxFiles,
   type Checkpoint,
@@ -27,6 +28,10 @@ export {
   type ExecEvent,
   type FileInfo,
   type IdleStatus,
+  type ProcessInfo,
+  type ProcessOutput,
+  type ProcessOutputOptions,
+  type ProcessStatus,
   type RunOptions,
   type SandboxConnectionOptions,
   type SandboxInfo,

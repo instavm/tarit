@@ -17,6 +17,12 @@ from .create_volume_request import CreateVolumeRequest
 from .create_volume_request_provider import CreateVolumeRequestProvider
 from .egress_policy import EgressPolicy
 from .error_body import ErrorBody
+from .exec_info import ExecInfo
+from .exec_info_status import ExecInfoStatus
+from .exec_kill_request import ExecKillRequest
+from .exec_kill_request_signal_type_1 import ExecKillRequestSignalType1
+from .exec_list import ExecList
+from .exec_output import ExecOutput
 from .exec_request import ExecRequest
 from .exec_request_env import ExecRequestEnv
 from .exec_result import ExecResult
@@ -105,6 +111,12 @@ __all__ = (
     "CreateVolumeRequestProvider",
     "EgressPolicy",
     "ErrorBody",
+    "ExecInfo",
+    "ExecInfoStatus",
+    "ExecKillRequest",
+    "ExecKillRequestSignalType1",
+    "ExecList",
+    "ExecOutput",
     "ExecRequest",
     "ExecRequestEnv",
     "ExecResult",

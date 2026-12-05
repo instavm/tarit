@@ -22,6 +22,9 @@ const COMMAND_GRACE_MS = 30_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const EGRESS_UPDATE_ATTEMPTS = 4;
+// The server waits at most 60 s on a long poll. Asking for less keeps each request well inside
+// proxies' idle timeouts; a longer wait is made of several polls.
+const PROCESS_POLL_MS = 30_000;
 
 export interface SandboxConnectionOptions {
   /** Server address. `TARIT_URL` when omitted. */
@@ -75,6 +78,49 @@ export interface CommandResult {
   stderrTruncated: boolean;
   /** Exited with status 0 within its timeout. */
   ok: boolean;
+}
+
+export type ProcessStatus = "running" | "exited" | "lost";
+
+/** A background command the sandbox keeps a record of. */
+export interface ProcessInfo {
+  id: string;
+  /** Process id in the guest. The command leads a process group with the same id. */
+  pid: number;
+  /** `lost`: the guest process that watched the command died without recording how it ended. */
+  status: ProcessStatus;
+  /** Exit status, or 128 plus the signal number. `null` until the command exits. */
+  exitCode: number | null;
+  startedAt: Date | null;
+  endedAt: Date | null;
+  command: string | null;
+  argv: string[] | null;
+  /** Bytes written to standard output so far, including bytes no longer kept. */
+  stdoutBytes: number;
+  stderrBytes: number;
+  running: boolean;
+}
+
+/** Output of a background command from given byte offsets. */
+export interface ProcessOutput {
+  process: ProcessInfo;
+  stdout: string;
+  stderr: string;
+  /** Where `stdout` starts: later than asked when those bytes were dropped (each stream keeps 1 MiB). */
+  stdoutOffset: number;
+  stdoutNextOffset: number;
+  stderrOffset: number;
+  stderrNextOffset: number;
+  /** The command has ended and there is nothing more to read. */
+  complete: boolean;
+}
+
+export interface ProcessOutputOptions {
+  stdoutOffset?: number;
+  stderrOffset?: number;
+  /** Wait up to this long for more output or the end of the command. */
+  waitMs?: number;
+  maxBytes?: number;
 }
 
 export type ExecEvent =
@@ -340,6 +386,133 @@ function execEvent(name: string, data: string): ExecEvent | undefined {
       throw new TaritApiError("exec", 200, text(payload.error) ?? "command failed", payload);
     default:
       return undefined;
+  }
+}
+
+function time(value: unknown): Date | null {
+  return typeof value === "string" ? new Date(value) : null;
+}
+
+function waitMs(ms: number): number {
+  return Math.max(0, Math.min(Math.floor(ms), 60_000));
+}
+
+function processInfo(body: Json): ProcessInfo {
+  const status = String(body.status) as ProcessStatus;
+  return {
+    id: String(body.exec_id),
+    pid: Number(body.pid),
+    status,
+    exitCode: integer(body.exit_code),
+    startedAt: time(body.started_at),
+    endedAt: time(body.ended_at),
+    command: text(body.command) ?? null,
+    argv: Array.isArray(body.argv) ? body.argv.map(String) : null,
+    stdoutBytes: Number(body.stdout_bytes ?? 0),
+    stderrBytes: Number(body.stderr_bytes ?? 0),
+    running: status === "running",
+  };
+}
+
+function processOutput(body: Json): ProcessOutput {
+  return {
+    process: processInfo(body.exec as Json),
+    stdout: text(body.stdout) ?? "",
+    stderr: text(body.stderr) ?? "",
+    stdoutOffset: Number(body.stdout_offset),
+    stdoutNextOffset: Number(body.stdout_next_offset),
+    stderrOffset: Number(body.stderr_offset),
+    stderrNextOffset: Number(body.stderr_next_offset),
+    complete: body.complete === true,
+  };
+}
+
+/**
+ * A background command started with {@link Sandbox.start}. The guest keeps the command's record, so
+ * this handle works across a hibernation and wake, and {@link Sandbox.process} rebuilds one from `id`.
+ */
+export class Process {
+  constructor(
+    private readonly request: (method: string, suffix: string, options?: RequestOptions) => Promise<Response>,
+    readonly id: string,
+    public pid: number | null = null,
+  ) {
+    // The guest agent's grammar for a command id, checked before it goes into a URL path.
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      throw new TypeError(`bad process id ${JSON.stringify(id)}: use 1-64 letters, digits, '-' or '_'`);
+    }
+  }
+
+  private send(method: string, suffix: string, options?: RequestOptions): Promise<Response> {
+    return this.request(method, `/exec/${encodeURIComponent(this.id)}${suffix}`, options);
+  }
+
+  private async poll(wait: number): Promise<ProcessInfo> {
+    const response = await this.send("GET", "", {
+      query: { wait_ms: waitMs(wait) },
+      timeoutMs: wait + COMMAND_GRACE_MS,
+    });
+    const found = processInfo(await object("get process", response));
+    this.pid = found.pid;
+    return found;
+  }
+
+  info(): Promise<ProcessInfo> {
+    return this.poll(0);
+  }
+
+  /** Wait for the command to end and return its record. Rejects after `timeoutMs`. */
+  async wait(timeoutMs?: number): Promise<ProcessInfo> {
+    const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+    for (;;) {
+      const left = deadline === undefined ? PROCESS_POLL_MS : Math.min(PROCESS_POLL_MS, deadline - Date.now());
+      const found = await this.poll(Math.max(left, 0));
+      if (!found.running) return found;
+      if (deadline !== undefined && Date.now() >= deadline) {
+        throw new Error(`process ${this.id} still running after ${timeoutMs} ms`);
+      }
+    }
+  }
+
+  /** Output from byte offsets. With `waitMs`, waits for more output or the end of the command. */
+  async output(options: ProcessOutputOptions = {}): Promise<ProcessOutput> {
+    const wait = options.waitMs ?? 0;
+    const response = await this.send("GET", "/output", {
+      query: {
+        stdout_offset: options.stdoutOffset ?? 0,
+        stderr_offset: options.stderrOffset ?? 0,
+        wait_ms: waitMs(wait),
+        max_bytes: options.maxBytes,
+      },
+      timeoutMs: wait + COMMAND_GRACE_MS,
+    });
+    return processOutput(await object("process output", response));
+  }
+
+  /** Yield output as it arrives, until the command has ended and all of it was read. */
+  async *logs(
+    offsets: { stdoutOffset?: number; stderrOffset?: number } = {},
+  ): AsyncGenerator<{ type: "stdout" | "stderr"; data: string }, ProcessInfo, void> {
+    let stdoutOffset = offsets.stdoutOffset ?? 0;
+    let stderrOffset = offsets.stderrOffset ?? 0;
+    for (;;) {
+      const chunk = await this.output({ stdoutOffset, stderrOffset, waitMs: PROCESS_POLL_MS });
+      if (chunk.stdout) yield { type: "stdout", data: chunk.stdout };
+      if (chunk.stderr) yield { type: "stderr", data: chunk.stderr };
+      stdoutOffset = chunk.stdoutNextOffset;
+      stderrOffset = chunk.stderrNextOffset;
+      if (chunk.complete) return chunk.process;
+    }
+  }
+
+  /** Send a signal, by number or name such as `"TERM"`, to the command's process group. */
+  async kill(signal: number | string = "KILL"): Promise<void> {
+    await empty("kill process", await this.send("POST", "/kill", { json: { signal } }));
+  }
+
+  /** Kill the command if it runs, and forget it. */
+  async remove(): Promise<void> {
+    await empty("remove process", await this.send("DELETE", "", { timeoutMs: COMMAND_GRACE_MS }));
   }
 }
 
@@ -617,7 +790,47 @@ export class Sandbox {
     throw new TaritApiError("exec", 200, "the event stream ended before the command exited", undefined);
   }
 
-  /** Start a long-lived command and return its process id without waiting for it. */
+  /**
+   * Start a command in the background and return a handle to wait for it, read its output or kill it.
+   * The guest keeps its exit code and the newest 1 MiB of each output stream. `logPath` also appends
+   * the output to that file in the guest.
+   */
+  async start(command: string | readonly string[], options: SpawnOptions = {}): Promise<Process> {
+    const { logPath, ...rest } = options;
+    const json: Json = { ...execBody(command, rest), background: true };
+    if (logPath !== undefined) json.log_path = logPath;
+    const response = await this.request("POST", "/exec", { json, timeoutMs: COMMAND_GRACE_MS });
+    const body = await object("exec", response);
+    const pid = integer(body.pid);
+    const execId = text(body.exec_id);
+    if (pid === null) throw new TaritApiError("exec", 200, "the server did not report a process id", undefined);
+    if (execId === undefined) {
+      throw new TaritApiError(
+        "exec",
+        200,
+        `the command started as pid ${pid}, but this sandbox's guest agent cannot track commands; ` +
+          "use an image built with the current agent",
+        body,
+      );
+    }
+    return new Process((method, suffix, opts) => this.request(method, suffix, opts), execId, pid);
+  }
+
+  /** A handle to a background command started earlier, by its id. */
+  process(id: string): Process {
+    return new Process((method, suffix, opts) => this.request(method, suffix, opts), id);
+  }
+
+  /** Every background command the guest keeps a record of, oldest first. */
+  async processes(): Promise<ProcessInfo[]> {
+    const body = await object("list processes", await this.request("GET", "/exec"));
+    return Array.isArray(body.commands) ? body.commands.map((item) => processInfo(item as Json)) : [];
+  }
+
+  /**
+   * Start a long-lived command and return its process id without waiting for it. Its output is
+   * appended to `logPath`; {@link Sandbox.start} also returns a handle to its exit code and output.
+   */
   async spawn(command: string | readonly string[], options: SpawnOptions = {}): Promise<number> {
     const { logPath, ...rest } = options;
     const json: Json = { ...execBody(command, rest), background: true };

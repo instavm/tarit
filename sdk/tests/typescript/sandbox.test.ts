@@ -221,6 +221,87 @@ test("spawn returns the process id", async () => {
   ]);
 });
 
+function processInfo(fields: Record<string, unknown> = {}) {
+  return {
+    exec_id: "e1",
+    pid: 99,
+    status: "running",
+    exit_code: null,
+    started_at: now,
+    ended_at: null,
+    command: "make",
+    argv: null,
+    stdout_bytes: 0,
+    stderr_bytes: 0,
+    ...fields,
+  };
+}
+
+function processOutput(stdout: string, start: number, complete: boolean, info: Record<string, unknown> = {}) {
+  return {
+    exec: processInfo(info),
+    stdout,
+    stderr: "",
+    stdout_offset: start,
+    stdout_next_offset: start + new TextEncoder().encode(stdout).length,
+    stderr_offset: 0,
+    stderr_next_offset: 0,
+    complete,
+  };
+}
+
+test("start returns a handle that waits, reads and kills", async () => {
+  const polls = [processInfo(), processInfo({ status: "exited", exit_code: 2, ended_at: now })];
+  const chunks = [processOutput("bui", 0, false), processOutput("lt\n", 3, true, { status: "exited", exit_code: 2 })];
+  const { sandbox, requests, bodies } = await connected({
+    [`POST ${vmPath}/exec`]: () => json(200, execResult({ exit_code: null, pid: 99, exec_id: "e1" })),
+    [`GET ${vmPath}/exec/e1`]: () => json(200, polls.shift()),
+    [`GET ${vmPath}/exec/e1/output`]: () => json(200, chunks.shift()),
+    [`POST ${vmPath}/exec/e1/kill`]: () => new Response(null, { status: 204 }),
+    [`DELETE ${vmPath}/exec/e1`]: () => new Response(null, { status: 204 }),
+    [`GET ${vmPath}/exec`]: () => json(200, { commands: [processInfo({ command: null, argv: ["make"] })] }),
+  });
+  const process = await sandbox.start("make", { logPath: "/tmp/build.log" });
+  assert.equal(process.id, "e1");
+  assert.equal(process.pid, 99);
+  const done = await process.wait();
+  assert.equal(done.status, "exited");
+  assert.equal(done.exitCode, 2);
+  const seen = [];
+  for await (const chunk of process.logs()) seen.push(chunk);
+  assert.deepEqual(seen, [
+    { type: "stdout", data: "bui" },
+    { type: "stdout", data: "lt\n" },
+  ]);
+  await process.kill("TERM");
+  await process.remove();
+  const listed = await sandbox.processes();
+  assert.deepEqual(listed[0]?.argv, ["make"]);
+  assert.equal(listed[0]?.command, null);
+  assert.deepEqual(bodies("POST", `${vmPath}/exec`), [{ command: "make", background: true, log_path: "/tmp/build.log" }]);
+  assert.deepEqual(bodies("POST", `${vmPath}/exec/e1/kill`), [{ signal: "TERM" }]);
+  assert.deepEqual(
+    requests.filter((seen) => seen.path.endsWith("/output")).map((seen) => seen.query.stdout_offset),
+    ["0", "3"],
+  );
+});
+
+test("a process id that could leave its path is refused", async () => {
+  const { sandbox, requests } = await connected({});
+  for (const bad of [`../../${vmId}`, "", "a/b", "x".repeat(65), "e1?x=1"]) {
+    assert.throws(() => sandbox.process(bad), TypeError, bad);
+  }
+  assert.equal(sandbox.process("e1-A_9").id, "e1-A_9");
+  assert.deepEqual(requests, []);
+});
+
+test("start reports an agent that cannot track commands", async () => {
+  const { sandbox } = await connected({
+    [`POST ${vmPath}/exec`]: () => json(200, execResult({ exit_code: null, pid: 5, exec_id: null })),
+  });
+  await assert.rejects(sandbox.start("sleep 9"), /pid 5/);
+});
+
 test("files round trip", async () => {
   const entry = { name: "a.txt", type: "file", size: 5, mode: "0644", uid: 0, gid: 0, modified_at: now };
   const stored = new Map<string, Uint8Array<ArrayBuffer>>();

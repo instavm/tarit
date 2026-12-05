@@ -15,6 +15,7 @@ from tarit_sdk.sandbox import (
     AsyncSandbox,
     CommandFailed,
     Exited,
+    Process,
     Sandbox,
     Started,
     Stderr,
@@ -257,6 +258,105 @@ class SandboxCommandTests(unittest.TestCase):
             server.bodies("POST", f"{VM}/exec"),
             [{"command": "python3 server.py", "cwd": "/srv", "background": True, "log_path": "/tmp/server.log"}],
         )
+
+
+def process_info(**fields: object) -> dict[str, object]:
+    return {
+        "exec_id": "e1",
+        "pid": 99,
+        "status": "running",
+        "exit_code": None,
+        "started_at": NOW,
+        "ended_at": None,
+        "command": "make",
+        "argv": None,
+        "stdout_bytes": 0,
+        "stderr_bytes": 0,
+        **fields,
+    }
+
+
+def process_output(stdout: str, start: int, complete: bool, **info: object) -> dict[str, object]:
+    end = start + len(stdout.encode())
+    return {
+        "exec": process_info(**info),
+        "stdout": stdout,
+        "stderr": "",
+        "stdout_offset": start,
+        "stdout_next_offset": end,
+        "stderr_offset": 0,
+        "stderr_next_offset": 0,
+        "complete": complete,
+    }
+
+
+class SandboxProcessTests(unittest.TestCase):
+    def test_a_process_id_that_could_leave_its_path_is_refused(self) -> None:
+        server = Server({})
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            for bad in [f"../../{VM_ID}", "", "a/b", "x" * 65, "e1?x=1", "%2e%2e"]:
+                with self.assertRaises(ValueError, msg=bad):
+                    sandbox.process(bad)
+            self.assertEqual(sandbox.process("e1-A_9").id, "e1-A_9")
+        self.assertEqual(server.requests, [])
+
+    def test_start_returns_a_handle_that_waits_reads_and_kills(self) -> None:
+        polls = iter([process_info(), process_info(status="exited", exit_code=2, ended_at=NOW)])
+        chunks = iter(
+            [
+                process_output("bui", 0, False),
+                process_output("lt\n", 3, True, status="exited", exit_code=2),
+            ]
+        )
+        server = Server(
+            {
+                f"POST {VM}/exec": json_response(200, exec_result(exit_code=None, pid=99, exec_id="e1")),
+                f"GET {VM}/exec/e1": lambda _request: httpx.Response(200, json=next(polls)),
+                f"GET {VM}/exec/e1/output": lambda _request: httpx.Response(200, json=next(chunks)),
+                f"POST {VM}/exec/e1/kill": lambda _request: httpx.Response(204),
+                f"DELETE {VM}/exec/e1": lambda _request: httpx.Response(204),
+                f"GET {VM}/exec": json_response(200, {"commands": [process_info(argv=["make"], command=None)]}),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            process = sandbox.start("make", log_path="/tmp/build.log")
+            self.assertIsInstance(process, Process)
+            self.assertEqual((process.id, process.pid), ("e1", 99))
+            done = process.wait()
+            self.assertEqual((done.status, done.exit_code, done.ok), ("exited", 2, False))
+            self.assertEqual(list(process.logs()), [Stdout("bui"), Stdout("lt\n")])
+            process.kill("TERM")
+            process.remove()
+            listed = sandbox.processes()
+            self.assertEqual(listed[0].argv, ("make",))
+            self.assertIsNone(listed[0].command)
+        self.assertEqual(
+            server.bodies("POST", f"{VM}/exec"),
+            [{"command": "make", "background": True, "log_path": "/tmp/build.log"}],
+        )
+        self.assertEqual(server.bodies("POST", f"{VM}/exec/e1/kill"), [{"signal": "TERM"}])
+        waits = [
+            request.url.params["wait_ms"]
+            for request in server.requests
+            if request.method == "GET" and request.url.path == f"{VM}/exec/e1"
+        ]
+        self.assertEqual(waits, ["30000", "30000"])
+        offsets = [
+            request.url.params["stdout_offset"] for request in server.requests if request.url.path.endswith("/output")
+        ]
+        self.assertEqual(offsets, ["0", "3"])
+
+    def test_wait_gives_up_after_its_timeout(self) -> None:
+        server = Server({f"GET {VM}/exec/e1": json_response(200, process_info())})
+        with server.client() as client, self.assertRaises(TimeoutError):
+            Sandbox(VM_ID, client).process("e1").wait(timeout=0)
+
+    def test_start_reports_an_agent_that_cannot_track_commands(self) -> None:
+        server = Server({f"POST {VM}/exec": json_response(200, exec_result(exit_code=None, pid=5, exec_id=None))})
+        with server.client() as client, self.assertRaisesRegex(TaritApiError, "pid 5"):
+            Sandbox(VM_ID, client).start("sleep 9")
 
 
 class SandboxFileTests(unittest.TestCase):
