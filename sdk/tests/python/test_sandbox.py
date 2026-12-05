@@ -598,6 +598,24 @@ class SecretTests(unittest.TestCase):
         self.assertEqual((info.version, info.hosts, info.format), (2, ("api.openai.com",), "Bearer {value}"))
         self.assertEqual([secret.name for secret in listed], ["openai"])
 
+    def test_an_empty_secrets_list_overrides_options_and_bad_names_are_refused(self) -> None:
+        server = Server({"POST /v1/vms": json_response(201, vm())})
+        with server.client() as client:
+            Sandbox.create(client=client, secrets=[], options={"secrets": ["inherited"]})
+            secrets = Secrets(client=client)
+            for bad in ["", "../vms", "a/b", ".hidden", "x" * 65, "a?b"]:
+                with self.assertRaises(ValueError, msg=bad):
+                    secrets.delete(bad)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"secrets": []}])
+        self.assertEqual([request.method for request in server.requests], ["POST"])
+
+    def test_a_secret_request_does_not_show_its_value(self) -> None:
+        from tarit_sdk.models.put_secret_request import PutSecretRequest
+
+        request = PutSecretRequest(value="sk-very-secret", hosts=["api.openai.com"])
+        self.assertNotIn("sk-very-secret", repr(request))
+        self.assertEqual(request.to_dict()["value"], "sk-very-secret")
+
     def test_a_sandbox_is_created_with_its_secrets_and_can_change_them(self) -> None:
         server = Server(
             {

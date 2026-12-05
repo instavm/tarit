@@ -246,7 +246,7 @@ practice:
 
 ## Secrets
 
-A sandbox can call an API with a key it never sees. Store the key as a secret
+A sandbox can call an API with a key it is never given. Store the key as a secret
 for its hosts and bind it; the node's egress proxy adds it to the sandbox's
 HTTPS requests to those hosts. The node needs `TARIT_SECRETS_KEY_FILE` (a
 32-byte key file, mode 600).

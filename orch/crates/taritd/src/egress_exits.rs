@@ -34,7 +34,24 @@ pub(crate) fn address(state: &AppState, name: &str) -> Result<Ipv4Addr, OrchErro
     })
 }
 
-/// Store a VM's exit and move its traffic there if it runs.
+/// One writer per VM: changes to a VM's exit apply and persist in the order
+/// they took this lock.
+fn writer(id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    static WRITERS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut writers = WRITERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Drop locks nobody holds or waits for.
+    writers.retain(|_, lock| Arc::strong_count(lock) > 1);
+    Arc::clone(writers.entry(id).or_default())
+}
+
+/// Store a VM's exit and move its traffic there if it runs. The change runs
+/// in a task of its own, so a caller that goes away cannot leave the network
+/// changed and the store not, or the reverse. If the store refuses (the VM
+/// is gone, or another error), the previous exit is put back.
 pub(crate) async fn set(
     state: &AppState,
     id: Uuid,
@@ -42,16 +59,48 @@ pub(crate) async fn set(
     exit: Option<&str>,
 ) -> Result<(), OrchError> {
     let address = exit.map(|name| address(state, name)).transpose()?;
-    let supervisor = Arc::clone(&state.supervisor);
-    tokio::task::spawn_blocking(move || supervisor.set_exit(id, address))
-        .await
-        .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
-    state
-        .store
-        .lock()
-        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .set_vm_exit(owner, id, exit, Timestamp::now())
-        .map_err(|error| OrchError::Internal(format!("store: {error}")))
+    let state = state.clone();
+    let owner = owner.to_owned();
+    let exit = exit.map(str::to_owned);
+    tokio::spawn(async move {
+        let writer = writer(id);
+        let _held = writer.lock().await;
+        let previous = state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .get_vm_exit(&owner, id)
+            .map_err(|error| OrchError::Internal(format!("store: {error}")))?
+            .and_then(|name| state.config.egress_exits.get(&name).copied());
+        let supervisor = Arc::clone(&state.supervisor);
+        tokio::task::spawn_blocking(move || supervisor.set_exit(id, address))
+            .await
+            .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
+        let stored = state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .set_vm_exit(&owner, id, exit.as_deref(), Timestamp::now());
+        if let Err(error) = stored {
+            let supervisor = Arc::clone(&state.supervisor);
+            let restored = tokio::task::spawn_blocking(move || supervisor.set_exit(id, previous))
+                .await
+                .map_err(|join| OrchError::Internal(format!("join: {join}")))
+                .and_then(|restored| restored);
+            if let Err(restore) = restored {
+                tracing::error!(vm = %id, %restore, "egress exit could not be put back after a failed store");
+            }
+            return Err(match error {
+                tarit_store::StoreError::NotFound => {
+                    OrchError::NotFound(format!("VM {id} is gone"))
+                }
+                error => OrchError::Internal(format!("store: {error}")),
+            });
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| OrchError::Internal(format!("join: {error}")))?
 }
 
 /// Give the network layer every stored exit, so a VM that wakes or is

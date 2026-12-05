@@ -9196,6 +9196,13 @@ impl VmmSupervisor {
         }
     }
 
+    /// Forget a VM's exit for good: it stopped, and its id may be reused.
+    pub(crate) fn forget_exit(&self, id: Uuid) {
+        if let Some(provisioner) = self.net.as_ref() {
+            provisioner.set_desired_exit(id, None);
+        }
+    }
+
     /// The VM names an exit this node does not have: it gets no network.
     pub(crate) fn block_exit(&self, id: Uuid) {
         if let Some(provisioner) = self.net.as_ref() {
@@ -9224,17 +9231,23 @@ impl VmmSupervisor {
                 None => Ok(()),
             };
         };
-        provisioner.set_desired_exit(id, exit);
-        let alloc = self
-            .running
-            .lock()
-            .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))?
-            .get(&id)
-            .and_then(|vm| vm.net.clone());
-        match alloc {
+        let previous = provisioner.set_desired_exit(id, exit);
+        let alloc = match self.running.lock() {
+            Ok(running) => running.get(&id).and_then(|vm| vm.net.clone()),
+            Err(_) => {
+                provisioner.restore_desired_exit(id, previous);
+                return Err(OrchError::Internal("supervisor lock poisoned".into()));
+            }
+        };
+        let applied = match alloc {
             Some(alloc) => provisioner.apply_exit(&alloc, exit),
             None => Ok(()),
+        };
+        // A change that did not apply must not reach the VM's next network.
+        if applied.is_err() {
+            provisioner.restore_desired_exit(id, previous);
         }
+        applied
     }
 
     pub(crate) fn applied_egress(&self, id: Uuid) -> Option<Vec<String>> {

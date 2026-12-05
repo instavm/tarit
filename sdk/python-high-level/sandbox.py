@@ -381,7 +381,7 @@ def _create_body(
         body["idle_timeout_secs"] = idle_timeout
     if egress is not None:
         body["egress"] = {"allowlist": list(egress)}
-    if secrets:
+    if secrets is not None:
         body["secrets"] = list(secrets)
     if egress_exit is not None:
         body["egress_exit"] = egress_exit
@@ -700,9 +700,15 @@ def _names(body: Mapping[str, Any]) -> list[str]:
     return [str(name) for name in body.get("secrets", [])]
 
 
+# The server's grammar for a secret name, checked before the name goes into a URL path.
+_SECRET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
 def _secret_path(name: str) -> str:
-    if not name or "/" in name:
-        raise ValueError("bad secret name")
+    if not isinstance(name, str) or not _SECRET_NAME.fullmatch(name):
+        raise ValueError(
+            f"bad secret name {name!r}: use 1-64 letters, digits, '_', '-' or '.', starting with a letter or digit"
+        )
     return f"/v1/secrets/{name}"
 
 

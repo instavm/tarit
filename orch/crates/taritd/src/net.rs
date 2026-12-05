@@ -279,10 +279,24 @@ impl NetProvisioner {
     }
 
     /// Record the exit a VM should use when its network is next set up.
-    pub fn set_desired_exit(&self, vm_id: Uuid, exit: Option<std::net::Ipv4Addr>) {
+    /// Returns the entry it replaced, for [`Self::restore_desired_exit`].
+    pub fn set_desired_exit(
+        &self,
+        vm_id: Uuid,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Option<Option<std::net::Ipv4Addr>> {
+        let mut exits = self.exits.lock().ok()?;
+        match exit {
+            Some(exit) => exits.insert(vm_id, Some(exit)),
+            None => exits.remove(&vm_id),
+        }
+    }
+
+    /// Put back an entry [`Self::set_desired_exit`] replaced.
+    pub fn restore_desired_exit(&self, vm_id: Uuid, previous: Option<Option<std::net::Ipv4Addr>>) {
         if let Ok(mut exits) = self.exits.lock() {
-            match exit {
-                Some(exit) => exits.insert(vm_id, Some(exit)),
+            match previous {
+                Some(entry) => exits.insert(vm_id, entry),
                 None => exits.remove(&vm_id),
             };
         }
@@ -5396,12 +5410,12 @@ esac
 
     #[test]
     fn uplink_addresses_come_from_ip_json() {
-        let listing = r#"[{"ifname":"eth0","addr_info":[{"family":"inet","local":"192.168.1.72","prefixlen":24},{"family":"inet6","local":"fe80::1"},{"family":"inet","local":"203.0.113.7","prefixlen":32}]}]"#;
+        let listing = r#"[{"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.72","prefixlen":24},{"family":"inet6","local":"fe80::1"},{"family":"inet","local":"203.0.113.7","prefixlen":32}]}]"#;
         let held = uplink_addresses(listing).unwrap();
         assert_eq!(
             held,
             [
-                "192.168.1.72".parse::<std::net::Ipv4Addr>().unwrap(),
+                "192.0.2.72".parse::<std::net::Ipv4Addr>().unwrap(),
                 "203.0.113.7".parse().unwrap()
             ]
         );

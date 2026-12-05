@@ -486,6 +486,28 @@ test("setEgress reports a refused policy without retrying", async () => {
   assert.equal(bodies("PUT", `${vmPath}/egress-policy`).length, 1);
 });
 
+test("an empty secrets list overrides options, names are checked, and a put never follows a redirect", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    "PUT /v1/secrets/openai": () => json(200, { name: "openai", version: 1, hosts: ["a.example"], header: "authorization", format: "{value}" }),
+  });
+  const redirects: (RequestRedirect | undefined)[] = [];
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    redirects.push(init?.redirect);
+    return fake.options.fetch(input, init);
+  };
+  const options = { ...fake.options, fetch };
+  await Sandbox.create({ ...options, secrets: [], options: { secrets: ["inherited"] } });
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ secrets: [] }]);
+  const secrets = new Secrets(options);
+  for (const bad of ["", "../vms", "a/b", ".hidden", "x".repeat(65)]) {
+    await assert.rejects(secrets.delete(bad), TypeError, bad);
+  }
+  await secrets.put("openai", "sk-1", { hosts: ["a.example"] });
+  assert.equal(redirects.at(-1), "error");
+  assert.equal(fake.requests.length, 2);
+});
+
 test("secrets send only what was given and sandboxes take them at create", async () => {
   const secret = {
     name: "openai",
