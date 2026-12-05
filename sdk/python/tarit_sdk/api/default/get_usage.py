@@ -114,8 +114,10 @@ def sync_detailed(
     the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
     every key, optionally filtered by api_key_id; a non-admin key sees only its own.
 
-    `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Each
-    runtime window records the VM's vCPU count and configured memory when it is written, so
+    Usage belongs to the key that caused it: a VM's runtime to the key that created it, a command
+    to the key that ran it. `group_by=vm` gives one row per key and VM, with `vm_id`, so usage can
+    be charged per sandbox; a VM that two keys used has a row for each, and its usage is their sum.
+    Each runtime window records the VM's vCPU count and configured memory when it is written, so
     `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
     Usage is written when each metering window closes, so the current window of a running VM is not
     included yet.
@@ -165,8 +167,10 @@ def sync(
     the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
     every key, optionally filtered by api_key_id; a non-admin key sees only its own.
 
-    `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Each
-    runtime window records the VM's vCPU count and configured memory when it is written, so
+    Usage belongs to the key that caused it: a VM's runtime to the key that created it, a command
+    to the key that ran it. `group_by=vm` gives one row per key and VM, with `vm_id`, so usage can
+    be charged per sandbox; a VM that two keys used has a row for each, and its usage is their sum.
+    Each runtime window records the VM's vCPU count and configured memory when it is written, so
     `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
     Usage is written when each metering window closes, so the current window of a running VM is not
     included yet.
@@ -211,8 +215,10 @@ async def asyncio_detailed(
     the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
     every key, optionally filtered by api_key_id; a non-admin key sees only its own.
 
-    `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Each
-    runtime window records the VM's vCPU count and configured memory when it is written, so
+    Usage belongs to the key that caused it: a VM's runtime to the key that created it, a command
+    to the key that ran it. `group_by=vm` gives one row per key and VM, with `vm_id`, so usage can
+    be charged per sandbox; a VM that two keys used has a row for each, and its usage is their sum.
+    Each runtime window records the VM's vCPU count and configured memory when it is written, so
     `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
     Usage is written when each metering window closes, so the current window of a running VM is not
     included yet.
@@ -260,8 +266,10 @@ async def asyncio(
     the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
     every key, optionally filtered by api_key_id; a non-admin key sees only its own.
 
-    `group_by=vm` gives one row per VM, with `vm_id`, so usage can be charged per sandbox. Each
-    runtime window records the VM's vCPU count and configured memory when it is written, so
+    Usage belongs to the key that caused it: a VM's runtime to the key that created it, a command
+    to the key that ran it. `group_by=vm` gives one row per key and VM, with `vm_id`, so usage can
+    be charged per sandbox; a VM that two keys used has a row for each, and its usage is their sum.
+    Each runtime window records the VM's vCPU count and configured memory when it is written, so
     `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
     Usage is written when each metering window closes, so the current window of a running VM is not
     included yet.

@@ -4800,6 +4800,33 @@ mod tests {
             .await?;
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].vm_id, Some(second));
+        // Usage belongs to the key that caused it: a VM that another key ran
+        // a command in has a row for each key, and together they are the VM's.
+        let other_key = format!("usage-other-{}", Uuid::new_v4());
+        fleet
+            .insert_usage_events(&[UsageEvent {
+                api_key_id: other_key.clone(),
+                ..event(second, tarit_types::UsageKind::Exec, None, Some(5), 4)
+            }])
+            .await?;
+        let mut split = fleet
+            .usage_summary(
+                UsageFilter {
+                    vm_id: Some(second),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.api_key_id, row.vm_runtime_seconds, row.exec_count))
+            .collect::<Vec<_>>();
+        split.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut wanted = vec![(key.clone(), 4.0, 0), (other_key, 0.0, 1)];
+        wanted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(split, wanted);
         Ok(())
     }
 

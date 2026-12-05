@@ -6100,6 +6100,25 @@ mod tests {
             (one[0].vm_id, one[0].vm_runtime_seconds),
             (Some(other_vm), 4.0)
         );
+        // Usage belongs to the key that caused it: runtime to the key that
+        // made the VM, a command to the key that ran it. One VM that two keys
+        // used has a row for each, and together they are the VM's usage.
+        let mut split = store
+            .local_usage_summary(
+                UsageFilter {
+                    vm_id: Some(vm_id),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.api_key_id, row.vm_runtime_seconds, row.exec_count))
+            .collect::<Vec<_>>();
+        split.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(split, [("a".to_owned(), 12.5, 1), ("b".to_owned(), 0.0, 1)]);
         assert_eq!(
             store
                 .local_usage_summary(by_key(Some("a")), from, to)
