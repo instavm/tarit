@@ -227,6 +227,22 @@ practice:
   loopback or link-local address.
 - There is no per-connection log and no proxy.
 
+## Events
+
+`follow_events()` yields every status the tenant's sandboxes take, in order:
+started, hibernated, woken, stopped. Keep the last cursor to resume.
+
+```python
+from tarit_sdk.sandbox import follow_events
+
+for event in follow_events():                 # from now; after=<cursor> resumes
+    print(event.cursor, event.vm_id, event.previous_status, "->", event.status)
+```
+
+`sbx.events()` does the same for one sandbox. The HTTP form is
+`GET /v1/events`, as JSON with a wait or as a server-sent event stream; see
+[API.md](API.md#events-get-v1events).
+
 ## Check a machine end to end
 
 `orch/tests/e2e_sandbox.sh` starts a throwaway taritd on a free port, with its
@@ -248,7 +264,7 @@ sudo TARIT_TEST_KEEP_DIR=1 TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_sand
 
 It prints one line per check and ends with `SANDBOX_E2E_PASS` or
 `SANDBOX_E2E_FAIL` and the failed checks. The stages are `exec`, `files`,
-`checkpoints`, `fork`, `hibernate`, `idle` and `egress`.
+`checkpoints`, `fork`, `hibernate`, `idle`, `events` and `egress`.
 
 To run the same checks against a node that is already up:
 
