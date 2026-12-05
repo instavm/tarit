@@ -15,7 +15,6 @@ from .create_vm_request import CreateVmRequest
 from .create_vm_request_egress import CreateVmRequestEgress
 from .create_volume_request import CreateVolumeRequest
 from .create_volume_request_provider import CreateVolumeRequestProvider
-from .download_vm_recording_response_200 import DownloadVmRecordingResponse200
 from .egress_policy import EgressPolicy
 from .error_body import ErrorBody
 from .exec_request import ExecRequest
@@ -109,7 +108,6 @@ __all__ = (
     "CreateVmRequestEgress",
     "CreateVolumeRequest",
     "CreateVolumeRequestProvider",
-    "DownloadVmRecordingResponse200",
     "EgressPolicy",
     "ErrorBody",
     "ExecRequest",

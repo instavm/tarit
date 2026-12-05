@@ -325,7 +325,9 @@ components:
           format: int64
         truncated:
           type: boolean
-          description: Content past the 16 MiB limit was dropped.
+          description: |
+            The recording stops early: content past the 16 MiB limit was dropped, or the node could
+            not write it in full (then `bytes` is what reached its disk).
     RecordingList:
       type: object
       required: [recordings]
@@ -2837,6 +2839,10 @@ paths:
     get:
       operationId: downloadVmRecording
       summary: Download a recording
+      description: |
+        The recording as stored: newline-delimited JSON for a command, asciicast v2 for a PTY or
+        SSH session, one JSON object for a file operation. Several JSON documents in one body, so
+        clients should read it as bytes.
       responses:
         "200":
           description: The recording
@@ -2844,12 +2850,15 @@ paths:
             application/x-ndjson:
               schema:
                 type: string
+                format: binary
             application/x-asciicast:
               schema:
                 type: string
+                format: binary
             application/json:
               schema:
-                type: object
+                type: string
+                format: binary
         "401":
           description: Missing or invalid API key
         "403":

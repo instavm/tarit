@@ -259,6 +259,22 @@ class SandboxCommandTests(unittest.TestCase):
         )
 
 
+class GeneratedRecordingDownloadTests(unittest.TestCase):
+    def test_a_recording_of_several_json_documents_comes_back_as_bytes(self) -> None:
+        from tarit_sdk import AuthenticatedClient
+        from tarit_sdk.api.default import download_vm_recording
+        from tarit_sdk.types import File
+
+        body = b'{"version":1,"kind":"exec"}\n{"t":0.1,"stdout":"hi\\n"}\n{"t":0.2,"exit_code":0}\n'
+        client = AuthenticatedClient(base_url="http://tarit.test", token="key")
+        parsed = download_vm_recording._parse_response(
+            client=client,
+            response=httpx.Response(200, content=body, headers={"content-type": "application/x-ndjson"}),
+        )
+        assert isinstance(parsed, File)
+        self.assertEqual(parsed.payload.read(), body)
+
+
 class SandboxFileTests(unittest.TestCase):
     def test_files_round_trip(self) -> None:
         entry = {"name": "a.txt", "type": "file", "size": 5, "mode": "0644", "uid": 0, "gid": 0, "modified_at": NOW}

@@ -23,7 +23,8 @@ class RecordingInfo:
         summary (str): The command, shell or file operation, cut to 256 characters.
         started_at (datetime.datetime):
         bytes_ (int):
-        truncated (bool): Content past the 16 MiB limit was dropped.
+        truncated (bool): The recording stops early: content past the 16 MiB limit was dropped, or the node could
+            not write it in full (then `bytes` is what reached its disk).
         ended_at (datetime.datetime | Unset): Absent while the recording is still being written.
     """
 

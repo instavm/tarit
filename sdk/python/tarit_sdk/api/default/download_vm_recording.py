@@ -1,4 +1,5 @@
 from http import HTTPStatus
+from io import BytesIO
 from typing import Any, cast
 from urllib.parse import quote
 from uuid import UUID
@@ -7,8 +8,7 @@ import httpx
 
 from ... import errors
 from ...client import AuthenticatedClient, Client
-from ...models.download_vm_recording_response_200 import DownloadVmRecordingResponse200
-from ...types import Response
+from ...types import File, Response
 
 
 def _get_kwargs(
@@ -27,11 +27,10 @@ def _get_kwargs(
     return _kwargs
 
 
-def _parse_response(
-    *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Any | DownloadVmRecordingResponse200 | None:
+def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Response) -> Any | File | None:
     if response.status_code == 200:
-        response_200 = DownloadVmRecordingResponse200.from_dict(response.json())
+        # Commands and PTY sessions are several JSON documents: read bytes.
+        response_200 = File(payload=BytesIO(response.content))
 
         return response_200
 
@@ -57,9 +56,7 @@ def _parse_response(
         return None
 
 
-def _build_response(
-    *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Response[Any | DownloadVmRecordingResponse200]:
+def _build_response(*, client: AuthenticatedClient | Client, response: httpx.Response) -> Response[Any | File]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -73,8 +70,12 @@ def sync_detailed(
     recording_id: UUID,
     *,
     client: AuthenticatedClient | Client,
-) -> Response[Any | DownloadVmRecordingResponse200]:
+) -> Response[Any | File]:
     """Download a recording
+
+     The recording as stored: newline-delimited JSON for a command, asciicast v2 for a PTY or
+    SSH session, one JSON object for a file operation. Several JSON documents in one body, so
+    clients should read it as bytes.
 
     Args:
         id (UUID):
@@ -85,7 +86,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | DownloadVmRecordingResponse200]
+        Response[Any | File]
     """
 
     kwargs = _get_kwargs(
@@ -105,8 +106,12 @@ def sync(
     recording_id: UUID,
     *,
     client: AuthenticatedClient | Client,
-) -> Any | DownloadVmRecordingResponse200 | None:
+) -> Any | File | None:
     """Download a recording
+
+     The recording as stored: newline-delimited JSON for a command, asciicast v2 for a PTY or
+    SSH session, one JSON object for a file operation. Several JSON documents in one body, so
+    clients should read it as bytes.
 
     Args:
         id (UUID):
@@ -117,7 +122,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | DownloadVmRecordingResponse200
+        Any | File
     """
 
     return sync_detailed(
@@ -132,8 +137,12 @@ async def asyncio_detailed(
     recording_id: UUID,
     *,
     client: AuthenticatedClient | Client,
-) -> Response[Any | DownloadVmRecordingResponse200]:
+) -> Response[Any | File]:
     """Download a recording
+
+     The recording as stored: newline-delimited JSON for a command, asciicast v2 for a PTY or
+    SSH session, one JSON object for a file operation. Several JSON documents in one body, so
+    clients should read it as bytes.
 
     Args:
         id (UUID):
@@ -144,7 +153,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | DownloadVmRecordingResponse200]
+        Response[Any | File]
     """
 
     kwargs = _get_kwargs(
@@ -162,8 +171,12 @@ async def asyncio(
     recording_id: UUID,
     *,
     client: AuthenticatedClient | Client,
-) -> Any | DownloadVmRecordingResponse200 | None:
+) -> Any | File | None:
     """Download a recording
+
+     The recording as stored: newline-delimited JSON for a command, asciicast v2 for a PTY or
+    SSH session, one JSON object for a file operation. Several JSON documents in one body, so
+    clients should read it as bytes.
 
     Args:
         id (UUID):
@@ -174,7 +187,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | DownloadVmRecordingResponse200
+        Any | File
     """
 
     return (
