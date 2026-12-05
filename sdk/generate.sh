@@ -34,6 +34,9 @@ git -C "$ROOT" apply "$ROOT/sdk/python-snapshot-compat.patch"
 # The generator reads every 200 as JSON. A streamed exec answers with
 # text/event-stream, which the spec types as a string.
 git -C "$ROOT" apply "$ROOT/sdk/python-exec-stream.patch"
+# A recording is several JSON documents for a command or a PTY session, and
+# the generator reads any body with a JSON media type as one.
+git -C "$ROOT" apply "$ROOT/sdk/python-recording-download.patch"
 
 find "$ROOT/sdk/typescript/src/generated" -mindepth 1 -delete 2>/dev/null || true
 npx --yes \

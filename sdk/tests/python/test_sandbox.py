@@ -259,6 +259,22 @@ class SandboxCommandTests(unittest.TestCase):
         )
 
 
+class GeneratedRecordingDownloadTests(unittest.TestCase):
+    def test_a_recording_of_several_json_documents_comes_back_as_bytes(self) -> None:
+        from tarit_sdk import AuthenticatedClient
+        from tarit_sdk.api.default import download_vm_recording
+        from tarit_sdk.types import File
+
+        body = b'{"version":1,"kind":"exec"}\n{"t":0.1,"stdout":"hi\\n"}\n{"t":0.2,"exit_code":0}\n'
+        client = AuthenticatedClient(base_url="http://tarit.test", token="key")
+        parsed = download_vm_recording._parse_response(
+            client=client,
+            response=httpx.Response(200, content=body, headers={"content-type": "application/x-ndjson"}),
+        )
+        assert isinstance(parsed, File)
+        self.assertEqual(parsed.payload.read(), body)
+
+
 class SandboxFileTests(unittest.TestCase):
     def test_files_round_trip(self) -> None:
         entry = {"name": "a.txt", "type": "file", "size": 5, "mode": "0644", "uid": 0, "gid": 0, "modified_at": NOW}
@@ -455,6 +471,42 @@ class SandboxEgressTests(unittest.TestCase):
         with server.client() as client, self.assertRaisesRegex(TaritApiError, "wildcards"):
             Sandbox(VM_ID, client).set_egress(["*.example.com"])
         self.assertEqual(len(server.bodies("PUT", f"{VM}/egress-policy")), 1)
+
+
+class SandboxRecordingTests(unittest.TestCase):
+    def test_recording_is_asked_for_at_create_and_recordings_are_read(self) -> None:
+        listed = {
+            "recordings": [
+                {
+                    "id": str(SNAPSHOT),
+                    "kind": "exec",
+                    "summary": "echo hi",
+                    "started_at": NOW,
+                    "ended_at": NOW,
+                    "bytes": 12,
+                    "truncated": False,
+                }
+            ]
+        }
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"PUT {VM}/recording": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"GET {VM}/recordings": json_response(200, listed),
+                f"GET {VM}/recordings/{SNAPSHOT}": lambda _request: httpx.Response(200, content=b'{"t":0}\n'),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(record=True, client=client)
+            items = sandbox.recordings(kind="exec")
+            content = sandbox.recording(items[0])
+            sandbox.set_recording(False)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"record": True}])
+        self.assertEqual((items[0].summary, items[0].bytes), ("echo hi", 12))
+        self.assertEqual(content, b'{"t":0}\n')
+        listing = next(request for request in server.requests if request.url.path == f"{VM}/recordings")
+        self.assertEqual(listing.url.params.get("kind"), "exec")
+        self.assertEqual(server.bodies("PUT", f"{VM}/recording"), [{"enabled": False, "pty_input": False}])
 
 
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):

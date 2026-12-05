@@ -100,6 +100,7 @@ try {
 | `hibernate()`, `resume()`, `pause()`, `info()` | same | Lifecycle. |
 | `idle()`, `set_idle_timeout(secs)` | `idle()`, `setIdleTimeout(secs)` | Idle hibernation policy. |
 | `egress()`, `set_egress([...])` | `egress()`, `setEgress([...])` | Egress policy, with what each host name resolves to. |
+| `set_recording(on)`, `recordings(kind=)`, `recording(r)` | `setRecording(on)`, `recordings({kind})`, `recording(r)` | Recordings of commands, shells and file operations, when on (`record=True` at create). |
 | `pty(...)` | `pty({...})` | Interactive terminal. |
 | `delete()` | `delete()` | Stop and remove the VM. |
 

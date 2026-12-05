@@ -320,7 +320,8 @@ pub(crate) async fn exec_vm(
         vm_id,
         started: Instant::now(),
     };
-    let mut events = spawn_exec(session, &spec, timeout);
+    let mut events =
+        crate::recordings::tee_exec(&state, &vm, &spec, spawn_exec(session, &spec, timeout));
     // Report a command that could not start as an HTTP error, in both modes,
     // instead of a 200 that carries the failure.
     let first = events.recv().await;
@@ -717,6 +718,14 @@ pub(crate) async fn write_file(
     let mode = query.mode.as_deref().map(parse_mode).transpose()?;
     let vm = running_local_vm(&state, vm_id, &identity).await?;
     let result = write_file_body(&state, &vm, &query, mode, body).await;
+    if let Ok(bytes) = &result {
+        crate::recordings::file_operation(
+            &state,
+            &vm,
+            "write",
+            serde_json::json!({ "path": query.path, "bytes": bytes, "mode": query.mode }),
+        );
+    }
     audit_file(
         &state,
         &identity,
@@ -810,6 +819,14 @@ pub(crate) async fn remove_file(
         open = open.u32(FIELD_FLAGS, FLAG_RECURSIVE);
     }
     let result = simple_op(&state, &vm, open).await;
+    if result.is_ok() {
+        crate::recordings::file_operation(
+            &state,
+            &vm,
+            "remove",
+            serde_json::json!({ "path": query.path, "recursive": query.recursive }),
+        );
+    }
     audit_file(
         &state,
         &identity,
@@ -895,6 +912,14 @@ pub(crate) async fn make_dir(
         open = open.u32(FIELD_MODE, mode);
     }
     let result = simple_op(&state, &vm, open).await;
+    if result.is_ok() {
+        crate::recordings::file_operation(
+            &state,
+            &vm,
+            "mkdir",
+            serde_json::json!({ "path": request.path, "mode": request.mode }),
+        );
+    }
     audit_file(
         &state,
         &identity,
@@ -921,6 +946,14 @@ pub(crate) async fn move_file(
         .text(FIELD_PATH, &request.from)
         .text(FIELD_PATH2, &request.to);
     let result = simple_op(&state, &vm, open).await;
+    if result.is_ok() {
+        crate::recordings::file_operation(
+            &state,
+            &vm,
+            "move",
+            serde_json::json!({ "path": request.to, "from": request.from }),
+        );
+    }
     audit_file(
         &state,
         &identity,

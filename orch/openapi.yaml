@@ -283,6 +283,59 @@ components:
           minimum: 5
           maximum: 2592000
           description: Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
+        record:
+          type: boolean
+          default: false
+          description: Record the VM's commands, shells and file operations, as with `PUT /v1/vms/{id}/recording`.
+    RecordingPolicy:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+        pty_input:
+          type: boolean
+          default: false
+          description: |
+            Record what is typed into PTY and SSH sessions too. Off unless asked for: input includes
+            what is typed while the terminal does not echo, such as passwords. Needs `enabled`.
+    RecordingInfo:
+      type: object
+      required: [id, kind, summary, started_at, bytes, truncated]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum: [exec, pty, file]
+        summary:
+          type: string
+          description: The command, shell or file operation, cut to 256 characters.
+        started_at:
+          type: string
+          format: date-time
+        ended_at:
+          type: string
+          format: date-time
+          description: Absent while the recording is still being written.
+        bytes:
+          type: integer
+          format: int64
+        truncated:
+          type: boolean
+          description: |
+            The recording stops early: content past the 16 MiB limit was dropped, or the node could
+            not write it in full (then `bytes` is what reached its disk).
+    RecordingList:
+      type: object
+      required: [recordings]
+      properties:
+        recordings:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecordingInfo"
     VmVolumeAttachmentRequest:
       type: object
       additionalProperties: false
@@ -844,7 +897,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon, set_vm_recording, delete_recording]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -2665,6 +2718,168 @@ paths:
           description: VM belongs to a different tenant
         "404":
           description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/vms/{id}/recording:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmRecording
+      summary: Show whether a VM is recorded
+      responses:
+        "200":
+          description: The VM's recording setting
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecordingPolicy"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmRecording
+      summary: Turn a VM's recording on or off
+      description: |
+        While on, every command started with `POST /v1/vms/{id}/exec`, every PTY and SSH session, and
+        every file write, move, removal and directory creation through `/v1/vms/{id}/files` becomes a
+        recording. Commands are newline-delimited JSON (a header with the command, cwd and the names of
+        its environment variables, then timestamped output, then the exit code); shells are asciicast
+        v2 with output, and with input only when `pty_input` is set; file operations are one JSON
+        document with the path and size, not the content. What the guest does on its own is not recorded. A fork inherits the setting.
+
+        Recordings are capped at 16 MiB each, kept for 7 days and at most 1,000 per VM, and stay
+        readable after the VM is deleted until they expire. Recording is best effort: one that cannot
+        be written is logged and the operation goes on.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecordingPolicy"
+      responses:
+        "200":
+          description: The VM's recording setting
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecordingPolicy"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/vms/{id}/recordings:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: listVmRecordings
+      summary: List a VM's recordings, newest first
+      parameters:
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [exec, pty, file]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+      responses:
+        "200":
+          description: The VM's recordings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecordingList"
+        "400":
+          description: Bad kind or limit
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/vms/{id}/recordings/{recording_id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: recording_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: downloadVmRecording
+      summary: Download a recording
+      description: |
+        The recording as stored: newline-delimited JSON for a command, asciicast v2 for a PTY or
+        SSH session, one JSON object for a file operation. Several JSON documents in one body, so
+        clients should read it as bytes.
+      responses:
+        "200":
+          description: The recording
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+                format: binary
+            application/x-asciicast:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                type: string
+                format: binary
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: No such VM or recording
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    delete:
+      operationId: deleteVmRecording
+      summary: Delete a recording
+      description: A recording whose file cannot be removed is kept, still listed, and the request fails with `500`.
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: No such VM or recording
         "409":
           description: The VM runs on another node (this request is not forwarded between nodes)
   /v1/branches:
