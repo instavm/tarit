@@ -620,6 +620,60 @@ def stage_exits(run: Run) -> None:
     if can_read_nft:
         run.check(f"snat to {address}" in nat_rule(), "with the exit's rule on its new network", nat_rule())
     run.refused(400, "an exit the node does not have", lambda: sbx.set_egress_exit("no-such-exit"))
+    wire_check_exit(run, exits)
+
+
+def outgoing_syns(uplink: str, action: Callable[[], object]) -> list[tuple[str, str]]:
+    """(source, destination) addresses of TCP SYNs to port 443 leaving the uplink during `action`."""
+    capture = subprocess.Popen(
+        ["tcpdump", "-n", "-l", "-i", uplink, "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn and dst port 443"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    time.sleep(1.5)
+    try:
+        action()
+        time.sleep(1.5)
+    finally:
+        capture.terminate()
+    output, _ = capture.communicate(timeout=10)
+    syns = []
+    for line in output.splitlines():
+        # "12:00:00.000 IP 192.168.1.9.40000 > 1.2.3.4.443: Flags [S], ..."
+        parts = line.split()
+        if "IP" in parts and ">" in parts:
+            at = parts.index(">")
+            source, destination = parts[at - 1].rsplit(".", 1)[0], parts[at + 1].rstrip(":").rsplit(".", 1)[0]
+            syns.append((source, destination))
+    return syns
+
+
+def wire_check_exit(run: Run, exits: list[dict[str, Any]]) -> None:
+    """With an exit other than the host's address, look at the packets that leave the host."""
+    default = os.environ.get("SANDBOX_E2E_DEFAULT_ADDRESS", "")
+    uplink = os.environ.get("SANDBOX_E2E_UPLINK", "")
+    second = next((item for item in exits if item["address"] != default), None)
+    if second is None or not uplink or os.geteuid() != 0 or shutil.which("tcpdump") is None:
+        run.note("no second exit address, not root, or no tcpdump: wire checks skipped")
+        return
+    name, address = second["name"], second["address"]
+    host = urlsplit(run.args.echo_url).hostname or ""
+    secrets = Secrets(client=run.client)
+    secret = f"e2e-exit-{uuid.uuid4().hex[:8]}"
+    run.secrets.append(secret)
+    secrets.put(secret, "exit-token", hosts=[host], header="X-Tarit-E2e")
+    sbx = run.sandbox(egress=[f"{host}:443"], egress_exit=name, secrets=[secret])
+    resolved = next(iter(sbx.egress().rules[0].addresses), "")
+    direct = f"curl -sS -o /dev/null --max-time 20 --resolve {host}:443:{resolved} https://{host}/"
+    syns = outgoing_syns(uplink, lambda: sbx.run(direct, timeout=40))
+    sources = {source for source, destination in syns if destination == resolved}
+    run.check(sources == {address}, f"a direct call leaves the host from exit {name} ({address})", syns)
+    through_proxy = f"curl -sS -o /dev/null --max-time 20 {run.args.echo_url}"
+    syns = outgoing_syns(uplink, lambda: sbx.run(through_proxy, timeout=40))
+    from_host = [source for source, _ in syns if source == default]
+    run.check(any(source == address for source, _ in syns), "and so does a credentialed call through the proxy", syns)
+    run.check(not from_host, "neither leaves from the host's default address", syns)
 
 
 STAGES: dict[str, Callable[[Run], None]] = {
