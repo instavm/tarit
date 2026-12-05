@@ -3599,13 +3599,19 @@ async fn fork_vm(
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's idle timeout");
             }
+        }
+        // The environment comes from the fleet when the source runs on
+        // another node.
+        if let Some(source_owner) = source.owner_key.as_deref() {
             if let Err(error) = crate::vm_env::inherit(
                 &state,
                 source_id,
                 source_owner,
                 child_id,
                 &identity.tenant,
-            ) {
+            )
+            .await
+            {
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's environment");
             }

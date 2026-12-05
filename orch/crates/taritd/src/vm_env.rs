@@ -9,6 +9,10 @@
 //!
 //! The variables are not secret: the guest can read them, and the API
 //! returns them.
+//!
+//! They are kept with the VM's record on the node that runs it and, in a
+//! fleet, in the fleet database, so a VM that wakes on another node and a
+//! fork of a source on another node have them.
 
 use crate::api::{ensure_vm_access, ApiError, AppState};
 use crate::config::ApiIdentity;
@@ -58,17 +62,56 @@ pub(crate) fn validate(env: &Env) -> Result<(), OrchError> {
     Ok(())
 }
 
-/// The VM's variables, or none for an admin-owned VM.
-pub(crate) fn of_vm(state: &AppState, vm: &VmRecord) -> Result<Env, OrchError> {
+/// The VM's variables, or none for an admin-owned VM. In a fleet the
+/// fleet's copy is authoritative, since the VM may have been given new
+/// variables while it ran on another node; this node's copy serves when
+/// there is no fleet or the fleet has none.
+pub(crate) async fn of_vm(state: &AppState, vm: &VmRecord) -> Result<Env, OrchError> {
     let Some(owner) = vm.owner_key.as_deref() else {
         return Ok(Env::new());
     };
+    lookup(state, owner, vm.id).await
+}
+
+async fn lookup(state: &AppState, owner: &str, id: Uuid) -> Result<Env, OrchError> {
+    if let Some(fleet) = &state.fleet {
+        let env = fleet
+            .get_vm_env(owner, id)
+            .await
+            .map_err(|error| OrchError::Internal(format!("fleet env: {error}")))?;
+        if let Some(env) = env {
+            return Ok(env);
+        }
+    }
     state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .get_vm_env(owner, vm.id)
+        .get_vm_env(owner, id)
         .map_err(|error| OrchError::Internal(format!("store: {error}")))
+}
+
+/// Publish the variables this node holds for its VMs that the fleet has
+/// none for, so VMs given variables before they were kept in the fleet keep
+/// them when they wake on another node.
+pub(crate) async fn seed_fleet(
+    fleet: &tarit_fleet::PostgresFleet,
+    store: &std::sync::Mutex<tarit_store::Store>,
+    vms: &[VmRecord],
+) -> anyhow::Result<()> {
+    for vm in vms {
+        let Some(owner) = vm.owner_key.as_deref() else {
+            continue;
+        };
+        let env = store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?
+            .get_vm_env(owner, vm.id)?;
+        if !env.is_empty() {
+            fleet.seed_vm_env(owner, vm.id, &env).await?;
+        }
+    }
+    Ok(())
 }
 
 /// A command's environment: the VM's variables, then the command's own.
@@ -139,9 +182,23 @@ async fn require_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
     }
 }
 
-/// Store a VM's variables.
-pub(crate) fn set(state: &AppState, id: Uuid, owner: &str, env: &Env) -> Result<(), OrchError> {
+/// Store a VM's variables on this node and, in a fleet, for every node.
+pub(crate) async fn set(
+    state: &AppState,
+    id: Uuid,
+    owner: &str,
+    env: &Env,
+) -> Result<(), OrchError> {
     validate(env)?;
+    if let Some(fleet) = &state.fleet {
+        fleet
+            .set_vm_env(owner, id, env)
+            .await
+            .map_err(|error| match error {
+                tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
+                other => OrchError::Internal(format!("fleet env: {other}")),
+            })?;
+    }
     state
         .store
         .lock()
@@ -150,8 +207,9 @@ pub(crate) fn set(state: &AppState, id: Uuid, owner: &str, env: &Env) -> Result<
         .map_err(|error| OrchError::Internal(format!("store: {error}")))
 }
 
-/// A fork has its source's variables, within the same tenant.
-pub(crate) fn inherit(
+/// A fork has its source's variables, within the same tenant, wherever the
+/// source runs.
+pub(crate) async fn inherit(
     state: &AppState,
     source_id: Uuid,
     source_owner: &str,
@@ -161,19 +219,11 @@ pub(crate) fn inherit(
     if source_owner != child_owner {
         return Ok(());
     }
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
-    let env = store
-        .get_vm_env(source_owner, source_id)
-        .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
+    let env = lookup(state, source_owner, source_id).await?;
     if env.is_empty() {
         return Ok(());
     }
-    store
-        .set_vm_env(child_owner, child_id, &env, Timestamp::now())
-        .map_err(|error| OrchError::Internal(format!("store: {error}")))
+    set(state, child_id, child_owner, &env).await
 }
 
 /// `GET /v1/vms/{id}/env`.
@@ -185,7 +235,7 @@ pub(crate) async fn get_env(
     require_local(&state, id).await?;
     let (vm, _) = local_vm(&state, &identity, id)?;
     Ok(Json(VmEnv {
-        env: of_vm(&state, &vm)?,
+        env: of_vm(&state, &vm).await?,
     }))
 }
 
@@ -199,7 +249,7 @@ pub(crate) async fn put_env(
 ) -> Result<Json<VmEnv>, ApiError> {
     require_local(&state, id).await?;
     let (_, owner) = local_vm(&state, &identity, id)?;
-    set(&state, id, &owner, &request.env)?;
+    set(&state, id, &owner, &request.env).await?;
     crate::audit::record(
         &state,
         &identity,

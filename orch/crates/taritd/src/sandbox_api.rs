@@ -306,7 +306,7 @@ pub(crate) async fn exec_vm(
         .into());
     }
     let vm = running_local_vm(&state, vm_id, &identity).await?;
-    spec.env = crate::vm_env::merge(crate::vm_env::of_vm(&state, &vm)?, &spec.env);
+    spec.env = crate::vm_env::merge(crate::vm_env::of_vm(&state, &vm).await?, &spec.env);
 
     let session = match AgentSession::open(&state, &vm, spec.to_open()).await {
         Ok(session) => session,

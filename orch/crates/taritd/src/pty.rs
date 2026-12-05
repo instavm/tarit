@@ -830,7 +830,7 @@ pub(crate) async fn attach_bound_pty(
 ) -> Result<std::os::unix::net::UnixStream, OrchError> {
     // The VM's environment goes ahead of the shell; see `crate::vm_env`.
     let shell = match crate::vm_env::shell_line(
-        &crate::vm_env::of_vm(state, &authorised)?,
+        &crate::vm_env::of_vm(state, &authorised).await?,
         shell.as_deref(),
     ) {
         Some(line) => {
