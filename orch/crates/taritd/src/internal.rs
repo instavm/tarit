@@ -1150,7 +1150,9 @@ async fn internal_snapshot(
         .into());
     }
     // This snapshot is for a child on another node, which cannot have this
-    // VM's secret bindings: refused here, before anything is captured.
+    // VM's exit or secret bindings yet: refused here, before anything is
+    // captured or booted.
+    crate::egress_exits::refuse_fork_elsewhere(&state, id)?;
     crate::vault::refuse_fork_elsewhere(&state, id)?;
     let fork = ops::snapshot_local_for_fork(&state, id, &identity.tenant, child_id).await?;
     let snapshot = state

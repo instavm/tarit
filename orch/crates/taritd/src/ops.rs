@@ -9436,6 +9436,7 @@ mod tests {
                 std::iter::empty(),
                 &[],
                 Arc::clone(&scheduler),
+                &std::collections::HashMap::new(),
             )
             .unwrap(),
         );

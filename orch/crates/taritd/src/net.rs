@@ -181,6 +181,7 @@ impl NetProvisioner {
             HashMap::new(),
             &[],
             &BTreeMap::new(),
+            &HashMap::new(),
         )
     }
 
@@ -191,6 +192,7 @@ impl NetProvisioner {
         recovered_tap_owners: HashMap<Uuid, (u32, u32)>,
         deny_egress_cidrs: &[Ipv4Net],
         egress_exits: &BTreeMap<String, std::net::Ipv4Addr>,
+        stored_exits: &HashMap<Uuid, String>,
     ) -> Result<Self, OrchError> {
         let live_vm_ids = live_vm_ids.into_iter().collect::<HashSet<_>>();
         // Verify the dependency before changing live networking. Once that
@@ -273,22 +275,15 @@ impl NetProvisioner {
                 error,
             ));
         }
-        // A VM that survived the restart and leaves from an address no exit
-        // names any more cannot be served: startup stops here, with every
-        // recovered network still contained, and names the VMs. Nothing they
-        // send leaves, directly or through the egress proxy, and none of them
-        // is stopped; the operator configures the exit again and moves them.
-        let configured = egress_exits.values().copied().collect::<HashSet<_>>();
-        let mut orphaned = Vec::new();
+        // A VM that survived the restart and cannot keep the exit it has
+        // cannot be served: startup stops here, with every recovered network
+        // still contained, and names the VMs. Nothing they send leaves,
+        // directly or through the egress proxy, and none of them is stopped;
+        // the operator configures the exit again and moves them.
+        let mut recovered_exits = Vec::with_capacity(recovered_allocations.len());
         for alloc in &recovered_allocations {
             match provisioner.egress_policy_for(alloc) {
-                Ok(policy) => {
-                    if let Some(address) =
-                        policy.exit.filter(|address| !configured.contains(address))
-                    {
-                        orphaned.push(format!("VM {} on {address}", alloc.vm_id));
-                    }
-                }
+                Ok(policy) => recovered_exits.push((alloc.vm_id, policy.exit)),
                 Err(error) => {
                     return Err(provisioner.recovery_failure_after_cleanup(
                         &recovered_allocations,
@@ -298,15 +293,17 @@ impl NetProvisioner {
                 }
             }
         }
+        let orphaned = unservable_exits(&recovered_exits, stored_exits, egress_exits);
         if !orphaned.is_empty() {
             return Err(provisioner.recovery_failure_after_cleanup(
                 &recovered_allocations,
                 "check the egress exits of running VMs before quarantine release",
                 OrchError::Internal(format!(
-                    "running VMs leave from egress exit addresses no longer in TARIT_EGRESS_EXITS: {}; \
-                     configure those exits again, give the VMs another exit or the default \
-                     (PUT /v1/vms/{{id}}/egress-exit) or hibernate them, then remove the exits",
-                    orphaned.join(", ")
+                    "running VMs use egress exits that TARIT_EGRESS_EXITS no longer has as they \
+                     were: {}; configure those exits again as they were, give the VMs another \
+                     exit or the default (PUT /v1/vms/{{id}}/egress-exit) or hibernate them, \
+                     then change the exits",
+                    orphaned.join("; ")
                 )),
             ));
         }
@@ -2132,6 +2129,41 @@ fn validate_nft_base_chain_topology_json(chain: &str, listing: &str) -> Result<(
             "net: unexpected nft base-chain topology for ip {NFT_TABLE} {chain}"
         )))
     }
+}
+
+/// Running VMs whose exit the configuration cannot serve as it was: one
+/// leaving from an address no exit has, one whose stored exit name is no
+/// longer configured (an exit renamed, even to the same address, is a
+/// different exit: the name is what was granted), and one whose stored exit
+/// now names another address than the one it leaves from.
+fn unservable_exits(
+    recovered: &[(Uuid, Option<std::net::Ipv4Addr>)],
+    stored: &HashMap<Uuid, String>,
+    configured: &BTreeMap<String, std::net::Ipv4Addr>,
+) -> Vec<String> {
+    let addresses = configured.values().copied().collect::<HashSet<_>>();
+    let mut unservable = Vec::new();
+    for (vm_id, leaves_from) in recovered {
+        if let Some(address) = leaves_from.filter(|address| !addresses.contains(address)) {
+            unservable.push(format!(
+                "VM {vm_id} leaves from {address}, which no exit has"
+            ));
+            continue;
+        }
+        let Some(name) = stored.get(vm_id) else {
+            continue;
+        };
+        match (configured.get(name), leaves_from) {
+            (None, _) => unservable.push(format!(
+                "VM {vm_id} names exit {name:?}, which is not configured"
+            )),
+            (Some(address), Some(current)) if address != current => unservable.push(format!(
+                "VM {vm_id} names exit {name:?}, now {address}, but leaves from {current}"
+            )),
+            _ => {}
+        }
+    }
+    unservable
 }
 
 /// Every egress exit must be an address the uplink holds, or traffic sent
@@ -4912,6 +4944,69 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    fn exits(entries: &[(&str, [u8; 4])]) -> BTreeMap<String, std::net::Ipv4Addr> {
+        entries
+            .iter()
+            .map(|(name, ip)| (name.to_string(), std::net::Ipv4Addr::from(*ip)))
+            .collect()
+    }
+
+    /// The case the address check alone let through: exit `a` renamed to
+    /// `b` on the same address. A VM granted `a` must not keep leaving from
+    /// that address under a name it was never given.
+    #[test]
+    fn a_renamed_exit_on_the_same_address_is_unservable() {
+        let vm = Uuid::new_v4();
+        let ip = std::net::Ipv4Addr::new(192, 0, 2, 10);
+        let stored = HashMap::from([(vm, "a".to_string())]);
+        let renamed = exits(&[("b", [192, 0, 2, 10])]);
+        let found = unservable_exits(&[(vm, Some(ip))], &stored, &renamed);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains(&vm.to_string()) && found[0].contains("\"a\""),
+            "{found:?}"
+        );
+
+        // Unchanged configuration: nothing to refuse.
+        let kept = exits(&[("a", [192, 0, 2, 10])]);
+        assert!(unservable_exits(&[(vm, Some(ip))], &stored, &kept).is_empty());
+    }
+
+    #[test]
+    fn swapped_and_removed_exits_are_unservable_and_the_default_is_not() {
+        let (swapped, removed, default, other) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let first = std::net::Ipv4Addr::new(192, 0, 2, 10);
+        let gone = std::net::Ipv4Addr::new(192, 0, 2, 99);
+        // `a` and `b` traded addresses; `swapped` still leaves from a's old one.
+        let configured = exits(&[("a", [192, 0, 2, 11]), ("b", [192, 0, 2, 10])]);
+        let stored = HashMap::from([(swapped, "a".to_string()), (other, "b".to_string())]);
+        let found = unservable_exits(
+            &[
+                (swapped, Some(first)),
+                (removed, Some(gone)),
+                (default, None),
+                (other, Some(first)),
+            ],
+            &stored,
+            &configured,
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found
+            .iter()
+            .any(|line| line.contains(&swapped.to_string()) && line.contains("now 192.0.2.11")));
+        assert!(found
+            .iter()
+            .any(|line| line.contains(&removed.to_string()) && line.contains("192.0.2.99")));
+        assert!(!found
+            .iter()
+            .any(|line| line.contains(&default.to_string()) || line.contains(&other.to_string())));
+    }
 
     static RECOVERY_TEST_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
     static RECOVERY_TEST_LOCK: Mutex<()> = Mutex::new(());

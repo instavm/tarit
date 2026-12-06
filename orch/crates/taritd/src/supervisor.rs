@@ -3852,7 +3852,7 @@ impl VmmSupervisor {
     #[cfg(test)]
     pub fn new(config: Config) -> Self {
         let scheduler = Arc::new(Scheduler::new(config.clone()));
-        Self::new_with_live_vms(config, std::iter::empty(), &[], scheduler)
+        Self::new_with_live_vms(config, std::iter::empty(), &[], scheduler, &HashMap::new())
             .expect("test supervisor networking setup must succeed")
     }
 
@@ -3861,6 +3861,7 @@ impl VmmSupervisor {
         live_vm_ids: impl IntoIterator<Item = Uuid>,
         preflight_taps: &[String],
         scheduler: Arc<Scheduler>,
+        stored_exits: &HashMap<Uuid, String>,
     ) -> Result<Self, OrchError> {
         std::fs::create_dir_all(&config.socket_dir)
             .map_err(|error| OrchError::Internal(format!("create runtime directory: {error}")))?;
@@ -3914,6 +3915,7 @@ impl VmmSupervisor {
                 tap_owners,
                 &config.deny_egress_cidrs,
                 &config.egress_exits,
+                stored_exits,
             )?;
             tracing::info!(uplink = provisioner.uplink(), "per-VM networking enabled");
             Some(provisioner)

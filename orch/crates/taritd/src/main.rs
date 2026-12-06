@@ -465,6 +465,13 @@ async fn run_server(
         })
         .map(|vm| vm.id)
         .collect::<Vec<_>>();
+    // Recovery checks each surviving VM's exit by the name it was granted,
+    // not only by address, before any recovered network forwards again.
+    let stored_exits = store
+        .list_vm_exits()
+        .context("read stored egress exits before network recovery")?
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
     let scheduler = Arc::new(Scheduler::new(config.clone()));
     let supervisor = Arc::new(
         VmmSupervisor::new_with_live_vms(
@@ -472,6 +479,7 @@ async fn run_server(
             live_vm_ids.iter().copied(),
             &preflight_taps,
             Arc::clone(&scheduler),
+            &stored_exits,
         )
         .context("initialize fail-closed network recovery")?,
     );
