@@ -159,6 +159,14 @@ pub fn monotonic_ns() -> u64 {
         .saturating_add(now.tv_nsec as u64)
 }
 
+/// `CLOCK_REALTIME` in nanoseconds since the epoch.
+pub fn realtime_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 /// How a source migration ended without handing the VM over.
 #[derive(Debug)]
 pub enum MigrateOutError {
@@ -559,7 +567,7 @@ where
         consumed.merge(&residual);
         let sent = with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &residual))?;
         let state = capture_state()?;
-        sink.state(&state).map_err(wire)?;
+        sink.state(realtime_ns(), &state).map_err(wire)?;
         Ok((residual.len() as u64, sent, state.len() as u64))
     })();
     let (residual_pages, residual_bytes, state_bytes) = match sent_final {
@@ -627,6 +635,8 @@ pub struct MigrateInReport {
 /// What a destination received: the VM state, after every page.
 pub struct Received {
     pub state: Vec<u8>,
+    /// The source's `CLOCK_REALTIME` when it captured the state.
+    pub captured_realtime_ns: u64,
     pub rounds: u32,
     pub bytes: u64,
 }
@@ -652,9 +662,13 @@ pub fn receive_into<R: Read>(reader: &mut FrameReader<R>, mem: &GuestMemory) -> 
                 bytes += len;
             }
             Inbound::RoundEnd(round) => rounds = round,
-            Inbound::State(state) => {
+            Inbound::State {
+                blob,
+                captured_realtime_ns,
+            } => {
                 return Ok(Received {
-                    state,
+                    state: blob,
+                    captured_realtime_ns,
                     rounds,
                     bytes,
                 })

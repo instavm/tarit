@@ -256,7 +256,7 @@ fn scripted_destination(path: PathBuf, step: Break) -> std::thread::JoinHandle<(
                     }
                 }
                 Inbound::RoundEnd(_) => {}
-                Inbound::State(_) => break,
+                Inbound::State { .. } => break,
             }
         }
         if let Break::AnswerFailed = step {

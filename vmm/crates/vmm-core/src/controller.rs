@@ -1936,9 +1936,10 @@ impl VmmController {
                 volume_override: None,
                 target_memory_mib: None,
                 repair: None,
-                migration: Some(DeviceHandoff {
+                migration: Some(MigrationInputs {
                     taps: devices.taps,
                     volumes: devices.volumes,
+                    captured_realtime_ns: received.captured_realtime_ns,
                 }),
             },
             start,
@@ -8896,7 +8897,7 @@ struct RebuildInputs<'a> {
     repair: Option<tarit_proto::CloneRepairPolicy>,
     /// A live migration's devices, open from the source. The guest keeps its
     /// VM generation: it is the same VM, not a copy.
-    migration: Option<DeviceHandoff>,
+    migration: Option<MigrationInputs>,
 }
 
 /// A VM rebuilt by [`rebuild_vm`], not yet installed.
@@ -9132,7 +9133,7 @@ struct RestoredRuntimeState<'a> {
     target_memory_mib: Option<u64>,
     rng: Option<&'a vmm_devices::virtio::rng_transport::VirtioRngMmioState>,
     /// See [`RebuildInputs::migration`].
-    migration: Option<DeviceHandoff>,
+    migration: Option<MigrationInputs>,
     /// See [`rebuild_vm`].
     started: Option<&'a std::cell::Cell<Option<u64>>>,
 }
@@ -9141,9 +9142,18 @@ struct RestoredRuntimeState<'a> {
 /// TAP queues, by interface name, and each disk's files in device order (see
 /// `BlkBackend::handoff_files`). Nothing is reopened by path.
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-pub(crate) struct DeviceHandoff {
+pub(crate) struct MigrationInputs {
     pub(crate) taps: Vec<(String, std::os::fd::OwnedFd)>,
     pub(crate) volumes: Vec<Vec<std::os::fd::OwnedFd>>,
+    /// The source's `CLOCK_REALTIME` when it captured the state. The guest's
+    /// clocks are moved forward by the time since, the blackout.
+    pub(crate) captured_realtime_ns: u64,
+}
+
+/// Real time since `captured_realtime_ns`, the source's capture instant.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+fn since_capture_ns(captured_realtime_ns: u64) -> u64 {
+    crate::live_migrate::realtime_ns().saturating_sub(captured_realtime_ns)
 }
 
 /// Back the guest kernel's load range with transparent huge pages before it
@@ -9242,6 +9252,7 @@ fn build_running_vm(
     crate::vmgenid::require_snapshot_support(&mem)?;
     let handoff = restored.migration.take();
     let migrating = handoff.is_some();
+    let captured_realtime_ns = handoff.as_ref().map(|inputs| inputs.captured_realtime_ns);
 
     let full_boot = true;
     // Recreate the same devices at the same deterministic MMIO/IRQ layout
@@ -9341,7 +9352,11 @@ fn build_running_vm(
     // for interrupts). Must happen after the irqchip/PIT exist (new_with_options
     // created them) and before the vCPU runs.
     if let Some(vm_state) = restored.vm {
-        kvm_vm.restore_vm_state(vm_state)?;
+        if let Some(captured) = captured_realtime_ns {
+            kvm_vm.restore_migrated_vm_state(vm_state, since_capture_ns(captured))?;
+        } else {
+            kvm_vm.restore_vm_state(vm_state)?;
+        }
     }
 
     kvm_vm.register_irqfd(vmgenid.eventfd(), crate::vmgenid::VMGENID_GSI)?;
@@ -9551,7 +9566,21 @@ fn build_running_vm(
     // applied; the captured LAPIC already carries the LVT config, so we do not
     // re-run set_lint here.
     kvm_vm.setup_cpuid(&vcpu)?;
-    crate::vcpu_setup::restore_vcpu_full_state(&vcpu, restored.vcpu)?;
+    // A migrated guest's TSCs move forward by the blackout, all by the same
+    // number of cycles. A guest whose clocksource is the TSC would otherwise
+    // fall behind by the blackout on every move.
+    let tsc_advance = match captured_realtime_ns {
+        Some(captured) => {
+            let khz = vcpu
+                .get_tsc_khz()
+                .map_err(|error| VmmError::Kvm(format!("KVM_GET_TSC_KHZ: {error}")))?;
+            let cycles = u128::from(since_capture_ns(captured)) * u128::from(khz) / 1_000_000;
+            Some(u64::try_from(cycles).unwrap_or(u64::MAX))
+        }
+        None => None,
+    };
+    let tsc_advance = tsc_advance.unwrap_or(0);
+    crate::vcpu_setup::restore_vcpu_full_state_advanced(&vcpu, restored.vcpu, tsc_advance)?;
     kvm_vm.apply_cpu_template_msrs(&vcpu)?;
     if let Err(error) = kvm_vm.notify_restored_clock(&vcpu) {
         // KVM documents this as meaningful only for guests using kvm-clock;
@@ -9573,7 +9602,7 @@ fn build_running_vm(
         let id = (i + 1) as u8;
         let ap = kvm_vm.create_vcpu(id)?;
         kvm_vm.apply_boot_cpuid(&ap, id)?;
-        crate::vcpu_setup::restore_vcpu_full_state(&ap, ap_state)?;
+        crate::vcpu_setup::restore_vcpu_full_state_advanced(&ap, ap_state, tsc_advance)?;
         kvm_vm.apply_cpu_template_msrs(&ap)?;
         if let Err(error) = kvm_vm.notify_restored_clock(&ap) {
             log::warn!("restored AP {id} clock notification unavailable: {error}");
@@ -9925,7 +9954,7 @@ impl Drop for LevelIrqResample {
 fn build_devices(
     config: &VmConfig,
     mem: &vmm_memory_backend::GuestMemory,
-    handoff: Option<DeviceHandoff>,
+    handoff: Option<MigrationInputs>,
 ) -> Result<WiredDevices> {
     use vmm_devices::bus::{MmioDevice, MmioRange};
     use vmm_devices::virtio::blk_transport::VirtioBlkMmio;

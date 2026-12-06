@@ -162,8 +162,11 @@ impl<W: Write> FrameWriter<W> {
         Ok(())
     }
 
-    pub fn state(&mut self, blob: &[u8]) -> Result<(), WireError> {
-        self.header(TAG_STATE, blob.len())?;
+    /// The VM state, with the source's `CLOCK_REALTIME` when it was captured
+    /// so the destination can advance the guest's clocks over the blackout.
+    pub fn state(&mut self, captured_realtime_ns: u64, blob: &[u8]) -> Result<(), WireError> {
+        self.header(TAG_STATE, 8 + blob.len())?;
+        self.inner.write_all(&captured_realtime_ns.to_le_bytes())?;
         self.inner.write_all(blob)?;
         self.inner.flush()?;
         Ok(())
@@ -203,7 +206,11 @@ pub enum Inbound {
     },
     RoundEnd(u32),
     /// The final VM state; the residual pages came before it.
-    State(Vec<u8>),
+    State {
+        blob: Vec<u8>,
+        /// The source's `CLOCK_REALTIME` at capture, in nanoseconds.
+        captured_realtime_ns: u64,
+    },
 }
 
 /// Reads frames, checking every length against its tag's limit.
@@ -304,7 +311,19 @@ impl<R: Read> FrameReader<R> {
                     .map_err(|_| WireError::Malformed("RoundEnd"))?;
                 Ok(Inbound::RoundEnd(round))
             }
-            TAG_STATE => Ok(Inbound::State(self.payload(header.len)?)),
+            TAG_STATE => {
+                let mut body = self.payload(header.len)?;
+                if body.len() < 8 {
+                    return Err(WireError::Malformed("State"));
+                }
+                let blob = body.split_off(8);
+                let captured_realtime_ns =
+                    u64::from_le_bytes(body.try_into().expect("eight bytes"));
+                Ok(Inbound::State {
+                    blob,
+                    captured_realtime_ns,
+                })
+            }
             got => Err(WireError::Unexpected {
                 expected: "Pages, RoundEnd or State",
                 got,
@@ -375,7 +394,7 @@ mod tests {
         let page = vec![0xAB; PAGE_SIZE as usize * 3];
         out.pages(PAGE_SIZE * 2, &page).unwrap();
         out.round_end(1).unwrap();
-        out.state(b"state-blob").unwrap();
+        out.state(1_700_000_000_123_456_789, b"state-blob").unwrap();
         let bytes = out.into_inner();
 
         let mut input = FrameReader::new(Cursor::new(bytes));
@@ -391,7 +410,10 @@ mod tests {
         assert_eq!(input.next(limit).unwrap(), Inbound::RoundEnd(1));
         assert_eq!(
             input.next(limit).unwrap(),
-            Inbound::State(b"state-blob".to_vec())
+            Inbound::State {
+                blob: b"state-blob".to_vec(),
+                captured_realtime_ns: 1_700_000_000_123_456_789,
+            }
         );
         assert!(matches!(input.next(limit), Err(WireError::Closed)));
     }
@@ -509,6 +531,11 @@ mod tests {
         assert!(matches!(
             FrameReader::new(Cursor::new(cut)).next(u64::MAX),
             Err(WireError::Closed)
+        ));
+        // A state too short to carry its capture time.
+        assert!(matches!(
+            FrameReader::new(Cursor::new(frame(TAG_STATE, b"short"))).next(u64::MAX),
+            Err(WireError::Malformed("State"))
         ));
     }
 }
