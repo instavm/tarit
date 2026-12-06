@@ -170,19 +170,68 @@ impl EgressProxy {
         Ok(client)
     }
 
-    /// Bring one VM's proxy and guest configuration in line with its bound
-    /// secrets. Errors are for the caller that just changed the binding.
-    pub(crate) async fn reconcile_vm(&self, state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    /// Change a running VM's bindings so that no new credential is served
+    /// before the guest is set up for it. Under the gate, so no other
+    /// reconcile runs in between:
+    ///
+    /// 1. the guest is set up for `staged` (the old and the new hosts) while
+    ///    the store still binds the old secrets, so the proxy refuses every
+    ///    new one;
+    /// 2. `commit` writes the store, comparing with what the change started
+    ///    from; until then nothing new is authorized;
+    /// 3. the guest is set up for what is stored, dropping removed hosts.
+    ///
+    /// If step 1 fails, nothing was stored and the guest is put back to the
+    /// stored bindings. If `commit` finds another change got there first, it
+    /// returns `false` and this fails with a conflict. A failure in step 3
+    /// leaves only hosts the proxy refuses, and the background reconcile
+    /// removes them.
+    pub(crate) async fn change_bindings(
+        &self,
+        state: &AppState,
+        id: Uuid,
+        staged: Routes,
+        commit: impl FnOnce() -> Result<bool, OrchError>,
+    ) -> Result<(), OrchError> {
         let _gate = self.gate.lock().await;
-        // A caller waiting on this change gets a real attempt, not the
-        // background retry delay left by an earlier failure.
         if let Ok(mut vms) = self.vms.lock() {
             if let Some(entry) = vms.get_mut(&id) {
                 entry.retry_at = None;
             }
         }
-        let desired = desired_for(state, id)?;
-        self.reconcile_one(state, id, desired).await
+        if let Err(error) = self.reconcile_one(state, id, staged).await {
+            if let Ok(mut vms) = self.vms.lock() {
+                if let Some(entry) = vms.get_mut(&id) {
+                    entry.retry_at = None;
+                }
+            }
+            let restored = match desired_for(state, id) {
+                Ok(routes) => self.reconcile_one(state, id, routes).await,
+                Err(error) => Err(error),
+            };
+            if let Err(restore) = restored {
+                tracing::warn!(vm = %id, %restore,
+                    "guest not yet set back to its stored secret bindings; the proxy serves only those");
+            }
+            return Err(error);
+        }
+        let committed = commit();
+        let trimmed = match desired_for(state, id) {
+            Ok(routes) => self.reconcile_one(state, id, routes).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = trimmed {
+            tracing::warn!(vm = %id, %error,
+                "guest still lists hosts of removed secret bindings; the proxy refuses them");
+        }
+        match committed? {
+            true => Ok(()),
+            false => Err(OrchError::Conflict(
+                "the VM's secret bindings changed while this change was being set up; read \
+                 them and try again"
+                    .into(),
+            )),
+        }
     }
 
     async fn reconcile_all(&self, state: &AppState) {

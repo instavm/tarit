@@ -575,8 +575,28 @@ pub(crate) fn check_bindings(
     Ok(names)
 }
 
-/// One binding change at a time per VM, so a failed change's rollback
-/// cannot undo another's.
+/// A fork child on another node does not get its source's secret bindings:
+/// secrets live in each node's vault, and binding them across nodes is not
+/// built. Rather than make a child that silently lacks them, a source with
+/// bindings is refused before any snapshot is taken for it.
+pub(crate) fn refuse_fork_elsewhere(state: &AppState, source_id: Uuid) -> Result<(), OrchError> {
+    let source = crate::ops::get_local(state, source_id)?;
+    let Some(owner) = source.owner_key.as_deref() else {
+        return Ok(());
+    };
+    let bound = with_store(state, |store| store.get_vm_credentials(owner, source_id))?;
+    if bound.is_empty() {
+        return Ok(());
+    }
+    Err(OrchError::Conflict(format!(
+        "VM {source_id} has secrets bound ({}), which a fork on another node cannot have; fork \
+         it through its own node ({}), or unbind them first",
+        bound.join(", "),
+        state.config.host_id
+    )))
+}
+
+/// One binding change at a time per VM.
 fn binding_writer(id: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     static WRITERS: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>>,
@@ -588,10 +608,12 @@ fn binding_writer(id: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     std::sync::Arc::clone(writers.entry(id).or_default())
 }
 
-/// Store a VM's bindings and, for a running VM, return once they work. If
-/// the running VM cannot be set up, the previous bindings are put back, so a
-/// failed change never becomes active later; the proxy authorizes each
-/// request against the stored bindings, so the new ones stop at once.
+/// Store a VM's bindings and, for a running VM, return once they work. The
+/// proxy authorizes each request against the stored bindings, and they are
+/// stored only after the running guest is set up, so a new secret is never
+/// served before then and a change that fails stores nothing: there is no
+/// rollback to race with. The write compares with the bindings this change
+/// started from, so it never replaces a change another writer made.
 pub(crate) async fn bind(
     state: &AppState,
     id: Uuid,
@@ -603,37 +625,35 @@ pub(crate) async fn bind(
     let _held = writer.lock().await;
     let vm = crate::ops::get_local(state, id)?;
     let previous = with_store(state, |store| store.get_vm_credentials(owner, id))?;
-    with_store(state, |store| {
-        store.set_vm_credentials(owner, id, vm.created_at, &names, Timestamp::now())
-    })
-    .map_err(|error| match error {
-        OrchError::NotFound(_) => OrchError::NotFound(format!("VM {id} is gone")),
-        error => error,
-    })?;
+    let commit = || {
+        with_store(state, |store| {
+            store.replace_vm_credentials(
+                owner,
+                id,
+                vm.created_at,
+                &previous,
+                &names,
+                Timestamp::now(),
+            )
+        })
+        .map_err(|error| match error {
+            OrchError::NotFound(_) => OrchError::NotFound(format!("VM {id} is gone")),
+            error => error,
+        })
+    };
     if vm.status == tarit_types::VmStatus::Running {
-        if let Err(error) = state.egress_proxy.reconcile_vm(state, id).await {
-            let restored = with_store(state, |store| {
-                if store.get_vm_credentials(owner, id)? != names {
-                    return Ok(false);
-                }
-                store
-                    .set_vm_credentials(owner, id, vm.created_at, &previous, Timestamp::now())
-                    .map(|()| true)
-            });
-            match restored {
-                Ok(true) => {
-                    if let Err(again) = state.egress_proxy.reconcile_vm(state, id).await {
-                        tracing::warn!(vm = %id, %again,
-                            "previous secret bindings restored but not yet applied to the guest");
-                    }
-                }
-                Ok(false) => {}
-                Err(restore) => {
-                    tracing::error!(vm = %id, %restore, "failed secret binding could not be rolled back");
-                }
-            }
-            return Err(error);
-        }
+        // The guest is set up for the old and the new hosts while only the
+        // old secrets are bound.
+        let mut staged = crate::egress_proxy::routes_for(state, owner, &previous)?;
+        staged.extend(crate::egress_proxy::routes_for(state, owner, &names)?);
+        state
+            .egress_proxy
+            .change_bindings(state, id, staged, commit)
+            .await?;
+    } else if !commit()? {
+        return Err(OrchError::Conflict(
+            "the VM's secret bindings changed during this change; read them and try again".into(),
+        ));
     }
     Ok(names)
 }
@@ -719,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn a_binding_a_running_vm_cannot_take_is_rolled_back() {
+    fn a_binding_a_running_vm_cannot_take_is_not_stored() {
         let state = secrets_state();
         let id = Uuid::new_v4();
         crate::api::tests::insert_vm(&state, id, "tenant-a", tarit_types::VmStatus::Running);
@@ -753,6 +773,68 @@ mod tests {
                 .unwrap(),
             ["llm"]
         );
+    }
+
+    /// The store is written only after the guest is set up: a setup that
+    /// fails never reaches the write, so the proxy, which authorizes against
+    /// the store, never serves the new secret, not even for a moment.
+    #[test]
+    fn a_binding_is_stored_only_after_the_guest_is_set_up() {
+        let state = secrets_state();
+        let id = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", tarit_types::VmStatus::Running);
+        let committed = std::sync::atomic::AtomicBool::new(false);
+        let staged = crate::egress_proxy::routes_for(&state, "tenant-a", &["git".into()]).unwrap();
+        // The test VM has no network, so setting it up fails.
+        let result = crate::api::tests::test_runtime().block_on(
+            state.egress_proxy.change_bindings(&state, id, staged, || {
+                committed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            }),
+        );
+        assert!(result.is_err());
+        assert!(!committed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A change that finds the bindings moved on since it started reports a
+    /// conflict instead of claiming success or overwriting them.
+    #[test]
+    fn a_binding_change_that_lost_the_race_is_a_conflict() {
+        let state = secrets_state();
+        let id = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", tarit_types::VmStatus::Running);
+        let result = crate::api::tests::test_runtime().block_on(
+            state
+                .egress_proxy
+                .change_bindings(&state, id, Default::default(), || Ok(false)),
+        );
+        assert!(matches!(result, Err(OrchError::Conflict(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_fork_on_another_node_of_a_vm_with_secrets_is_refused() {
+        let state = secrets_state();
+        let (bound, unbound) = (Uuid::new_v4(), Uuid::new_v4());
+        crate::api::tests::insert_vm(&state, bound, "tenant-a", tarit_types::VmStatus::Running);
+        crate::api::tests::insert_vm(&state, unbound, "tenant-a", tarit_types::VmStatus::Running);
+        let vm = crate::ops::get_local(&state, bound).unwrap();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_vm_credentials(
+                "tenant-a",
+                bound,
+                vm.created_at,
+                &["llm".into()],
+                Timestamp::now(),
+            )
+            .unwrap();
+        assert!(matches!(
+            refuse_fork_elsewhere(&state, bound),
+            Err(OrchError::Conflict(message)) if message.contains("llm")
+        ));
+        assert!(refuse_fork_elsewhere(&state, unbound).is_ok());
     }
 
     #[test]

@@ -2087,14 +2087,54 @@ impl Store {
         secrets: &[String],
         now: Timestamp,
     ) -> Result<(), StoreError> {
+        self.write_vm_credentials(owner_key, vm_id, vm_created_at, None, secrets, now)
+            .map(|_| ())
+    }
+
+    /// [`Self::set_vm_credentials`], only if the VM's bindings are still
+    /// `expected`, checked in the same transaction. `Ok(false)`: another
+    /// change got there first, and nothing was written.
+    pub fn replace_vm_credentials(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        vm_created_at: Timestamp,
+        expected: &[String],
+        secrets: &[String],
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.write_vm_credentials(
+            owner_key,
+            vm_id,
+            vm_created_at,
+            Some(expected),
+            secrets,
+            now,
+        )
+    }
+
+    fn write_vm_credentials(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        vm_created_at: Timestamp,
+        expected: Option<&[String]>,
+        secrets: &[String],
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
+        if let Some(expected) = expected {
+            if self.get_vm_credentials(owner_key, vm_id)? != expected {
+                return Ok(false);
+            }
+        }
         if secrets.is_empty() {
             self.conn.execute(
                 "DELETE FROM vm_credentials WHERE vm_id = ?1 AND owner_key = ?2",
                 params![vm_id.to_string(), owner_key],
             )?;
             tx.commit()?;
-            return Ok(());
+            return Ok(true);
         }
         let current = self.get_vm(vm_id)?;
         if current.owner_key.as_deref() != Some(owner_key)
@@ -2136,7 +2176,7 @@ impl Store {
             params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Every VM with bound secrets: `(vm_id, owner_key, secret names)`.
@@ -8210,6 +8250,41 @@ mod tests {
             Err(StoreError::NotFound)
         ));
         assert!(store.list_vm_credentials().unwrap().is_empty());
+    }
+
+    /// A binding change commits only over the bindings it started from: a
+    /// change that lost a race to another writer writes nothing.
+    #[test]
+    fn replacing_vm_credentials_compares_with_what_the_change_started_from() {
+        let store = Store::open(":memory:").unwrap();
+        let record = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&record).unwrap();
+        let (vm, born, now) = (record.id, record.created_at, Timestamp::now());
+        let llm = ["llm".to_string()];
+        let git = ["git".to_string()];
+        // From nothing to llm.
+        assert!(store
+            .replace_vm_credentials("tenant-a", vm, born, &[], &llm, now)
+            .unwrap());
+        // Another writer moved it to git meanwhile: a change from llm loses.
+        store
+            .set_vm_credentials("tenant-a", vm, born, &git, now)
+            .unwrap();
+        assert!(!store
+            .replace_vm_credentials("tenant-a", vm, born, &llm, &[], now)
+            .unwrap());
+        assert_eq!(store.get_vm_credentials("tenant-a", vm).unwrap(), git);
+        // An unbinding that started from git applies.
+        assert!(store
+            .replace_vm_credentials("tenant-a", vm, born, &git, &[], now)
+            .unwrap());
+        assert!(store.get_vm_credentials("tenant-a", vm).unwrap().is_empty());
+        // Incarnation and tenant checks still apply after the comparison.
+        let earlier = born - time::SignedDuration::days(1);
+        assert!(matches!(
+            store.replace_vm_credentials("tenant-a", vm, earlier, &[], &llm, now),
+            Err(StoreError::NotFound)
+        ));
     }
 
     #[test]
