@@ -2135,7 +2135,18 @@ async fn create_vm_after_quota(
     req: CreateVmRequest,
 ) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
     let exact_volume_host = requested_volume_host(state, identity, &req).await?;
+    // Secrets are kept per node: another node's secret of the same name can
+    // be a different credential. A create that binds secrets runs here, on
+    // the node whose secrets were named, or not at all.
+    let pinned_by_secrets = !req.secrets.is_empty();
     if let Some(target_host) = exact_volume_host.as_deref() {
+        if pinned_by_secrets && target_host != state.config.host_id {
+            return Err(OrchError::Conflict(format!(
+                "the requested volumes are on host {target_host}, and secrets are kept per node; \
+                 create this VM on {target_host} with secrets stored there"
+            ))
+            .into());
+        }
         if target_host != state.config.host_id {
             let target = cluster::peer_rpc(state, target_host)
                 .await?
@@ -2180,7 +2191,9 @@ async fn create_vm_after_quota(
             .into());
         }
 
-        if state.fleet.is_some() {
+        // Never to a peer with secrets: it would bind its own secrets of the
+        // same names. Such a create waits for room here instead.
+        if state.fleet.is_some() && !pinned_by_secrets {
             if let Some(record) = place_on_peer(state, &req, identity).await? {
                 return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))));
             }
