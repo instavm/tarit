@@ -41,6 +41,8 @@ class CreateVmRequest:
             secrets (list[str] | Unset): Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests, as
                 with
                 `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
+                Secrets are kept per node, so a create with secrets is never placed on another node:
+                it gets `429` when this one is full and `409` when its volumes are on another host.
             egress_exit (str | Unset): The named egress exit the VM's traffic leaves from, as with `PUT /v1/vms/{id}/egress-
                 exit`.
     """
