@@ -968,6 +968,32 @@ def stage_recordings(run: Run) -> None:
     run.check(document.get("operation") == "write" and document.get("bytes") == 5, "with its size", document)
     run.check("hello" not in json.dumps(document), "but not the file's content", document)
 
+    # A VM's environment reaches its shells, but never a recording: not the
+    # cast's header, not its summary, with PTY input recording off.
+    value = f"synthetic-{uuid.uuid4().hex}"
+    secretive = run.sandbox(record=True, env={"E2E_SENSITIVE": value})
+    session = secretive.pty()
+    try:
+        session.write('printf "len=%s\\n" "${#E2E_SENSITIVE}"; exit\n')
+        printed = ""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            chunk = session.read(timeout=10)
+            if isinstance(chunk, PtyExit):
+                break
+            if isinstance(chunk, PtyData):
+                printed += chunk.data.decode(errors="replace")
+    finally:
+        session.close()
+    run.check(f"len={len(value)}" in printed, "a recorded shell has the VM's environment", printed[-200:])
+    run.check(wait_for(lambda: bool(secretive.recordings(kind="pty")), 10), "and is recorded")
+    recorded = secretive.recordings(kind="pty")[0]
+    cast = secretive.recording(recorded).decode()
+    run.check(value not in cast, "the recording holds none of the environment's values", cast[:400])
+    run.check(value not in recorded.summary, "nor does its summary", recorded.summary)
+    secretive.delete()
+    run.sandboxes.remove(secretive)
+
     sbx.set_recording(False)
     before = len(sbx.recordings())
     sbx.run("echo not-recorded")
