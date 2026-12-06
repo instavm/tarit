@@ -16,11 +16,17 @@ side reports:
 - the destination fails just before its vCPUs would run: frames waiting in the
   shared TAP must not be consumed (pings sent meanwhile all get answers once
   the source resumes);
-- the destination fails just after its vCPUs ran: it reports that the VM ran
-  there, and the source stays paused and refuses a plain resume until the
-  caller resolves the migration;
-- the destination never answers: the source is fenced the same way, the
-  destination runs the VM, and resolving with "stop here" leaves it there;
+- the destination runs the guest, which writes its disk durably, then fails:
+  it reports that the VM ran there, the shared upper holds writes made after
+  the source paused, the fence refuses, and the source refuses to resume
+  without the proof only a fence of a never-started migration gives, or with
+  a forged one; it can only be stopped;
+- the destination stalls just short of cutover and the source gets no
+  answer: fencing the migration on the destination yields the proof, the
+  source resumes in place with it, and the destination never starts the VM;
+- the destination never answers but runs the VM: the source is fenced, the
+  fence refuses because the VM runs there, and resolving with "stop here"
+  leaves the VM on the destination;
 - a disk upper whose cleanup the caller took back must survive the
   destination's stop; one the VMM owned is removed by the last owner only.
 """
@@ -102,14 +108,19 @@ class Case:
                            "dd if=/dev/urandom of=/root/disk bs=1M count=8 status=none && sync'")
         self.before = lm.digests(self.src)
 
-    def migrate(self):
+    def migrate(self, wait_for_destination=True):
         path = os.path.join(self.workdir, f"{self.label}.sock")
         result = {}
         receiver = threading.Thread(target=lambda: result.update(
             incoming=lm.safe_api(self.dst, {"op": "migrate_in", "socket": path,
                                             "accept_timeout_ms": 30000})))
         receiver.start()
+        self.receiver = receiver
+        self.incoming = result
         out = lm.safe_api(self.src, {"op": "migrate_out", "socket": path})
+        if not wait_for_destination:
+            print(f"  {self.label}: migrate_out -> {out}", flush=True)
+            return out, {}
         receiver.join(timeout=60)
         print(f"  {self.label}: migrate_out -> {out}", flush=True)
         print(f"  {self.label}: migrate_in  -> {result.get('incoming')}", flush=True)
@@ -170,25 +181,86 @@ def destination_fails_before_start(args):
         case.close()
 
 
-def destination_fails_after_start(args):
-    case = Case(*args, "after-start", dst_env={"TARIT_TEST_MIGRATION_FAIL": "after_start"})
+def upper_timestamps(path):
+    """Timestamps of the guest's MIGLOG lines found in a disk upper's bytes."""
+    import re
+    with open(path, "rb") as upper:
+        data = upper.read()
+    return [float(stamp) for stamp in re.findall(rb"MIGLOG (\d+\.\d+)", data)]
+
+
+def fence(sock, migration_id):
+    return lm.api(sock, {"op": "fence_migration", "migration_id": migration_id})
+
+
+def destination_ran_and_wrote_then_failed(args):
+    case = Case(*args, "ran-wrote", dst_env={"TARIT_TEST_MIGRATION_FAIL": "after_start",
+                                            "TARIT_TEST_MIGRATION_FAIL_AFTER_MS": "1500"})
     try:
+        # The guest appends a timestamp and syncs it, nonstop.
+        lm.guest(case.src, "bash -c 'setsid bash -c \"while :; do echo MIGLOG \\$EPOCHREALTIME >> "
+                           "/root/miglog; sync /root/miglog; sleep 0.01; done\" >/dev/null 2>&1 "
+                           "< /dev/null & echo started'")
+        time.sleep(0.5)
+        started = time.time()
         out, incoming = case.migrate()
         check(out.get("code") == "migration_outcome_unknown",
-              "after start: no answer, so the source reports an unknown outcome")
-        dst = status(case.dst)
-        check(dst.get("code") == "migrated_vm_ran_here", f"after start: the destination says it ran ({dst})")
+              "ran and wrote: no answer, so the source reports an unknown outcome")
         src = status(case.src)
         check(src.get("state") == "paused" and src.get("migration_outcome_unknown") is True,
-              f"after start: the source is paused and fenced ({src})")
-        resumed = lm.api(case.src, {"op": "resume"})
-        check(resumed.get("code") == "migration_outcome_unknown", "after start: a plain resume is refused")
-        check(not lm.ping_ok(1), "after start: the VM runs nowhere")
-        resolved = lm.api(case.src, {"op": "resolve_migration", "keep_here": True})
-        check(resolved.get("status") == "ok", f"after start: resolved to keep it here ({resolved})")
-        check(status(case.src).get("state") == "running", "after start: the source runs it again")
-        check(lm.ping_ok(), "after start: the guest answers on the source")
-        check(lm.digests(case.src) == case.before, "after start: RAM and disk intact")
+              f"ran and wrote: the source is paused and fenced ({src})")
+        migration_id = src.get("migration_id")
+        check(isinstance(migration_id, int), "ran and wrote: status names the migration")
+        dst = status(case.dst)
+        check(dst.get("code") == "migrated_vm_ran_here", f"ran and wrote: the destination says it ran ({dst})")
+        late = [stamp for stamp in upper_timestamps(case.upper) if stamp > started + 0.8]
+        print(f"  ran-wrote: {len(late)} durable guest writes in the upper after the source paused", flush=True)
+        check(len(late) > 10, "ran and wrote: the destination's guest wrote the shared disk after the source paused")
+        fenced = fence(case.dst, migration_id)
+        check(fenced.get("code") == "migrated_vm_ran_here", f"ran and wrote: the fence refuses ({fenced})")
+        check(lm.api(case.src, {"op": "resume"}).get("code") == "migration_outcome_unknown",
+              "ran and wrote: a plain resume is refused")
+        no_proof = lm.api(case.src, {"op": "resolve_migration", "keep_here": True})
+        check(no_proof.get("code") == "migration_outcome_unknown",
+              "ran and wrote: resuming here without proof is refused")
+        forged = lm.api(case.src, {"op": "resolve_migration", "keep_here": True, "proof": "0" * 32})
+        check(forged.get("code") == "migration_outcome_unknown",
+              "ran and wrote: resuming here with a forged proof is refused")
+        check(status(case.src).get("state") == "paused", "ran and wrote: the source is still paused")
+        stopped = lm.api(case.src, {"op": "resolve_migration", "keep_here": False})
+        check(stopped.get("status") == "ok", "ran and wrote: the source can be stopped")
+        check(status(case.src).get("state") == "stopped", "ran and wrote: the source is stopped")
+    finally:
+        case.close()
+
+
+def destination_stalls_before_cutover(args):
+    case = Case(*args, "stall", dst_env={"TARIT_TEST_MIGRATION_FAIL": "stall_before_start"})
+    try:
+        out, _ = case.migrate(wait_for_destination=False)
+        check(out.get("code") == "migration_outcome_unknown",
+              "stall: no answer, so the source reports an unknown outcome")
+        migration_id = status(case.src).get("migration_id")
+        dst = status(case.dst)
+        check(dst.get("code") == "migration_in_progress", f"stall: the destination is still arriving ({dst})")
+        wrong = fence(case.dst, migration_id + 1)
+        check(wrong.get("status") == "err", "stall: a fence for another migration is refused")
+        fenced = fence(case.dst, migration_id)
+        proof = fenced.get("proof")
+        check(fenced.get("status") == "migration_fenced" and proof, f"stall: the fence gives a proof ({fenced})")
+        check(fence(case.dst, migration_id).get("proof") == proof, "stall: fencing again gives the same proof")
+        resolved = lm.api(case.src, {"op": "resolve_migration", "keep_here": True, "proof": proof})
+        check(resolved.get("status") == "ok", f"stall: the source resumes in place with the proof ({resolved})")
+        check(status(case.src).get("state") == "running", "stall: the source runs the VM")
+        case.receiver.join(timeout=90)
+        print(f"  stall: migrate_in -> {case.incoming.get('incoming')}", flush=True)
+        check((case.incoming.get("incoming") or {}).get("status") == "err",
+              "stall: the fenced destination gives up")
+        dst = status(case.dst)
+        check(dst.get("status") == "err" and dst.get("code") is None,
+              f"stall: the destination never started the VM ({dst})")
+        check(lm.ping_ok(), "stall: the guest answers on the source")
+        check(lm.digests(case.src) == case.before, "stall: RAM and disk intact")
     finally:
         case.close()
 
@@ -205,6 +277,9 @@ def lost_answer(args):
               f"lost answer: the source is paused and fenced ({src})")
         check(lm.api(case.src, {"op": "resume"}).get("code") == "migration_outcome_unknown",
               "lost answer: a plain resume on the source is refused")
+        fenced = fence(case.dst, status(case.src).get("migration_id"))
+        check(fenced.get("code") == "migrated_vm_ran_here",
+              f"lost answer: the fence refuses, the VM runs there ({fenced})")
         check(lm.ping_ok(), "lost answer: the guest answers from the destination")
         resolved = lm.api(case.src, {"op": "resolve_migration", "keep_here": False})
         check(resolved.get("status") == "ok", f"lost answer: resolved to stop the source ({resolved})")
@@ -253,7 +328,8 @@ def main():
     subprocess.run(["ip", "link", "set", lm.TAP, "up"], check=True)
     args = (vmm, kernel, rootfs, workdir)
     try:
-        for case in (failed_final_send, destination_fails_before_start, destination_fails_after_start,
+        for case in (failed_final_send, destination_fails_before_start,
+                     destination_ran_and_wrote_then_failed, destination_stalls_before_cutover,
                      lost_answer, upper_cleanup):
             print(f"== {case.__name__}", flush=True)
             try:

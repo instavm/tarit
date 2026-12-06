@@ -221,7 +221,12 @@ enum Break {
     StopReading,
 }
 
-fn scripted_destination(path: PathBuf, step: Break) -> std::thread::JoinHandle<()> {
+/// Returns the hello it read: a destination that never started the VM may
+/// give its resume secret back as the proof the source needs.
+fn scripted_destination(
+    path: PathBuf,
+    step: Break,
+) -> std::thread::JoinHandle<vmm_migration::negotiation::NegotiationRequest> {
     let listener = UnixListener::bind(&path).expect("bind scripted destination");
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept");
@@ -234,14 +239,14 @@ fn scripted_destination(path: PathBuf, step: Break) -> std::thread::JoinHandle<(
         match step {
             Break::Refuse => {
                 writer.reject("scripted refusal").unwrap();
-                return;
+                return hello;
             }
-            Break::HangUpAtHello => return,
+            Break::HangUpAtHello => return hello,
             _ => writer.accept().unwrap(),
         }
         if let Break::StopReading = step {
             std::thread::sleep(Duration::from_secs(8));
-            return;
+            return hello;
         }
         let mut scratch = vec![0u8; 2 << 20];
         let limit = hello.ram_mib << 20;
@@ -252,7 +257,7 @@ fn scripted_destination(path: PathBuf, step: Break) -> std::thread::JoinHandle<(
                         .read_pages_into(&mut scratch[..len as usize])
                         .unwrap();
                     if let Break::HangUpInBulk = step {
-                        return;
+                        return hello;
                     }
                 }
                 Inbound::RoundEnd(_) => {}
@@ -264,6 +269,7 @@ fn scripted_destination(path: PathBuf, step: Break) -> std::thread::JoinHandle<(
                 .outcome(&Outcome::Failed("scripted failure".into()))
                 .unwrap();
         }
+        hello
     })
 }
 
@@ -271,7 +277,12 @@ fn scripted_destination(path: PathBuf, step: Break) -> std::thread::JoinHandle<(
 fn source_against(
     step: Break,
     timeout_secs: u64,
-) -> (VmmController, (String, String), MigrateOutError) {
+) -> (
+    VmmController,
+    (String, String),
+    MigrateOutError,
+    vmm_migration::negotiation::NegotiationRequest,
+) {
     let source = boot_source();
     let before = write_payloads(&source);
     let path = socket_path(&format!("{step:?}"));
@@ -284,9 +295,9 @@ fn source_against(
     let error = source
         .migrate_out(&path.to_string_lossy(), &options)
         .expect_err("the scripted destination never takes the VM");
-    destination.join().expect("scripted destination");
+    let hello = destination.join().expect("scripted destination");
     eprintln!("{step:?}: {error}");
-    (source, before, error)
+    (source, before, error, hello)
 }
 
 #[test]
@@ -299,7 +310,7 @@ fn every_failure_before_the_state_leaves_the_vm_running_on_the_source() {
         (Break::AnswerFailed, 30),
         (Break::StopReading, 2),
     ] {
-        let (source, before, error) = source_against(step, timeout);
+        let (source, before, error, _) = source_against(step, timeout);
         assert!(
             matches!(error, MigrateOutError::Recovered(_)),
             "{step:?} must give the VM back: {error}"
@@ -316,7 +327,7 @@ fn every_failure_before_the_state_leaves_the_vm_running_on_the_source() {
 #[test]
 #[ignore = "needs Linux+KVM + VMM_TEST_KERNEL/VMM_TEST_ROOTFS"]
 fn no_answer_after_the_state_leaves_the_source_paused_and_resumable() {
-    let (source, before, error) = source_against(Break::HangUpAfterState, 30);
+    let (source, before, error, hello) = source_against(Break::HangUpAfterState, 30);
     assert!(
         matches!(error, MigrateOutError::Unknown(_)),
         "no answer must be an unknown outcome: {error}"
@@ -339,11 +350,20 @@ fn no_answer_after_the_state_leaves_the_source_paused_and_resumable() {
         ),
         "{refused}"
     );
-    assert!(source.status().unwrap().migration_outcome_unknown);
-    // The caller learned the destination does not run it: keep it here.
+    let status = source.status().unwrap();
+    assert!(status.migration_outcome_unknown);
+    assert_eq!(status.migration_id, Some(hello.migration_id));
+    // Resuming here needs the destination's proof that it never started the
+    // VM: none, or a guess, is refused.
+    assert!(source.resolve_migration(true, None).is_err());
+    assert!(source
+        .resolve_migration(true, Some("00000000000000000000000000000000"))
+        .is_err());
+    assert_eq!(state(&source), VmState::Paused, "still fenced");
+    // This scripted destination never started it, so it may give the proof.
     source
-        .resolve_migration(true)
-        .expect("resolve to keep it here");
+        .resolve_migration(true, Some(&hello.resume_secret))
+        .expect("resolve to keep it here with the proof");
     assert!(!source.status().unwrap().migration_outcome_unknown);
     assert_eq!(state(&source), VmState::Running);
     assert_eq!(digests(&source), before, "the VM is whole after the resume");

@@ -123,11 +123,22 @@ one place at a time.
   on the destination: the source resumes.
 - No answer, from a timeout or a broken connection: the source cannot tell
   which happened, so it stays paused with its devices parked and reports the
-  outcome as unknown (`migration_outcome_unknown`). Its status says so, and a
-  plain `resume` is refused. The caller asks the destination, then calls
-  `resolve_migration` to resume the source (the destination does not run the
-  VM) or stop it (it does). A paused VM is recoverable; a VM running twice is
-  not.
+  outcome as unknown (`migration_outcome_unknown`). Its status says so and
+  names the migration, and a plain `resume` is refused. A destination that ran
+  the VM even briefly may have written its disk, so the source's RAM no longer
+  matches it: "stopped now" is not "never ran". The source therefore resumes
+  in place only on proof that the destination never crossed cutover:
+  - Every migration carries an id and a secret only the two VMMs know.
+  - The destination crosses cutover under a lock that turns "receiving" into
+    "started here". `fence_migration {id}` on the destination turns
+    "receiving" into "aborted" under the same lock, so the migration can never
+    start there, and answers with the secret. It refuses when the VM started
+    there, and when the destination has no record of the migration (it
+    restarted, say): then nothing proves the VM never ran.
+  - `resolve_migration {keep_here: true, proof}` on the source resumes only
+    when the proof is that secret. `keep_here: false` stops the source; with
+    no proof that is the only way out. A VM lost this way is lost safely; a VM
+    resumed on a disk that moved on is corrupted.
 - A destination whose vCPUs ran and which then fails sends no answer: the
   guest may already have written the shared disk, so the source must not take
   the VM back on its own.
@@ -142,13 +153,17 @@ one place at a time.
   destination listens) and answers `migrated_out` with rounds, bytes, residual
   pages, downtime, handover time and the highest throttle share used; an error
   when the VM stayed; or the unknown-outcome error above.
-- `resolve_migration {keep_here}` on a source with an unknown outcome.
+- `fence_migration {migration_id}` on a destination, answered at once even
+  while it is receiving: `migration_fenced {proof}`, or `migrated_vm_ran_here`.
+- `resolve_migration {keep_here, proof?}` on a source with an unknown outcome.
 - Status on a destination reports `migration_in_progress` while it receives
   and `migrated_vm_ran_here` from just before its vCPUs run until the VM is in
   its slot, or for good if it failed after running.
 - `vmm --socket DST migrate-in --at PATH`,
   `vmm --socket SRC migrate-out --to PATH` and
-  `vmm --socket SRC resolve-migration --keep-here|--stop-here` wrap them.
+  `vmm --socket DST fence-migration --id ID` and
+  `vmm --socket SRC resolve-migration --keep-here --proof P|--stop-here` wrap
+  them.
 
 ### Tests
 
@@ -186,9 +201,13 @@ one place at a time.
   (`TARIT_TEST_MIGRATION_FAIL`) in one of them. The source fails with the state
   still buffered: the destination must never start the VM, even seconds later.
   The destination fails just before its vCPUs run: pings sent meanwhile must
-  all be answered once the source resumes. It fails just after: it must report
-  that the VM ran there, and the source must stay fenced until resolved. It
-  never answers: the source is fenced while the destination runs the VM. A
+  all be answered once the source resumes. It runs the guest, which syncs
+  writes to its disk, then fails: the shared upper must hold writes made after
+  the source paused, the fence must refuse, and the source must refuse to
+  resume without the proof or with a forged one. It stalls short of cutover:
+  the fence must give the proof, the source must resume in place with it, and
+  the destination must never start the VM. It never answers but runs the VM:
+  the source is fenced and the fence refuses. A
   disk upper whose cleanup the caller took back survives the destination's
   stop; one the VMM owned is removed by the last owner only.
 - `VMM_MIGRATION_DOWNTIME_GATE_MS` (default 50) is the downtime the tests
