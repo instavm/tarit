@@ -45,6 +45,15 @@ impl VmGenId {
         Ok(Self { interrupt_evt })
     }
 
+    /// Wire the device without changing the guest's generation value: a live
+    /// migration moves the same VM, not a copy of it, so the guest has nothing
+    /// to repair and is not notified.
+    pub fn keep() -> Result<Self> {
+        let interrupt_evt = EventFd::new(libc::EFD_NONBLOCK)
+            .map_err(|error| VmmError::Kvm(format!("VM Generation ID EventFd: {error}")))?;
+        Ok(Self { interrupt_evt })
+    }
+
     pub fn eventfd(&self) -> &EventFd {
         &self.interrupt_evt
     }

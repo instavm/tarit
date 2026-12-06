@@ -1034,6 +1034,7 @@ dependencies = [
  "vmm-jailer",
  "vmm-loader",
  "vmm-memory-backend",
+ "vmm-migration",
  "vmm-net",
  "vmm-snapshot",
  "vmm-sys-util 0.12.1",
@@ -1136,6 +1137,7 @@ dependencies = [
 name = "vmm-migration"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "log",
  "serde",
  "serde_json",

@@ -575,6 +575,19 @@ impl KvmVm {
     /// the fresh in-kernel IRQCHIP + PIT have been created (they must exist
     /// before KVM_SET_IRQCHIP/PIT2 succeed) and before the vCPU runs.
     pub fn restore_vm_state(&self, s: &VmFullState) -> Result<()> {
+        self.apply_vm_state(s, None)
+    }
+
+    /// [`Self::restore_vm_state`] for a live migration: the guest's kvmclock
+    /// also covers the `elapsed_ns` of real time since the state was
+    /// captured, so a moved guest keeps wall time instead of falling behind
+    /// by the blackout on every move. A restore never does this: a snapshot
+    /// may be restored much later, and its guest must not jump ahead.
+    pub fn restore_migrated_vm_state(&self, s: &VmFullState, elapsed_ns: u64) -> Result<()> {
+        self.apply_vm_state(s, Some(elapsed_ns))
+    }
+
+    fn apply_vm_state(&self, s: &VmFullState, advance_ns: Option<u64>) -> Result<()> {
         for bytes in &s.irqchips {
             // SAFETY: snapshot validation guarantees this blob came from the same
             // binary's `pod_to_bytes` and `pod_from_bytes` checks its length.
@@ -594,6 +607,11 @@ impl KvmVm {
             // SAFETY: `pod_from_bytes` verifies the serialized clock blob length.
             let mut clock: kvm_bindings::kvm_clock_data = unsafe { pod_from_bytes(&s.clock)? };
             normalize_restored_clock(&mut clock);
+            // Explicit, rather than KVM_CLOCK_REALTIME, which KVM offers only
+            // when the host clocksource is the TSC.
+            if let Some(elapsed) = advance_ns {
+                clock.clock = clock.clock.saturating_add(elapsed);
+            }
             self.vm_fd
                 .set_clock(&clock)
                 .map_err(|e| VmmError::Kvm(format!("KVM_SET_CLOCK: {e}")))?;
