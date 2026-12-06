@@ -34,6 +34,25 @@ pub(crate) fn address(state: &AppState, name: &str) -> Result<Ipv4Addr, OrchErro
     })
 }
 
+/// Check that an exit name could name an exit on some node, without asking
+/// this node for it: a create checks the name against the exits of the node
+/// that runs it.
+pub(crate) fn validate_name(name: &str) -> Result<(), OrchError> {
+    // The grammar `TARIT_EGRESS_EXITS` accepts.
+    let valid = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(OrchError::BadRequest(format!(
+            "{name:?} is not an egress exit name; see GET /v1/egress-exits"
+        )))
+    }
+}
+
 /// One writer per VM: changes to a VM's exit apply and persist in the order
 /// they took this lock.
 fn writer(id: Uuid) -> Arc<tokio::sync::Mutex<()>> {

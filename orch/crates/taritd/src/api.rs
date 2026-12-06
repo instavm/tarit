@@ -2318,8 +2318,10 @@ async fn create_vm_impl(
     for name in &req.secrets {
         crate::vault::validate_name(name)?;
     }
+    // Exits are node-local too: a named exit is checked by the node that
+    // runs the VM, which may not be this one when volumes place it.
     if let Some(exit) = &req.egress_exit {
-        crate::egress_exits::address(state, exit)?;
+        crate::egress_exits::validate_name(exit)?;
     }
     crate::vm_env::validate(&req.env)?;
     crate::labels::validate(&req.labels)?;
@@ -2595,6 +2597,11 @@ async fn create_vm_after_quota(
     // be a different credential. A create that binds secrets runs here, on
     // the node whose secrets were named, or not at all.
     let pinned_by_secrets = !req.secrets.is_empty();
+    // Exits are per node as well: another node's exit of the same name can
+    // be another address. A create naming one is never spilled to a peer;
+    // one its volumes place on another host goes there, where the exit is
+    // checked against that host's own.
+    let pinned_by_exit = req.egress_exit.is_some();
     if let Some(target_host) = exact_volume_host.as_deref() {
         if pinned_by_secrets && target_host != state.config.host_id {
             return Err(OrchError::Conflict(format!(
@@ -2647,9 +2654,10 @@ async fn create_vm_after_quota(
             .into());
         }
 
-        // Never to a peer with secrets: it would bind its own secrets of the
-        // same names. Such a create waits for room here instead.
-        if state.fleet.is_some() && !pinned_by_secrets {
+        // Never to a peer with secrets or an exit: it would bind its own
+        // secrets of the same names, or use its own exit of that name. Such
+        // a create waits for room here instead.
+        if state.fleet.is_some() && !pinned_by_secrets && !pinned_by_exit {
             if let Some(record) = place_on_peer(state, &req, identity).await? {
                 return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))));
             }
