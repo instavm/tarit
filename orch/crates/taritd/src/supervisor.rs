@@ -5112,8 +5112,17 @@ impl VmmSupervisor {
         self.admission.is_closed()
     }
 
+    /// Why a boot, restore or warm claim stopped before it published. While
+    /// taritd shuts down that is the shutdown, and the request can be sent
+    /// again (429). Otherwise its own lifecycle was cancelled by a delete or a
+    /// stop of the VM, and asking again cannot succeed: the VM is gone. A wake
+    /// racing a delete used to be told taritd was shutting down.
     fn shutdown_error(&self) -> OrchError {
-        shutdown_error()
+        if self.is_shutting_down() {
+            shutdown_error()
+        } else {
+            OrchError::NotFound("the VM was deleted while it was starting".into())
+        }
     }
 
     fn configure_refill_cgroup(&self, id: Uuid, pid: u32) -> Result<(), OrchError> {
@@ -12504,6 +12513,21 @@ mod tests {
             "259:0"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A boot stopped by its own cancellation, not by shutdown, reports the
+    /// VM as gone rather than telling the caller to retry a shutdown.
+    #[test]
+    fn a_cancelled_boot_reports_shutdown_only_while_shutting_down() {
+        let supervisor = test_supervisor();
+        let cancelled = supervisor.shutdown_error();
+        assert!(matches!(cancelled, OrchError::NotFound(_)), "{cancelled:?}");
+        supervisor.begin_shutdown();
+        let shutdown = supervisor.shutdown_error();
+        assert!(
+            matches!(&shutdown, OrchError::Overloaded { message, .. } if message == "taritd is shutting down"),
+            "{shutdown:?}"
+        );
     }
 
     #[test]
