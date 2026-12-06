@@ -124,6 +124,23 @@ jobs:
             --features vmm-integration/kvm \
             -- --include-ignored --skip perf_gates_comprehensive
 
+      - name: Enforce rollback at each live-snapshot publication phase
+        working-directory: vmm
+        env:
+          VMM_TEST_KERNEL: /tmp/vmlinux.microvm
+          VMM_TEST_ROOTFS: /tmp/vsock-rootfs.ext4
+          VMM_TEST_OVERLAY_DIR: /mnt/reflink
+        # Failpoints are deliberately absent from production binaries. Run this
+        # test alone: the injection selector is local to the test process.
+        run: |
+          set -euo pipefail
+          sudo -E env "PATH=$HOME/.cargo/bin:$PATH" cargo test --locked -p vmm-integration \
+            --features kvm,test-failpoints --test comprehensive_tests \
+            live_snapshot_phase_failures_resume_source_and_remove_artifacts \
+            -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee rollback-gate.log
+          # cargo exits zero even when a test has been renamed or compiled out.
+          grep -Fq 'test result: ok. 1 passed;' rollback-gate.log
+
       - name: Enforce in-process snapshot and restore latency gate
         working-directory: vmm
         env:

@@ -157,6 +157,59 @@ SNAPSHOT_CAPTURE_MS=$((SNAPSHOT_END_MS - SNAPSHOT_START_MS))
 SNAPSHOT_ID=$(printf '%s' "$SNAPSHOT_JSON" | json_field snapshot_id)
 SNAPSHOT_PATH=$(snapshot_artifact_path "$SNAPSHOT_ID")
 [ -f "$SNAPSHOT_PATH" ]
+
+echo "== damaged snapshot rejects restore and leaves the source usable =="
+# This daemon and this snapshot belong to the disposable fixture. Flip one
+# byte in its signed manifest without changing the file's size or identity.
+# Never follow a link or mutate an artifact outside the fixture directory.
+flip_fixture_manifest() {
+  python3 - "$DIR" "$SNAPSHOT_PATH.integrity" <<'PYMANIFEST'
+import os
+import stat
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[1]).resolve(strict=True)
+path = Path(sys.argv[2])
+if base not in path.parent.resolve(strict=True).parents:
+    raise SystemExit("refusing to modify manifest outside private test tree")
+fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not st.st_size:
+        raise SystemExit("expected a nonempty private regular manifest")
+    original = os.pread(fd, 1, 0)
+    if not original or os.pwrite(fd, bytes([original[0] ^ 1]), 0) != 1:
+        raise SystemExit("failed to change fixture manifest")
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PYMANIFEST
+}
+RETRY_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+RESTORE_BODY=$(python3 -c 'import json,sys; print(json.dumps({"snapshot_id":sys.argv[1],"id":sys.argv[2]}))' "$SNAPSHOT_ID" "$RETRY_ID")
+flip_fixture_manifest
+CORRUPT_STATUS=$(curl -sS --max-time 60 -o "$DIR/rejected.json" -w '%{http_code}' \
+  -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d "$RESTORE_BODY" "$BASE_URL/v1/restore")
+[ "$CORRUPT_STATUS" = 400 ] && grep -Fq 'snapshot integrity manifest authentication failed' "$DIR/rejected.json" || {
+  echo "FAIL: corrupted manifest did not produce an integrity rejection (HTTP $CORRUPT_STATUS)"
+  exit 1
+}
+[ "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -H "X-API-Key: $KEY" "$BASE_URL/v1/vms/$RETRY_ID")" = 404 ] || {
+  echo "FAIL: rejected restore left a published VM"
+  exit 1
+}
+exec_json "$SOURCE_ID" 'cat /root/tarit-snapshot-state' | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+if r.get("exit_code") != 0 or r.get("stdout","").strip() != "snapshot-checkpoint":
+    raise SystemExit("source lost checkpoint marker after rejected restore")
+'
+# Later in this same gate, restore again with the SAME id: this catches leaked
+# claims that a read returning 404 alone cannot distinguish.
+flip_fixture_manifest
+
 exec_json "$SOURCE_ID" "sh -c 'echo post-snapshot-mutation > /root/tarit-snapshot-state; sync'" |
   grep -q '"exit_code":0'
 api -X DELETE "$BASE_URL/v1/vms/$SOURCE_ID" >/dev/null
@@ -167,15 +220,13 @@ api -X DELETE "$BASE_URL/v1/vms/$SOURCE_ID" >/dev/null
 }
 
 echo "== restore twice from the snapshot-owned disk artifact =="
-RESTORE_A=$(api -H 'Content-Type: application/json' \
-  -d "$(python3 -c 'import json,sys; print(json.dumps({"snapshot_id":sys.argv[1]}))' "$SNAPSHOT_ID")" \
-  "$BASE_URL/v1/restore")
+RESTORE_A=$(api -H 'Content-Type: application/json' -d "$RESTORE_BODY" "$BASE_URL/v1/restore")
 RESTORE_B=$(api -H 'Content-Type: application/json' \
   -d "$(python3 -c 'import json,sys; print(json.dumps({"snapshot_id":sys.argv[1]}))' "$SNAPSHOT_ID")" \
   "$BASE_URL/v1/restore")
 A_ID=$(printf '%s' "$RESTORE_A" | json_field id)
 B_ID=$(printf '%s' "$RESTORE_B" | json_field id)
-[ "$A_ID" != "$B_ID" ]
+[ "$A_ID" = "$RETRY_ID" ] && [ "$A_ID" != "$B_ID" ] || { echo "FAIL: wrong restored identities"; exit 1; }
 A_OVERLAY=$(vm_overlay_path "$A_ID")
 B_OVERLAY=$(vm_overlay_path "$B_ID")
 for overlay in "$A_OVERLAY" "$B_OVERLAY"; do

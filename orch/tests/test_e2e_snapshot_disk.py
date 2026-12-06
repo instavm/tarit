@@ -39,6 +39,10 @@ class FakeApi(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self.reply({"status": "ok"})
+        elif self.path.startswith("/v1/vms/"):
+            vm_id = self.path.rsplit("/", 1)[1]
+            present = vm_id in self.server.vms or self.server.mode == "rejected-but-published"
+            self.reply({"id": vm_id} if present else {"error": "not found"}, 200 if present else 404)
         else:
             self.reply({"error": "unexpected endpoint"}, 404)
 
@@ -49,8 +53,8 @@ class FakeApi(BaseHTTPRequestHandler):
                 + "\n"
             )
 
-    def create_vm(self, state, *, restored=False):
-        vm_id = str(uuid.UUID(int=self.server.next_vm))
+    def create_vm(self, state, *, restored=False, vm_id=None):
+        vm_id = vm_id or str(uuid.UUID(int=self.server.next_vm))
         self.server.next_vm += 1
         self.server.vms[vm_id] = state
         # Runtime metadata owns the filename; restored uppers need not use the
@@ -79,6 +83,8 @@ class FakeApi(BaseHTTPRequestHandler):
             artifact = self.server.overlays.parent / "snapshot.ram"
             if self.server.mode != "missing-artifact":
                 artifact.write_bytes(b"fake snapshot")
+                self.server.manifest = Path(str(artifact) + ".integrity")
+                self.server.manifest.write_bytes(b"signed")
             if self.server.mode != "missing-record":
                 self.server.db.execute(
                     "INSERT INTO snapshots(path, snapshot_id) VALUES (?, ?)",
@@ -88,15 +94,18 @@ class FakeApi(BaseHTTPRequestHandler):
             # Public responses must not expose a host path.
             self.reply({"snapshot_id": SNAPSHOT_ID})
         elif self.path == "/v1/restore":
-            if body != {"snapshot_id": SNAPSHOT_ID}:
+            if set(body) - {"snapshot_id", "id"} or body.get("snapshot_id") != SNAPSHOT_ID:
                 self.reply(
-                    {"error": "restore requires only the opaque snapshot_id"}, 400
+                    {"error": "restore requires an opaque snapshot_id and optional id"}, 400
                 )
+                return
+            if self.server.manifest.read_bytes() != b"signed" and self.server.mode != "accept-corrupt":
+                self.reply({"error": "snapshot integrity manifest authentication failed"}, 400)
                 return
             state = self.server.snapshot
             if self.server.mode != "shared-restores":
                 state = state.copy()
-            self.create_vm(state, restored=True)
+            self.create_vm(state, restored=True, vm_id=body.get("id"))
         elif self.path == "/v1/execute":
             state = self.server.vms[body["vm_id"]]
             marker = re.search(r"echo ([a-z-]+) >", body["command"])
@@ -209,7 +218,11 @@ class SnapshotDiskContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("RESULT: SNAPSHOT_DISK_PASS", result.stdout)
         restores = [call["body"] for call in calls if call["path"] == "/v1/restore"]
-        self.assertEqual(restores, [{"snapshot_id": SNAPSHOT_ID}] * 2)
+        self.assertEqual(len(restores), 3)
+        self.assertEqual(restores[0], restores[1])  # same user-provided id after rejection
+        self.assertEqual(restores[0]["snapshot_id"], SNAPSHOT_ID)
+        uuid.UUID(restores[0]["id"])
+        self.assertEqual(restores[2], {"snapshot_id": SNAPSHOT_ID})
         self.assertEqual(sum(call["method"] == "DELETE" for call in calls), 3)
 
     def test_missing_snapshot_record_fails_before_restore(self):
@@ -224,11 +237,21 @@ class SnapshotDiskContractTests(unittest.TestCase):
         self.assertFalse(any(call["path"] == "/v1/restore" for call in calls))
         self.assertNotIn("RESULT: SNAPSHOT_DISK_PASS", result.stdout)
 
+    def test_accepted_corruption_fails_the_gate(self):
+        result, _ = self.run_harness("accept-corrupt")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("corrupted manifest did not produce an integrity rejection", result.stdout)
+
+    def test_rejection_with_visible_child_fails_the_gate(self):
+        result, _ = self.run_harness("rejected-but-published")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rejected restore left a published VM", result.stdout)
+
     def test_shared_restore_state_is_rejected(self):
         result, calls = self.run_harness("shared-restores")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("restored VMs shared writable disk state", result.stdout)
-        self.assertEqual(sum(call["path"] == "/v1/restore" for call in calls), 2)
+        self.assertEqual(sum(call["path"] == "/v1/restore" for call in calls), 3)
         self.assertNotIn("RESULT: SNAPSHOT_DISK_PASS", result.stdout)
 
     def test_missing_runtime_record_is_rejected(self):
