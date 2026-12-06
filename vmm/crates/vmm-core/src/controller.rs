@@ -1423,7 +1423,7 @@ impl VmmController {
             vsock,
             balloon,
             memory,
-        } = build_devices(&config, &mem, None)?;
+        } = build_devices(&config, &mem, None, None)?;
         let mut irq_evts: Vec<vmm_sys_util::eventfd::EventFd> = blk_irq_evts;
 
         let kernel_path = PathBuf::from(&config.kernel.path);
@@ -2023,6 +2023,7 @@ impl VmmController {
         let runtime_dir = RuntimeDirUse::acquire();
         let stream = crate::live_migrate::Listener::bind(socket_path)?.accept(accept_timeout)?;
         let start = Instant::now();
+        let mut prepared = None;
         let crate::live_migrate::Incoming {
             hello,
             devices,
@@ -2039,11 +2040,15 @@ impl VmmController {
                 0 => hello.ram_mib * crate::config::MIB,
                 bytes => bytes,
             };
-            match hello.hotplug_boot_bytes {
+            let mem = match hello.hotplug_boot_bytes {
                 Some(boot) => vmm_memory_backend::GuestMemory::new_hotplug(size, boot),
                 None => vmm_memory_backend::GuestMemory::new(size),
             }
-            .map_err(|error| VmmError::Memory(error.to_string()))
+            .map_err(|error| VmmError::Memory(error.to_string()))?;
+            // Built now, while the source still runs the guest, so the
+            // blackout only attaches devices and applies state.
+            prepared = Some(PreparedRestore::new(&mem)?);
+            Ok(mem)
         })?;
         let receive = start.elapsed();
         let refuse =
@@ -2107,6 +2112,7 @@ impl VmmController {
                     taps: devices.taps,
                     volumes: devices.volumes,
                     captured_realtime_ns: received.captured_realtime_ns,
+                    prepared,
                 }),
             },
             start,
@@ -9458,6 +9464,66 @@ pub(crate) struct MigrationInputs {
     /// The source's `CLOCK_REALTIME` when it captured the state. The guest's
     /// clocks are moved forward by the time since, the blackout.
     pub(crate) captured_realtime_ns: u64,
+    /// What was built while pages arrived.
+    pub(crate) prepared: Option<PreparedRestore>,
+}
+
+/// The parts of a restore that need only the memory layout, built by a
+/// migration destination before the guest's blackout: the KVM VM with its
+/// memory slots, and the guest agent's control socket.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+pub(crate) struct PreparedRestore {
+    kvm: crate::kvm::PreparedVm,
+    control_socket: crate::vsock_exec::BoundControlSocket,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+impl PreparedRestore {
+    pub(crate) fn new(mem: &vmm_memory_backend::GuestMemory) -> Result<Self> {
+        reserve_descriptor_table();
+        let kvm = crate::kvm::KvmVm::prepare(
+            mem.clone(),
+            crate::cpu_template::CpuTemplate::bare(),
+            true,
+        )?;
+        let path = unique_runtime_socket_path()?;
+        let _ = std::fs::remove_file(&path);
+        let control_socket =
+            crate::vsock_exec::BoundControlSocket::bind(&path).map_err(|error| {
+                VmmError::Device(format!(
+                    "bind vsock exec socket {}: {error}",
+                    path.display()
+                ))
+            })?;
+        Ok(Self {
+            kvm,
+            control_socket,
+        })
+    }
+}
+
+/// Grow this process's descriptor table before the blackout. Each time a
+/// multithreaded process outgrows its table, the kernel waits out an RCU grace
+/// period, milliseconds, before the call that needed the room returns. The
+/// build opens dozens of descriptors, so the first build in a process would
+/// otherwise wait mid-blackout. The table never shrinks.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+fn reserve_descriptor_table() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let Ok(any) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_CLOEXEC) else {
+        return;
+    };
+    // The highest that RLIMIT_NOFILE allows, down to a modest table.
+    for lowest in [1023, 511, 255, 127] {
+        // SAFETY: F_DUPFD_CLOEXEC on a valid descriptor returns a new one,
+        // owned and closed here, or -1.
+        let fd = unsafe { libc::fcntl(any.as_raw_fd(), libc::F_DUPFD_CLOEXEC, lowest) };
+        if fd >= 0 {
+            // SAFETY: `fd` was just returned by fcntl and nothing else owns it.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+            return;
+        }
+    }
 }
 
 /// Real time since `captured_realtime_ns`, the source's capture instant.
@@ -9560,9 +9626,17 @@ fn build_running_vm(
     use crate::vcpu_thread::VcpuThread;
 
     crate::vmgenid::require_snapshot_support(&mem)?;
-    let handoff = restored.migration.take();
+    let mut handoff = restored.migration.take();
     let migrating = handoff.is_some();
     let captured_realtime_ns = handoff.as_ref().map(|inputs| inputs.captured_realtime_ns);
+    let (prepared_kvm, mut prepared_socket) =
+        match handoff.as_mut().and_then(|inputs| inputs.prepared.take()) {
+            Some(PreparedRestore {
+                kvm,
+                control_socket,
+            }) => (Some(kvm), Some(control_socket)),
+            None => (None, None),
+        };
 
     let full_boot = true;
     // Recreate the same devices at the same deterministic MMIO/IRQ layout
@@ -9582,7 +9656,12 @@ fn build_running_vm(
         vsock,
         balloon,
         memory,
-    } = build_devices(config, &mem, handoff)?;
+    } = build_devices(
+        config,
+        &mem,
+        handoff,
+        prepared_socket.as_ref().map(|socket| socket.path()),
+    )?;
     match (memory.as_ref(), restored.memory) {
         (Some(wired), Some(state)) => {
             wired
@@ -9615,8 +9694,20 @@ fn build_running_vm(
     }
     let mut irq_evts: Vec<vmm_sys_util::eventfd::EventFd> = blk_irq_evts;
 
-    let template = crate::cpu_template::CpuTemplate::bare();
-    let kvm_vm = crate::kvm::KvmVm::new_with_options(mem, devices, template, full_boot)?;
+    let kvm_vm = match prepared_kvm {
+        Some(prepared) if prepared.maps(&mem) => prepared.with_devices(devices)?,
+        Some(_) => {
+            return Err(VmmError::Kvm(
+                "the prepared VM maps different guest memory".into(),
+            ))
+        }
+        None => crate::kvm::KvmVm::new_with_options(
+            mem,
+            devices,
+            crate::cpu_template::CpuTemplate::bare(),
+            full_boot,
+        )?,
+    };
     // Install the devices' interrupt routes in one update (the balloon's
     // resampler registration, which comes last, installs them).
     kvm_vm.defer_gsi_routing();
@@ -9844,18 +9935,20 @@ fn build_running_vm(
                     VmmError::Device(format!("clone restored PTY wake: {error}"))
                 })?);
             irq_evts.push(wv.io_evt);
-            let exec = Some(
-                crate::vsock_exec::VsockExecChannel::bind_with_pump_wake(
+            let exec = match prepared_socket.take() {
+                Some(bound) => crate::vsock_exec::VsockExecChannel::serve(bound, pump_wake),
+                None => crate::vsock_exec::VsockExecChannel::bind_with_pump_wake(
                     &wv.control_socket,
                     pump_wake,
-                )
-                .map_err(|error| {
-                    VmmError::Device(format!(
-                        "bind restored vsock exec socket {}: {error}",
-                        wv.control_socket.display()
-                    ))
-                })?,
-            );
+                ),
+            }
+            .map_err(|error| {
+                VmmError::Device(format!(
+                    "bind restored vsock exec socket {}: {error}",
+                    wv.control_socket.display()
+                ))
+            })?;
+            let exec = Some(exec);
             let pty = Some(crate::vsock_pty::VsockPtyChannel::new(device, pty_wake));
             (Some(pump), exec, pty, reset)
         }
@@ -10312,6 +10405,7 @@ fn build_devices(
     config: &VmConfig,
     mem: &vmm_memory_backend::GuestMemory,
     handoff: Option<MigrationInputs>,
+    bound_control_socket: Option<&Path>,
 ) -> Result<WiredDevices> {
     use vmm_devices::bus::{MmioDevice, MmioRange};
     use vmm_devices::virtio::blk_transport::VirtioBlkMmio;
@@ -10472,8 +10566,14 @@ fn build_devices(
     let vsock_slot = rng_slot + 1;
     let vsock_irq = 5 + vsock_slot as u32;
     let vsock_mmio = MMIO_START + (vsock_slot as u64) * 0x1000;
-    let control_socket = unique_runtime_socket_path()?;
-    let _ = std::fs::remove_file(&control_socket);
+    let control_socket = match bound_control_socket {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let path = unique_runtime_socket_path()?;
+            let _ = std::fs::remove_file(&path);
+            path
+        }
+    };
     let vsock_dev = Arc::new(VirtioVsockMmio::new(vsock_irq, VSOCK_GUEST_CID));
     vsock_dev.set_guest_memory(gm.clone());
     vsock_dev.set_guest_dirty_tracker(host_dirty.clone());

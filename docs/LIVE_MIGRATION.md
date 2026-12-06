@@ -19,7 +19,7 @@ Inside the blackout the time goes to:
 1. pausing the vCPUs and parking the device workers;
 2. sending the pages written since the last pre-copy round;
 3. capturing and sending vCPU, interrupt controller, clock and device state;
-4. on the destination, building the KVM VM and devices from that state and
+4. on the destination, attaching the devices, applying that state and
    starting its vCPUs.
 
 Step 2 is the part that varies with the guest. Pre-copy keeps it small by
@@ -27,7 +27,14 @@ copying RAM while the guest runs, in rounds, until the rest would take no
 longer than the residual target (2 ms by default) to send at the measured copy
 bandwidth. The decision is `vmm_snapshot::live::decide`, the same one live
 snapshots use; reaching the round limit is reported as such, not as
-convergence. Step 4 is the fixed cost of this implementation.
+convergence.
+
+Step 4 is kept to what depends on the state. When the hello arrives, before
+any page, the destination creates the KVM VM with its irqchip, PIT and memory
+slots, binds the guest agent's control socket, and grows its descriptor table
+past what the build will open: a multithreaded process that outgrows the
+table waits out an RCU grace period, and a fresh destination otherwise did
+so mid-blackout.
 
 A guest that writes memory faster than it can be sent never converges on its
 own. From the third round, or as soon as the dirty rate passes the bandwidth,
@@ -212,13 +219,13 @@ one place at a time.
   stop; one the VMM owned is removed by the last owner only.
 - `VMM_MIGRATION_DOWNTIME_GATE_MS` (default 50) is the downtime the tests
   enforce. Downtime grows on a host whose CPUs are saturated by other work:
-  the destination's build, inside the blackout, slows down with everything
-  else.
+  the threads that apply state and start the vCPUs wait to be scheduled.
 
 ### Not yet
 
-- The destination builds the KVM VM and devices after the state arrives;
-  building them during pre-copy would take most of step 4 out of the blackout.
+- Device objects are still built after the state arrives: their
+  configuration travels in the state. Sending it in the hello would let the
+  destination build and sandbox the device workers during pre-copy too.
 - A jailed KVM check is available, but an actual jailed run is still required.
   On a disposable Linux x86_64 KVM machine using a boot-enabled VMM and
   compatible guest kernel/rootfs, create a fresh, root-owned 0700 scratch

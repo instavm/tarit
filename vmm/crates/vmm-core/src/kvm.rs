@@ -187,6 +187,42 @@ unsafe fn pod_from_bytes<T: Copy>(bytes: &[u8]) -> Result<T> {
     Ok(v)
 }
 
+/// A VM with its memory registered and no devices yet; see [`KvmVm::prepare`].
+pub struct PreparedVm {
+    vm_fd: VmFd,
+    mem: GuestMemory,
+    slots: Vec<u32>,
+    template: CpuTemplate,
+}
+
+impl PreparedVm {
+    /// Whether this VM's memory is `mem`'s mapping.
+    pub fn maps(&self, mem: &GuestMemory) -> bool {
+        self.mem.as_ptr() == mem.as_ptr() && self.mem.size_bytes == mem.size_bytes
+    }
+
+    /// Install the MMIO bus with the supplied devices.
+    pub fn with_devices(
+        self,
+        mmio_devices: Vec<(MmioRange, Box<dyn vmm_devices::bus::MmioDevice>)>,
+    ) -> Result<KvmVm> {
+        let mut bus = MmioBus::new();
+        for (range, dev) in mmio_devices {
+            bus.insert(range, dev)
+                .map_err(|e| VmmError::Device(format!("mmio bus: {e}")))?;
+        }
+        Ok(KvmVm {
+            vm_fd: self.vm_fd,
+            mem: self.mem,
+            mmio_bus: Arc::new(bus),
+            slots: self.slots,
+            template: self.template,
+            routing_entries: std::sync::Mutex::new(Vec::new()),
+            routing_deferred: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
 impl KvmVm {
     /// Open `/dev/kvm`, create the VM, register the pre-loaded guest memory
     /// (with the kernel already in it), install the MMIO bus.
@@ -206,6 +242,14 @@ impl KvmVm {
         template: CpuTemplate,
         full_boot: bool,
     ) -> Result<Self> {
+        Self::prepare(mem, template, full_boot)?.with_devices(mmio_devices)
+    }
+
+    /// The part of [`Self::new_with_options`] that needs only the memory
+    /// layout: the VM, its in-kernel irqchip and PIT, and the memory slots.
+    /// A migration destination does this while pages still arrive, so it is
+    /// not part of the guest's blackout.
+    pub fn prepare(mem: GuestMemory, template: CpuTemplate, full_boot: bool) -> Result<PreparedVm> {
         let vm_fd = {
             let mut guard = CACHED_KVM.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
@@ -255,21 +299,11 @@ impl KvmVm {
             .register(&vm_fd, 0)
             .map_err(|e| VmmError::Memory(e.to_string()))?;
 
-        // Build the MMIO bus with the supplied devices.
-        let mut bus = MmioBus::new();
-        for (range, dev) in mmio_devices {
-            bus.insert(range, dev)
-                .map_err(|e| VmmError::Device(format!("mmio bus: {e}")))?;
-        }
-
-        Ok(Self {
+        Ok(PreparedVm {
             vm_fd,
             mem,
-            mmio_bus: Arc::new(bus),
             slots,
             template,
-            routing_entries: std::sync::Mutex::new(Vec::new()),
-            routing_deferred: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
