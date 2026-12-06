@@ -47,7 +47,11 @@ round's dirty pages and any it had no time to send, at the measured bandwidth,
 plus 20 ms for capture and the destination's part. A round sends until the
 time budget runs out, so a low bandwidth estimate does not end pre-copy before
 the throttle has had its turn. Over `max_downtime_us`, 50 ms unless the caller
-sets it, the move fails and the VM keeps running on the source. A caller that
+sets it, the move fails and the VM keeps running on the source. The check is
+made again at the final stop with the exact residual, before any of it is
+sent: releasing the throttle lets the guest write at full speed until the
+pause. A move refused there resumes the guest after a pause of about a
+millisecond. A caller that
 would rather complete the move whatever the pause passes a large value.
 
 The guest's clocks cover the blackout. The source sends, with the state, its

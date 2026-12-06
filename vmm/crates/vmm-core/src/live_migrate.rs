@@ -663,6 +663,24 @@ where
         residual.merge(&mem.drain_host_dirty());
         residual.merge(&carried);
         consumed.merge(&residual);
+        // The residual is known exactly now, and none of it has been sent.
+        // Releasing the throttle let the guest write at full speed until
+        // this pause, which the estimate above cannot see.
+        let residual_bytes = residual.len() as u64 * PAGE_SIZE;
+        if let Some(projected) =
+            blackout_over_limit(termination, residual_bytes, bandwidth, options.max_downtime)
+        {
+            return Err(VmmError::Snapshot(format!(
+                "pre-copy did not converge ({termination:?}, throttle {throttle_percent}%): \
+                 {residual_bytes} bytes left at the final stop would stop the guest for about \
+                 {projected:?}, over the {:?} limit; the VM keeps running here",
+                options.max_downtime.unwrap_or_default()
+            )));
+        }
+        log::info!(
+            "migrate: final stop sends {residual_bytes} bytes at {bandwidth} bytes/s \
+             ({termination:?})"
+        );
         let (sent, _) =
             with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &residual, None))?;
         let state = capture_state()?;
