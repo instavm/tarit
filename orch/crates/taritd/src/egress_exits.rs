@@ -193,6 +193,33 @@ pub(crate) fn start_on_default(state: &AppState, id: Uuid) -> Result<(), OrchErr
     Ok(())
 }
 
+/// Record the exit a VM being created leaves from before it boots, or that
+/// it has none.
+pub(crate) fn prepare_create(
+    state: &AppState,
+    id: Uuid,
+    address: Option<Ipv4Addr>,
+) -> Result<(), OrchError> {
+    if is_live_here(state, id) {
+        return Err(OrchError::Conflict(format!("VM {id} already exists")));
+    }
+    match address {
+        Some(address) => state.supervisor.set_exit(id, Some(address)),
+        None => {
+            state.supervisor.forget_exit(id);
+            Ok(())
+        }
+    }
+}
+
+/// Undo [`prepare_create`] for a create that made no VM. A VM that took
+/// the id meanwhile, through a create that won a race, keeps its entry.
+pub(crate) fn abandon_create(state: &AppState, id: Uuid) {
+    if !is_live_here(state, id) {
+        state.supervisor.forget_exit(id);
+    }
+}
+
 /// Give the network layer every stored exit, so a VM that wakes or is
 /// recovered gets its network set up on the right address. Stored exits
 /// that cannot be read fail startup: a VM must not come up on the default

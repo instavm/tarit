@@ -754,6 +754,15 @@ impl Store {
                DELETE FROM vm_egress_exit WHERE vm_id = OLD.id;
              END;",
         )?;
+        // Creates whose VM may exist without the settings they asked for: a
+        // row from before the VM boots until its setup is done or the VM is
+        // removed. One left by a crash names a VM to remove at startup.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS create_operations (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               started_at TEXT NOT NULL
+             );",
+        )?;
         // Every status a tenant's VM takes is recorded in the same statement
         // that writes it, so the event feed cannot miss or invent a change.
         // A warm VM appears to its tenant when it is claimed.
@@ -3136,6 +3145,36 @@ impl Store {
             }
         };
         Ok(())
+    }
+
+    /// Record that a create is setting up the VM with this id.
+    pub fn begin_create_operation(&self, vm_id: Uuid, now: Timestamp) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO create_operations (vm_id, started_at) VALUES (?1, ?2)
+             ON CONFLICT (vm_id) DO UPDATE SET started_at = excluded.started_at",
+            params![vm_id.to_string(), now.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// The create of this VM is over: set up, or its VM removed.
+    pub fn finish_create_operation(&self, vm_id: Uuid) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM create_operations WHERE vm_id = ?1",
+            params![vm_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Creates that began and did not finish.
+    pub fn list_create_operations(&self) -> Result<Vec<Uuid>, StoreError> {
+        let mut statement = self.conn.prepare("SELECT vm_id FROM create_operations")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            parse_uuid_col(&vm_id, 0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     /// Every VM with a named exit: `(vm_id, exit name)`.
@@ -6178,6 +6217,23 @@ mod tests {
             store.set_vm_exit("tenant-a", unknown, Some("static-a"), Timestamp::now()),
             Err(StoreError::NotFound)
         ));
+    }
+
+    #[test]
+    fn a_create_operation_is_listed_until_it_finishes() {
+        let store = Store::open(":memory:").unwrap();
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        store.begin_create_operation(one, Timestamp::now()).unwrap();
+        store.begin_create_operation(two, Timestamp::now()).unwrap();
+        store.begin_create_operation(two, Timestamp::now()).unwrap();
+        let mut listed = store.list_create_operations().unwrap();
+        listed.sort();
+        let mut expected = vec![one, two];
+        expected.sort();
+        assert_eq!(listed, expected);
+        store.finish_create_operation(one).unwrap();
+        store.finish_create_operation(one).unwrap();
+        assert_eq!(store.list_create_operations().unwrap(), [two]);
     }
 
     #[test]

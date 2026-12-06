@@ -1734,109 +1734,219 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     let env = req.env.clone();
     crate::vm_env::validate(&env)?;
     let egress_exit = req.egress_exit.clone();
-    // The exit is the network's from its first packet: recorded before the
-    // VM boots, so its TAP is set up with the exit's NAT rule. A create with
-    // an exit is never served from the warm pool, whose VMs already have a
-    // network.
-    if let Some(exit) = &egress_exit {
-        let address = crate::egress_exits::address(&state, exit)?;
-        let supervisor = Arc::clone(&state.supervisor);
-        tokio::task::spawn_blocking(move || supervisor.set_exit(id, Some(address)))
-            .await
-            .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
-    } else {
-        // A reused id starts on the default, whatever an earlier VM chose.
-        state.supervisor.forget_exit(id);
-    }
-    let created = run_supervised_lifecycle(&state, id, move |task| async move {
-        create_local_owned(&worker_state, &req, id, &task).await
-    })
-    .await;
-    let record = match created {
-        Ok(record) => record,
-        Err(error) => {
-            if egress_exit.is_some() {
-                let _ = state.supervisor.set_exit(id, None);
+    let exit_address = egress_exit
+        .as_deref()
+        .map(|exit| crate::egress_exits::address(&state, exit))
+        .transpose()?;
+    let settings = CreateSettings {
+        idle_timeout_secs,
+        secrets,
+        egress_exit,
+        env,
+        labels,
+        recorded,
+        volumes,
+    };
+    // Everything a create sets up runs in the supervisor-owned worker, which
+    // a caller that goes away cannot cancel: the VM is returned with all of
+    // it, or removed by the worker. A delete or shutdown during setup
+    // cancels the worker, which then removes the VM itself.
+    run_supervised_lifecycle(&state, id, move |task| async move {
+        // The exit is the network's from its first packet: recorded before
+        // the VM boots, so its TAP is set up with the exit's NAT rule. A
+        // create with an exit is never served from the warm pool, whose VMs
+        // already have a network. A reused id starts on the default,
+        // whatever an earlier VM chose.
+        let prepare_state = worker_state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::egress_exits::prepare_create(&prepare_state, id, exit_address)
+        })
+        .await
+        .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
+        // A crash between boot and the end of setup leaves a VM without what
+        // was asked for. The record of the create, written before boot,
+        // names it, and startup removes it.
+        let durable = settings.any();
+        if durable {
+            if let Err(error) = begin_create_operation(&worker_state, id) {
+                crate::egress_exits::abandon_create(&worker_state, id);
+                return Err(error);
             }
-            return Err(error);
+        }
+        let record = match create_local_owned(&worker_state, &req, id, &task).await {
+            Ok(record) => record,
+            Err(error) => {
+                crate::egress_exits::abandon_create(&worker_state, id);
+                if durable {
+                    finish_create_operation(&worker_state, id);
+                }
+                return Err(error);
+            }
+        };
+        // A warm VM keeps its own id.
+        if durable && record.id != id {
+            let moved = begin_create_operation(&worker_state, record.id);
+            finish_create_operation(&worker_state, id);
+            if let Err(error) = moved {
+                return finish_cancelled_lifecycle(&worker_state, record.id, &task, error).await;
+            }
+        }
+        create_published_failpoint(record.id).await;
+        let result = match apply_create_settings(&worker_state, &record, settings, &task).await {
+            Ok(()) => Ok(record.clone()),
+            Err(error) => {
+                tracing::warn!(vm = %record.id, %error,
+                    "removing a new VM whose requested settings could not be applied");
+                finish_cancelled_lifecycle(&worker_state, record.id, &task, error).await
+            }
+        };
+        // A VM whose removal did not finish keeps its record, for startup.
+        if durable
+            && (result.is_ok() || !crate::egress_exits::is_live_here(&worker_state, record.id))
+        {
+            finish_create_operation(&worker_state, record.id);
+        }
+        result
+    })
+    .await
+}
+
+fn begin_create_operation(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .begin_create_operation(id, Timestamp::now())
+        .map_err(crate::api::store_err)
+}
+
+fn finish_create_operation(state: &AppState, id: Uuid) {
+    let finished = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))
+        .and_then(|store| {
+            store
+                .finish_create_operation(id)
+                .map_err(crate::api::store_err)
+        });
+    if let Err(error) = finished {
+        // Startup then removes a VM that is whole; never the reverse.
+        tracing::warn!(vm = %id, %error, "could not record that a create finished");
+    }
+}
+
+/// After a restart, remove every VM whose create began and never finished
+/// setting it up: the daemon died after the VM booted and before it had
+/// what was asked for, and the caller was never told it exists.
+pub(crate) async fn remove_interrupted_creates(state: &AppState) {
+    let pending = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))
+        .and_then(|store| {
+            store
+                .list_create_operations()
+                .map_err(crate::api::store_err)
+        });
+    let pending = match pending {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::error!(%error, "could not list interrupted creates");
+            return;
         }
     };
-    // The policy lives on the node that runs the VM, which is this one
-    // whether the request arrived here or was placed here by a peer.
-    if let (Some(secs), Some(owner)) = (idle_timeout_secs, record.owner_key.as_deref()) {
-        if let Err(error) = set_idle_timeout_local(&state, record.id, owner, Some(secs)) {
-            // All or nothing, like a create-time egress policy.
-            if let Err(cleanup) = stop_local(&state, record.id).await {
-                tracing::error!(vm = %record.id, %cleanup,
-                    "failed to remove VM whose idle timeout could not be stored");
+    for id in pending {
+        if crate::egress_exits::is_live_here(state, id) {
+            match stop_local(state, id).await {
+                Ok(()) | Err(OrchError::NotFound(_)) => {
+                    tracing::warn!(vm = %id, "removed a VM whose create was interrupted before its setup finished")
+                }
+                Err(error) => {
+                    tracing::error!(vm = %id, %error,
+                        "could not remove a VM whose create was interrupted; will try at the next start");
+                    continue;
+                }
             }
-            return Err(error);
         }
+        finish_create_operation(state, id);
     }
-    if !secrets.is_empty() {
-        let bound = match record.owner_key.as_deref() {
-            Some(owner) => crate::vault::bind(&state, record.id, owner, &secrets)
-                .await
-                .map(drop),
-            None => Err(OrchError::BadRequest(
+}
+
+impl CreateSettings {
+    /// Whether the create asks for anything beyond the VM itself.
+    fn any(&self) -> bool {
+        self.idle_timeout_secs.is_some()
+            || !self.secrets.is_empty()
+            || self.egress_exit.is_some()
+            || !self.env.is_empty()
+            || !self.labels.is_empty()
+            || self.recorded
+            || !self.volumes.is_empty()
+    }
+}
+
+/// What a create sets up once its VM runs.
+struct CreateSettings {
+    idle_timeout_secs: Option<u64>,
+    secrets: Vec<String>,
+    egress_exit: Option<String>,
+    env: std::collections::BTreeMap<String, String>,
+    labels: std::collections::BTreeMap<String, String>,
+    recorded: bool,
+    volumes: Vec<tarit_types::VmVolumeAttachmentRequest>,
+}
+
+/// Apply a new VM's settings, in the create's owned worker. The policies
+/// live on the node that runs the VM, which is this one whether the request
+/// arrived here or was placed here by a peer. A failure, or a delete or
+/// shutdown that cancels the worker, returns the error and the caller
+/// removes the VM: all or nothing, like a create-time egress policy.
+async fn apply_create_settings(
+    state: &AppState,
+    record: &VmRecord,
+    settings: CreateSettings,
+    task: &OwnedTaskControl,
+) -> Result<(), OrchError> {
+    let still_wanted = || {
+        if task.is_cancelled() {
+            Err(lifecycle_cancelled_error(state, record.id))
+        } else {
+            Ok(())
+        }
+    };
+    still_wanted()?;
+    let Some(owner) = record.owner_key.as_deref() else {
+        if !settings.secrets.is_empty() {
+            return Err(OrchError::BadRequest(
                 "an admin-owned VM has no tenant secrets".into(),
-            )),
-        };
-        if let Err(error) = bound {
-            // All or nothing: never leave a VM running without the secrets the
-            // caller asked for.
-            if let Err(cleanup) = stop_local(&state, record.id).await {
-                tracing::error!(vm = %record.id, %cleanup,
-                    "failed to remove VM whose secrets could not be bound");
-            }
-            return Err(error);
+            ));
         }
+        return crate::volume_mounts::mount_all(state, record, &settings.volumes).await;
+    };
+    if let Some(secs) = settings.idle_timeout_secs {
+        set_idle_timeout_local(state, record.id, owner, Some(secs))?;
     }
-    if let (Some(exit), Some(owner)) = (egress_exit.as_deref(), record.owner_key.as_deref()) {
-        if let Err(error) = crate::egress_exits::set(&state, record.id, owner, Some(exit)).await {
-            if let Err(cleanup) = stop_local(&state, record.id).await {
-                tracing::error!(vm = %record.id, %cleanup,
-                    "failed to remove VM whose egress exit could not be applied");
-            }
-            return Err(error);
-        }
+    if !settings.secrets.is_empty() {
+        still_wanted()?;
+        crate::vault::bind(state, record.id, owner, &settings.secrets).await?;
     }
-    if !env.is_empty() && record.owner_key.is_some() {
-        if let Err(error) = crate::vm_env::set(&state, &record, &env).await {
-            if let Err(cleanup) = stop_local(&state, record.id).await {
-                tracing::error!(vm = %record.id, %cleanup,
-                    "failed to remove VM whose environment could not be stored");
-            }
-            return Err(error);
-        }
+    if let Some(exit) = settings.egress_exit.as_deref() {
+        still_wanted()?;
+        crate::egress_exits::set(state, record.id, owner, Some(exit)).await?;
     }
-    if let (false, Some(owner)) = (labels.is_empty(), record.owner_key.as_deref()) {
-        if let Err(error) = crate::labels::set(&state, record.id, owner, &labels).await {
-            if let Err(cleanup) = stop_local(&state, record.id).await {
-                tracing::error!(vm = %record.id, %cleanup,
-                    "failed to remove VM whose labels could not be stored");
-            }
-            return Err(error);
-        }
+    if !settings.env.is_empty() {
+        crate::vm_env::set(state, record, &settings.env).await?;
     }
-    if let (true, Some(owner)) = (recorded, record.owner_key.as_deref()) {
-        if let Err(error) = crate::recordings::set_policy(&state, record.id, owner, Some(false)) {
-            if let Err(cleanup) = stop_local(&state, record.id).await {
-                tracing::error!(vm = %record.id, %cleanup,
-                    "failed to remove VM whose recording could not be turned on");
-            }
-            return Err(error);
-        }
+    if !settings.labels.is_empty() {
+        crate::labels::set(state, record.id, owner, &settings.labels).await?;
     }
-    if let Err(error) = crate::volume_mounts::mount_all(&state, &record, &volumes).await {
-        // All or nothing: a caller asking for a mount gets it or no VM.
-        if let Err(cleanup) = stop_local(&state, record.id).await {
-            tracing::error!(vm = %record.id, %cleanup,
-                "failed to remove VM whose volumes could not be mounted");
-        }
-        return Err(error);
+    if settings.recorded {
+        crate::recordings::set_policy(state, record.id, owner, Some(false))?;
     }
-    Ok(record)
+    still_wanted()?;
+    crate::volume_mounts::mount_all(state, record, &settings.volumes).await?;
+    still_wanted()
 }
 
 /// The VM's idle timeout in seconds, if it has one.
@@ -5393,6 +5503,24 @@ pub async fn localize_branch_artifact(
     }
     Ok(final_snapshot.path)
 }
+
+/// Test builds: hold a create after its VM is published and before its
+/// settings are applied, so a test can drop the request there.
+#[cfg(feature = "test-failpoints")]
+async fn create_published_failpoint(id: Uuid) {
+    let Some(milliseconds) = std::env::var("TARIT_TEST_CREATE_PAUSE_AFTER_BOOT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|milliseconds| *milliseconds > 0)
+    else {
+        return;
+    };
+    tracing::warn!(vm = %id, milliseconds, "test create paused after its VM was published");
+    tokio::time::sleep(std::time::Duration::from_millis(milliseconds)).await;
+}
+
+#[cfg(not(feature = "test-failpoints"))]
+async fn create_published_failpoint(_id: Uuid) {}
 
 #[cfg(feature = "test-failpoints")]
 async fn artifact_localization_reservation_failpoint(artifact_id: Uuid) {
