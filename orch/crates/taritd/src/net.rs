@@ -384,6 +384,11 @@ impl NetProvisioner {
 
     /// Move a running VM's traffic to another exit by replacing its NAT rule.
     /// Connections already open keep the source address they started with.
+    /// The rule is replaced in one nft transaction, so a failure there
+    /// changes nothing. If the policy cannot be persisted, or the rules fail
+    /// the check after it, the previous rule and policy are put back; if
+    /// that fails too, the TAP is taken down rather than left leaving from
+    /// an address nothing records.
     pub fn apply_exit(
         &self,
         alloc: &NetAlloc,
@@ -391,35 +396,96 @@ impl NetProvisioner {
     ) -> Result<(), OrchError> {
         self.network_transactions.run(|| {
             self.require_active_allocation(alloc)?;
-            let mut policy = self.egress_policy_for(alloc)?;
-            if policy.exit == exit {
+            let previous = self.egress_policy_for(alloc)?;
+            if previous.exit == exit {
                 return Ok(());
             }
+            let mut policy = previous.clone();
             policy.exit = exit;
+            run_nft_script(&self.exit_replacement_script(alloc, exit)?)?;
+            let failure = match self.persist_egress_policy(alloc, policy) {
+                Err(error) => Some((error, false)),
+                Ok(()) => self
+                    .validate_complete_effective_policies(None)
+                    .err()
+                    .map(|error| (error, true)),
+            };
+            match failure {
+                None => Ok(()),
+                Some((error, persisted)) => {
+                    Err(self.undo_exit_change(alloc, previous, persisted, error))
+                }
+            }
+        })?
+    }
+
+    /// One nft transaction that replaces the allocation's NAT rule with the
+    /// one for `exit`: the rule is replaced, never missing.
+    fn exit_replacement_script(
+        &self,
+        alloc: &NetAlloc,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Result<String, OrchError> {
+        let listing = command_stdout("nft", &["-a", "list", "chain", "ip", NFT_TABLE, NFT_CHAIN])?;
+        let handles = listing
+            .lines()
+            .filter(|line| is_taritd_nft_rule_for_alloc(line, alloc))
+            .map(|line| {
+                nft_handle(line).ok_or_else(|| {
+                    OrchError::Internal(format!(
+                        "net: NAT rule for {} has no nft handle",
+                        alloc.tap
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut script = handles
+            .iter()
+            .map(|handle| format!("delete rule ip {NFT_TABLE} {NFT_CHAIN} handle {handle}"))
+            .collect::<Vec<_>>();
+        script.push(masquerade_nft_argv(alloc, &self.uplink, exit)[1..].join(" "));
+        Ok(script.join("\n") + "\n")
+    }
+
+    /// Put back the NAT rule and policy an exit change replaced, and check
+    /// the rule. Returns the error to report: the original one, or, when the
+    /// previous rule could not be put back, that the TAP was contained.
+    fn undo_exit_change(
+        &self,
+        alloc: &NetAlloc,
+        previous: EgressPolicy,
+        persisted: bool,
+        error: OrchError,
+    ) -> OrchError {
+        let exit = previous.exit;
+        let undone = (|| {
+            run_nft_script(&self.exit_replacement_script(alloc, exit)?)?;
+            if persisted {
+                self.persist_egress_policy(alloc, previous)?;
+            }
             let listing =
                 command_stdout("nft", &["-a", "list", "chain", "ip", NFT_TABLE, NFT_CHAIN])?;
-            let handles = listing
-                .lines()
-                .filter(|line| is_taritd_nft_rule_for_alloc(line, alloc))
-                .map(|line| {
-                    nft_handle(line).ok_or_else(|| {
-                        OrchError::Internal(format!(
-                            "net: NAT rule for {} has no nft handle",
-                            alloc.tap
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut script = handles
-                .iter()
-                .map(|handle| format!("delete rule ip {NFT_TABLE} {NFT_CHAIN} handle {handle}"))
-                .collect::<Vec<_>>();
-            script.push(masquerade_nft_argv(alloc, &self.uplink, exit)[1..].join(" "));
-            // One nft transaction: the rule is replaced, never missing.
-            run_nft_script(&(script.join("\n") + "\n"))?;
-            self.persist_egress_policy(alloc, policy)?;
-            self.validate_complete_effective_policies(None)
-        })?
+            validate_complete_masquerade_policy(alloc, &self.uplink, exit, &listing)
+        })();
+        match undone {
+            Ok(()) => error,
+            Err(undo) => self.contain(
+                alloc,
+                OrchError::Internal(format!(
+                    "{error}; the previous exit could not be put back: {undo}"
+                )),
+            ),
+        }
+    }
+
+    /// Take a VM's TAP down after a network change that could not be
+    /// completed or undone. Returns `cause`, with what containment found if
+    /// the TAP could not be taken down.
+    pub fn contain(&self, alloc: &NetAlloc, cause: OrchError) -> OrchError {
+        let cause = OrchError::Internal(format!(
+            "{cause}; the VM's network was taken down until it is set up again"
+        ));
+        self.fail_egress_update(alloc, cause)
     }
 
     pub fn uplink(&self) -> &str {
@@ -8935,6 +9001,138 @@ esac
         assert!(state.with_extension("quarantine").exists());
         assert!(commands.contains("ip link set insta7 down"), "{commands}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A fake nft that keeps the NAT chain in a file and applies `-f -`
+    /// transactions to it; `TARIT_TEST_EXIT_FAIL_NFT=N` fails the Nth one.
+    /// Returns the provisioner and the fixture root; the caller holds
+    /// `RECOVERY_TEST_LOCK` and restores `PATH`.
+    fn exit_fixture(name: &str, state_path_blocked: bool) -> (NetProvisioner, PathBuf, NetAlloc) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../target")
+            .join(format!("net-exit-{name}-{}", Uuid::new_v4()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+root=$TARIT_TEST_EXIT_ROOT
+printf '%s %s\n' "${0##*/}" "$*" >> "$root/commands"
+case "${0##*/}:$*" in
+  'nft:-f -')
+    n=$(cat "$root/nft-count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$root/nft-count"
+    script=$(cat)
+    printf '%s\n---\n' "$script" >> "$root/scripts"
+    [ "$n" != "${TARIT_TEST_EXIT_FAIL_NFT:-}" ] || exit 1
+    printf '%s\n' "$script" | while IFS= read -r line; do
+      case "$line" in
+        'delete rule ip taritd_nat post handle '*)
+          handle=${line##* }
+          grep -v "# handle $handle\$" "$root/post" > "$root/post.next" || true
+          mv "$root/post.next" "$root/post" ;;
+        'add rule ip taritd_nat post '*)
+          handle=$(( $(cat "$root/handle" 2>/dev/null || echo 100) + 1 )); echo "$handle" > "$root/handle"
+          printf '%s # handle %s\n' "${line#add rule ip taritd_nat post }" "$handle" >> "$root/post" ;;
+      esac
+    done ;;
+  'nft:-a list chain ip taritd_nat post') cat "$root/post" ;;
+esac
+"##;
+        for command in ["ip", "nft", "conntrack", "sysctl", "tc"] {
+            let path = bin.join(command);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let vm_id = Uuid::new_v4();
+        let mut allocator = SlotAllocator::empty();
+        let alloc = allocator.allocate(vm_id).unwrap();
+        let rule = masquerade_nft_argv(&alloc, "eth0", None);
+        std::fs::write(
+            root.join("post"),
+            format!("{} # handle 9\n", rule[6..].join(" ")),
+        )
+        .unwrap();
+        // A state path under a regular file cannot be written.
+        let state_path = if state_path_blocked {
+            std::fs::write(root.join("blocker"), b"").unwrap();
+            root.join("blocker").join("state.json")
+        } else {
+            root.join("state.json")
+        };
+        let provisioner = NetProvisioner {
+            inner: Mutex::new(allocator),
+            network_transactions: NetworkTransactionLock::default(),
+            state_path,
+            uplink: "eth0".into(),
+            quota: VmNetQuotaConfig::default(),
+            denied_destinations: denied_egress_destinations(&[]),
+            recovered_tap_owners: HashMap::new(),
+            fail_closed: AtomicBool::new(false),
+            retry_cursor: AtomicU32::new(0),
+            exits: Mutex::new(HashMap::new()),
+        };
+        std::env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        std::env::set_var("TARIT_TEST_EXIT_ROOT", &root);
+        (provisioner, root, alloc)
+    }
+
+    fn exit_fixture_done(root: &Path, old_path: Option<std::ffi::OsString>) {
+        match old_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+        std::env::remove_var("TARIT_TEST_EXIT_ROOT");
+        std::env::remove_var("TARIT_TEST_EXIT_FAIL_NFT");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An exit change whose policy cannot be persisted after nft took it
+    /// puts the previous NAT rule back: the VM keeps leaving from the
+    /// address the stored policy names.
+    #[test]
+    fn an_exit_change_that_cannot_be_persisted_puts_the_previous_rule_back() {
+        let _guard = RECOVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let old_path = std::env::var_os("PATH");
+        let (provisioner, root, alloc) = exit_fixture("persist", true);
+        let exit: std::net::Ipv4Addr = "203.0.113.7".parse().unwrap();
+        let result = provisioner.apply_exit(&alloc, Some(exit));
+        let post = std::fs::read_to_string(root.join("post")).unwrap_or_default();
+        let commands = std::fs::read_to_string(root.join("commands")).unwrap_or_default();
+        exit_fixture_done(&root, old_path);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(provisioner.applied_exit(&alloc), None);
+        validate_complete_masquerade_policy(&alloc, "eth0", None, &post)
+            .unwrap_or_else(|error| panic!("{error}: {post}"));
+        assert!(!commands.contains("link set"), "{commands}");
+    }
+
+    /// If the previous rule cannot be put back either, the VM's TAP is taken
+    /// down rather than left leaving from an address nothing records.
+    #[test]
+    fn an_exit_change_that_cannot_be_undone_contains_the_tap() {
+        let _guard = RECOVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let old_path = std::env::var_os("PATH");
+        let (provisioner, root, alloc) = exit_fixture("contain", true);
+        std::env::set_var("TARIT_TEST_EXIT_FAIL_NFT", "2");
+        let exit: std::net::Ipv4Addr = "203.0.113.7".parse().unwrap();
+        let result = provisioner.apply_exit(&alloc, Some(exit));
+        let commands = std::fs::read_to_string(root.join("commands")).unwrap_or_default();
+        exit_fixture_done(&root, old_path);
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            commands.contains(&format!("ip link set {} down", alloc.tap)),
+            "{commands}"
+        );
     }
 
     #[test]

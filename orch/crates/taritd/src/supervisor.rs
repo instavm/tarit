@@ -9236,6 +9236,21 @@ impl VmmSupervisor {
         Ok(())
     }
 
+    /// A running VM's exit could not be put back after a failed change: take
+    /// its network down, so its traffic does not leave from an address the
+    /// store does not name. Returns what happened, for the caller's error.
+    pub(crate) fn contain_network(&self, id: Uuid, cause: OrchError) -> OrchError {
+        let alloc = self
+            .running
+            .lock()
+            .ok()
+            .and_then(|running| running.get(&id).and_then(|vm| vm.net.clone()));
+        match (self.net.as_ref(), alloc) {
+            (Some(provisioner), Some(alloc)) => provisioner.contain(&alloc, cause),
+            _ => cause,
+        }
+    }
+
     /// Forget a VM's exit for good: it stopped, and its id may be reused.
     pub(crate) fn forget_exit(&self, id: Uuid) {
         if let Some(provisioner) = self.net.as_ref() {

@@ -48,21 +48,62 @@ fn writer(id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
     Arc::clone(writers.entry(id).or_default())
 }
 
-/// Store a VM's exit and move its traffic there if it runs. The change runs
-/// in a task of its own, so a caller that goes away cannot leave the network
-/// changed and the store not, or the reverse. If the store refuses (the VM
-/// is gone, or another error), the previous exit is put back.
+/// Store a VM's exit and move its traffic there if it runs, for a VM whose
+/// lifecycle the caller owns: one being created or forked, which nothing can
+/// wake or hibernate meanwhile. See [`change`].
 pub(crate) async fn set(
     state: &AppState,
     id: Uuid,
     owner: &str,
     exit: Option<&str>,
 ) -> Result<(), OrchError> {
+    change(state, id, owner, exit, false).await
+}
+
+/// Store a VM's exit and move its traffic there if it runs. The change runs
+/// in a task of its own, so a caller that goes away cannot leave the network
+/// changed and the store not, or the reverse. If the store refuses (the VM
+/// is gone, or another error), the previous exit is put back, and if that
+/// fails too the VM's network is taken down: its traffic must not leave
+/// from an address the store does not name.
+///
+/// `gated`: take the VM's activation gate, and its operation gate if it
+/// runs, as an egress policy update does, and check the VM again under them.
+/// A wake sets the VM's network up from the exit recorded here; a change
+/// between that and the VM's publication would leave the woken VM on the
+/// previous exit's rule while the store names the new one.
+async fn change(
+    state: &AppState,
+    id: Uuid,
+    owner: &str,
+    exit: Option<&str>,
+    gated: bool,
+) -> Result<(), OrchError> {
     let address = exit.map(|name| address(state, name)).transpose()?;
     let state = state.clone();
     let owner = owner.to_owned();
     let exit = exit.map(str::to_owned);
     tokio::spawn(async move {
+        let mut gates = None;
+        if gated {
+            let activation = crate::ops::activation_gate(&state, id)?.lock_owned().await;
+            let vm = crate::ops::get_local(&state, id)?;
+            if vm.owner_key.as_deref() != Some(owner.as_str()) {
+                return Err(OrchError::NotFound(format!("VM {id} is gone")));
+            }
+            if !exit_can_change(vm.status) {
+                return Err(OrchError::Conflict(format!(
+                    "VM {id} is {}",
+                    vm.status.as_str()
+                )));
+            }
+            let operation = if vm.status == VmStatus::Running {
+                Some(crate::ops::lock_live_operation_gate(&state, id).await?)
+            } else {
+                None
+            };
+            gates = Some((activation, operation));
+        }
         let writer = writer(id);
         let _held = writer.lock().await;
         let previous = state
@@ -82,25 +123,38 @@ pub(crate) async fn set(
             .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
             .set_vm_exit(&owner, id, exit.as_deref(), Timestamp::now());
         if let Err(error) = stored {
-            let supervisor = Arc::clone(&state.supervisor);
-            let restored = tokio::task::spawn_blocking(move || supervisor.set_exit(id, previous))
-                .await
-                .map_err(|join| OrchError::Internal(format!("join: {join}")))
-                .and_then(|restored| restored);
-            if let Err(restore) = restored {
-                tracing::error!(vm = %id, %restore, "egress exit could not be put back after a failed store");
-            }
-            return Err(match error {
+            let error = match error {
                 tarit_store::StoreError::NotFound => {
                     OrchError::NotFound(format!("VM {id} is gone"))
                 }
                 error => OrchError::Internal(format!("store: {error}")),
+            };
+            let supervisor = Arc::clone(&state.supervisor);
+            let restored = tokio::task::spawn_blocking(move || {
+                supervisor
+                    .set_exit(id, previous)
+                    .map_err(|restore| supervisor.contain_network(id, restore))
+            })
+            .await
+            .map_err(|join| OrchError::Internal(format!("join: {join}")))?;
+            return Err(match restored {
+                Ok(()) => error,
+                Err(contained) => OrchError::Internal(format!("{error}; {contained}")),
             });
         }
+        drop(gates);
         Ok(())
     })
     .await
     .map_err(|error| OrchError::Internal(format!("join: {error}")))?
+}
+
+/// The states in which a VM's exit can be changed.
+fn exit_can_change(status: VmStatus) -> bool {
+    matches!(
+        status,
+        VmStatus::Running | VmStatus::Hibernated | VmStatus::Paused | VmStatus::Suspended
+    )
 }
 
 /// Give the network layer every stored exit, so a VM that wakes or is
@@ -280,13 +334,10 @@ pub(crate) async fn put_exit(
     Json(request): Json<VmEgressExit>,
 ) -> Result<Json<VmEgressExit>, ApiError> {
     let (vm, owner) = local_vm(crate::ops::get_local, &state, &identity, id).await?;
-    if !matches!(
-        vm.status,
-        VmStatus::Running | VmStatus::Hibernated | VmStatus::Paused | VmStatus::Suspended
-    ) {
+    if !exit_can_change(vm.status) {
         return Err(OrchError::Conflict(format!("VM {id} is {}", vm.status.as_str())).into());
     }
-    set(&state, id, &owner, request.exit.as_deref()).await?;
+    change(&state, id, &owner, request.exit.as_deref(), true).await?;
     crate::audit::record(
         &state,
         &identity,
@@ -305,6 +356,50 @@ pub(crate) async fn put_exit(
 mod tests {
     use super::*;
     use tarit_types::VmStatus;
+
+    /// A PUT waits for a wake in progress, which holds the VM's activation
+    /// gate: changing the exit between the wake's network setup and the VM's
+    /// publication would leave the woken VM on the previous exit's rule.
+    #[test]
+    fn an_exit_change_waits_for_a_wake_in_progress() {
+        let mut state = crate::api::tests::test_state();
+        state
+            .config
+            .egress_exits
+            .insert("second".into(), "192.0.2.20".parse().unwrap());
+        let id = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", VmStatus::Hibernated);
+        let identity = ApiIdentity {
+            tenant: "tenant-a".into(),
+            role: crate::config::ApiRole::User,
+            max_vms: None,
+            api_key_id: "key-a".into(),
+        };
+        crate::api::tests::test_runtime().block_on(async {
+            let wake = crate::ops::activation_gate(&state, id)
+                .unwrap()
+                .lock_owned()
+                .await;
+            let request = tokio::spawn(put_exit(
+                State(state.clone()),
+                Extension(identity),
+                Path(id),
+                Json(VmEgressExit {
+                    exit: Some("second".into()),
+                }),
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(
+                !request.is_finished(),
+                "the exit changed while a wake held the VM"
+            );
+            drop(wake);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+                .await
+                .expect("the change runs once the wake is done")
+                .unwrap();
+        });
+    }
 
     /// A child on another node would leave from that node's default
     /// address: a source with an exit is refused for it, one without is not.

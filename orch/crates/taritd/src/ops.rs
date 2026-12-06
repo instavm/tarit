@@ -2854,7 +2854,7 @@ fn ensure_vm_incarnation(expected: &VmRecord, current: &VmRecord) -> Result<(), 
 
 /// Let short operations finish without tying up HTTP admission behind a guest
 /// command. Once acquired, keep the gate through publication and rollback.
-async fn lock_live_operation_gate(
+pub(crate) async fn lock_live_operation_gate(
     state: &AppState,
     vm_id: Uuid,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, OrchError> {
