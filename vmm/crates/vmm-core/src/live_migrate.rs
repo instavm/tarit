@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use vmm_memory_backend::dirty::DirtyBitmap;
 use vmm_memory_backend::GuestMemory;
 use vmm_migration::negotiation::NegotiationRequest;
-use vmm_migration::wire::{FrameReader, FrameWriter, Inbound, Outcome, WireError};
+use vmm_migration::wire::{CaptureTimes, FrameReader, FrameWriter, Inbound, Outcome, WireError};
 use vmm_snapshot::live::{decide, PrecopyParams, RoundDecision};
 
 /// Socket buffers for the page stream, each way.
@@ -637,6 +637,12 @@ where
     let paused_at_ns = monotonic_ns();
     let paused_at = Instant::now();
     let vcpus = VcpuPauseGuard::pause_all(vcpu_threads).map_err(Recovered)?;
+    // Each vCPU read its registers and TSC as it paused.
+    let vcpus_paused_realtime_ns = realtime_ns();
+    let times = |vm_ns| CaptureTimes {
+        vcpus_ns: vcpus_paused_realtime_ns,
+        vm_ns,
+    };
     let io = match IoQuiesceGuard::engage(quiesce_io) {
         Ok(io) => io,
         Err(error) if error.vcpus_may_resume_after_io_error() => {
@@ -661,12 +667,13 @@ where
             with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &residual, None))?;
         let state = capture_state()?;
         if inject_failure("final_send_buffered") {
-            sink.state_unflushed(realtime_ns(), &state).map_err(wire)?;
+            sink.state_unflushed(times(realtime_ns()), &state)
+                .map_err(wire)?;
             return Err(VmmError::Snapshot(
                 "injected failure with the state still buffered".into(),
             ));
         }
-        sink.state(realtime_ns(), &state).map_err(wire)?;
+        sink.state(times(realtime_ns()), &state).map_err(wire)?;
         Ok((residual.len() as u64, sent, state.len() as u64))
     })();
     let (residual_pages, residual_bytes, state_bytes) = match sent_final {
@@ -738,8 +745,8 @@ pub struct MigrateInReport {
 /// What a destination received: the VM state, after every page.
 pub struct Received {
     pub state: Vec<u8>,
-    /// The source's `CLOCK_REALTIME` when it captured the state.
-    pub captured_realtime_ns: u64,
+    /// When the source read the guest's clocks.
+    pub times: CaptureTimes,
     pub rounds: u32,
     pub bytes: u64,
 }
@@ -765,13 +772,10 @@ pub fn receive_into<R: Read>(reader: &mut FrameReader<R>, mem: &GuestMemory) -> 
                 bytes += len;
             }
             Inbound::RoundEnd(round) => rounds = round,
-            Inbound::State {
-                blob,
-                captured_realtime_ns,
-            } => {
+            Inbound::State { blob, times } => {
                 return Ok(Received {
                     state: blob,
-                    captured_realtime_ns,
+                    times,
                     rounds,
                     bytes,
                 })

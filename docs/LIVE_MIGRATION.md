@@ -50,10 +50,13 @@ the throttle has had its turn. Over `max_downtime_us`, 50 ms unless the caller
 sets it, the move fails and the VM keeps running on the source. A caller that
 would rather complete the move whatever the pause passes a large value.
 
-The guest's clocks cover the blackout. The source sends its `CLOCK_REALTIME`
-at capture with the state; the destination moves kvmclock forward by the time
-since, and every vCPU's TSC by the same interval at the guest's TSC rate, so a
-guest keeps wall time whichever clocksource it uses. This is explicit rather
+The guest's clocks cover the blackout. The source sends, with the state, its
+`CLOCK_REALTIME` at the two instants it read the guest's clocks: when the
+vCPUs paused, which is when each read its TSC, and when it captured kvmclock
+with the rest of the VM state, after the residual pages. The destination moves
+kvmclock forward by the time since the second, and every vCPU's TSC by the time
+since the first at the guest's TSC rate, all by the same number of cycles, so
+a guest keeps wall time whichever clocksource it uses. This is explicit rather
 than `KVM_CLOCK_REALTIME`, which KVM offers only when the host's clocksource is
 the TSC. A restore does not do this: a snapshot may be restored much later,
 and its guest must not jump ahead.
@@ -106,7 +109,7 @@ source                                      destination
   RoundEnd {round}                           ->
   ... final stop: vCPUs paused, I/O parked ...
   Pages {offset, bytes} ...                  ->   (residual)
-  State {blob}                               ->
+  State {capture times, blob}                ->
                                             <-  Running {resumed_at_ns} | Failed {reason}
 ```
 

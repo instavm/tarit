@@ -2111,7 +2111,7 @@ impl VmmController {
                 migration: Some(MigrationInputs {
                     taps: devices.taps,
                     volumes: devices.volumes,
-                    captured_realtime_ns: received.captured_realtime_ns,
+                    capture_times: received.times,
                     prepared,
                 }),
             },
@@ -9461,9 +9461,9 @@ pub(crate) struct MigrationStart<'a> {
 pub(crate) struct MigrationInputs {
     pub(crate) taps: Vec<(String, std::os::fd::OwnedFd)>,
     pub(crate) volumes: Vec<Vec<std::os::fd::OwnedFd>>,
-    /// The source's `CLOCK_REALTIME` when it captured the state. The guest's
-    /// clocks are moved forward by the time since, the blackout.
-    pub(crate) captured_realtime_ns: u64,
+    /// When the source read the guest's clocks. Each is moved forward by
+    /// the time since.
+    pub(crate) capture_times: vmm_migration::wire::CaptureTimes,
     /// What was built while pages arrived.
     pub(crate) prepared: Option<PreparedRestore>,
 }
@@ -9526,7 +9526,7 @@ fn reserve_descriptor_table() {
     }
 }
 
-/// Real time since `captured_realtime_ns`, the source's capture instant.
+/// Real time since `captured_realtime_ns`, an instant on the source.
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 fn since_capture_ns(captured_realtime_ns: u64) -> u64 {
     crate::live_migrate::realtime_ns().saturating_sub(captured_realtime_ns)
@@ -9628,7 +9628,7 @@ fn build_running_vm(
     crate::vmgenid::require_snapshot_support(&mem)?;
     let mut handoff = restored.migration.take();
     let migrating = handoff.is_some();
-    let captured_realtime_ns = handoff.as_ref().map(|inputs| inputs.captured_realtime_ns);
+    let capture_times = handoff.as_ref().map(|inputs| inputs.capture_times);
     let (prepared_kvm, mut prepared_socket) =
         match handoff.as_mut().and_then(|inputs| inputs.prepared.take()) {
             Some(PreparedRestore {
@@ -9753,8 +9753,8 @@ fn build_running_vm(
     // for interrupts). Must happen after the irqchip/PIT exist (new_with_options
     // created them) and before the vCPU runs.
     if let Some(vm_state) = restored.vm {
-        if let Some(captured) = captured_realtime_ns {
-            kvm_vm.restore_migrated_vm_state(vm_state, since_capture_ns(captured))?;
+        if let Some(times) = capture_times {
+            kvm_vm.restore_migrated_vm_state(vm_state, since_capture_ns(times.vm_ns))?;
         } else {
             kvm_vm.restore_vm_state(vm_state)?;
         }
@@ -9981,12 +9981,12 @@ fn build_running_vm(
     // A migrated guest's TSCs move forward by the blackout, all by the same
     // number of cycles. A guest whose clocksource is the TSC would otherwise
     // fall behind by the blackout on every move.
-    let tsc_advance = match captured_realtime_ns {
-        Some(captured) => {
+    let tsc_advance = match capture_times {
+        Some(times) => {
             let khz = vcpu
                 .get_tsc_khz()
                 .map_err(|error| VmmError::Kvm(format!("KVM_GET_TSC_KHZ: {error}")))?;
-            let cycles = u128::from(since_capture_ns(captured)) * u128::from(khz) / 1_000_000;
+            let cycles = u128::from(since_capture_ns(times.vcpus_ns)) * u128::from(khz) / 1_000_000;
             Some(u64::try_from(cycles).unwrap_or(u64::MAX))
         }
         None => None,

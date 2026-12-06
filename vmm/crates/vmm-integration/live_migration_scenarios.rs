@@ -415,14 +415,22 @@ fn the_guest_clock_stays_monotonic_and_close_to_the_host() {
             .unwrap()
             .as_secs_f64()
     };
+    // The guest's time minus the host's, and its uncertainty: the guest read
+    // its clock somewhere inside the round trip. The quickest of several
+    // round trips bounds it best on a busy host.
     let offset = |controller: &VmmController| {
-        let before = host_now();
-        let guest: f64 = guest_stdout(controller, "bash -c 'echo $EPOCHREALTIME'")
-            .trim()
-            .parse()
-            .unwrap();
-        let after = host_now();
-        guest - (before + after) / 2.0
+        (0..9)
+            .map(|_| {
+                let before = host_now();
+                let guest: f64 = guest_stdout(controller, "bash -c 'echo $EPOCHREALTIME'")
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let after = host_now();
+                (guest - (before + after) / 2.0, (after - before) / 2.0)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
     };
     let offset_before = offset(&source);
     guest_stdout(
@@ -444,19 +452,29 @@ fn the_guest_clock_stays_monotonic_and_close_to_the_host() {
         assert!(pair[1] >= pair[0], "guest uptime went backwards: {pair:?}");
         largest = largest.max(pair[1] - pair[0]);
     }
-    let offset_after = offset(&moved);
+    let (offset_after, error_after) = offset(&moved);
+    let clocksource = guest_stdout(
+        &moved,
+        "cat /sys/devices/system/clocksource/clocksource0/current_clocksource",
+    );
+    let (offset_before, error_before) = offset_before;
+    let moved_by = (offset_after - offset_before).abs();
     eprintln!(
-        "clock: largest guest uptime step {:.0} ms (downtime {:?}); host-guest offset {:.1} ms \
-         before, {:.1} ms after",
+        "clock: {} clocksource, largest guest uptime step {:.0} ms (downtime {:?}); \
+         host-guest offset {:.1}±{:.1} ms before, {:.1}±{:.1} ms after",
+        clocksource.trim(),
         largest * 1000.0,
         report.downtime,
         offset_before * 1000.0,
-        offset_after * 1000.0
+        error_before * 1000.0,
+        offset_after * 1000.0,
+        error_after * 1000.0
     );
     assert!(
-        (offset_after - offset_before).abs() < 0.010,
-        "the guest clock moved {:.1} ms relative to the host",
-        (offset_after - offset_before) * 1000.0
+        moved_by < 0.010 + error_before + error_after,
+        "the guest clock moved {:.1} ms relative to the host (measurement error {:.1} ms)",
+        moved_by * 1000.0,
+        (error_before + error_after) * 1000.0
     );
     moved.stop().unwrap();
 }
