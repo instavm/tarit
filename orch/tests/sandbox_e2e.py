@@ -560,7 +560,7 @@ def stage_secrets(run: Run) -> None:
     run.refused(400, "binding two secrets for one host", lambda: sbx.set_secrets([name, twin]))
     run.check(sbx.secrets() == [name], "and the binding stays as it was", sbx.secrets())
 
-    # A binding the running VM cannot take is rolled back: with the guest's
+    # A binding the running VM cannot take is not stored: with the guest's
     # /etc/hosts read-only, setting it up fails.
     lock = sbx.run("mount --bind /etc/hosts /etc/hosts && mount -o remount,bind,ro /etc/hosts")
     run.need(lock.ok, "the guest's /etc/hosts can be made read-only for the test", lock.stderr)
@@ -577,6 +577,44 @@ def stage_secrets(run: Run) -> None:
     sbx.run("umount /etc/hosts")
     run.check(sbx.set_secrets([name, side]) == sorted([name, side]), "once setup can succeed the same change applies")
     run.check(f" {side_host}" in sbx.run("cat /etc/hosts").stdout, "with the new host's entry")
+
+    # No new secret is served while its setup is still running: a FIFO where
+    # the setup script writes its temporary hosts file holds setup open until
+    # it times out, while the guest asks the proxy for the real host with the
+    # secret not yet bound, as fast as it can.
+    window = run.sandbox(secrets=[side], egress=[f"{host}:443"])
+    window_proxy = next(
+        (entry.split()[0] for entry in window.run("cat /etc/hosts").stdout.splitlines()
+         if entry.endswith(f" {side_host}")),
+        "",
+    )
+    run.need(bool(window_proxy), "a sandbox bound to another secret has its proxy", window_proxy)
+    hold = window.run(
+        "mkfifo /etc/hosts.tarit-tmp && setsid sh -c 'while [ ! -e /tmp/window.stop ]; do "
+        f"curl -sk --max-time 2 --resolve {host}:443:{window_proxy} -H \"X-Tarit-E2e: from-guest\" {url}; "
+        "echo; echo ===; done' > /tmp/window.log 2>&1 < /dev/null &"
+    )
+    run.need(hold.ok, "the guest holds setup open and asks the proxy in a loop", hold.stderr)
+    started = time.monotonic()
+    held: str | None = None
+    try:
+        window.set_secrets([side, name])
+    except TaritApiError as error:
+        held = str(error)
+    held_for = time.monotonic() - started
+    window.run("touch /tmp/window.stop; sleep 3; rm -f /etc/hosts.tarit-tmp")
+    log = window.run("cat /tmp/window.log").stdout
+    asks = log.count("===")
+    run.check(held is not None and held_for >= 10, "the change fails once setup times out",
+              f"{held!r} after {held_for:.1f}s")
+    run.check(asks >= 20, "the guest asked the proxy throughout the setup", f"{asks} requests")
+    run.check(f"tok {REDACTED}" not in log, "and never got the new secret before setup finished",
+              log[:400])
+    run.check(window.secrets() == [side], "the stored binding stays the previous one", window.secrets())
+    run.check(window.set_secrets([side, name]) == sorted([side, name]), "the same change applies once setup can run")
+    run.check(wait_for(lambda: f"tok {REDACTED}" in fetch(window).stdout, 15), "and then the secret is used")
+    window.delete()
+    run.sandboxes.remove(window)
     run.refused(
         409,
         "changing a bound secret to another bound secret's host",
