@@ -579,6 +579,9 @@ enum Cmd {
         /// Pre-copy budget before the final stop is forced.
         #[arg(long, value_name = "SECS")]
         timeout_secs: Option<u64>,
+        /// Fail, leaving the VM running here, rather than stop it longer.
+        #[arg(long, value_name = "MICROS")]
+        max_downtime_us: Option<u64>,
     },
 
     /// Wait for a VM migrating from another VMM process on this host and run
@@ -805,6 +808,7 @@ fn main() -> Result<()> {
             target_downtime_us,
             max_rounds,
             timeout_secs,
+            max_downtime_us,
         } => api_request(
             &cli.socket,
             &vmm_api::types::ApiRequest::MigrateOut {
@@ -812,6 +816,7 @@ fn main() -> Result<()> {
                 target_downtime_us,
                 max_rounds,
                 timeout_secs,
+                max_downtime_us,
             },
         ),
         Cmd::MigrateIn {

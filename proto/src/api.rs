@@ -173,6 +173,11 @@ pub enum ApiRequest {
         /// Budget for pre-copy before the final stop is forced.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
+        /// When pre-copy ends without converging and the rest would take
+        /// longer than this to send, fail instead of stopping the guest: the
+        /// VM keeps running on the source.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_downtime_us: Option<u64>,
     },
     /// Listen at `socket`, which must not exist, for one VM migrating from
     /// another VMM process on this host, and run it here. This VMM must have
@@ -280,6 +285,9 @@ pub struct MigrationStats {
     /// Source pause to the destination's answer.
     pub handover_us: u64,
     pub elapsed_us: u64,
+    /// The largest share of time the guest's vCPUs were held so pre-copy
+    /// could catch up; 0 when the guest was never slowed.
+    pub throttle_percent: u32,
 }
 
 /// What a completed live migration measured, on the destination.
@@ -973,6 +981,7 @@ mod tests {
                 target_downtime_us: None,
                 max_rounds: None,
                 timeout_secs: None,
+                max_downtime_us: None,
             } if socket == "/run/m.sock"
         ));
         let back = serde_json::to_string(&out).unwrap();
@@ -1002,6 +1011,7 @@ mod tests {
             downtime_us: 18_500,
             handover_us: 19_000,
             elapsed_us: 900_000,
+            throttle_percent: 50,
         };
         let json = serde_json::to_string(&ApiResponse::MigratedOut {
             stats: stats.clone(),

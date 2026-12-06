@@ -47,15 +47,102 @@ pub struct MigrateOutOptions {
     /// How long to wait for the destination's answer once the VM state is
     /// sent. Past it the outcome is unknown and the VM stays paused here.
     pub outcome_timeout: Duration,
+    /// Refuse to stop the guest when pre-copy ends without converging and
+    /// the rest would take longer than this to send: the VM keeps running
+    /// here and the migration fails. `None` always completes the move.
+    pub max_downtime: Option<Duration>,
 }
+
+/// Residual a migration's pre-copy aims for, as time to send it. Looser than a
+/// live snapshot's: the final stop already costs a few milliseconds to capture
+/// state and build the destination, and chasing a smaller residual only
+/// throttles guests that barely write.
+pub const DEFAULT_MIGRATION_RESIDUAL_US: u64 = 2_000;
 
 impl Default for MigrateOutOptions {
     fn default() -> Self {
         Self {
-            precopy: LiveSnapshotConfig::default(),
+            precopy: LiveSnapshotConfig {
+                target_downtime_us: DEFAULT_MIGRATION_RESIDUAL_US,
+                ..LiveSnapshotConfig::default()
+            },
             connect_timeout: Duration::from_secs(10),
             outcome_timeout: Duration::from_secs(10),
+            max_downtime: None,
         }
+    }
+}
+
+/// Auto-converge: a guest that dirties memory faster than it can be sent
+/// never converges, so the source slows it down. A thread pauses every vCPU
+/// for a share of each period, raised each round pre-copy does not converge.
+/// The guest keeps running, slower, until the rest fits the target.
+struct Throttle {
+    percent: std::sync::atomic::AtomicU32,
+    stop: std::sync::atomic::AtomicBool,
+    failed: std::sync::Mutex<Option<VmmError>>,
+}
+
+/// One throttle period. Short, so even at the maximum share the guest sees
+/// stalls of a few milliseconds rather than long ones.
+const THROTTLE_PERIOD: Duration = Duration::from_millis(5);
+/// The first round that may throttle: the bulk round and one dirty round are
+/// not evidence the guest cannot be caught up with.
+const THROTTLE_FROM_ROUND: u32 = 3;
+const THROTTLE_FIRST_PERCENT: u32 = 30;
+const THROTTLE_STEP_PERCENT: u32 = 20;
+const THROTTLE_MAX_PERCENT: u32 = 95;
+
+impl Throttle {
+    fn new() -> Self {
+        Self {
+            percent: std::sync::atomic::AtomicU32::new(0),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            failed: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn run(&self, vcpu_threads: &[&VcpuThread]) {
+        use std::sync::atomic::Ordering;
+        while !self.stop.load(Ordering::Acquire) {
+            let percent = self
+                .percent
+                .load(Ordering::Acquire)
+                .min(THROTTLE_MAX_PERCENT);
+            let paused = THROTTLE_PERIOD * percent / 100;
+            if !paused.is_zero() {
+                let outcome = VcpuPauseGuard::pause_all(vcpu_threads).and_then(|guard| {
+                    std::thread::sleep(paused);
+                    guard.resume()
+                });
+                if let Err(error) = outcome {
+                    *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    return;
+                }
+            }
+            std::thread::sleep(THROTTLE_PERIOD - paused);
+        }
+    }
+
+    /// Raise the throttle one step. Returns the new share, or `None` at the
+    /// maximum.
+    fn raise(&self) -> Option<u32> {
+        use std::sync::atomic::Ordering;
+        let current = self.percent.load(Ordering::Acquire);
+        if current >= THROTTLE_MAX_PERCENT {
+            return None;
+        }
+        let next = if current == 0 {
+            THROTTLE_FIRST_PERCENT
+        } else {
+            (current + THROTTLE_STEP_PERCENT).min(THROTTLE_MAX_PERCENT)
+        };
+        self.percent.store(next, Ordering::Release);
+        Some(next)
+    }
+
+    fn take_failure(&self) -> Option<VmmError> {
+        self.failed.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
@@ -112,6 +199,9 @@ pub struct MigrationReport {
     /// Source pause to the destination's answer arriving here.
     pub handover: Duration,
     pub elapsed: Duration,
+    /// The largest share of time the guest's vCPUs were held to let
+    /// pre-copy catch up; 0 when it was never slowed.
+    pub throttle_percent: u32,
 }
 
 fn wire(error: WireError) -> VmmError {
@@ -323,64 +413,122 @@ where
         bulk_start.elapsed()
     );
 
-    // Pre-copy rounds until the remainder fits the downtime target.
+    // Pre-copy rounds until the remainder fits the downtime target, slowing
+    // a guest that dirties memory faster than it can be sent.
     let mut rounds = 1u32;
     let mut termination = LiveSnapshotTermination::MaxRounds;
     let mut carried = DirtyBitmap::new();
-    for round in 2..=config.max_rounds.max(2) {
-        rounds = round;
-        if start.elapsed() > timeout {
-            termination = LiveSnapshotTermination::Timeout;
-            break;
-        }
-        std::thread::sleep(ROUND_IDLE_SLEEP);
-        let mut dirty = kvm_vm.read_dirty().map_err(Recovered)?;
-        dirty.merge(&mem.drain_host_dirty());
-        let since = last_read.elapsed();
-        last_read = Instant::now();
-        consumed.merge(&dirty);
-        let dirty_bytes = dirty.len() as u64 * PAGE_SIZE;
-        let projected = Duration::from_secs_f64(dirty_bytes as f64 / bandwidth.max(1) as f64);
-        if start.elapsed().saturating_add(projected) >= timeout {
-            // These bits are consumed: the final stop sends them.
-            carried.merge(&dirty);
-            termination = LiveSnapshotTermination::Timeout;
-            break;
-        }
-        let copy_start = Instant::now();
-        let sent = with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &dirty))
-            .map_err(Recovered)?;
-        sink.round_end(round).map_err(|e| Recovered(wire(e)))?;
-        bytes_sent += sent;
-        if let Some(sample) = bandwidth_sample(sent, copy_start.elapsed()) {
-            bandwidth = sample;
-        }
-        let decision = decide(
-            &PrecopyParams {
-                mem_bytes: mem.size_bytes,
-                dirty_rate_bps: dirty_rate_sample(dirty_bytes, since),
-                copy_bandwidth_bps: bandwidth.max(1),
-                target_downtime_us: config.target_downtime_us,
-                max_rounds: config.max_rounds,
-            },
-            round,
-            dirty_bytes,
-        );
-        log::info!(
-            "migrate: round {round} sent {sent} bytes for {} dirty pages: {decision:?}",
-            dirty.len()
-        );
-        match decision {
-            RoundDecision::Continue { .. } if round < config.max_rounds.max(2) => {}
-            RoundDecision::Continue { .. } => break,
-            RoundDecision::FinalStop { .. } => {
-                termination = LiveSnapshotTermination::Converged;
-                break;
+    let mut last_dirty_bytes = 0u64;
+    let throttle = Throttle::new();
+    let mut throttle_percent = 0u32;
+    let precopy = std::thread::scope(|scope| -> Result<()> {
+        let mut throttler: Option<std::thread::ScopedJoinHandle<'_, ()>> = None;
+        let result = (|| -> Result<()> {
+            for round in 2..=config.max_rounds.max(2) {
+                rounds = round;
+                if let Some(error) = throttle.take_failure() {
+                    return Err(error);
+                }
+                if start.elapsed() > timeout {
+                    termination = LiveSnapshotTermination::Timeout;
+                    return Ok(());
+                }
+                std::thread::sleep(ROUND_IDLE_SLEEP);
+                let mut dirty = kvm_vm.read_dirty()?;
+                dirty.merge(&mem.drain_host_dirty());
+                let since = last_read.elapsed();
+                last_read = Instant::now();
+                consumed.merge(&dirty);
+                let dirty_bytes = dirty.len() as u64 * PAGE_SIZE;
+                last_dirty_bytes = dirty_bytes;
+                let projected =
+                    Duration::from_secs_f64(dirty_bytes as f64 / bandwidth.max(1) as f64);
+                if start.elapsed().saturating_add(projected) >= timeout {
+                    // These bits are consumed: the final stop sends them.
+                    carried.merge(&dirty);
+                    termination = LiveSnapshotTermination::Timeout;
+                    return Ok(());
+                }
+                let copy_start = Instant::now();
+                let sent = with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &dirty))?;
+                sink.round_end(round).map_err(wire)?;
+                bytes_sent += sent;
+                if let Some(sample) = bandwidth_sample(sent, copy_start.elapsed()) {
+                    bandwidth = sample;
+                }
+                let params = PrecopyParams {
+                    mem_bytes: mem.size_bytes,
+                    dirty_rate_bps: dirty_rate_sample(dirty_bytes, since),
+                    copy_bandwidth_bps: bandwidth.max(1),
+                    target_downtime_us: config.target_downtime_us,
+                    max_rounds: config.max_rounds,
+                };
+                let decision = decide(&params, round, dirty_bytes);
+                // `decide` also stops at the round limit; only a residual
+                // that fits the target is convergence.
+                let fits = (dirty_bytes as u128).saturating_mul(1_000_000)
+                    / u128::from(params.copy_bandwidth_bps)
+                    <= u128::from(config.target_downtime_us);
+                log::info!(
+                    "migrate: round {round} sent {sent} bytes for {} dirty pages, \
+                     throttle {throttle_percent}%: {decision:?}",
+                    dirty.len()
+                );
+                if fits && matches!(decision, RoundDecision::FinalStop { .. }) {
+                    termination = LiveSnapshotTermination::Converged;
+                    return Ok(());
+                }
+                if round >= config.max_rounds.max(2) {
+                    termination = LiveSnapshotTermination::MaxRounds;
+                    return Ok(());
+                }
+                let behind = matches!(decision, RoundDecision::Diverging { .. });
+                if behind || round >= THROTTLE_FROM_ROUND {
+                    match throttle.raise() {
+                        Some(percent) => {
+                            throttle_percent = percent;
+                            if throttler.is_none() {
+                                let throttle = &throttle;
+                                throttler = Some(scope.spawn(move || throttle.run(vcpu_threads)));
+                            }
+                        }
+                        // Held as far as it goes and still behind.
+                        None if behind => {
+                            termination = LiveSnapshotTermination::Diverging;
+                            return Ok(());
+                        }
+                        None => {}
+                    }
+                }
             }
-            RoundDecision::Diverging { .. } => {
-                termination = LiveSnapshotTermination::Diverging;
-                break;
-            }
+            Ok(())
+        })();
+        throttle
+            .stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(throttler) = throttler {
+            let _ = throttler.join();
+        }
+        // A throttle pause that could not be undone fails the move.
+        match (result, throttle.take_failure()) {
+            (Err(error), _) | (Ok(()), Some(error)) => Err(error),
+            (Ok(()), None) => Ok(()),
+        }
+    });
+    precopy.map_err(Recovered)?;
+
+    // Do not stop a guest for longer than the caller allows: give up while
+    // it still runs here.
+    if let Some(limit) = options.max_downtime {
+        let projected = Duration::from_secs_f64(
+            (last_dirty_bytes + carried.len() as u64 * PAGE_SIZE) as f64 / bandwidth.max(1) as f64,
+        );
+        if termination != LiveSnapshotTermination::Converged && projected > limit {
+            return Err(Recovered(VmmError::Snapshot(format!(
+                "pre-copy did not converge ({termination:?}, throttle {throttle_percent}%): \
+                 the rest would take about {projected:?} to send, over the {limit:?} limit; \
+                 the VM keeps running here"
+            ))));
         }
     }
 
@@ -439,6 +587,7 @@ where
                 downtime: Duration::from_nanos(resumed_at_ns.saturating_sub(paused_at_ns)),
                 handover,
                 elapsed: start.elapsed(),
+                throttle_percent,
             };
             log::info!(
                 "migrate: handed over after {rounds} rounds, {residual_pages} residual pages, \

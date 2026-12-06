@@ -311,12 +311,14 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             target_downtime_us,
             max_rounds,
             timeout_secs,
+            max_downtime_us,
         } => migrate_out(
             controller,
             &socket,
             target_downtime_us,
             max_rounds,
             timeout_secs,
+            max_downtime_us,
         ),
         ApiRequest::MigrateIn {
             socket,
@@ -446,9 +448,13 @@ fn migrate_out(
     target_downtime_us: Option<u64>,
     max_rounds: Option<u32>,
     timeout_secs: Option<u64>,
+    max_downtime_us: Option<u64>,
 ) -> ApiResponse {
     use vmm_core::live_migrate::{MigrateOutError, MigrateOutOptions};
-    let mut options = MigrateOutOptions::default();
+    let mut options = MigrateOutOptions {
+        max_downtime: max_downtime_us.map(Duration::from_micros),
+        ..MigrateOutOptions::default()
+    };
     if let Some(target) = target_downtime_us {
         options.precopy.target_downtime_us = target;
     }
@@ -469,6 +475,7 @@ fn migrate_out(
                 downtime_us: micros(report.downtime),
                 handover_us: micros(report.handover),
                 elapsed_us: micros(report.elapsed),
+                throttle_percent: report.throttle_percent,
             },
         },
         Err(MigrateOutError::Recovered(error)) => error_response(error),
@@ -506,6 +513,7 @@ fn migrate_out(
     _target_downtime_us: Option<u64>,
     _max_rounds: Option<u32>,
     _timeout_secs: Option<u64>,
+    _max_downtime_us: Option<u64>,
 ) -> ApiResponse {
     ApiResponse::Err {
         msg: "live migration requires the Linux x86_64 boot feature".into(),
