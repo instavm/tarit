@@ -225,6 +225,66 @@ fn is_zero(bytes: &[u8]) -> bool {
 
 type Sink<'a> = FrameWriter<BufWriter<&'a UnixStream>>;
 
+/// The source's page stream. Dropping it discards whatever is still buffered
+/// and shuts the socket's write side: once the source stops sending, no byte
+/// may reach the destination later, above all not the rest of a VM state
+/// whose send failed. A plain `BufWriter` would retry its buffer on drop,
+/// after the source had resumed the VM, and a destination that was only slow
+/// could then complete the state and start a second copy.
+///
+/// A failed send therefore leaves an incomplete frame: the write that failed
+/// accepted none of its bytes, and the rest are dropped here. The destination
+/// cannot start the VM from it.
+struct Outbound<'a> {
+    writer: Option<Sink<'a>>,
+    stream: &'a UnixStream,
+}
+
+impl<'a> Outbound<'a> {
+    fn new(stream: &'a UnixStream) -> Self {
+        Self {
+            writer: Some(FrameWriter::new(BufWriter::with_capacity(
+                STREAM_BUFFER,
+                stream,
+            ))),
+            stream,
+        }
+    }
+}
+
+impl<'a> std::ops::Deref for Outbound<'a> {
+    type Target = Sink<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.writer.as_ref().expect("open until dropped")
+    }
+}
+
+impl std::ops::DerefMut for Outbound<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.writer.as_mut().expect("open until dropped")
+    }
+}
+
+impl Drop for Outbound<'_> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            // into_parts hands back the buffer without writing it.
+            let (_stream, _unsent) = writer.into_inner().into_parts();
+        }
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+pub(crate) fn inject_failure(phase: &str) -> bool {
+    std::env::var_os("TARIT_TEST_MIGRATION_FAIL").as_deref() == Some(std::ffi::OsStr::new(phase))
+}
+
+#[cfg(not(feature = "test-failpoints"))]
+pub(crate) fn inject_failure(_phase: &str) -> bool {
+    false
+}
+
 /// Send `[start, end)` of guest RAM. With `skip_zero`, all-zero pages are
 /// left out: the destination's memory starts zeroed, and a page written
 /// later is in the dirty log. Returns the bytes sent.
@@ -376,7 +436,7 @@ where
     // gives the VM back.
     let _ = stream.set_write_timeout(Some(timeout.max(Duration::from_secs(1))));
     let _ = stream.set_read_timeout(Some(options.outcome_timeout));
-    let mut sink = FrameWriter::new(BufWriter::with_capacity(STREAM_BUFFER, stream));
+    let mut sink = Outbound::new(stream);
     let mut source = FrameReader::new(BufReader::new(stream));
 
     sink.hello(hello).map_err(|e| Recovered(wire(e)))?;
@@ -567,13 +627,23 @@ where
         consumed.merge(&residual);
         let sent = with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &residual))?;
         let state = capture_state()?;
+        if inject_failure("final_send_buffered") {
+            sink.state_unflushed(realtime_ns(), &state).map_err(wire)?;
+            return Err(VmmError::Snapshot(
+                "injected failure with the state still buffered".into(),
+            ));
+        }
         sink.state(realtime_ns(), &state).map_err(wire)?;
         Ok((residual.len() as u64, sent, state.len() as u64))
     })();
     let (residual_pages, residual_bytes, state_bytes) = match sent_final {
         Ok(sent) => sent,
-        // The state never left in full: the destination cannot start the VM.
-        Err(error) => return Err(give_back(error, io, vcpus)),
+        // The state never left in full, and dropping the stream makes sure
+        // the rest never does: the destination cannot start the VM.
+        Err(error) => {
+            drop(sink);
+            return Err(give_back(error, io, vcpus));
+        }
     };
     bytes_sent += residual_bytes;
     let state_sent = paused_at.elapsed();

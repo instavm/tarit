@@ -165,10 +165,22 @@ impl<W: Write> FrameWriter<W> {
     /// The VM state, with the source's `CLOCK_REALTIME` when it was captured
     /// so the destination can advance the guest's clocks over the blackout.
     pub fn state(&mut self, captured_realtime_ns: u64, blob: &[u8]) -> Result<(), WireError> {
+        self.state_unflushed(captured_realtime_ns, blob)?;
+        self.inner.flush()?;
+        Ok(())
+    }
+
+    /// [`Self::state`] left in the writer's buffer. A failure injected after
+    /// this reproduces a send that failed with the state still buffered.
+    #[doc(hidden)]
+    pub fn state_unflushed(
+        &mut self,
+        captured_realtime_ns: u64,
+        blob: &[u8],
+    ) -> Result<(), WireError> {
         self.header(TAG_STATE, 8 + blob.len())?;
         self.inner.write_all(&captured_realtime_ns.to_le_bytes())?;
         self.inner.write_all(blob)?;
-        self.inner.flush()?;
         Ok(())
     }
 
