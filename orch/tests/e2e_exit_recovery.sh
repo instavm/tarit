@@ -5,10 +5,11 @@
 #
 #   1. with an exit address that is not on the uplink, taritd refuses to
 #      start, and the recovered VM sends nothing meanwhile;
-#   2. with the exit removed from the configuration, taritd starts and the
-#      VM sends nothing, directly or otherwise;
-#   3. hibernated, given the default exit and resumed, it leaves from the
-#      host's default address.
+#   2. with the exit removed from the configuration while the VM still uses
+#      it, taritd refuses to start, names the VM, and the VM sends nothing;
+#   3. with the exit configured again the VM runs on; moved to the default
+#      exit, it leaves from the host's address, and taritd then starts
+#      without the exit.
 #
 # What leaves the host is read on the uplink with tcpdump.
 #
@@ -186,27 +187,33 @@ sources=$(syn_sources "$ADDRESS" 6)
   check fail "and the recovered VM sends nothing meanwhile" "$sources"
 
 echo "== restart with exit second removed from the configuration"
-start_taritd "" || fail "taritd did not start without exits"
-wait_status running && check ok "the VM is recovered" || check fail "the VM is recovered"
+if start_taritd ""; then
+  check fail "taritd refuses to start while a running VM uses a removed exit" "it started"
+  stop_taritd
+else
+  check ok "taritd refuses to start while a running VM uses a removed exit"
+fi
+grep -q "running VMs leave from egress exit addresses no longer in TARIT_EGRESS_EXITS: VM $VM" "$DIR/taritd.log" &&
+  check ok "and names the VM" || check fail "and names the VM" "$(tail -3 "$DIR/taritd.log")"
 sources=$(syn_sources "$ADDRESS" 6)
-[ -z "$sources" ] && check ok "it sends nothing while its exit is gone" ||
-  check fail "it sends nothing while its exit is gone" "$sources"
-put=$(api PUT "/v1/vms/$VM/egress-exit" '{"exit":"second"}')
-[ "$(status_of "$put")" = 400 ] && check ok "the missing exit cannot be chosen again" ||
-  check fail "the missing exit cannot be chosen again" "$put"
+[ -z "$sources" ] && check ok "the VM sends nothing meanwhile" || check fail "the VM sends nothing meanwhile" "$sources"
 
-echo "== hibernate, the default exit, resume"
-hibernated=$(api POST "/v1/vms/$VM/hibernate")
-[ "$(status_of "$hibernated")" = 200 ] || check fail "hibernate" "$hibernated"
+echo "== the exit configured again, the VM moved to the default, the exit removed"
+start_taritd "second=$EXIT" || fail "taritd did not start with the exit back"
+wait_status running && check ok "the VM is recovered, still running" || check fail "the VM is recovered, still running"
+sources=$(syn_sources "$ADDRESS" 6)
+[ "$sources" = "$EXIT" ] && check ok "it leaves from the exit again" || check fail "it leaves from the exit again" "$sources"
 put=$(api PUT "/v1/vms/$VM/egress-exit" '{"exit":null}')
-[ "$(status_of "$put")" = 200 ] && check ok "a hibernated VM can be given the default" ||
-  check fail "a hibernated VM can be given the default" "$put"
-resumed=$(api POST "/v1/vms/$VM/resume")
-[ "$(status_of "$resumed")" = 200 ] || check fail "resume" "$resumed"
-wait_status running || check fail "the VM runs again"
+[ "$(status_of "$put")" = 200 ] && check ok "it is moved to the default while running" ||
+  check fail "it is moved to the default while running" "$put"
+stop_taritd
+start_taritd "" && check ok "taritd starts without the exit once no running VM uses it" ||
+  check fail "taritd starts without the exit once no running VM uses it" "$(tail -3 "$DIR/taritd.log")"
+[ -n "$TARITD_PID" ] || start_taritd "second=$EXIT" || fail "taritd did not start"
+wait_status running && check ok "the VM keeps running" || check fail "the VM keeps running"
 sources=$(syn_sources "$ADDRESS" 8)
-[ "$sources" = "$DEFAULT" ] && check ok "it leaves from the host's default address" ||
-  check fail "it leaves from the host's default address" "$sources"
+[ "$sources" = "$DEFAULT" ] && check ok "and leaves from the host's default address" ||
+  check fail "and leaves from the host's default address" "$sources"
 
 deleted=$(api DELETE "/v1/vms/$VM")
 [ "$(status_of "$deleted")" = 204 ] && VM=""

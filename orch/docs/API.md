@@ -1472,9 +1472,11 @@ api -X PUT -d '{"exit":null}' "$TARIT_URL/v1/vms/$VM/egress-exit"   # back to th
   checks it while the networks of VMs that survived the restart are still
   contained, so none of them forwards meanwhile. A VM that names an exit the
   node no longer has gets no network, rather than the default address, until
-  it is given an exit the node has. One that was running when its exit was
-  removed loses its network at the restart: hibernate it, give it an exit or
-  the default with `PUT /v1/vms/{id}/egress-exit`, and resume it.
+  it is given an exit the node has. taritd also refuses to start while a VM
+  that survived the restart still leaves from an exit removed from the
+  configuration, and names it: its network and every other stays contained
+  and nothing is stopped. Configure the exit again, move the VM to another
+  exit or the default (or hibernate it), then remove the exit.
   `orch/tests/e2e_exit_recovery.sh` checks this on KVM.
 - Names are 1-32 lower-case letters, digits and `-`. Exits are per node, and
   requests for a VM on another node get `409`.

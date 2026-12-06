@@ -273,15 +273,22 @@ impl NetProvisioner {
                 error,
             ));
         }
-        // A recovered network that leaves from an address no exit names any
-        // more stays without a network: its TAP goes, and it gets one again
-        // only once given an exit that exists. Nothing it sends, directly or
-        // through the egress proxy on that TAP, leaves meanwhile.
+        // A VM that survived the restart and leaves from an address no exit
+        // names any more cannot be served: startup stops here, with every
+        // recovered network still contained, and names the VMs. Nothing they
+        // send leaves, directly or through the egress proxy, and none of them
+        // is stopped; the operator configures the exit again and moves them.
         let configured = egress_exits.values().copied().collect::<HashSet<_>>();
-        let mut released = Vec::with_capacity(recovered_allocations.len());
+        let mut orphaned = Vec::new();
         for alloc in &recovered_allocations {
-            let exit = match provisioner.egress_policy_for(alloc) {
-                Ok(policy) => policy.exit,
+            match provisioner.egress_policy_for(alloc) {
+                Ok(policy) => {
+                    if let Some(address) =
+                        policy.exit.filter(|address| !configured.contains(address))
+                    {
+                        orphaned.push(format!("VM {} on {address}", alloc.vm_id));
+                    }
+                }
                 Err(error) => {
                     return Err(provisioner.recovery_failure_after_cleanup(
                         &recovered_allocations,
@@ -289,24 +296,22 @@ impl NetProvisioner {
                         error,
                     ));
                 }
-            };
-            match exit {
-                Some(address) if !configured.contains(&address) => {
-                    tracing::warn!(vm = %alloc.vm_id, %address,
-                        "recovered VM leaves from an egress exit no longer configured; it has no network until given an existing exit");
-                    if let Err(error) = provisioner.quarantine_allocation(alloc) {
-                        return Err(provisioner.recovery_failure_after_cleanup(
-                            &recovered_allocations,
-                            "contain a recovered network whose egress exit is gone",
-                            error,
-                        ));
-                    }
-                    provisioner.block_exit(alloc.vm_id);
-                }
-                _ => released.push(alloc.clone()),
             }
         }
-        if let Err(error) = provisioner.delete_recovery_quarantine_atomically(&released) {
+        if !orphaned.is_empty() {
+            return Err(provisioner.recovery_failure_after_cleanup(
+                &recovered_allocations,
+                "check the egress exits of running VMs before quarantine release",
+                OrchError::Internal(format!(
+                    "running VMs leave from egress exit addresses no longer in TARIT_EGRESS_EXITS: {}; \
+                     configure those exits again, give the VMs another exit or the default \
+                     (PUT /v1/vms/{{id}}/egress-exit) or hibernate them, then remove the exits",
+                    orphaned.join(", ")
+                )),
+            ));
+        }
+        let released = &recovered_allocations;
+        if let Err(error) = provisioner.delete_recovery_quarantine_atomically(released) {
             return Err(provisioner.recovery_failure_after_cleanup(
                 &recovered_allocations,
                 "release recovered allocation quarantine",
