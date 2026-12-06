@@ -443,6 +443,12 @@ pub(crate) fn inherit_credentials(
     if source_owner != child_owner {
         return Ok(());
     }
+    #[cfg(feature = "test-failpoints")]
+    if std::env::var_os("TARIT_TEST_FORK_INHERIT_FAIL").is_some() {
+        return Err(OrchError::Internal(
+            "test failpoint: the fork child's secret bindings were not stored".into(),
+        ));
+    }
     let child = crate::ops::get_local(state, child_id)?;
     let store = state
         .store

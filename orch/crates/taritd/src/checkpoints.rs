@@ -17,8 +17,8 @@ use tarit_types::{
 use uuid::Uuid;
 
 use crate::api::{
-    delete_owned_vm, ensure_vm_access, ensure_vm_ancestry_owner, inherit_source_egress,
-    release_vm_quota, reserve_vm_quota, ApiError, AppState, PublicSnapshot,
+    delete_owned_vm, ensure_vm_access, ensure_vm_ancestry_owner, release_vm_quota,
+    reserve_vm_quota, ApiError, AppState, PublicSnapshot,
 };
 use crate::audit;
 use crate::cluster::{self, Owner};
@@ -251,9 +251,12 @@ async fn fork_many_reserved(
         }
     }
     if failure.is_none() {
-        // A fork can reach exactly what its source could.
+        // A child is its source's copy in everything the source has, or the
+        // fork fails and no child is left: the same rule as a single fork.
         for vm in &vms {
-            if let Err(error) = inherit_source_egress(state, identity, source.id, vm.id).await {
+            if let Err(error) =
+                crate::api::inherit_fork_bindings(state, identity, source, true, vm.id).await
+            {
                 failure = Some(error);
                 break;
             }
@@ -268,62 +271,6 @@ async fn fork_many_reserved(
         }
         discard_fork_snapshot(state, &snapshot).await;
         return Err(error);
-    }
-    if let Some(source_owner) = source.owner_key.as_deref() {
-        for vm in &vms {
-            if let Err(error) = crate::idle::inherit_idle_timeout(
-                state,
-                source.id,
-                source_owner,
-                vm.id,
-                &identity.tenant,
-            ) {
-                tracing::warn!(vm = %vm.id, %error,
-                    "fork child did not inherit its source's idle timeout");
-            }
-            if let Err(error) = crate::egress_proxy::inherit_credentials(
-                state,
-                source.id,
-                source_owner,
-                vm.id,
-                &identity.tenant,
-            ) {
-                tracing::warn!(vm = %vm.id, %error,
-                    "fork child did not inherit its source's credentials");
-            }
-            if let Err(error) = crate::egress_exits::inherit(
-                state,
-                source.id,
-                source_owner,
-                vm.id,
-                &identity.tenant,
-            )
-            .await
-            {
-                tracing::warn!(vm = %vm.id, %error,
-                    "fork child did not inherit its source's egress exit");
-            }
-            if let Err(error) =
-                crate::vm_env::inherit(state, source.id, source_owner, vm.id, &identity.tenant)
-                    .await
-            {
-                tracing::warn!(vm = %vm.id, %error,
-                    "fork child did not inherit its source's environment");
-            }
-            if let Err(error) =
-                crate::labels::inherit(state, source.id, source_owner, vm.id, &identity.tenant)
-                    .await
-            {
-                tracing::warn!(vm = %vm.id, %error,
-                    "fork child did not inherit its source's labels");
-            }
-            if let Err(error) =
-                crate::recordings::inherit(state, source.id, source_owner, vm.id, &identity.tenant)
-            {
-                tracing::warn!(vm = %vm.id, %error,
-                    "fork child did not inherit its source's recording");
-            }
-        }
     }
     // Each child holds what it needs of the snapshot open, so the snapshot
     // can go once they run. Deleting it moves the children, and the source,

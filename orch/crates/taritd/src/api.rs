@@ -2374,8 +2374,9 @@ async fn apply_create_egress(
 /// fork commits, so a committed fork has all of it, and again for a child
 /// that exists but whose fork never committed: until then the child was never
 /// handed to anyone, so setting it again from the source changes nothing a
-/// caller chose. The policy and the exit decide what the child can reach and
-/// from which address, so either failing fails the fork.
+/// caller chose. Any of them failing fails the fork: a child is the source's
+/// copy, and one that differs from it in what it may reach, what it is sent,
+/// or how it is kept must not be handed over as one.
 async fn inherit_fork_settings(
     state: &AppState,
     identity: &ApiIdentity,
@@ -2383,59 +2384,41 @@ async fn inherit_fork_settings(
     source_is_local: bool,
     child_id: Uuid,
 ) -> Result<(), OrchError> {
-    let source_id = source.id;
-    inherit_source_egress(state, identity, source_id, child_id).await?;
-    if let (true, Some(source_owner)) = (source_is_local, source.owner_key.as_deref()) {
-        crate::egress_exits::inherit(state, source_id, source_owner, child_id, &identity.tenant)
-            .await?;
-        if let Err(error) = crate::idle::inherit_idle_timeout(
-            state,
-            source_id,
-            source_owner,
-            child_id,
-            &identity.tenant,
-        ) {
-            tracing::warn!(vm = %child_id, %error,
-                "fork child did not inherit its source's idle timeout");
-        }
-        if let Err(error) = crate::egress_proxy::inherit_credentials(
-            state,
-            source_id,
-            source_owner,
-            child_id,
-            &identity.tenant,
-        ) {
-            tracing::warn!(vm = %child_id, %error,
-                "fork child did not inherit its source's credentials");
-        }
-    }
-    // The environment, labels and recording come from the fleet when the
-    // source runs on another node.
-    if let Some(source_owner) = source.owner_key.as_deref() {
-        if let Err(error) =
-            crate::vm_env::inherit(state, source_id, source_owner, child_id, &identity.tenant).await
-        {
-            tracing::warn!(vm = %child_id, %error,
-                "fork child did not inherit its source's environment");
-        }
-        if let Err(error) =
-            crate::labels::inherit(state, source_id, source_owner, child_id, &identity.tenant).await
-        {
-            tracing::warn!(vm = %child_id, %error,
-                "fork child did not inherit its source's labels");
-        }
-        if let Err(error) =
-            crate::recordings::inherit(state, source_id, source_owner, child_id, &identity.tenant)
-        {
-            tracing::warn!(vm = %child_id, %error,
-                "fork child did not inherit its source's recording");
-        }
-    }
+    inherit_fork_bindings(state, identity, source, source_is_local, child_id).await?;
     // The child descends from whatever snapshot its source did.
     if source_is_local {
         if let Some(head) = ops::snapshot_head_local(state, source)? {
             ops::set_snapshot_head_local(state, child_id, &identity.tenant, Some(head));
         }
+    }
+    Ok(())
+}
+
+/// Everything of [`inherit_fork_settings`] but the snapshot head, which a
+/// multi-fork sets from its own capture. Each step returns `Ok` when the
+/// source has nothing to give, so a child of a source that is gone keeps
+/// what it has.
+pub(crate) async fn inherit_fork_bindings(
+    state: &AppState,
+    identity: &ApiIdentity,
+    source: &VmRecord,
+    source_is_local: bool,
+    child_id: Uuid,
+) -> Result<(), OrchError> {
+    let source_id = source.id;
+    let tenant = &identity.tenant;
+    inherit_source_egress(state, identity, source_id, child_id).await?;
+    if let (true, Some(source_owner)) = (source_is_local, source.owner_key.as_deref()) {
+        crate::egress_exits::inherit(state, source_id, source_owner, child_id, tenant).await?;
+        crate::idle::inherit_idle_timeout(state, source_id, source_owner, child_id, tenant)?;
+        crate::egress_proxy::inherit_credentials(state, source_id, source_owner, child_id, tenant)?;
+    }
+    // The environment, labels and recording come from the fleet when the
+    // source runs on another node.
+    if let Some(source_owner) = source.owner_key.as_deref() {
+        crate::vm_env::inherit(state, source_id, source_owner, child_id, tenant).await?;
+        crate::labels::inherit(state, source_id, source_owner, child_id, tenant).await?;
+        crate::recordings::inherit(state, source_id, source_owner, child_id, tenant)?;
     }
     Ok(())
 }
@@ -2546,7 +2529,7 @@ pub(crate) async fn finish_interrupted_forks(state: &AppState) {
     }
 }
 
-pub(crate) async fn inherit_source_egress(
+async fn inherit_source_egress(
     state: &AppState,
     identity: &ApiIdentity,
     source_id: Uuid,
@@ -9936,5 +9919,77 @@ pub(crate) mod tests {
         assert!(detail.contains(&format!("share_id={share_id}")));
         assert!(detail.contains(&format!("guest_port={guest_port}")));
         assert!(detail.contains(&format!("visibility={visibility}")));
+    }
+
+    /// A fork child's secret bindings are part of the fork, like its egress
+    /// policy and exit: a child that cannot take them fails the inheritance,
+    /// so the fork is not committed and the caller removes the child. The
+    /// child here is missing from the store, as after a delete that won the
+    /// race, so storing its bindings fails.
+    #[test]
+    fn a_fork_child_that_cannot_take_its_sources_secrets_fails_the_fork() {
+        let state = test_state();
+        let identity = ApiIdentity {
+            tenant: "tenant-a".into(),
+            role: ApiRole::User,
+            max_vms: None,
+            api_key_id: "key-a".into(),
+        };
+        let source = Uuid::new_v4();
+        insert_vm(&state, source, "tenant-a", VmStatus::Running);
+        let created_at = ops::get_local(&state, source).unwrap().created_at;
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_vm_credentials(
+                "tenant-a",
+                source,
+                created_at,
+                &["llm".into()],
+                Timestamp::now(),
+            )
+            .unwrap();
+        let source_record = ops::get_local(&state, source).unwrap();
+        let runtime = test_runtime();
+
+        // Control: a child that exists takes the binding.
+        let child = Uuid::new_v4();
+        insert_vm(&state, child, "tenant-a", VmStatus::Running);
+        runtime
+            .block_on(inherit_fork_settings(
+                &state,
+                &identity,
+                &source_record,
+                true,
+                child,
+            ))
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_vm_credentials("tenant-a", child)
+                .unwrap(),
+            ["llm"]
+        );
+
+        // The child is known to the node but its row is gone.
+        let orphan = Uuid::new_v4();
+        let mut record = ops::get_local(&state, child).unwrap();
+        record.id = orphan;
+        state.vm_cache.write().unwrap().insert(orphan, record);
+        let inherited = runtime.block_on(inherit_fork_settings(
+            &state,
+            &identity,
+            &source_record,
+            true,
+            orphan,
+        ));
+        assert!(
+            inherited.is_err(),
+            "a child without its source's secrets was handed over: {inherited:?}"
+        );
     }
 }
