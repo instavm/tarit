@@ -38,6 +38,10 @@ pub struct VmStatus {
     /// resumes or stops it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub migration_outcome_unknown: bool,
+    /// The migration whose outcome is unknown: the id to fence on its
+    /// destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_id: Option<u64>,
 }
 
 impl VmState {

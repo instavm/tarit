@@ -462,14 +462,57 @@ pub struct VmmController {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MigrationMark {
     None,
-    /// Destination: receiving; no vCPU has run here.
-    Receiving,
-    /// Destination: the vCPUs were released here (or about to be), so the VM
-    /// ran here even if it no longer does. Published before the release.
-    StartedHere,
-    /// Source: the state was sent and no answer came. The VM is paused here
-    /// and may run on the destination.
-    OutcomeUnknown,
+    /// Destination: receiving migration `id` (0 until its hello is read);
+    /// no vCPU has run here.
+    Receiving {
+        id: u64,
+        secret: [u8; 16],
+    },
+    /// Destination: the vCPUs of migration `id` were released here (or about
+    /// to be), so the VM ran here even if it no longer does. Published before
+    /// the release, by the same lock that refuses a fenced migration.
+    StartedHere {
+        id: u64,
+    },
+    /// Destination: migration `id` crossed cutover and the VM runs here.
+    Completed {
+        id: u64,
+    },
+    /// Destination: migration `id` was fenced before it started here and
+    /// never will. Its secret is the source's proof of that.
+    Aborted {
+        id: u64,
+        secret: [u8; 16],
+    },
+    /// Source: the state of migration `id` was sent and no answer came. The
+    /// VM is paused here and may have run on the destination.
+    OutcomeUnknown {
+        id: u64,
+        secret: [u8; 16],
+    },
+}
+
+#[cfg_attr(
+    not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")),
+    allow(dead_code)
+)]
+fn hex16(bytes: &[u8; 16]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg_attr(
+    not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")),
+    allow(dead_code)
+)]
+fn parse_hex16(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 #[cfg_attr(
@@ -1774,8 +1817,17 @@ impl VmmController {
         // Uppers whose cleanup this side hands over, filled in below.
         let mut handed_uppers: Vec<PathBuf> = Vec::new();
 
+        // Names this migration, and proves later, if the outcome is unknown,
+        // that the destination fenced it before starting the VM.
+        let mut secret = [0u8; 16];
+        let mut id_bytes = [0u8; 8];
+        let identity = crate::vmgenid::fill_random(&mut secret)
+            .and_then(|()| crate::vmgenid::fill_random(&mut id_bytes));
+        let migration_id = u64::from_le_bytes(id_bytes).max(1);
+
         // Connect and hand the devices over while the guest runs.
         let prepared = (|| -> Result<_> {
+            identity?;
             let hello = vmm_migration::negotiation::NegotiationRequest {
                 protocol_version: vmm_migration::negotiation::SUPPORTED_PROTOCOL_VERSION,
                 vmm_version: env!("CARGO_PKG_VERSION").into(),
@@ -1800,6 +1852,8 @@ impl VmmController {
                     .memory
                     .boot_size_mib
                     .map(|mib| mib * crate::config::MIB),
+                migration_id,
+                resume_secret: hex16(&secret),
             };
             let mut files = Vec::new();
             let mut volumes = Vec::new();
@@ -1917,8 +1971,12 @@ impl VmmController {
         // Dropping a stale `RunningVm` stops its vCPU and I/O threads.
         drop(reclaimed);
         if matches!(result, Err(MigrateOutError::Unknown(_))) {
-            // Only resolve_migration may run this VM again.
-            self.set_migration_mark(MigrationMark::OutcomeUnknown);
+            // Only resolve_migration may run this VM again, and only on the
+            // destination's proof that it never started it.
+            self.set_migration_mark(MigrationMark::OutcomeUnknown {
+                id: migration_id,
+                secret,
+            });
         }
         result
     }
@@ -1938,10 +1996,14 @@ impl VmmController {
                 "VM already exists (1:1 model — stop first)".into(),
             ));
         }
-        self.set_migration_mark(MigrationMark::Receiving);
+        self.set_migration_mark(MigrationMark::Receiving {
+            id: 0,
+            secret: [0; 16],
+        });
         let result = self.receive_migration(socket_path, accept_timeout);
-        // Failed before any vCPU ran here: nothing of the VM ever was.
-        if result.is_err() && self.migration_mark() == MigrationMark::Receiving {
+        // Failed before any vCPU ran here: nothing of the VM ever was. A
+        // fenced migration keeps its record, so the fence can be asked again.
+        if result.is_err() && matches!(self.migration_mark(), MigrationMark::Receiving { .. }) {
             self.set_migration_mark(MigrationMark::None);
         }
         result
@@ -1968,6 +2030,11 @@ impl VmmController {
             received,
             mut answer,
         } = crate::live_migrate::receive(&stream, IDLE_TIMEOUT, |hello| {
+            // From here the migration has a name a fence can match.
+            self.set_migration_mark(MigrationMark::Receiving {
+                id: hello.migration_id,
+                secret: parse_hex16(&hello.resume_secret).unwrap_or([0; 16]),
+            });
             let size = match hello.memory_bytes {
                 0 => hello.ram_mib * crate::config::MIB,
                 bytes => bytes,
@@ -2045,7 +2112,7 @@ impl VmmController {
             start,
             Some(&migration),
         );
-        let started_here = self.migration_mark() == MigrationMark::StartedHere;
+        let started_here = matches!(self.migration_mark(), MigrationMark::StartedHere { .. });
         let Rebuilt {
             config,
             state_blob,
@@ -2065,6 +2132,13 @@ impl VmmController {
             }
         };
         if crate::live_migrate::inject_failure("after_start") {
+            // Let the guest run, and write its disk, before failing.
+            if let Some(ms) = std::env::var("TARIT_TEST_MIGRATION_FAIL_AFTER_MS")
+                .ok()
+                .and_then(|ms| ms.parse().ok())
+            {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
             // Dropping `running` stops the VM that ran here.
             drop(running);
             return Err(VmmError::MigrationRanHere(
@@ -2113,8 +2187,11 @@ impl VmmController {
                 "migrate: the source did not take the answer ({error}); it stays paused while the VM runs here"
             );
         }
-        // An ordinary running VM from here.
-        self.set_migration_mark(MigrationMark::None);
+        // An ordinary running VM from here; a fence for this migration is
+        // still told it ran here.
+        if let MigrationMark::StartedHere { id } = self.migration_mark() {
+            self.set_migration_mark(MigrationMark::Completed { id });
+        }
         // The uppers whose cleanup was handed over are this side's to remove
         // when the VM stops. A path that no longer names the file handed over
         // is left alone.
@@ -2137,17 +2214,36 @@ impl VmmController {
     /// the caller knows whether the destination runs the VM: `keep_here`
     /// resumes it here (the destination does not run it); otherwise it is
     /// stopped here for good (the destination does).
+    ///
+    /// Resuming here needs `proof`: what [`Self::fence_migration`] on the
+    /// destination returned for this migration. It is a secret only the two
+    /// VMMs know, which the destination gives out only after fencing a
+    /// migration that never started there. A destination that ran the VM,
+    /// even briefly, may have written its disk, so the old RAM here no longer
+    /// matches it; without the proof the VM can only be stopped.
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-    pub fn resolve_migration(&self, keep_here: bool) -> Result<()> {
+    pub fn resolve_migration(&self, keep_here: bool, proof: Option<&str>) -> Result<()> {
         let _lifecycle = self.begin_lifecycle(if keep_here {
             LifecycleOp::Resume
         } else {
             LifecycleOp::Stop
         })?;
-        if self.migration_mark() != MigrationMark::OutcomeUnknown {
+        let MigrationMark::OutcomeUnknown { id, secret } = self.migration_mark() else {
             return Err(VmmError::InvalidConfig(
                 "no migration with an unknown outcome to resolve".into(),
             ));
+        };
+        if keep_here {
+            let proven = proof
+                .and_then(parse_hex16)
+                .is_some_and(|proof| constant_time_ascii_eq(&proof, &secret));
+            if !proven {
+                return Err(VmmError::MigrationOutcomeUnknown(format!(
+                    "resuming here needs the destination's proof that migration {id} never \
+                     started there (fence_migration on the destination); without it the VM \
+                     can only be stopped here"
+                )));
+            }
         }
         let mut slot = self.lock();
         let vm = slot
@@ -2162,10 +2258,44 @@ impl VmmController {
         drop(slot);
         self.set_migration_mark(MigrationMark::None);
         log::info!(
-            "migrate: unknown outcome resolved: the VM {} here",
+            "migrate: unknown outcome of migration {id} resolved: the VM {} here",
             if keep_here { "runs" } else { "stopped" }
         );
         Ok(())
+    }
+
+    /// On a destination: make sure migration `id` never starts here, and
+    /// return the proof the source needs to resume it in place. Refused when
+    /// the VM already started here, and when this VMM has no record of the
+    /// migration (for one, if it restarted): then nothing proves it never ran.
+    /// Answered at once, even while the migration is still being received.
+    pub fn fence_migration(&self, id: u64) -> Result<String> {
+        let mut mark = self.migration.lock().unwrap_or_else(|e| e.into_inner());
+        match *mark {
+            MigrationMark::Receiving {
+                id: current,
+                secret,
+            } if current == id && id != 0 => {
+                *mark = MigrationMark::Aborted { id, secret };
+                log::warn!("migrate: migration {id} fenced before it started here");
+                Ok(hex16(&secret))
+            }
+            MigrationMark::Aborted {
+                id: current,
+                secret,
+            } if current == id => Ok(hex16(&secret)),
+            MigrationMark::StartedHere { id: current }
+            | MigrationMark::Completed { id: current }
+                if current == id =>
+            {
+                Err(VmmError::MigrationRanHere(format!(
+                    "migration {id} started here; its source must not resume"
+                )))
+            }
+            _ => Err(VmmError::InvalidConfig(format!(
+                "this VMM has no record of migration {id}, so nothing proves it never ran here"
+            ))),
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
@@ -2899,7 +3029,7 @@ impl VmmController {
 
     pub fn resume(&self) -> Result<()> {
         let _lifecycle = self.begin_lifecycle(LifecycleOp::Resume)?;
-        if self.migration_mark() == MigrationMark::OutcomeUnknown {
+        if matches!(self.migration_mark(), MigrationMark::OutcomeUnknown { .. }) {
             return Err(VmmError::MigrationOutcomeUnknown(
                 "this VM's state went to a migration destination that did not answer; it may run \
                  there. Find out, then resolve the migration to resume it here or stop it"
@@ -2940,13 +3070,17 @@ impl VmmController {
         let mark = self.migration_mark();
         let mut slot = self.lock();
         let vm = slot.as_mut().ok_or_else(|| match mark {
-            MigrationMark::Receiving => VmmError::MigrationInProgress(
-                "a VM is migrating here; none of its vCPUs has run here".into(),
-            ),
-            MigrationMark::StartedHere => VmmError::MigrationRanHere(
-                "a migrated VM's vCPUs were released here; it ran here even if it no longer does"
-                    .into(),
-            ),
+            MigrationMark::Receiving { id, .. } => VmmError::MigrationInProgress(format!(
+                "migration {id} is arriving; none of its vCPUs has run here"
+            )),
+            MigrationMark::StartedHere { id } | MigrationMark::Completed { id } => {
+                VmmError::MigrationRanHere(format!(
+                    "migration {id}'s vCPUs were released here; it ran here even if it no longer does"
+                ))
+            }
+            MigrationMark::Aborted { id, .. } => VmmError::InvalidConfig(format!(
+                "no VM; migration {id} was fenced before it started here"
+            )),
             _ => VmmError::InvalidConfig("no VM (boot first)".into()),
         })?;
         settle_guest_stop(vm);
@@ -2969,7 +3103,11 @@ impl VmmController {
             nets: vm.config.net.len(),
             kernel: vm.config.kernel.path.clone(),
             vcpu_alive,
-            migration_outcome_unknown: mark == MigrationMark::OutcomeUnknown,
+            migration_outcome_unknown: matches!(mark, MigrationMark::OutcomeUnknown { .. }),
+            migration_id: match mark {
+                MigrationMark::OutcomeUnknown { id, .. } => Some(id),
+                _ => None,
+            },
         })
     }
 
@@ -9820,9 +9958,29 @@ fn build_running_vm(
                 "injected failure before the vCPUs were released".into(),
             ));
         }
+        if crate::live_migrate::inject_failure("stall_before_start") {
+            // Hold short of cutover until fenced, as a slow destination might.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while matches!(
+                *migration.mark.lock().unwrap_or_else(|e| e.into_inner()),
+                MigrationMark::Receiving { .. }
+            ) && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         // The point of no return, published before any vCPU can run: from
-        // here a status call says the VM ran on this side.
-        *migration.mark.lock().unwrap_or_else(|e| e.into_inner()) = MigrationMark::StartedHere;
+        // here a status call says the VM ran on this side. The same lock
+        // refuses a migration the source's caller has fenced.
+        let mut mark = migration.mark.lock().unwrap_or_else(|e| e.into_inner());
+        match *mark {
+            MigrationMark::Receiving { id, .. } => *mark = MigrationMark::StartedHere { id },
+            _ => {
+                return Err(VmmError::Snapshot(
+                    "the migration was fenced before it started here".into(),
+                ))
+            }
+        }
     }
     start
         .release_when_ready(std::time::Duration::from_secs(5))

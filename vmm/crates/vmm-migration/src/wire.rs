@@ -396,6 +396,8 @@ mod tests {
             volume_ids: vec!["vol-1".into()],
             memory_bytes: 0,
             hotplug_boot_bytes: None,
+            migration_id: 0,
+            resume_secret: String::new(),
         }
     }
 

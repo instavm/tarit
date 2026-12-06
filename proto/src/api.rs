@@ -179,12 +179,23 @@ pub enum ApiRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_downtime_us: Option<u64>,
     },
-    /// Settle a source whose migration ended with `migration_outcome_unknown`
-    /// once the caller knows whether the destination runs the VM:
-    /// `keep_here` resumes it here, otherwise it is stopped here. A plain
-    /// `resume` is refused until then.
+    /// Settle a source whose migration ended with `migration_outcome_unknown`.
+    /// `keep_here` resumes it here and needs `proof`, the answer of
+    /// `fence_migration` on the destination: the destination gives it only
+    /// for a migration that never started there. Otherwise the VM is stopped
+    /// here. A plain `resume` is refused until then.
     ResolveMigration {
         keep_here: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<String>,
+    },
+    /// On a migration destination: make sure migration `migration_id` never
+    /// starts here, and answer `migration_fenced` with the proof its source
+    /// needs to resume in place. Refused with `migrated_vm_ran_here` when the
+    /// VM started here, and refused when this VMM has no record of the
+    /// migration. Answered even while the migration is being received.
+    FenceMigration {
+        migration_id: u64,
     },
     /// Listen at `socket`, which must not exist, for one VM migrating from
     /// another VMM process on this host, and run it here. This VMM must have
@@ -336,6 +347,10 @@ pub enum ApiResponse {
     },
     MigratedIn {
         stats: MigrationInStats,
+    },
+    /// The migration never started here and now never will.
+    MigrationFenced {
+        proof: String,
     },
     CloneRepaired {
         policy: CloneRepairPolicy,
@@ -609,6 +624,7 @@ mod tests {
             kernel: "/vmlinux".into(),
             vcpu_alive: true,
             migration_outcome_unknown: false,
+            migration_id: None,
         };
         let r = ApiResponse::Status(st.clone());
         let s = serde_json::to_string(&r).unwrap();

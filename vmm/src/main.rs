@@ -597,6 +597,17 @@ enum Cmd {
         /// The destination runs the VM: stop it here.
         #[arg(long)]
         stop_here: bool,
+        /// What `fence-migration` on the destination printed; required with
+        /// --keep-here.
+        #[arg(long, requires = "keep_here")]
+        proof: Option<String>,
+    },
+
+    /// On a migration destination: make sure a migration never starts here
+    /// and print the proof its source needs to resume in place (via the API).
+    FenceMigration {
+        #[arg(long)]
+        id: u64,
     },
 
     /// Wait for a VM migrating from another VMM process on this host and run
@@ -834,9 +845,15 @@ fn main() -> Result<()> {
                 max_downtime_us,
             },
         ),
-        Cmd::ResolveMigration { keep_here, .. } => api_request(
+        Cmd::ResolveMigration {
+            keep_here, proof, ..
+        } => api_request(
             &cli.socket,
-            &vmm_api::types::ApiRequest::ResolveMigration { keep_here },
+            &vmm_api::types::ApiRequest::ResolveMigration { keep_here, proof },
+        ),
+        Cmd::FenceMigration { id } => api_request(
+            &cli.socket,
+            &vmm_api::types::ApiRequest::FenceMigration { migration_id: id },
         ),
         Cmd::MigrateIn {
             at,

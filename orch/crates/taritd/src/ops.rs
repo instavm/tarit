@@ -6510,6 +6510,7 @@ mod tests {
                         kernel: "kernel".into(),
                         vcpu_alive: observed == VmState::Running,
                         migration_outcome_unknown: false,
+                        migration_id: None,
                     });
                     let data = serde_json::to_vec(&response).unwrap();
                     stream
@@ -6656,6 +6657,7 @@ mod tests {
                         kernel: "kernel".into(),
                         vcpu_alive: true,
                         migration_outcome_unknown: false,
+                        migration_id: None,
                     })
                 }
                 tarit_vmm_client::ApiRequest::Exec { .. } => tarit_vmm_client::ApiResponse::Exec {
@@ -6752,6 +6754,7 @@ mod tests {
                         kernel: "kernel".into(),
                         vcpu_alive: true,
                         migration_outcome_unknown: false,
+                        migration_id: None,
                     })
                 }
                 _ => tarit_vmm_client::ApiResponse::Ok,
@@ -6841,6 +6844,7 @@ mod tests {
                         kernel: "kernel".into(),
                         vcpu_alive: true,
                         migration_outcome_unknown: false,
+                        migration_id: None,
                     })
                 }
                 _ => tarit_vmm_client::ApiResponse::Ok,
@@ -7066,6 +7070,7 @@ mod tests {
                             kernel: "kernel".into(),
                             vcpu_alive: false,
                             migration_outcome_unknown: false,
+                            migration_id: None,
                         })
                     };
                     let bytes = serde_json::to_vec(&response).unwrap();
@@ -7153,6 +7158,7 @@ mod tests {
                                 kernel: "kernel".into(),
                                 vcpu_alive: observed == tarit_vmm_client::VmState::Paused,
                                 migration_outcome_unknown: false,
+                                migration_id: None,
                             })
                         }
                     }
@@ -7634,6 +7640,7 @@ mod tests {
                         kernel: "kernel".into(),
                         vcpu_alive: true,
                         migration_outcome_unknown: false,
+                        migration_id: None,
                     })
                 }
                 tarit_vmm_client::ApiRequest::Exec { .. } => tarit_vmm_client::ApiResponse::Exec {

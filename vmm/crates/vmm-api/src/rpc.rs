@@ -332,7 +332,15 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             socket,
             accept_timeout_ms,
         } => migrate_in(controller, &socket, accept_timeout_ms),
-        ApiRequest::ResolveMigration { keep_here } => resolve_migration(controller, keep_here),
+        ApiRequest::ResolveMigration { keep_here, proof } => {
+            resolve_migration(controller, keep_here, proof.as_deref())
+        }
+        ApiRequest::FenceMigration { migration_id } => {
+            match controller.fence_migration(migration_id) {
+                Ok(proof) => ApiResponse::MigrationFenced { proof },
+                Err(error) => error_response(error),
+            }
+        }
         ApiRequest::RepairGuestNetwork { network } => {
             match controller.repair_guest_network(network) {
                 Ok(()) => ApiResponse::GuestNetworkRepaired,
@@ -516,15 +524,23 @@ fn migrate_in(
 }
 
 #[cfg(all(feature = "boot", target_arch = "x86_64", target_os = "linux"))]
-fn resolve_migration(controller: &VmmController, keep_here: bool) -> ApiResponse {
-    match controller.resolve_migration(keep_here) {
+fn resolve_migration(
+    controller: &VmmController,
+    keep_here: bool,
+    proof: Option<&str>,
+) -> ApiResponse {
+    match controller.resolve_migration(keep_here, proof) {
         Ok(()) => ApiResponse::Ok,
         Err(error) => error_response(error),
     }
 }
 
 #[cfg(not(all(feature = "boot", target_arch = "x86_64", target_os = "linux")))]
-fn resolve_migration(_controller: &VmmController, _keep_here: bool) -> ApiResponse {
+fn resolve_migration(
+    _controller: &VmmController,
+    _keep_here: bool,
+    _proof: Option<&str>,
+) -> ApiResponse {
     ApiResponse::Err {
         msg: "live migration requires the Linux x86_64 boot feature".into(),
         code: None,
@@ -710,7 +726,9 @@ fn serve_shared(
             }
             continue;
         }
-        if matches!(req, ApiRequest::Status) {
+        // A fence must answer while the control worker is busy receiving
+        // the very migration it fences.
+        if matches!(req, ApiRequest::Status | ApiRequest::FenceMigration { .. }) {
             serve_request(stream, req, &controller);
             continue;
         }
