@@ -1,0 +1,151 @@
+# Live migration
+
+A running VM moves to another VMM process while it runs. The guest stops only
+for the final hand-over, and that pause should stay under 50 ms. Connections
+stay up across it.
+
+## Downtime
+
+Downtime is the guest's blackout. It starts when the source pauses its vCPUs
+and ends when the destination releases its own. Everything else happens while
+the guest runs: copying RAM, handing over devices, and tearing the source
+down. On one host both processes read the same `CLOCK_MONOTONIC`, so the
+destination reports the instant it released its vCPUs and the source
+subtracts its own pause instant. Across hosts the measure is what the outside
+sees: the longest gap in traffic the guest sends continuously.
+
+Inside the blackout the time goes to:
+
+1. pausing the vCPUs and parking the device workers;
+2. sending the pages written since the last pre-copy round;
+3. capturing and sending vCPU, interrupt controller, clock and device state;
+4. on the destination, building the KVM VM and devices from that state and
+   starting its vCPUs.
+
+Step 2 is the part that varies with the guest. Pre-copy keeps it small by
+copying RAM while the guest runs, in rounds, until the measured dirty rate set
+against the measured copy bandwidth says the rest fits the target. The
+decision is `vmm_snapshot::live::decide`, the same one live snapshots use.
+Step 4 is the fixed cost of this implementation.
+
+## Milestone 1: two VMM processes on one host
+
+This is what the code does now. It is also a way to replace the `vmm` binary
+under a running VM: the destination can be a newer build.
+
+- **Transport.** A Unix stream socket that the destination listens on. Both
+  sides check that the peer is the same user or root.
+- **RAM.** A page frame is an offset into the packed RAM backing (the space
+  the dirty log and snapshot files use) followed by whole pages. The
+  destination writes them straight into its guest memory after checking the
+  range. The bulk round leaves out zero pages, since the destination's memory
+  starts zeroed; later rounds send every dirty page, zero or not.
+- **Devices.** The source hands its open TAP queues and disk files to the
+  destination as descriptors (`SCM_RIGHTS`) before anything else. Nothing is
+  reopened by path, so the destination may sit in another jail and the
+  interface, its address, the nftables rules and every TCP connection stay as
+  they were. While the guest is paused, packets wait in the TAP's queue.
+- **Disk.** The copy-on-write upper's bitmap is written through on every
+  guest write. The source parks its block worker at the final stop; the
+  destination opens the upper from the handed-over descriptor afterwards and
+  reads the bitmap from it. Ownership of an upper (who removes it when the VM
+  stops) passes to the destination once its VM runs, after it checks that the
+  upper's path still names the file it was handed. An upper in the source
+  VMM's private runtime directory is refused up front: that directory goes
+  away with the source process.
+- **VM generation ID.** Kept. A migrated VM is the same VM, not a copy, so the
+  guest is not told to reseed.
+- **vsock.** In-guest vsock connections, such as the guest agent's sessions,
+  are reset by the move, as after a restore. The guest agent reconnects;
+  callers retry.
+
+### Protocol
+
+Frames are a one-byte tag, a little-endian `u32` length and the payload. Page
+payloads are raw bytes; metadata frames are JSON. The destination checks every
+length and address before it reads the bytes behind them.
+
+```
+source                                      destination
+  Handoff {TAP names, files per disk} + fds  ->   (read exactly, before any buffering)
+  Hello {versions, RAM layout, vCPUs, disks} ->
+                                            <-  Accept | Reject {reason}
+  Pages {offset, bytes} ...                  ->   (bulk round, then each pre-copy round)
+  RoundEnd {round}                           ->
+  ... final stop: vCPUs paused, I/O parked ...
+  Pages {offset, bytes} ...                  ->   (residual)
+  State {blob}                               ->
+                                            <-  Running {resumed_at_ns} | Failed {reason}
+```
+
+### No split brain
+
+The VM runs in at most one place at any instant, and a disk is written from
+one place at a time.
+
+- Until the source has sent `State`, the VM is the source's. On any error it
+  resumes, and the destination discards what it received. A destination that
+  fails while reading answers `Failed`, so a source already waiting for the
+  answer takes the VM back.
+- Once `State` is sent, the destination owns the VM if it starts it.
+  `Running`: the source stops for good. `Failed`, sent only when no vCPU ran
+  on the destination: the source resumes.
+- No answer, from a timeout or a broken connection: the source cannot tell
+  which happened, so it stays paused with its devices parked and reports the
+  outcome as unknown (`migration_outcome_unknown`). The caller asks the
+  destination, then resumes the source or stops it. A paused VM is
+  recoverable; a VM running twice is not.
+- A destination whose vCPUs ran and which then fails sends no answer: the
+  guest may already have written the shared disk, so the source must not take
+  the VM back on its own.
+
+### API and CLI
+
+- `migrate_in {socket, accept_timeout_ms?}` on the destination VMM, which must
+  have no VM. It listens at `socket`, which must not exist, takes one source,
+  and answers `migrated_in` with its receive and build times once the VM runs.
+- `migrate_out {socket, target_downtime_us?, max_rounds?, timeout_secs?}` on
+  the source. It connects (retrying until the destination listens) and answers
+  `migrated_out` with rounds, bytes, residual pages, downtime and handover
+  time; an error when the VM stayed; or the unknown-outcome error above.
+- `vmm --socket DST migrate-in --at PATH` and
+  `vmm --socket SRC migrate-out --to PATH` wrap the two.
+
+### Tests
+
+- `vmm/crates/vmm-integration/live_migration.rs`, two controllers in one
+  process on KVM (`--features kvm`, `--ignored`): a RAM payload and a disk file
+  keep their digests; the source ends Stopped; a guest rewriting memory in a
+  loop still converges; four moves back and forth; a scripted destination
+  breaks the protocol at the hello, in the bulk round, after the state with
+  `Failed`, by not reading, and by hanging up after the state. Before the
+  state the source must keep running unchanged; after it, without an answer,
+  it must be Paused and resumable.
+- `vmm/ci/live-migration-e2e.py`, as root: three `vmm serve` processes, a TAP
+  and a TCP connection from the guest to the host that writes a line every few
+  milliseconds, moved A to B to C. The connection must survive, lines must keep
+  flowing, the longest gap on the host is reported next to the VMM's downtime,
+  and digests and ping are checked after each move.
+- `VMM_MIGRATION_DOWNTIME_GATE_MS` (default 50) is the downtime both enforce.
+
+### Not yet
+
+- The destination builds the KVM VM and devices after the state arrives;
+  building them during pre-copy would take most of step 4 out of the blackout.
+- A jailed source and destination need a socket path both jails reach; the
+  tests run unjailed.
+- taritd does not drive it yet.
+
+## Milestone 2: across hosts
+
+- The transport becomes TCP with mutual TLS, authenticated and encrypted. Pages
+  can be sent over parallel streams and compressed.
+- Disks cannot move by descriptor: the upper is pre-copied the way RAM is,
+  driven by its dirty sectors, so the residual at the final stop stays small.
+- The address moves with the VM: a routed per-VM address announced from the
+  destination, then gratuitous ARP. The source's rules are removed after
+  `Running`.
+- CPU compatibility: a fleet baseline CPU template instead of host
+  pass-through, and a check before the move.
+- taritd drives it: a planned ownership handoff in the fleet, fenced by
+  incarnation and boot session.

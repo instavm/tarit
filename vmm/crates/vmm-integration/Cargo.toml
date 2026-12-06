@@ -116,6 +116,11 @@ path = "serial_snapshot_inflight.rs"
 required-features = ["kvm"]
 
 [[test]]
+name = "live_migration"
+path = "live_migration.rs"
+required-features = ["kvm"]
+
+[[test]]
 name = "vsock_restore_ordering"
 path = "vsock_restore_ordering.rs"
 required-features = ["kvm"]
