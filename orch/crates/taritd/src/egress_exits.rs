@@ -131,22 +131,38 @@ pub(crate) fn load(state: &AppState) {
 
 /// Give fork children their source's exit before they restore, so their
 /// first packet leaves from it.
-pub(crate) fn prepare_children(state: &AppState, source_id: Uuid, owner: &str, children: &[Uuid]) {
-    let exit = match state.store.lock() {
-        Ok(store) => store.get_vm_exit(owner, source_id).ok().flatten(),
-        Err(_) => None,
-    };
+pub(crate) fn prepare_children(
+    state: &AppState,
+    source_id: Uuid,
+    owner: &str,
+    children: &[Uuid],
+) -> Result<(), OrchError> {
+    let exit = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_vm_exit(owner, source_id)
+        .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
     let Some(name) = exit else {
-        return;
+        return Ok(());
     };
     for child in children {
-        match state.config.egress_exits.get(&name) {
-            Some(address) => {
-                if let Err(error) = state.supervisor.set_exit(*child, Some(*address)) {
-                    tracing::warn!(vm = %child, %error, "fork child's egress exit not prepared");
-                }
-            }
-            None => state.supervisor.block_exit(*child),
+        // Only for an id no VM here has: preparing a child never touches
+        // an existing VM's network, whatever id a request names.
+        if crate::ops::get_local_for_delete(state, *child).is_ok() {
+            return Err(OrchError::Conflict(format!("VM {child} already exists")));
+        }
+        let address = state.config.egress_exits.get(&name).copied();
+        state.supervisor.prepare_exit(*child, address)?;
+    }
+    Ok(())
+}
+
+/// Undo [`prepare_children`] for children that were never made.
+pub(crate) fn forget_children(state: &AppState, children: &[Uuid]) {
+    for child in children {
+        if crate::ops::get_local_for_delete(state, *child).is_err() {
+            state.supervisor.forget_exit(*child);
         }
     }
 }
@@ -253,4 +269,63 @@ pub(crate) async fn put_exit(
         )),
     );
     Ok(Json(request))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tarit_types::VmStatus;
+
+    #[test]
+    fn a_fork_child_id_that_names_an_existing_vm_changes_nothing() {
+        let mut state = crate::api::tests::test_state();
+        state
+            .config
+            .egress_exits
+            .insert("second".into(), "192.0.2.20".parse().unwrap());
+        let source = Uuid::new_v4();
+        let existing = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, source, "tenant-a", VmStatus::Running);
+        crate::api::tests::insert_vm(&state, existing, "tenant-b", VmStatus::Hibernated);
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .set_vm_exit("tenant-a", source, Some("second"), Timestamp::now())
+                .unwrap();
+            store
+                .set_vm_exit("tenant-b", existing, Some("second"), Timestamp::now())
+                .unwrap();
+        }
+        // A fork that names another tenant's VM as its child is refused
+        // before anything about that VM changes.
+        assert!(matches!(
+            prepare_children(&state, source, "tenant-a", &[existing]),
+            Err(OrchError::Conflict(_))
+        ));
+        forget_children(&state, &[existing]);
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_vm_exit("tenant-b", existing)
+                .unwrap()
+                .as_deref(),
+            Some("second")
+        );
+        // A fresh id is prepared, and forgetting it leaves the source alone.
+        let fresh = Uuid::new_v4();
+        prepare_children(&state, source, "tenant-a", &[fresh]).unwrap();
+        forget_children(&state, &[fresh]);
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_vm_exit("tenant-a", source)
+                .unwrap()
+                .as_deref(),
+            Some("second")
+        );
+    }
 }

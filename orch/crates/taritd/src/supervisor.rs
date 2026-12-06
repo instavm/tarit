@@ -9196,6 +9196,35 @@ impl VmmSupervisor {
         }
     }
 
+    /// Record the exit a VM that does not run here yet will have when its
+    /// network is set up: an address, or `None` for an exit this node lacks,
+    /// which leaves it no network. Refused for a running VM, whose network
+    /// only [`Self::set_exit`] changes.
+    pub(crate) fn prepare_exit(
+        &self,
+        id: Uuid,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), OrchError> {
+        if self
+            .running
+            .lock()
+            .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))?
+            .contains_key(&id)
+        {
+            return Err(OrchError::Conflict(format!("VM {id} already runs here")));
+        }
+        let Some(provisioner) = self.net.as_ref() else {
+            return Ok(());
+        };
+        match exit {
+            Some(address) => {
+                provisioner.set_desired_exit(id, Some(address));
+            }
+            None => provisioner.block_exit(id),
+        }
+        Ok(())
+    }
+
     /// Forget a VM's exit for good: it stopped, and its id may be reused.
     pub(crate) fn forget_exit(&self, id: Uuid) {
         if let Some(provisioner) = self.net.as_ref() {
