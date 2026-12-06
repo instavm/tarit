@@ -1,0 +1,724 @@
+//! Live migration: move a running VM to another VMM process while it runs.
+//!
+//! The source runs the live snapshot's pre-copy loop with pages going to a
+//! socket instead of a file, then hands the VM over at the final stop instead
+//! of resuming it. See `docs/LIVE_MIGRATION.md` for the protocol and for why
+//! the VM never runs in two places.
+//!
+//! Downtime is the guest's blackout: from the source pausing its vCPUs to the
+//! destination releasing its own. Both are `CLOCK_MONOTONIC` instants, so on
+//! one host the source computes it from the destination's answer.
+//!
+//! Page addresses on the wire are offsets into the packed RAM backing, the
+//! same space the dirty log and snapshot files use, on both sides.
+
+#![cfg(all(feature = "kvm", target_arch = "x86_64", target_os = "linux"))]
+
+use crate::error::{Result, VmmError};
+use crate::kvm::KvmVm;
+use crate::live_snapshot::{
+    bandwidth_sample, dirty_rate_sample, finish_final_stop, DirtyReplayGuard, IoQuiesceGuard,
+    LiveSnapshotConfig, LiveSnapshotTermination, VcpuPauseGuard, DEFAULT_COPY_BANDWIDTH_BPS,
+    PAGE_SIZE, ROUND_IDLE_SLEEP,
+};
+use crate::snapshot_memory::{read_snapshot_bytes, LazySnapshotReader};
+use crate::vcpu_thread::VcpuThread;
+use std::io::{BufReader, BufWriter, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::{Duration, Instant};
+use vmm_memory_backend::dirty::DirtyBitmap;
+use vmm_memory_backend::GuestMemory;
+use vmm_migration::negotiation::NegotiationRequest;
+use vmm_migration::wire::{FrameReader, FrameWriter, Inbound, Outcome, WireError};
+use vmm_snapshot::live::{decide, PrecopyParams, RoundDecision};
+
+/// Socket buffers for the page stream, each way.
+const STREAM_BUFFER: usize = 4 << 20;
+/// Largest run read out of guest memory at once.
+const RUN_CHUNK: usize = 2 << 20;
+
+/// How the source runs a migration.
+#[derive(Debug, Clone)]
+pub struct MigrateOutOptions {
+    pub precopy: LiveSnapshotConfig,
+    /// How long to wait for the destination to listen.
+    pub connect_timeout: Duration,
+    /// How long to wait for the destination's answer once the VM state is
+    /// sent. Past it the outcome is unknown and the VM stays paused here.
+    pub outcome_timeout: Duration,
+}
+
+impl Default for MigrateOutOptions {
+    fn default() -> Self {
+        Self {
+            precopy: LiveSnapshotConfig::default(),
+            connect_timeout: Duration::from_secs(10),
+            outcome_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the clock both VMMs on a host share.
+pub fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid out-pointer for the duration of the call.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    (now.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(now.tv_nsec as u64)
+}
+
+/// How a source migration ended without handing the VM over.
+#[derive(Debug)]
+pub enum MigrateOutError {
+    /// Nothing was handed over: the VM is the source's, running as before
+    /// unless its pause could not be undone (the controller records which).
+    Recovered(VmmError),
+    /// The VM state was sent and no answer came: the destination may or may
+    /// not run the VM. The source stays paused, devices parked. The caller
+    /// must ask the destination before resuming or discarding it.
+    Unknown(VmmError),
+}
+
+impl std::fmt::Display for MigrateOutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Recovered(error) => write!(f, "migration failed; the VM stayed here: {error}"),
+            Self::Unknown(error) => write!(
+                f,
+                "migration outcome unknown; the VM is paused here: {error}"
+            ),
+        }
+    }
+}
+
+/// What a completed migration measured.
+#[derive(Debug, Clone)]
+pub struct MigrationReport {
+    /// Pre-copy rounds; round 1 is the bulk copy.
+    pub rounds: u32,
+    pub termination: LiveSnapshotTermination,
+    /// Bytes of guest pages sent across every round, the residual included.
+    pub bytes_sent: u64,
+    /// Pages sent while the guest was paused.
+    pub residual_pages: u64,
+    pub state_bytes: u64,
+    /// Source pause to destination resume, on the shared monotonic clock.
+    pub downtime: Duration,
+    /// Source pause to the destination's answer arriving here.
+    pub handover: Duration,
+    pub elapsed: Duration,
+}
+
+fn wire(error: WireError) -> VmmError {
+    VmmError::Snapshot(format!("migration: {error}"))
+}
+
+fn is_zero(bytes: &[u8]) -> bool {
+    // SAFETY: reinterpreting initialised bytes as u64 words is sound;
+    // align_to returns only the correctly aligned middle part.
+    let (head, words, tail) = unsafe { bytes.align_to::<u64>() };
+    head.iter().all(|b| *b == 0) && words.iter().all(|w| *w == 0) && tail.iter().all(|b| *b == 0)
+}
+
+type Sink<'a> = FrameWriter<BufWriter<&'a UnixStream>>;
+
+/// Send `[start, end)` of guest RAM. With `skip_zero`, all-zero pages are
+/// left out: the destination's memory starts zeroed, and a page written
+/// later is in the dirty log. Returns the bytes sent.
+fn send_range(
+    sink: &mut Sink<'_>,
+    memory: &[u8],
+    reader: Option<&LazySnapshotReader>,
+    start: usize,
+    end: usize,
+    skip_zero: bool,
+) -> Result<u64> {
+    let page = PAGE_SIZE as usize;
+    let mut sent = 0u64;
+    let mut at = start;
+    while at < end {
+        let chunk_end = (at + RUN_CHUNK).min(end);
+        let bytes = read_snapshot_bytes(memory, reader, at, chunk_end)?;
+        if !skip_zero {
+            sink.pages(at as u64, &bytes).map_err(wire)?;
+            sent += bytes.len() as u64;
+        } else {
+            let pages = bytes.len() / page;
+            let mut run: Option<usize> = None;
+            for index in 0..=pages {
+                let nonzero = index < pages && !is_zero(&bytes[index * page..(index + 1) * page]);
+                match (nonzero, run) {
+                    (true, None) => run = Some(index),
+                    (false, Some(first)) => {
+                        let run_bytes = &bytes[first * page..index * page];
+                        sink.pages((at + first * page) as u64, run_bytes)
+                            .map_err(wire)?;
+                        sent += run_bytes.len() as u64;
+                        run = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        at = chunk_end;
+    }
+    Ok(sent)
+}
+
+/// Send every page in `dirty`, zero pages included: a page that became zero
+/// must overwrite what the destination holds. The caller holds the lazy
+/// restore fence.
+fn send_dirty(
+    sink: &mut Sink<'_>,
+    mem: &GuestMemory,
+    memory: &[u8],
+    dirty: &DirtyBitmap,
+) -> Result<u64> {
+    let reader = LazySnapshotReader::new(mem);
+    let max_pfn = mem.size_bytes / PAGE_SIZE;
+    let mut pfns = dirty
+        .dirty_pfns()
+        .iter()
+        .copied()
+        .filter(|pfn| *pfn < max_pfn)
+        .collect::<Vec<_>>();
+    pfns.sort_unstable();
+    let mut sent = 0;
+    let mut run: Option<(u64, u64)> = None;
+    for pfn in pfns {
+        run = match run {
+            Some((first, end)) if pfn == end => Some((first, end + 1)),
+            Some((first, end)) => {
+                sent += send_range(
+                    sink,
+                    memory,
+                    reader.as_ref(),
+                    (first * PAGE_SIZE) as usize,
+                    (end * PAGE_SIZE) as usize,
+                    false,
+                )?;
+                Some((pfn, pfn + 1))
+            }
+            None => Some((pfn, pfn + 1)),
+        };
+    }
+    if let Some((first, end)) = run {
+        sent += send_range(
+            sink,
+            memory,
+            reader.as_ref(),
+            (first * PAGE_SIZE) as usize,
+            (end * PAGE_SIZE) as usize,
+            false,
+        )?;
+    }
+    Ok(sent)
+}
+
+fn with_lazy_fence<T>(mem: &GuestMemory, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let fence = mem.lazy_snapshot_fence();
+    let _held = fence.as_ref().map(|fence| {
+        fence
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    });
+    work()
+}
+
+fn give_back<I, V>(error: VmmError, io: I, vcpus: V) -> MigrateOutError
+where
+    I: crate::live_snapshot::FinalIoRelease,
+    V: crate::live_snapshot::FinalVcpuRelease,
+{
+    match finish_final_stop::<(), _, _>(Err(error), io, vcpus) {
+        Err(error) => MigrateOutError::Recovered(error),
+        Ok(()) => unreachable!("a failed capture stays failed"),
+    }
+}
+
+/// Migrate the running VM over `stream`, whose handoff is already sent.
+///
+/// On success the VM runs on the destination, and every vCPU and device
+/// worker here stays parked for good: the caller stops this instance. On
+/// [`MigrateOutError::Recovered`] the VM is this side's as before; on
+/// [`MigrateOutError::Unknown`] it is paused here with its devices parked.
+///
+/// `quiesce_io` and `capture_state` are the live snapshot's.
+#[allow(clippy::too_many_arguments)]
+pub fn migrate_out<F>(
+    kvm_vm: &KvmVm,
+    mem: &GuestMemory,
+    vcpu_threads: &[&VcpuThread],
+    options: &MigrateOutOptions,
+    stream: &UnixStream,
+    hello: &NegotiationRequest,
+    quiesce_io: &dyn Fn(bool) -> Result<()>,
+    capture_state: F,
+) -> std::result::Result<MigrationReport, MigrateOutError>
+where
+    F: FnOnce() -> Result<Vec<u8>>,
+{
+    use MigrateOutError::Recovered;
+    let start = Instant::now();
+    let config = &options.precopy;
+    let timeout = Duration::from_secs(config.timeout_secs);
+    let mem_len = usize::try_from(mem.size_bytes)
+        .map_err(|_| Recovered(VmmError::Memory("guest memory too large".into())))?;
+    // SAFETY: GuestMemory keeps the mapping for `size_bytes` while `mem`
+    // lives; every read below copies out of it at once.
+    let memory = unsafe { std::slice::from_raw_parts(mem.as_ptr(), mem_len) };
+    tune_socket(stream);
+    // A destination that stops reading must not hold the guest forever: a
+    // write stuck past the budget fails, and before the state is sent that
+    // gives the VM back.
+    let _ = stream.set_write_timeout(Some(timeout.max(Duration::from_secs(1))));
+    let _ = stream.set_read_timeout(Some(options.outcome_timeout));
+    let mut sink = FrameWriter::new(BufWriter::with_capacity(STREAM_BUFFER, stream));
+    let mut source = FrameReader::new(BufReader::new(stream));
+
+    sink.hello(hello).map_err(|e| Recovered(wire(e)))?;
+    if let Err(reason) = source.answer().map_err(|e| Recovered(wire(e)))? {
+        return Err(Recovered(VmmError::Snapshot(format!(
+            "the destination refused the migration: {reason}"
+        ))));
+    }
+
+    // Dirty logging on, with the vCPUs paused for the switch.
+    let mut consumed = DirtyReplayGuard::new(mem);
+    {
+        let pause = VcpuPauseGuard::pause_all(vcpu_threads).map_err(Recovered)?;
+        match kvm_vm
+            .enable_dirty_logging()
+            .and_then(|()| kvm_vm.read_dirty())
+        {
+            Ok(baseline) => consumed.merge(&baseline),
+            Err(error) => {
+                pause.resume().map_err(Recovered)?;
+                return Err(Recovered(error));
+            }
+        }
+        consumed.merge(&mem.drain_host_dirty());
+        pause.resume().map_err(Recovered)?;
+    }
+    let mut last_read = Instant::now();
+
+    // Round 1: all of RAM, zero pages left out, while the guest runs.
+    let bulk_start = Instant::now();
+    let mut bytes_sent = with_lazy_fence(mem, || {
+        let lazy = LazySnapshotReader::new(mem);
+        send_range(&mut sink, memory, lazy.as_ref(), 0, mem_len, true)
+    })
+    .map_err(Recovered)?;
+    sink.round_end(1).map_err(|e| Recovered(wire(e)))?;
+    let mut bandwidth =
+        bandwidth_sample(bytes_sent, bulk_start.elapsed()).unwrap_or(DEFAULT_COPY_BANDWIDTH_BPS);
+    log::info!(
+        "migrate: bulk round sent {bytes_sent} of {} bytes in {:?}",
+        mem.size_bytes,
+        bulk_start.elapsed()
+    );
+
+    // Pre-copy rounds until the remainder fits the downtime target.
+    let mut rounds = 1u32;
+    let mut termination = LiveSnapshotTermination::MaxRounds;
+    let mut carried = DirtyBitmap::new();
+    for round in 2..=config.max_rounds.max(2) {
+        rounds = round;
+        if start.elapsed() > timeout {
+            termination = LiveSnapshotTermination::Timeout;
+            break;
+        }
+        std::thread::sleep(ROUND_IDLE_SLEEP);
+        let mut dirty = kvm_vm.read_dirty().map_err(Recovered)?;
+        dirty.merge(&mem.drain_host_dirty());
+        let since = last_read.elapsed();
+        last_read = Instant::now();
+        consumed.merge(&dirty);
+        let dirty_bytes = dirty.len() as u64 * PAGE_SIZE;
+        let projected = Duration::from_secs_f64(dirty_bytes as f64 / bandwidth.max(1) as f64);
+        if start.elapsed().saturating_add(projected) >= timeout {
+            // These bits are consumed: the final stop sends them.
+            carried.merge(&dirty);
+            termination = LiveSnapshotTermination::Timeout;
+            break;
+        }
+        let copy_start = Instant::now();
+        let sent = with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &dirty))
+            .map_err(Recovered)?;
+        sink.round_end(round).map_err(|e| Recovered(wire(e)))?;
+        bytes_sent += sent;
+        if let Some(sample) = bandwidth_sample(sent, copy_start.elapsed()) {
+            bandwidth = sample;
+        }
+        let decision = decide(
+            &PrecopyParams {
+                mem_bytes: mem.size_bytes,
+                dirty_rate_bps: dirty_rate_sample(dirty_bytes, since),
+                copy_bandwidth_bps: bandwidth.max(1),
+                target_downtime_us: config.target_downtime_us,
+                max_rounds: config.max_rounds,
+            },
+            round,
+            dirty_bytes,
+        );
+        log::info!(
+            "migrate: round {round} sent {sent} bytes for {} dirty pages: {decision:?}",
+            dirty.len()
+        );
+        match decision {
+            RoundDecision::Continue { .. } if round < config.max_rounds.max(2) => {}
+            RoundDecision::Continue { .. } => break,
+            RoundDecision::FinalStop { .. } => {
+                termination = LiveSnapshotTermination::Converged;
+                break;
+            }
+            RoundDecision::Diverging { .. } => {
+                termination = LiveSnapshotTermination::Diverging;
+                break;
+            }
+        }
+    }
+
+    // Final stop: vCPUs, then device workers. Everything from here to the
+    // destination's first vCPU is downtime.
+    let paused_at_ns = monotonic_ns();
+    let paused_at = Instant::now();
+    let vcpus = VcpuPauseGuard::pause_all(vcpu_threads).map_err(Recovered)?;
+    let io = match IoQuiesceGuard::engage(quiesce_io) {
+        Ok(io) => io,
+        Err(error) if error.vcpus_may_resume_after_io_error() => {
+            return Err(match vcpus.resume() {
+                Ok(()) => Recovered(error),
+                Err(resume) => Recovered(VmmError::Snapshot(format!(
+                    "{error}; failed to resume vCPUs: {resume}"
+                ))),
+            });
+        }
+        Err(error) => {
+            vcpus.keep_paused();
+            return Err(Recovered(error));
+        }
+    };
+    let sent_final = (|| -> Result<(u64, u64, u64)> {
+        let mut residual = kvm_vm.read_dirty()?;
+        residual.merge(&mem.drain_host_dirty());
+        residual.merge(&carried);
+        consumed.merge(&residual);
+        let sent = with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &residual))?;
+        let state = capture_state()?;
+        sink.state(&state).map_err(wire)?;
+        Ok((residual.len() as u64, sent, state.len() as u64))
+    })();
+    let (residual_pages, residual_bytes, state_bytes) = match sent_final {
+        Ok(sent) => sent,
+        // The state never left in full: the destination cannot start the VM.
+        Err(error) => return Err(give_back(error, io, vcpus)),
+    };
+    bytes_sent += residual_bytes;
+    let state_sent = paused_at.elapsed();
+
+    // The destination owns the VM once it starts it.
+    match source.outcome() {
+        Ok(Outcome::Running { resumed_at_ns }) => {
+            let handover = paused_at.elapsed();
+            // The VM runs there: nothing here may run or write again.
+            io.keep_engaged();
+            vcpus.keep_paused();
+            drop(consumed.disarm());
+            let report = MigrationReport {
+                rounds,
+                termination,
+                bytes_sent,
+                residual_pages,
+                state_bytes,
+                downtime: Duration::from_nanos(resumed_at_ns.saturating_sub(paused_at_ns)),
+                handover,
+                elapsed: start.elapsed(),
+            };
+            log::info!(
+                "migrate: handed over after {rounds} rounds, {residual_pages} residual pages, \
+                 state sent {state_sent:?} after the pause, downtime {:?}",
+                report.downtime
+            );
+            Ok(report)
+        }
+        Ok(Outcome::Failed(reason)) => Err(give_back(
+            VmmError::Snapshot(format!("the destination did not start the VM: {reason}")),
+            io,
+            vcpus,
+        )),
+        Err(error) => {
+            io.keep_engaged();
+            vcpus.keep_paused();
+            Err(MigrateOutError::Unknown(VmmError::Snapshot(format!(
+                "no answer from the destination after the VM state: {error}"
+            ))))
+        }
+    }
+}
+
+/// What a destination measured.
+#[derive(Debug, Clone)]
+pub struct MigrateInReport {
+    pub rounds: u32,
+    pub bytes_received: u64,
+    /// `CLOCK_MONOTONIC` instant the vCPUs were released here.
+    pub resumed_at_ns: u64,
+    /// From the source connecting to the VM state arriving.
+    pub receive: Duration,
+    /// From the VM state arriving to the vCPUs running.
+    pub build: Duration,
+}
+
+/// What a destination received: the VM state, after every page.
+pub struct Received {
+    pub state: Vec<u8>,
+    pub rounds: u32,
+    pub bytes: u64,
+}
+
+/// Read pages into `mem` until the VM state arrives. Every frame is checked
+/// against the memory size before its bytes are read.
+pub fn receive_into<R: Read>(reader: &mut FrameReader<R>, mem: &GuestMemory) -> Result<Received> {
+    let mut bytes = 0u64;
+    let mut rounds = 0u32;
+    loop {
+        match reader.next(mem.size_bytes).map_err(wire)? {
+            Inbound::Pages { gpa, len } => {
+                // SAFETY: `next` checked gpa..gpa+len lies inside guest
+                // memory, whose mapping is writable for its whole size. No
+                // vCPU runs on it yet: the VM is built after the state.
+                let dest = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        mem.as_ptr().cast_mut().add(gpa as usize),
+                        len as usize,
+                    )
+                };
+                reader.read_pages_into(dest).map_err(wire)?;
+                bytes += len;
+            }
+            Inbound::RoundEnd(round) => rounds = round,
+            Inbound::State(state) => {
+                return Ok(Received {
+                    state,
+                    rounds,
+                    bytes,
+                })
+            }
+        }
+    }
+}
+
+/// The destination's side up to the VM state: the handoff, the hello, guest
+/// memory from `alloc` (whose error is sent back as the refusal), and every
+/// page. The returned writer answers the source once the VM is built.
+pub struct Incoming<'a> {
+    pub hello: NegotiationRequest,
+    pub devices: vmm_migration::handoff::Received,
+    pub mem: GuestMemory,
+    pub received: Received,
+    pub answer: FrameWriter<&'a UnixStream>,
+}
+
+pub fn receive<'a>(
+    stream: &'a UnixStream,
+    idle_timeout: Duration,
+    alloc: impl FnOnce(&NegotiationRequest) -> Result<GuestMemory>,
+) -> Result<Incoming<'a>> {
+    tune_socket(stream);
+    let _ = stream.set_read_timeout(Some(idle_timeout));
+    let _ = stream.set_write_timeout(Some(idle_timeout));
+    // The handoff comes first, read exactly, before any buffered reader.
+    let (layout, devices) = vmm_migration::handoff::recv(stream)
+        .map_err(|error| VmmError::Snapshot(format!("migration {error}")))?;
+    let mut reader = FrameReader::new(BufReader::with_capacity(STREAM_BUFFER, stream));
+    let mut answer = FrameWriter::new(stream);
+    let hello = reader.hello().map_err(wire)?;
+    let refuse = |answer: &mut FrameWriter<&UnixStream>, reason: String| {
+        let _ = answer.reject(&reason);
+        VmmError::Snapshot(format!("refused a migration: {reason}"))
+    };
+    if layout.volumes.len() != hello.volume_ids.len() {
+        return Err(refuse(
+            &mut answer,
+            format!(
+                "{} disks handed over for {} announced",
+                layout.volumes.len(),
+                hello.volume_ids.len()
+            ),
+        ));
+    }
+    let mem = match alloc(&hello) {
+        Ok(mem) => mem,
+        Err(error) => return Err(refuse(&mut answer, error.to_string())),
+    };
+    answer.accept().map_err(wire)?;
+    let received = match receive_into(&mut reader, &mem) {
+        Ok(received) => received,
+        Err(error) => {
+            // The source may already wait for the answer: tell it, so it
+            // takes the VM back instead of reporting an unknown outcome.
+            let _ = answer.outcome(&Outcome::Failed(error.to_string()));
+            return Err(error);
+        }
+    };
+    Ok(Incoming {
+        hello,
+        devices,
+        mem,
+        received,
+        answer,
+    })
+}
+
+/// Larger socket buffers: fewer wake-ups per round. Best effort.
+pub fn tune_socket(stream: &UnixStream) {
+    let size = STREAM_BUFFER as libc::c_int;
+    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        // SAFETY: a valid socket and an int option value of the right size.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+/// The peer must be this user or root: the VM's disks and network go to it.
+pub fn authorize_peer(stream: &UnixStream) -> Result<()> {
+    // SAFETY: ucred is plain data, filled by getsockopt before it is read.
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: a valid socket and out-pointers sized for SO_PEERCRED.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(VmmError::Snapshot(format!(
+            "migration peer credentials: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if credentials.uid != euid && credentials.uid != 0 {
+        return Err(VmmError::Snapshot(format!(
+            "migration peer uid {} is neither this user ({euid}) nor root",
+            credentials.uid
+        )));
+    }
+    Ok(())
+}
+
+/// Connect to a destination that may not be listening yet.
+pub fn connect(path: &str, timeout: Duration) -> Result<UnixStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match UnixStream::connect(path) {
+            Ok(stream) => {
+                authorize_peer(&stream)?;
+                return Ok(stream);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => {
+                return Err(VmmError::Snapshot(format!(
+                    "connect to the migration destination at {path}: {error}"
+                )))
+            }
+        }
+    }
+}
+
+/// A destination's listening socket, removed when dropped.
+pub struct Listener {
+    listener: UnixListener,
+    path: std::path::PathBuf,
+}
+
+impl Listener {
+    /// Listen at `path`, which must not exist: a path someone else made is
+    /// never taken over.
+    pub fn bind(path: &str) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let listener = UnixListener::bind(path).map_err(|error| {
+            VmmError::Snapshot(format!("listen for a migration at {path}: {error}"))
+        })?;
+        let listener = Self {
+            listener,
+            path: path.into(),
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |error| VmmError::Snapshot(format!("restrict migration socket {path}: {error}")),
+        )?;
+        Ok(listener)
+    }
+
+    /// Accept one authorized source before `timeout`. The socket is removed
+    /// once a source is accepted, so no second one can connect.
+    pub fn accept(self, timeout: Duration) -> Result<UnixStream> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(VmmError::Snapshot(format!(
+                    "no migration source connected within {timeout:?}"
+                )));
+            }
+            let mut poll = libc::pollfd {
+                fd: self.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: one valid pollfd for the duration of the call.
+            let ready = unsafe { libc::poll(&mut poll, 1, millis) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(VmmError::Snapshot(format!(
+                    "wait for a migration source: {error}"
+                )));
+            }
+            if ready == 0 {
+                continue;
+            }
+            let (stream, _) = self.listener.accept().map_err(|error| {
+                VmmError::Snapshot(format!("accept a migration source: {error}"))
+            })?;
+            match authorize_peer(&stream) {
+                Ok(()) => return Ok(stream),
+                Err(error) => log::warn!("migration: refusing a source: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
