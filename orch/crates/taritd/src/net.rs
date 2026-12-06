@@ -5006,6 +5006,31 @@ fn valid_egress_allow_rule(rule: &str, tap: &str, guest_ip: &str) -> bool {
 }
 
 #[cfg(test)]
+impl NetProvisioner {
+    /// A provisioner for tests that use only the exit cache; nothing on the
+    /// host is touched.
+    pub(crate) fn for_exit_tests() -> Self {
+        Self {
+            inner: Mutex::new(SlotAllocator::empty()),
+            network_transactions: NetworkTransactionLock::default(),
+            state_path: std::env::temp_dir().join(format!("tarit-exit-{}.json", Uuid::new_v4())),
+            uplink: "eth0".into(),
+            quota: VmNetQuotaConfig::default(),
+            denied_destinations: denied_egress_destinations(&[]),
+            recovered_tap_owners: HashMap::new(),
+            fail_closed: AtomicBool::new(false),
+            retry_cursor: AtomicU32::new(0),
+            exits: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The cached exit entry for a VM: `None` when there is none.
+    pub(crate) fn desired_exit_entry(&self, vm_id: Uuid) -> Option<Option<std::net::Ipv4Addr>> {
+        self.exits.lock().unwrap().get(&vm_id).copied()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

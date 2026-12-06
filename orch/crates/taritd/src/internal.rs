@@ -998,6 +998,8 @@ async fn internal_restore(
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
     let (owner_key, api_key_id) =
         peer_restore_attribution(identity, req.owner_key, req.api_key_id)?;
+    // Exits are node-local and a restore here starts on this node's default.
+    crate::egress_exits::start_on_default(&state, req.id)?;
     let rec = ops::restore_local_with_target(
         &state,
         &req.snapshot_path,

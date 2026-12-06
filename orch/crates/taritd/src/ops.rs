@@ -846,6 +846,10 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                 )?;
             }
             TerminalPhase::Complete => {
+                // Every way a VM ends comes here, under the gates its path
+                // holds: its id may be used again, and the next VM with it
+                // must not start on this one's exit.
+                state.supervisor.forget_exit(id);
                 if let Some(owner_key) = record.owner_key.as_deref() {
                     let store = state
                         .store
@@ -2901,15 +2905,10 @@ async fn lock_operation_gate(
         .map_err(|_| OrchError::vm_busy(vm_id))
 }
 
+/// Stop and remove a VM. Its exit is forgotten by the terminal transition,
+/// under the VM's gates: forgetting it after they are released could clear
+/// the exit a restore under the same id has just been given.
 pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
-    stop_local_inner(state, id).await?;
-    // A stopped VM's id can be reused; the next VM with it must not inherit
-    // this one's exit. Hibernation keeps it: that path does not stop.
-    state.supervisor.forget_exit(id);
-    Ok(())
-}
-
-async fn stop_local_inner(state: &AppState, id: Uuid) -> Result<(), OrchError> {
     let policy_owner = vm_get(state, id).ok().and_then(|vm| vm.owner_key);
     // Mark and await the supervisor-owned worker before taking the terminal
     // gate. That worker finishes its current publication operation and either
@@ -8236,6 +8235,34 @@ mod tests {
         assert!(!is_shutdown_rejection(&OrchError::Internal(
             "store unavailable".into()
         )));
+    }
+
+    /// Every path to a terminal state forgets the VM's exit, under the gates
+    /// that path holds: an unexpected exit found by the reconciler as well as
+    /// a delete. A VM that later takes the same id must not start on it.
+    #[test]
+    fn a_vm_that_ends_on_any_path_forgets_its_exit() {
+        let (mut state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        state.supervisor = Arc::new(VmmSupervisor::with_exit_cache_for_tests(
+            state.config.clone(),
+        ));
+        for status in [VmStatus::Error, VmStatus::Stopped] {
+            let id = insert_running_vm(&state);
+            state
+                .supervisor
+                .set_exit(id, Some("192.0.2.20".parse().unwrap()))
+                .unwrap();
+            start_terminal_transition(&state, id, status, false).unwrap();
+            test_runtime()
+                .block_on(finish_terminal_transition(&state, id))
+                .unwrap();
+            assert_eq!(
+                state.supervisor.desired_exit_entry(id),
+                None,
+                "a VM that ended {status:?} kept its exit"
+            );
+        }
     }
 
     #[test]

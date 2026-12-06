@@ -9236,6 +9236,20 @@ impl VmmSupervisor {
         Ok(())
     }
 
+    /// A supervisor whose network layer only keeps the exit cache.
+    #[cfg(test)]
+    pub(crate) fn with_exit_cache_for_tests(config: Config) -> Self {
+        let mut supervisor = Self::new(config);
+        supervisor.net = Some(NetProvisioner::for_exit_tests());
+        supervisor
+    }
+
+    /// The cached exit entry for a VM, for tests.
+    #[cfg(test)]
+    pub(crate) fn desired_exit_entry(&self, id: Uuid) -> Option<Option<std::net::Ipv4Addr>> {
+        self.net.as_ref()?.desired_exit_entry(id)
+    }
+
     /// A running VM's exit could not be put back after a failed change: take
     /// its network down, so its traffic does not leave from an address the
     /// store does not name. Returns what happened, for the caller's error.

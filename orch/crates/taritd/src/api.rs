@@ -2883,6 +2883,7 @@ async fn restore_vm_after_quota(
             .map_err(|e| OrchError::Internal(format!("join: {e}")))??
         }
         None => {
+            crate::egress_exits::start_on_default(state, id)?;
             ops::restore_local_with_target(
                 state,
                 &snapshot_path,
@@ -3990,12 +3991,19 @@ async fn fork_vm(
     fork_phase_failpoint(child_id, "after_claim").await;
     let reserved = true;
     // A child of a source on this node has the source's exit before it
-    // restores, so its first packet leaves from it. Prepared only once the
-    // child's id is claimed, and only for an id no VM here has.
+    // restores, so its first packet leaves from it; any other child starts
+    // on the default. Prepared only once the child's id is claimed, and only
+    // for an id no VM here has.
     let prepare_owner = source.owner_key.clone().filter(|_| remote_source.is_none());
     let result = async {
-        if let Some(source_owner) = prepare_owner.as_deref() {
-            crate::egress_exits::prepare_children(&state, source_id, source_owner, &[child_id])?;
+        match prepare_owner.as_deref() {
+            Some(source_owner) => crate::egress_exits::prepare_children(
+                &state,
+                source_id,
+                source_owner,
+                &[child_id],
+            )?,
+            None => crate::egress_exits::start_on_default(&state, child_id)?,
         }
         let (child, source_host, execution_path, live_snapshot, snapshot_artifact_us, child_ready_us) =
             if let Some(remote_source) = remote_source {
@@ -5132,6 +5140,7 @@ async fn restore_branch(
     let result = async {
         let snapshot_path =
             ops::localize_branch_artifact(&state, &artifact, &identity, false).await?;
+        crate::egress_exits::start_on_default(&state, child_id)?;
         let child = ops::restore_local_from_surviving_artifact(
             &state,
             &snapshot_path,

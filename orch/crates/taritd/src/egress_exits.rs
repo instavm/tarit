@@ -157,6 +157,23 @@ fn exit_can_change(status: VmStatus) -> bool {
     )
 }
 
+/// Whether a VM with this id that has not ended is known here. A new VM's
+/// exit is never prepared under such an id: it would change that VM's.
+pub(crate) fn is_live_here(state: &AppState, id: Uuid) -> bool {
+    crate::ops::get_local_for_delete(state, id)
+        .is_ok_and(|vm| !matches!(vm.status, VmStatus::Stopped | VmStatus::Error))
+}
+
+/// A restore under a caller-chosen id starts on the node's default exit,
+/// whatever an earlier VM with that id left in the cache.
+pub(crate) fn start_on_default(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    if is_live_here(state, id) {
+        return Err(OrchError::Conflict(format!("VM {id} already exists")));
+    }
+    state.supervisor.forget_exit(id);
+    Ok(())
+}
+
 /// Give the network layer every stored exit, so a VM that wakes or is
 /// recovered gets its network set up on the right address. Stored exits
 /// that cannot be read fail startup: a VM must not come up on the default
@@ -185,8 +202,8 @@ pub(crate) fn load(state: &AppState) -> Result<(), OrchError> {
     Ok(())
 }
 
-/// Give fork children their source's exit before they restore, so their
-/// first packet leaves from it.
+/// Give fork children their source's exit, or the default, before they
+/// restore, so their first packet leaves from it.
 pub(crate) fn prepare_children(
     state: &AppState,
     source_id: Uuid,
@@ -199,17 +216,21 @@ pub(crate) fn prepare_children(
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
         .get_vm_exit(owner, source_id)
         .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
-    let Some(name) = exit else {
-        return Ok(());
-    };
     for child in children {
         // Only for an id no VM here has: preparing a child never touches
         // an existing VM's network, whatever id a request names.
         if crate::ops::get_local_for_delete(state, *child).is_ok() {
             return Err(OrchError::Conflict(format!("VM {child} already exists")));
         }
-        let address = state.config.egress_exits.get(&name).copied();
-        state.supervisor.prepare_exit(*child, address)?;
+        match &exit {
+            Some(name) => {
+                let address = state.config.egress_exits.get(name).copied();
+                state.supervisor.prepare_exit(*child, address)?;
+            }
+            // A child of a source on the default exit starts on it, whatever
+            // an earlier VM with the child's id left in the cache.
+            None => state.supervisor.forget_exit(*child),
+        }
     }
     Ok(())
 }
@@ -356,6 +377,25 @@ pub(crate) async fn put_exit(
 mod tests {
     use super::*;
     use tarit_types::VmStatus;
+
+    /// A fork child of a source without an exit starts on the default even
+    /// if an earlier VM with the child's id left an exit behind.
+    #[test]
+    fn a_fork_child_of_a_source_without_an_exit_starts_on_the_default() {
+        let mut state = crate::api::tests::test_state();
+        state.supervisor = Arc::new(crate::supervisor::VmmSupervisor::with_exit_cache_for_tests(
+            state.config.clone(),
+        ));
+        let source = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, source, "tenant-a", VmStatus::Running);
+        let child = Uuid::new_v4();
+        state
+            .supervisor
+            .set_exit(child, Some("192.0.2.20".parse().unwrap()))
+            .unwrap();
+        prepare_children(&state, source, "tenant-a", &[child]).unwrap();
+        assert_eq!(state.supervisor.desired_exit_entry(child), None);
+    }
 
     /// A PUT waits for a wake in progress, which holds the VM's activation
     /// gate: changing the exit between the wake's network setup and the VM's
