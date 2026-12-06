@@ -43,10 +43,12 @@ period, 30% at first and 20 points more each round that does not converge, up
 to 95%. The guest keeps running, slower, until the rest fits. If pre-copy
 still ends without converging (round limit, time budget, or a guest that
 outruns the strongest throttle), the source estimates the blackout: the last
-round's dirty pages at the measured bandwidth plus 10 ms for capture and the
-destination's part. Over `max_downtime_us`, 50 ms unless the caller sets it,
-the move fails and the VM keeps running on the source. A caller that would
-rather complete the move whatever the pause passes a large value.
+round's dirty pages and any it had no time to send, at the measured bandwidth,
+plus 20 ms for capture and the destination's part. A round sends until the
+time budget runs out, so a low bandwidth estimate does not end pre-copy before
+the throttle has had its turn. Over `max_downtime_us`, 50 ms unless the caller
+sets it, the move fails and the VM keeps running on the source. A caller that
+would rather complete the move whatever the pause passes a large value.
 
 The guest's clocks cover the blackout. The source sends its `CLOCK_REALTIME`
 at capture with the state; the destination moves kvmclock forward by the time

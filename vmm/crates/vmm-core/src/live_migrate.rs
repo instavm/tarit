@@ -60,8 +60,10 @@ pub const DEFAULT_MAX_DOWNTIME: Duration = Duration::from_millis(50);
 /// What the blackout costs besides sending the residual pages: capturing the
 /// state, and the destination attaching devices, applying the state and
 /// starting its vCPUs. An allowance, since the source cannot measure the
-/// destination's part before it happens.
-const FINAL_STOP_ALLOWANCE: Duration = Duration::from_millis(10);
+/// destination's part before it happens. That part takes a few milliseconds
+/// on an idle host and well over ten on one whose CPUs are busy with other
+/// work, where its threads wait to be scheduled.
+const FINAL_STOP_ALLOWANCE: Duration = Duration::from_millis(20);
 
 /// The blackout a final stop would cause, if it is over `limit` and pre-copy
 /// did not converge. A converged pre-copy always proceeds: its residual fits
@@ -357,14 +359,15 @@ fn send_range(
 }
 
 /// Send every page in `dirty`, zero pages included: a page that became zero
-/// must overwrite what the destination holds. The caller holds the lazy
-/// restore fence.
+/// must overwrite what the destination holds. Past `deadline` it stops and
+/// returns the pages it did not send. The caller holds the lazy restore fence.
 fn send_dirty(
     sink: &mut Sink<'_>,
     mem: &GuestMemory,
     memory: &[u8],
     dirty: &DirtyBitmap,
-) -> Result<u64> {
+    deadline: Option<Instant>,
+) -> Result<(u64, DirtyBitmap)> {
     let reader = LazySnapshotReader::new(mem);
     let max_pfn = mem.size_bytes / PAGE_SIZE;
     let mut pfns = dirty
@@ -374,26 +377,24 @@ fn send_dirty(
         .filter(|pfn| *pfn < max_pfn)
         .collect::<Vec<_>>();
     pfns.sort_unstable();
-    let mut sent = 0;
-    let mut run: Option<(u64, u64)> = None;
+    // Contiguous runs of at most one chunk, so a deadline is checked often.
+    let max_run = (RUN_CHUNK as u64 / PAGE_SIZE).max(1);
+    let mut runs: Vec<(u64, u64)> = Vec::new();
     for pfn in pfns {
-        run = match run {
-            Some((first, end)) if pfn == end => Some((first, end + 1)),
-            Some((first, end)) => {
-                sent += send_range(
-                    sink,
-                    memory,
-                    reader.as_ref(),
-                    (first * PAGE_SIZE) as usize,
-                    (end * PAGE_SIZE) as usize,
-                    false,
-                )?;
-                Some((pfn, pfn + 1))
-            }
-            None => Some((pfn, pfn + 1)),
-        };
+        match runs.last_mut() {
+            Some((first, end)) if pfn == *end && *end - *first < max_run => *end += 1,
+            _ => runs.push((pfn, pfn + 1)),
+        }
     }
-    if let Some((first, end)) = run {
+    let mut sent = 0;
+    let mut unsent = DirtyBitmap::new();
+    for (index, &(first, end)) in runs.iter().enumerate() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            for &(first, end) in &runs[index..] {
+                unsent.mark_range(first * PAGE_SIZE, (end - first) * PAGE_SIZE);
+            }
+            break;
+        }
         sent += send_range(
             sink,
             memory,
@@ -403,7 +404,7 @@ fn send_dirty(
             false,
         )?;
     }
-    Ok(sent)
+    Ok((sent, unsent))
 }
 
 fn with_lazy_fence<T>(mem: &GuestMemory, work: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -537,20 +538,21 @@ where
                 consumed.merge(&dirty);
                 let dirty_bytes = dirty.len() as u64 * PAGE_SIZE;
                 last_dirty_bytes = dirty_bytes;
-                let projected =
-                    Duration::from_secs_f64(dirty_bytes as f64 / bandwidth.max(1) as f64);
-                if start.elapsed().saturating_add(projected) >= timeout {
-                    // These bits are consumed: the final stop sends them.
-                    carried.merge(&dirty);
-                    termination = LiveSnapshotTermination::Timeout;
-                    return Ok(());
-                }
+                // Send until the budget runs out; what is left is consumed,
+                // and the final stop sends it.
                 let copy_start = Instant::now();
-                let sent = with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &dirty))?;
+                let (sent, unsent) = with_lazy_fence(mem, || {
+                    send_dirty(&mut sink, mem, memory, &dirty, Some(start + timeout))
+                })?;
                 sink.round_end(round).map_err(wire)?;
                 bytes_sent += sent;
                 if let Some(sample) = bandwidth_sample(sent, copy_start.elapsed()) {
                     bandwidth = sample;
+                }
+                if !unsent.is_empty() {
+                    carried.merge(&unsent);
+                    termination = LiveSnapshotTermination::Timeout;
+                    return Ok(());
                 }
                 let params = PrecopyParams {
                     mem_bytes: mem.size_bytes,
@@ -655,7 +657,8 @@ where
         residual.merge(&mem.drain_host_dirty());
         residual.merge(&carried);
         consumed.merge(&residual);
-        let sent = with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &residual))?;
+        let (sent, _) =
+            with_lazy_fence(mem, || send_dirty(&mut sink, mem, memory, &residual, None))?;
         let state = capture_state()?;
         if inject_failure("final_send_buffered") {
             sink.state_unflushed(realtime_ns(), &state).map_err(wire)?;
@@ -1010,7 +1013,7 @@ mod tests {
             Some(DEFAULT_MAX_DOWNTIME),
         )
         .expect("over the limit");
-        assert!(projected >= Duration::from_millis(72), "{projected:?}");
+        assert!(projected >= Duration::from_millis(82), "{projected:?}");
         for termination in [
             LiveSnapshotTermination::Timeout,
             LiveSnapshotTermination::Diverging,
@@ -1027,9 +1030,9 @@ mod tests {
 
     #[test]
     fn the_allowance_counts_against_the_limit() {
-        // 40 ms of pages alone fits 45 ms, but not with the rest of the stop.
-        let bytes = GIB_PER_SEC / 25;
-        let limit = Some(Duration::from_millis(45));
+        // 25 ms of pages alone fits 40 ms, but not with the rest of the stop.
+        let bytes = GIB_PER_SEC / 40;
+        let limit = Some(Duration::from_millis(40));
         assert!(
             blackout_over_limit(LiveSnapshotTermination::Timeout, bytes, GIB_PER_SEC, limit)
                 .is_some()
@@ -1038,7 +1041,7 @@ mod tests {
             LiveSnapshotTermination::Timeout,
             bytes,
             GIB_PER_SEC,
-            Some(Duration::from_millis(60))
+            Some(Duration::from_millis(50))
         )
         .is_none());
     }
