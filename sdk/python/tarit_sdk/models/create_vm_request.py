@@ -43,6 +43,8 @@ class CreateVmRequest:
                 `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
                 Secrets are kept per node, so a create with secrets is never placed on another node:
                 it gets `429` when this one is full and `409` when its volumes are on another host.
+            egress_exit (str | Unset): The named egress exit the VM's traffic leaves from, as with `PUT /v1/vms/{id}/egress-
+                exit`.
     """
 
     id: UUID | Unset = UNSET
@@ -57,6 +59,7 @@ class CreateVmRequest:
     egress: CreateVmRequestEgress | Unset = UNSET
     idle_timeout_secs: int | Unset = UNSET
     secrets: list[str] | Unset = UNSET
+    egress_exit: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         id: str | Unset = UNSET
@@ -94,6 +97,8 @@ class CreateVmRequest:
         if not isinstance(self.secrets, Unset):
             secrets = self.secrets
 
+        egress_exit = self.egress_exit
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -121,6 +126,8 @@ class CreateVmRequest:
             field_dict["idle_timeout_secs"] = idle_timeout_secs
         if secrets is not UNSET:
             field_dict["secrets"] = secrets
+        if egress_exit is not UNSET:
+            field_dict["egress_exit"] = egress_exit
 
         return field_dict
 
@@ -171,6 +178,8 @@ class CreateVmRequest:
 
         secrets = cast(list[str], d.pop("secrets", UNSET))
 
+        egress_exit = d.pop("egress_exit", UNSET)
+
         create_vm_request = cls(
             id=id,
             boot_memory_mib=boot_memory_mib,
@@ -184,6 +193,7 @@ class CreateVmRequest:
             egress=egress,
             idle_timeout_secs=idle_timeout_secs,
             secrets=secrets,
+            egress_exit=egress_exit,
         )
 
         return create_vm_request

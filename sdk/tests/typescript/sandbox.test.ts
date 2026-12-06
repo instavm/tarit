@@ -455,3 +455,16 @@ test("secrets send only what was given and sandboxes take them at create", async
   assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ secrets: ["openai"] }]);
   assert.deepEqual(fake.bodies("PUT", `${vmPath}/secrets`), [{ secrets: [] }]);
 });
+
+test("an egress exit is chosen at create and can be changed", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    [`GET ${vmPath}/egress-exit`]: () => json(200, { exit: "static-a" }),
+    [`PUT ${vmPath}/egress-exit`]: () => json(200, { exit: null }),
+  });
+  const sandbox = await Sandbox.create({ ...fake.options, egressExit: "static-a" });
+  assert.equal(await sandbox.egressExit(), "static-a");
+  await sandbox.setEgressExit(null);
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ egress_exit: "static-a" }]);
+  assert.deepEqual(fake.bodies("PUT", `${vmPath}/egress-exit`), [{ exit: null }]);
+});

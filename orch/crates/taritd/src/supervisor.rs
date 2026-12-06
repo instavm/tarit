@@ -3913,6 +3913,7 @@ impl VmmSupervisor {
                 config.vm_net_quota.clone(),
                 tap_owners,
                 &config.deny_egress_cidrs,
+                &config.egress_exits,
             )?;
             tracing::info!(uplink = provisioner.uplink(), "per-VM networking enabled");
             Some(provisioner)
@@ -9195,6 +9196,89 @@ impl VmmSupervisor {
         }
     }
 
+    /// Record the exit a VM that does not run here yet will have when its
+    /// network is set up: an address, or `None` for an exit this node lacks,
+    /// which leaves it no network. Refused for a running VM, whose network
+    /// only [`Self::set_exit`] changes.
+    pub(crate) fn prepare_exit(
+        &self,
+        id: Uuid,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), OrchError> {
+        if self
+            .running
+            .lock()
+            .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))?
+            .contains_key(&id)
+        {
+            return Err(OrchError::Conflict(format!("VM {id} already runs here")));
+        }
+        let Some(provisioner) = self.net.as_ref() else {
+            return Ok(());
+        };
+        match exit {
+            Some(address) => {
+                provisioner.set_desired_exit(id, Some(address));
+            }
+            None => provisioner.block_exit(id),
+        }
+        Ok(())
+    }
+
+    /// Forget a VM's exit for good: it stopped, and its id may be reused.
+    pub(crate) fn forget_exit(&self, id: Uuid) {
+        if let Some(provisioner) = self.net.as_ref() {
+            provisioner.set_desired_exit(id, None);
+        }
+    }
+
+    /// The VM names an exit this node does not have: it gets no network.
+    pub(crate) fn block_exit(&self, id: Uuid) {
+        if let Some(provisioner) = self.net.as_ref() {
+            provisioner.block_exit(id);
+        }
+    }
+
+    /// The exit address a running VM's traffic leaves from, if not the
+    /// node's default.
+    pub(crate) fn applied_exit(&self, id: Uuid) -> Option<std::net::Ipv4Addr> {
+        let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
+        self.net.as_ref()?.applied_exit(&alloc)
+    }
+
+    /// Record the exit a VM uses, and move a running VM's traffic to it.
+    pub(crate) fn set_exit(
+        &self,
+        id: Uuid,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), OrchError> {
+        let Some(provisioner) = self.net.as_ref() else {
+            return match exit {
+                Some(_) => Err(OrchError::BadRequest(
+                    "egress exits need orchestrator networking (TARIT_ENABLE_NET=1)".into(),
+                )),
+                None => Ok(()),
+            };
+        };
+        let previous = provisioner.set_desired_exit(id, exit);
+        let alloc = match self.running.lock() {
+            Ok(running) => running.get(&id).and_then(|vm| vm.net.clone()),
+            Err(_) => {
+                provisioner.restore_desired_exit(id, previous);
+                return Err(OrchError::Internal("supervisor lock poisoned".into()));
+            }
+        };
+        let applied = match alloc {
+            Some(alloc) => provisioner.apply_exit(&alloc, exit),
+            None => Ok(()),
+        };
+        // A change that did not apply must not reach the VM's next network.
+        if applied.is_err() {
+            provisioner.restore_desired_exit(id, previous);
+        }
+        applied
+    }
+
     pub(crate) fn applied_egress(&self, id: Uuid) -> Option<Vec<String>> {
         let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
         self.net.as_ref()?.applied_egress(&alloc)
@@ -11451,6 +11535,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -12004,6 +12089,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,

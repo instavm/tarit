@@ -145,10 +145,24 @@ pub(crate) async fn fork_many(
             }
         }
     }
+    // The children have the source's exit before they restore; prepared
+    // once admitted, and undone for any child the fork did not make.
+    let result = match result {
+        Ok(()) => match source.owner_key.as_deref() {
+            Some(owner) => {
+                crate::egress_exits::prepare_children(state, source.id, owner, &children)
+            }
+            None => Ok(()),
+        },
+        Err(error) => Err(error),
+    };
     let result = match result {
         Ok(()) => fork_many_reserved(state, identity, &source, &children, keep_snapshot).await,
         Err(error) => Err(error),
     };
+    if result.is_err() {
+        crate::egress_exits::forget_children(state, &children);
+    }
     for child in reserved {
         if let Err(error) = release_vm_quota(state, identity, child).await {
             tracing::warn!(vm = %child, tenant = %identity.tenant, %error,
@@ -259,6 +273,18 @@ async fn fork_many_reserved(
             ) {
                 tracing::warn!(vm = %vm.id, %error,
                     "fork child did not inherit its source's credentials");
+            }
+            if let Err(error) = crate::egress_exits::inherit(
+                state,
+                source.id,
+                source_owner,
+                vm.id,
+                &identity.tenant,
+            )
+            .await
+            {
+                tracing::warn!(vm = %vm.id, %error,
+                    "fork child did not inherit its source's egress exit");
             }
         }
     }

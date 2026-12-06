@@ -41,6 +41,8 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   egress?: readonly string[];
   /** Names of secrets (see `Secrets`) the server adds to the sandbox's HTTPS requests to their hosts. */
   secrets?: readonly string[];
+  /** The node's named exit its traffic leaves from; see `GET /v1/egress-exits`. */
+  egressExit?: string;
   id?: string;
   /** Further create fields, such as `volumes`, sent as given. */
   options?: Record<string, unknown>;
@@ -537,6 +539,7 @@ export class Sandbox {
     if (options.idleTimeoutSecs !== undefined) body.idle_timeout_secs = options.idleTimeoutSecs;
     if (options.egress !== undefined) body.egress = { allowlist: [...options.egress] };
     if (options.secrets !== undefined) body.secrets = [...options.secrets];
+    if (options.egressExit !== undefined) body.egress_exit = options.egressExit;
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
     return new Sandbox(String((await object("create sandbox", response, 201, 200)).id), link);
@@ -787,6 +790,17 @@ export class Sandbox {
       timeoutMs: LIFECYCLE_TIMEOUT_MS,
     });
     return names(await object("set secrets", response));
+  }
+
+  /** The named exit the sandbox's traffic leaves from; `null` for the node's default. */
+  async egressExit(): Promise<string | null> {
+    const body = await object("get egress exit", await this.request("GET", "/egress-exit"));
+    return typeof body.exit === "string" ? body.exit : null;
+  }
+
+  /** Send new connections from another exit; `null` for the node's default. */
+  async setEgressExit(exit: string | null): Promise<void> {
+    await object("set egress exit", await this.request("PUT", "/egress-exit", { json: { exit } }));
   }
 
   /** Stop and remove the sandbox. A sandbox that is already gone is not an error. */

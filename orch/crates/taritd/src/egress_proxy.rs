@@ -78,7 +78,8 @@ pub(crate) type Routes = BTreeMap<String, String>;
 pub(crate) struct EgressProxy {
     vms: Mutex<HashMap<Uuid, VmEntry>>,
     ca: Mutex<Option<Arc<Ca>>>,
-    client: Mutex<Option<reqwest::Client>>,
+    /// One client per source address: the node's default, or an exit.
+    clients: Mutex<HashMap<Option<std::net::Ipv4Addr>, reqwest::Client>>,
     /// Serializes reconciliation; held across awaits.
     gate: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
@@ -129,15 +130,21 @@ impl EgressProxy {
         Ok(ca)
     }
 
-    fn client(&self, state: &AppState) -> Result<reqwest::Client, OrchError> {
-        let mut slot = self
-            .client
+    /// The upstream client for traffic leaving from `exit`, so a VM on an
+    /// exit sends its credentialed calls from the same address as the rest.
+    fn client(
+        &self,
+        state: &AppState,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Result<reqwest::Client, OrchError> {
+        let mut clients = self
+            .clients
             .lock()
             .map_err(|_| OrchError::Internal("egress client lock poisoned".into()))?;
-        if let Some(client) = slot.as_ref() {
+        if let Some(client) = clients.get(&exit) {
             return Ok(client.clone());
         }
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(PublicResolver {
@@ -152,10 +159,14 @@ impl EgressProxy {
             .no_deflate()
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .read_timeout(UPSTREAM_READ_TIMEOUT)
-            .http1_only()
+            .http1_only();
+        if let Some(exit) = exit {
+            builder = builder.local_address(IpAddr::V4(exit));
+        }
+        let client = builder
             .build()
             .map_err(|error| OrchError::Internal(format!("egress client: {error}")))?;
-        *slot = Some(client.clone());
+        clients.insert(exit, client.clone());
         Ok(client)
     }
 
@@ -284,7 +295,6 @@ impl EgressProxy {
                 })?,
                 routes: Arc::clone(&shared),
                 ca: Arc::clone(&ca),
-                client: self.client(state)?,
             });
             let task = tokio::spawn(serve(listener, context));
             // A TAP made again for the same addresses leaves the guest's
@@ -834,7 +844,6 @@ struct ListenerContext {
     guest_ip: IpAddr,
     routes: Arc<RwLock<Routes>>,
     ca: Arc<Ca>,
-    client: reqwest::Client,
 }
 
 async fn serve(listener: tokio::net::TcpListener, context: Arc<ListenerContext>) {
@@ -1035,7 +1044,16 @@ async fn handle(
             "the request does not name its host",
         );
     };
-    let mut upstream = context.client.request(parts.method, url).headers(headers);
+    // From the VM's exit when it has one, as its direct traffic is.
+    let exit = context.state.supervisor.applied_exit(context.vm_id);
+    let client = match context.state.egress_proxy.client(&context.state, exit) {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::error!(vm = %context.vm_id, %error, "egress proxy has no upstream client");
+            return refusal(StatusCode::BAD_GATEWAY, "no upstream client");
+        }
+    };
+    let mut upstream = client.request(parts.method, url).headers(headers);
     if !hyper::body::Body::is_end_stream(&body) {
         upstream = upstream.body(reqwest::Body::wrap_stream(
             Body::new(body).into_data_stream(),

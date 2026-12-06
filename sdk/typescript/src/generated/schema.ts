@@ -892,6 +892,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/egress-exits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the node's named egress exits
+         * @description The source addresses the operator gave this node (`TARIT_EGRESS_EXITS`). A VM on an exit sends
+         *     its traffic from that address, so a third party can allowlist it. Empty when none are set.
+         */
+        get: operations["listEgressExits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/egress-exit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Show which exit a VM's traffic leaves from */
+        get: operations["getVmEgressExit"];
+        /**
+         * Choose the exit a VM's traffic leaves from
+         * @description A running VM's new connections leave from the exit's address as soon as this returns;
+         *     connections already open keep the address they started with. A hibernated VM uses it when it
+         *     wakes. A VM created with `egress_exit`, and a fork of a VM on an exit, has it before it boots.
+         *     The egress proxy opens the VM's credentialed connections from the same address. A VM whose exit
+         *     the node no longer has gets no network until it is given one, and taritd will not start while
+         *     a running VM uses an exit removed from its configuration. The VM's egress policy still
+         *     decides what it may reach. Needs orchestrator networking.
+         */
+        put: operations["putVmEgressExit"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/secrets": {
         parameters: {
             query?: never;
@@ -1489,6 +1539,23 @@ export interface components {
              *     it gets `429` when this one is full and `409` when its volumes are on another host.
              */
             secrets?: string[];
+            /** @description The named egress exit the VM's traffic leaves from, as with `PUT /v1/vms/{id}/egress-exit`. */
+            egress_exit?: string;
+        };
+        VmEgressExit: {
+            /** @description A name from `GET /v1/egress-exits`, or `null` for the node's default address. */
+            exit: string | null;
+        };
+        EgressExit: {
+            name: string;
+            /**
+             * Format: ipv4
+             * @description The source address traffic through this exit has.
+             */
+            address: string;
+        };
+        EgressExitList: {
+            exits: components["schemas"]["EgressExit"][];
         };
         VmVolumeAttachmentRequest: {
             /** Format: uuid */
@@ -1849,7 +1916,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon" | "put_secret" | "delete_secret" | "set_vm_secrets";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon" | "put_secret" | "delete_secret" | "set_vm_secrets" | "set_egress_exit";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -4745,6 +4812,146 @@ export interface operations {
                 content?: never;
             };
             /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listEgressExits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The node's exits */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EgressExitList"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmEgressExit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's exit; `null` for the node's default address */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEgressExit"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putVmEgressExit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VmEgressExit"];
+            };
+        };
+        responses: {
+            /** @description The VM's exit */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEgressExit"];
+                };
+            };
+            /** @description No such exit on this node, or no orchestrator networking */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node, or is stopped */
             409: {
                 headers: {
                     [name: string]: unknown;

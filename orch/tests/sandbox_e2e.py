@@ -29,6 +29,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -629,6 +631,140 @@ def stage_secrets(run: Run) -> None:
     run.check(run.vm_count() == before, "leaves no sandbox behind")
 
 
+def stage_exits(run: Run) -> None:
+    http = run.client.raw.get_httpx_client()
+    exits = http.get("/v1/egress-exits").json()["exits"]
+    run.need(bool(exits), "the node lists its egress exits", exits)
+    name, address = exits[0]["name"], exits[0]["address"]
+    host = run.args.egress_host
+    sbx = run.sandbox(egress=[f"{host}:443"], egress_exit=name)
+    run.check(sbx.egress_exit() == name, "a sandbox is created on an exit", sbx.egress_exit())
+
+    def nat_rule() -> str:
+        listing = subprocess.run(
+            ["nft", "list", "chain", "ip", "taritd_nat", "post"], capture_output=True, text=True, check=False
+        ).stdout
+        # The guest's address is in its own NAT rule only.
+        guest = sbx.run("ip -4 -o addr show dev eth0 | awk '{split($4, a, \"/\"); print a[1]}'").stdout.strip()
+        return next((line.strip() for line in listing.splitlines() if f"saddr {guest} " in line), "")
+
+    can_read_nft = os.geteuid() == 0 and shutil.which("nft") is not None
+    if can_read_nft:
+        run.check(f"snat to {address}" in nat_rule(), "its traffic is SNATed to the exit's address", nat_rule())
+    else:
+        run.note("not root or no nft: NAT rule checks skipped")
+    # The policy allows only the host on 443, not a resolver: use the
+    # address taritd resolved for it.
+    resolved = next(iter(sbx.egress().rules[0].addresses), "")
+    reach = sbx.run(
+        f"curl -sS -o /dev/null -w '%{{http_code}}' --max-time 20 --resolve {host}:443:{resolved} https://{host}/"
+    )
+    run.check(reach.stdout.strip().startswith(("2", "3")), f"it reaches {host} through the exit", reach.stdout)
+
+    sbx.set_egress_exit(None)
+    run.check(sbx.egress_exit() is None, "it can go back to the default")
+    if can_read_nft:
+        run.check(
+            nat_rule().endswith("masquerade") or " masquerade " in nat_rule(),
+            "with a masquerade rule again",
+            nat_rule(),
+        )
+    sbx.set_egress_exit(name)
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.egress_exit() == name, "a fork leaves from its source's exit", child.egress_exit())
+    sbx.hibernate()
+    sbx.resume()
+    run.check(sbx.egress_exit() == name, "and so does a sandbox after a wake")
+    if can_read_nft:
+        run.check(f"snat to {address}" in nat_rule(), "with the exit's rule on its new network", nat_rule())
+    run.refused(400, "an exit the node does not have", lambda: sbx.set_egress_exit("no-such-exit"))
+    wire_check_exit(run, exits)
+
+
+def outgoing_syns(uplink: str, action: Callable[[], object]) -> list[tuple[str, str]]:
+    """(source, destination) addresses of TCP SYNs to port 443 leaving the uplink during `action`."""
+    capture = subprocess.Popen(
+        ["tcpdump", "-n", "-l", "-i", uplink, "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn and dst port 443"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    time.sleep(1.5)
+    try:
+        action()
+        time.sleep(1.5)
+    finally:
+        capture.terminate()
+    output, _ = capture.communicate(timeout=10)
+    syns = []
+    for line in output.splitlines():
+        # "12:00:00.000 IP 192.0.2.9.40000 > 1.2.3.4.443: Flags [S], ..."
+        parts = line.split()
+        if "IP" in parts and ">" in parts:
+            at = parts.index(">")
+            source, destination = parts[at - 1].rsplit(".", 1)[0], parts[at + 1].rstrip(":").rsplit(".", 1)[0]
+            syns.append((source, destination))
+    return syns
+
+
+def wire_check_exit(run: Run, exits: list[dict[str, Any]]) -> None:
+    """With an exit other than the host's address, look at the packets that leave the host."""
+    default = os.environ.get("SANDBOX_E2E_DEFAULT_ADDRESS", "")
+    uplink = os.environ.get("SANDBOX_E2E_UPLINK", "")
+    second = next((item for item in exits if item["address"] != default), None)
+    if second is None or not uplink or os.geteuid() != 0 or shutil.which("tcpdump") is None:
+        run.note("no second exit address, not root, or no tcpdump: wire checks skipped")
+        return
+    name, address = second["name"], second["address"]
+    host = urlsplit(run.args.echo_url).hostname or ""
+    secrets = Secrets(client=run.client)
+    secret = f"e2e-exit-{uuid.uuid4().hex[:8]}"
+    run.secrets.append(secret)
+    secrets.put(secret, "exit-token", hosts=[host], header="X-Tarit-E2e")
+    sbx = run.sandbox(egress=[f"{host}:443"], egress_exit=name, secrets=[secret])
+    resolved = next(iter(sbx.egress().rules[0].addresses), "")
+    direct = f"curl -sS -o /dev/null --max-time 20 --resolve {host}:443:{resolved} https://{host}/"
+    syns = outgoing_syns(uplink, lambda: sbx.run(direct, timeout=40))
+    sources = {source for source, destination in syns if destination == resolved}
+    run.check(sources == {address}, f"a direct call leaves the host from exit {name} ({address})", syns)
+    through_proxy = f"curl -sS -o /dev/null --max-time 20 {run.args.echo_url}"
+    syns = outgoing_syns(uplink, lambda: sbx.run(through_proxy, timeout=40))
+    from_host = [source for source, _ in syns if source == default]
+    run.check(any(source == address for source, _ in syns), "and so does a credentialed call through the proxy", syns)
+    run.check(not from_host, "neither leaves from the host's default address", syns)
+
+    # A fork whose child id is an existing VM's is refused, and that VM keeps
+    # its network: its exit, its NAT rule and the address its packets leave
+    # from. Preparing the child's exit must not touch it.
+    bystander = run.sandbox(egress=[f"{host}:443"])
+    guest = bystander.run("ip -4 -o addr show dev eth0 | awk '{split($4, a, \"/\"); print a[1]}'").stdout.strip()
+
+    def bystander_rule() -> str:
+        listing = subprocess.run(
+            ["nft", "list", "chain", "ip", "taritd_nat", "post"], capture_output=True, text=True, check=False
+        ).stdout
+        return next((line.strip() for line in listing.splitlines() if f"saddr {guest} " in line), "")
+
+    before = bystander_rule()
+    http = run.client.raw.get_httpx_client()
+    collision = http.post(f"/v1/vms/{sbx.id}/fork", json={"id": str(bystander.id)}, timeout=190.0)
+    run.check(
+        collision.status_code in (400, 409), "a fork naming an existing VM as its child is refused", collision.text
+    )
+    run.check(bystander.egress_exit() is None, "the existing VM keeps its exit", bystander.egress_exit())
+    run.check(bystander_rule() == before and "masquerade" in before, "and its NAT rule", bystander_rule())
+    bystander_resolved = next(iter(bystander.egress().rules[0].addresses), "")
+    syns = outgoing_syns(
+        uplink,
+        lambda: bystander.run(
+            f"curl -sS -o /dev/null --max-time 20 --resolve {host}:443:{bystander_resolved} https://{host}/", timeout=40
+        ),
+    )
+    sources = {source for source, destination in syns if destination == bystander_resolved}
+    run.check(sources == {default}, "and its packets still leave from the default address", syns)
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "files": stage_files,
@@ -638,8 +774,9 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "idle": stage_idle,
     "egress": stage_egress,
     "secrets": stage_secrets,
+    "exits": stage_exits,
 }
-NET_STAGES = ("egress", "secrets")
+NET_STAGES = ("egress", "secrets", "exits")
 
 
 def cleanup(run: Run) -> None:
@@ -664,7 +801,7 @@ def main() -> int:
     parser.add_argument("--url", default=os.environ.get("TARIT_URL"), help="server address (TARIT_URL)")
     parser.add_argument("--api-key", default=os.environ.get("TARIT_API_KEY"), help="tenant API key (TARIT_API_KEY)")
     parser.add_argument("--only", help="comma-separated stages: " + ",".join(STAGES))
-    parser.add_argument("--net", action="store_true", help="also run the egress and secrets stages")
+    parser.add_argument("--net", action="store_true", help="also run the egress, secrets and exits stages")
     parser.add_argument("--keep", action="store_true", help="do not delete what the run created")
     parser.add_argument("--memory-mib", type=int, help="memory of the sandboxes; the server default when omitted")
     parser.add_argument("--image", help="image of the sandboxes; the server default when omitted")
