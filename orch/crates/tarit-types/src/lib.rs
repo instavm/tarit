@@ -148,6 +148,9 @@ pub struct PublicVmRecord {
     pub vcpus: u8,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// The VM's labels, when the node that answered keeps them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 impl From<&VmRecord> for PublicVmRecord {
@@ -161,6 +164,7 @@ impl From<&VmRecord> for PublicVmRecord {
             vcpus: record.vcpus,
             created_at: record.created_at,
             updated_at: record.updated_at,
+            labels: Default::default(),
         }
     }
 }
@@ -706,6 +710,9 @@ impl VolumeStorageClass {
 pub enum VolumeStatus {
     Creating,
     Available,
+    /// Being copied into a new volume: it cannot be attached or deleted
+    /// until the copy ends.
+    Copying,
     Deleting,
     Error,
 }
@@ -715,6 +722,7 @@ impl VolumeStatus {
         match self {
             Self::Creating => "creating",
             Self::Available => "available",
+            Self::Copying => "copying",
             Self::Deleting => "deleting",
             Self::Error => "error",
         }
@@ -724,6 +732,7 @@ impl VolumeStatus {
         match value {
             "creating" => Some(Self::Creating),
             "available" => Some(Self::Available),
+            "copying" => Some(Self::Copying),
             "deleting" => Some(Self::Deleting),
             "error" => Some(Self::Error),
             _ => None,
@@ -808,6 +817,10 @@ pub struct CreateVolumeRequest {
     pub size_bytes: u64,
     #[serde(default = "default_local_block_provider")]
     pub provider: String,
+    /// Start as a copy of this volume of the same tenant, which no VM may
+    /// have attached. `size_bytes` must be its size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_volume_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -839,6 +852,12 @@ impl VolumeAttachmentMode {
 pub struct VmVolumeAttachmentRequest {
     pub volume_id: Uuid,
     pub mode: VolumeAttachmentMode,
+    /// Mount the volume here in the guest once the VM runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<String>,
+    /// Make this filesystem first if the volume has none. Only `ext4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -889,6 +908,94 @@ pub struct CreateVmRequest {
     /// next request. Never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    /// Names of the tenant's secrets the egress proxy adds to the VM's HTTPS
+    /// requests, as with `PUT /v1/vms/{id}/secrets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    /// The named egress exit the VM's traffic leaves from, as with
+    /// `PUT /v1/vms/{id}/egress-exit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_exit: Option<String>,
+    /// Environment variables for every command and shell in the VM, as with
+    /// `PUT /v1/vms/{id}/env`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Record the VM's commands, shells and file operations, as with
+    /// `PUT /v1/vms/{id}/recording`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/egress-exit`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmEgressExit {
+    /// A name from `GET /v1/egress-exits`, or `null` for the node's default.
+    pub exit: Option<String>,
+}
+
+/// One of the node's named egress exits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EgressExit {
+    pub name: String,
+    /// The source address traffic through it has on the uplink.
+    pub address: std::net::Ipv4Addr,
+}
+
+/// `GET /v1/egress-exits`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressExitList {
+    pub exits: Vec<EgressExit>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/env`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmEnv {
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/labels`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmLabels {
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/recording`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingPolicy {
+    pub enabled: bool,
+    /// Record what is typed into PTY and SSH sessions, too. Off unless asked
+    /// for: input includes what is typed while the terminal does not echo,
+    /// such as passwords.
+    #[serde(default)]
+    pub pty_input: bool,
+}
+
+/// A recording, in `GET /v1/vms/{id}/recordings`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordingInfo {
+    pub id: Uuid,
+    /// `exec`, `pty` or `file`.
+    pub kind: String,
+    pub summary: String,
+    pub started_at: Timestamp,
+    /// Absent while the recording is still being written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Timestamp>,
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
+/// `GET /v1/vms/{id}/recordings`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordingList {
+    pub recordings: Vec<RecordingInfo>,
 }
 
 /// Shortest and longest idle timeout a VM can be given. Below the minimum a
@@ -1031,6 +1138,13 @@ pub struct UsageEvent {
     pub window_start: Timestamp,
     pub window_end: Timestamp,
     pub created_at: Timestamp,
+    /// The VM's configured memory during a `VmRuntime` window. Absent on
+    /// events written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    /// The VM's vCPU count during a `VmRuntime` window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u8>,
 }
 
 /// Aggregated usage stats per API key over a time range.
@@ -1038,9 +1152,30 @@ pub struct UsageEvent {
 pub struct UsageSummary {
     pub api_key_id: String,
     pub owner_key: String,
+    /// The VM, when usage is summed per VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_id: Option<Uuid>,
     pub vm_runtime_seconds: f64,
+    /// Runtime seconds times vCPUs, from the shape each window recorded.
+    pub vcpu_seconds: f64,
+    /// Runtime seconds times configured memory in MiB.
+    pub memory_mib_seconds: f64,
+    /// Runtime seconds from windows that recorded no shape (written before
+    /// shapes were); not in the two sums above.
+    pub unshaped_runtime_seconds: f64,
     pub exec_count: i64,
     pub exec_duration_ms: i64,
+}
+
+/// What a usage summary covers and how it is grouped.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsageFilter<'a> {
+    /// One API key, or every key.
+    pub api_key_id: Option<&'a str>,
+    /// One VM, or every VM.
+    pub vm_id: Option<Uuid>,
+    /// One row per VM instead of one per key.
+    pub per_vm: bool,
 }
 
 /// An audited action taken through the orchestrator, attributed to an API key.
@@ -1077,6 +1212,8 @@ pub mod audit_action {
     pub const RESTORE: &str = "restore";
     pub const ROLLBACK: &str = "rollback";
     pub const EXEC: &str = "exec";
+    pub const SIGNAL_EXEC: &str = "signal_exec";
+    pub const REMOVE_EXEC: &str = "remove_exec";
     pub const READ_FILE: &str = "read_file";
     pub const WRITE_FILE: &str = "write_file";
     pub const DELETE_FILE: &str = "delete_file";
@@ -1091,6 +1228,14 @@ pub mod audit_action {
     pub const CREATE_VOLUME: &str = "create_volume";
     pub const DELETE_VOLUME: &str = "delete_volume";
     pub const SET_BALLOON: &str = "set_balloon";
+    pub const PUT_SECRET: &str = "put_secret";
+    pub const DELETE_SECRET: &str = "delete_secret";
+    pub const SET_VM_SECRETS: &str = "set_vm_secrets";
+    pub const SET_EGRESS_EXIT: &str = "set_egress_exit";
+    pub const SET_VM_ENV: &str = "set_vm_env";
+    pub const SET_VM_LABELS: &str = "set_vm_labels";
+    pub const SET_VM_RECORDING: &str = "set_vm_recording";
+    pub const DELETE_RECORDING: &str = "delete_recording";
 }
 
 /// Stable audit outcome values.
@@ -1165,6 +1310,90 @@ pub struct PeerSnapshotResponse {
 pub fn openssh_sha256_fingerprint(key_blob: &[u8]) -> String {
     let digest = Sha256::digest(key_blob);
     format!("SHA256:{}", general_purpose::STANDARD_NO_PAD.encode(digest))
+}
+
+/// `PUT /v1/secrets/{name}`: store a secret and say where it may be sent.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutSecretRequest {
+    /// The secret. Write-only: no response ever contains it.
+    pub value: String,
+    /// The only host names the secret is sent to, over HTTPS on port 443.
+    pub hosts: Vec<String>,
+    /// The request header that carries it. `Authorization` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// The header value, with `{value}` where the secret goes. When absent,
+    /// `Bearer {value}` for `Authorization` and `{value}` for other headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+impl std::fmt::Debug for PutSecretRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PutSecretRequest")
+            .field("hosts", &self.hosts)
+            .field("header", &self.header)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A stored secret, without its value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretInfo {
+    pub name: String,
+    /// Starts at 1 and goes up with every replacement.
+    pub version: u64,
+    pub hosts: Vec<String>,
+    pub header: String,
+    pub format: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// `GET /v1/secrets`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretList {
+    pub secrets: Vec<SecretInfo>,
+}
+
+/// `GET` and `PUT /v1/vms/{id}/secrets`: names of the secrets the egress
+/// proxy adds to the VM's HTTPS requests.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmSecrets {
+    pub secrets: Vec<String>,
+}
+
+/// One entry of `GET /v1/events`: a status a VM took.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VmEventInfo {
+    /// Position in the node's feed. Pass it as `after` to read on from here.
+    pub cursor: u64,
+    /// `vm.status`. Other types may be added; skip the ones you do not know.
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub vm_id: Uuid,
+    pub status: String,
+    /// The status before, or absent for the first one the tenant sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status: Option<String>,
+    pub at: Timestamp,
+}
+
+/// `GET /v1/events` as JSON.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmEventPage {
+    pub events: Vec<VmEventInfo>,
+    /// Where to read on from: the last event's cursor, or the one given.
+    pub cursor: u64,
+    /// Events after the given cursor were dropped by retention before they
+    /// were read; the page starts at the oldest one kept.
+    pub truncated: bool,
+    /// The node whose feed this is. Cursors belong to one node's feed: pass
+    /// this back as `node` and another node refuses the request.
+    pub node: String,
 }
 
 /// Live egress policy update (`PATCH /v1/egress/vm/:id`).

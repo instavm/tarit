@@ -13,12 +13,17 @@ import httpx
 from tarit_sdk.high_level import AsyncTaritClient, TaritApiError, TaritClient
 from tarit_sdk.sandbox import (
     AsyncSandbox,
+    AsyncSecrets,
     CommandFailed,
+    EventsTruncated,
     Exited,
+    Process,
     Sandbox,
+    Secrets,
     Started,
     Stderr,
     Stdout,
+    follow_events,
 )
 
 VM_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -259,6 +264,137 @@ class SandboxCommandTests(unittest.TestCase):
         )
 
 
+def process_info(**fields: object) -> dict[str, object]:
+    return {
+        "exec_id": "e1",
+        "pid": 99,
+        "status": "running",
+        "exit_code": None,
+        "started_at": NOW,
+        "ended_at": None,
+        "command": "make",
+        "argv": None,
+        "stdout_bytes": 0,
+        "stderr_bytes": 0,
+        **fields,
+    }
+
+
+def process_output(stdout: str, start: int, complete: bool, **info: object) -> dict[str, object]:
+    end = start + len(stdout.encode())
+    return {
+        "exec": process_info(**info),
+        "stdout": stdout,
+        "stderr": "",
+        "stdout_offset": start,
+        "stdout_next_offset": end,
+        "stderr_offset": 0,
+        "stderr_next_offset": 0,
+        "complete": complete,
+    }
+
+
+class SandboxProcessTests(unittest.TestCase):
+    def test_a_process_id_that_could_leave_its_path_is_refused(self) -> None:
+        server = Server({})
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            for bad in [f"../../{VM_ID}", "", "a/b", "x" * 65, "e1?x=1", "%2e%2e"]:
+                with self.assertRaises(ValueError, msg=bad):
+                    sandbox.process(bad)
+            self.assertEqual(sandbox.process("e1-A_9").id, "e1-A_9")
+        self.assertEqual(server.requests, [])
+
+    def test_start_returns_a_handle_that_waits_reads_and_kills(self) -> None:
+        polls = iter([process_info(), process_info(status="exited", exit_code=2, ended_at=NOW)])
+        chunks = iter(
+            [
+                process_output("bui", 0, False),
+                process_output("lt\n", 3, True, status="exited", exit_code=2),
+            ]
+        )
+        server = Server(
+            {
+                f"POST {VM}/exec": json_response(200, exec_result(exit_code=None, pid=99, exec_id="e1")),
+                f"GET {VM}/exec/e1": lambda _request: httpx.Response(200, json=next(polls)),
+                f"GET {VM}/exec/e1/output": lambda _request: httpx.Response(200, json=next(chunks)),
+                f"POST {VM}/exec/e1/kill": lambda _request: httpx.Response(204),
+                f"DELETE {VM}/exec/e1": lambda _request: httpx.Response(204),
+                f"GET {VM}/exec": json_response(200, {"commands": [process_info(argv=["make"], command=None)]}),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox(VM_ID, client)
+            process = sandbox.start("make", log_path="/tmp/build.log")
+            self.assertIsInstance(process, Process)
+            self.assertEqual((process.id, process.pid), ("e1", 99))
+            done = process.wait()
+            self.assertEqual((done.status, done.exit_code, done.ok), ("exited", 2, False))
+            self.assertEqual(list(process.logs()), [Stdout("bui"), Stdout("lt\n")])
+            process.kill("TERM")
+            process.remove()
+            listed = sandbox.processes()
+            self.assertEqual(listed[0].argv, ("make",))
+            self.assertIsNone(listed[0].command)
+        self.assertEqual(
+            server.bodies("POST", f"{VM}/exec"),
+            [{"command": "make", "background": True, "log_path": "/tmp/build.log"}],
+        )
+        self.assertEqual(server.bodies("POST", f"{VM}/exec/e1/kill"), [{"signal": "TERM"}])
+        waits = [
+            request.url.params["wait_ms"]
+            for request in server.requests
+            if request.method == "GET" and request.url.path == f"{VM}/exec/e1"
+        ]
+        self.assertEqual(waits, ["30000", "30000"])
+        offsets = [
+            request.url.params["stdout_offset"] for request in server.requests if request.url.path.endswith("/output")
+        ]
+        self.assertEqual(offsets, ["0", "3"])
+
+    def test_wait_gives_up_after_its_timeout(self) -> None:
+        server = Server({f"GET {VM}/exec/e1": json_response(200, process_info())})
+        with server.client() as client, self.assertRaises(TimeoutError):
+            Sandbox(VM_ID, client).process("e1").wait(timeout=0)
+
+    def test_start_reports_an_agent_that_cannot_track_commands(self) -> None:
+        server = Server({f"POST {VM}/exec": json_response(200, exec_result(exit_code=None, pid=5, exec_id=None))})
+        with server.client() as client, self.assertRaisesRegex(TaritApiError, "pid 5"):
+            Sandbox(VM_ID, client).start("sleep 9")
+
+
+class SandboxLabelOverrideTests(unittest.TestCase):
+    def test_an_empty_label_map_overrides_labels_in_options(self) -> None:
+        server = Server({"POST /v1/vms": json_response(201, vm())})
+        with server.client() as client:
+            Sandbox.create(client=client, labels={}, options={"labels": {"user": "old"}})
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"labels": {}}])
+
+
+class SandboxEnvOverrideTests(unittest.TestCase):
+    def test_an_empty_env_overrides_env_in_options(self) -> None:
+        server = Server({"POST /v1/vms": json_response(201, vm())})
+        with server.client() as client:
+            Sandbox.create(client=client, env={}, options={"env": {"OLD": "1"}})
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"env": {}}])
+
+
+class GeneratedRecordingDownloadTests(unittest.TestCase):
+    def test_a_recording_of_several_json_documents_comes_back_as_bytes(self) -> None:
+        from tarit_sdk import AuthenticatedClient
+        from tarit_sdk.api.default import download_vm_recording
+        from tarit_sdk.types import File
+
+        body = b'{"version":1,"kind":"exec"}\n{"t":0.1,"stdout":"hi\\n"}\n{"t":0.2,"exit_code":0}\n'
+        client = AuthenticatedClient(base_url="http://tarit.test", token="key")
+        parsed = download_vm_recording._parse_response(
+            client=client,
+            response=httpx.Response(200, content=body, headers={"content-type": "application/x-ndjson"}),
+        )
+        assert isinstance(parsed, File)
+        self.assertEqual(parsed.payload.read(), body)
+
+
 class SandboxFileTests(unittest.TestCase):
     def test_files_round_trip(self) -> None:
         entry = {"name": "a.txt", "type": "file", "size": 5, "mode": "0644", "uid": 0, "gid": 0, "modified_at": NOW}
@@ -457,7 +593,243 @@ class SandboxEgressTests(unittest.TestCase):
         self.assertEqual(len(server.bodies("PUT", f"{VM}/egress-policy")), 1)
 
 
+SECRET: dict[str, object] = {
+    "name": "openai",
+    "version": 2,
+    "hosts": ["api.openai.com"],
+    "header": "authorization",
+    "format": "Bearer {value}",
+    "created_at": NOW,
+    "updated_at": NOW,
+}
+
+
+class SecretTests(unittest.TestCase):
+    def test_secrets_send_only_what_was_given_and_leave_defaults_to_the_server(self) -> None:
+        server = Server(
+            {
+                "PUT /v1/secrets/openai": json_response(200, SECRET),
+                "PUT /v1/secrets/gh": json_response(200, {**SECRET, "name": "gh"}),
+                "GET /v1/secrets": json_response(200, {"secrets": [SECRET]}),
+                "DELETE /v1/secrets/openai": lambda _request: httpx.Response(204),
+                "DELETE /v1/secrets/gone": json_response(404, {"error": "secret not found"}),
+            }
+        )
+        with server.client() as client:
+            secrets = Secrets(client=client)
+            info = secrets.put("openai", "sk-1", hosts=["api.openai.com"])
+            secrets.put("gh", "ghp-1", hosts=["api.github.com"], format="token {value}")
+            listed = secrets.list()
+            secrets.delete("openai")
+            secrets.delete("gone")
+        self.assertEqual(server.bodies("PUT", "/v1/secrets/openai"), [{"value": "sk-1", "hosts": ["api.openai.com"]}])
+        self.assertEqual(
+            server.bodies("PUT", "/v1/secrets/gh"),
+            [{"value": "ghp-1", "hosts": ["api.github.com"], "format": "token {value}"}],
+        )
+        self.assertEqual((info.version, info.hosts, info.format), (2, ("api.openai.com",), "Bearer {value}"))
+        self.assertEqual([secret.name for secret in listed], ["openai"])
+
+    def test_an_empty_secrets_list_overrides_options_and_bad_names_are_refused(self) -> None:
+        server = Server({"POST /v1/vms": json_response(201, vm())})
+        with server.client() as client:
+            Sandbox.create(client=client, secrets=[], options={"secrets": ["inherited"]})
+            secrets = Secrets(client=client)
+            for bad in ["", "../vms", "a/b", ".hidden", "x" * 65, "a?b"]:
+                with self.assertRaises(ValueError, msg=bad):
+                    secrets.delete(bad)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"secrets": []}])
+        self.assertEqual([request.method for request in server.requests], ["POST"])
+
+    def test_a_secret_request_does_not_show_its_value(self) -> None:
+        from tarit_sdk.models.put_secret_request import PutSecretRequest
+
+        request = PutSecretRequest(value="sk-very-secret", hosts=["api.openai.com"])
+        self.assertNotIn("sk-very-secret", repr(request))
+        self.assertEqual(request.to_dict()["value"], "sk-very-secret")
+
+    def test_a_sandbox_is_created_with_its_secrets_and_can_change_them(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"PUT {VM}/secrets": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"GET {VM}/secrets": json_response(200, {"secrets": ["openai"]}),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(secrets=["openai"], client=client)
+            self.assertEqual(sandbox.secrets(), ["openai"])
+            self.assertEqual(sandbox.set_secrets([]), [])
+        # One create carries the binding; there is no separate call to undo.
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"secrets": ["openai"]}])
+        self.assertEqual(server.bodies("PUT", f"{VM}/secrets"), [{"secrets": []}])
+
+
+class SandboxEgressExitTests(unittest.TestCase):
+    def test_an_exit_is_chosen_at_create_and_can_be_changed(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"GET {VM}/egress-exit": json_response(200, {"exit": "static-a"}),
+                f"PUT {VM}/egress-exit": lambda request: httpx.Response(200, json=json.loads(request.content)),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(egress_exit="static-a", client=client)
+            self.assertEqual(sandbox.egress_exit(), "static-a")
+            sandbox.set_egress_exit(None)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"egress_exit": "static-a"}])
+        self.assertEqual(server.bodies("PUT", f"{VM}/egress-exit"), [{"exit": None}])
+
+
+def event(cursor: int, status: str, previous: str | None = None) -> dict[str, object]:
+    body: dict[str, object] = {"cursor": cursor, "type": "vm.status", "vm_id": str(VM_ID), "status": status, "at": NOW}
+    if previous is not None:
+        body["previous_status"] = previous
+    return body
+
+
+class EventTests(unittest.TestCase):
+    def test_follow_events_reads_on_from_each_page_cursor(self) -> None:
+        pages = iter(
+            [
+                {
+                    "events": [event(4, "creating"), event(5, "running", "creating")],
+                    "cursor": 5,
+                    "truncated": False,
+                    "node": "n1",
+                },
+                {"events": [], "cursor": 5, "truncated": False, "node": "n1"},
+                {"events": [event(9, "hibernated", "running")], "cursor": 9, "truncated": False, "node": "n1"},
+            ]
+        )
+        server = Server({"GET /v1/events": lambda _request: httpx.Response(200, json=next(pages))})
+        with server.client() as client:
+            stream = Sandbox(VM_ID, client).events(after=3)
+            seen = [next(stream) for _ in range(3)]
+            stream.close()
+            started = follow_events(client=client)
+        self.assertEqual(
+            [(item.cursor, item.status, item.previous_status) for item in seen],
+            [(4, "creating", None), (5, "running", "creating"), (9, "hibernated", "running")],
+        )
+        afters = [request.url.params.get("after") for request in server.requests]
+        self.assertEqual(afters, ["3", "5", "5"])
+        # The node that served the first page is asked for on the rest.
+        self.assertEqual([request.url.params.get("node") for request in server.requests], [None, "n1", "n1"])
+        self.assertTrue(all(request.url.params["vm_id"] == str(VM_ID) for request in server.requests))
+        self.assertTrue(all(request.url.params["wait_secs"] == "25" for request in server.requests))
+        # Nothing is requested until the caller asks for an event.
+        self.assertEqual(len(server.requests), 3)
+        started.close()
+
+
+class EventTruncationTests(unittest.TestCase):
+    def test_a_gap_in_the_feed_is_raised_with_where_to_resume(self) -> None:
+        page = {"events": [event(40, "running")], "cursor": 40, "truncated": True, "node": "n1"}
+        server = Server({"GET /v1/events": json_response(200, page)})
+        with server.client() as client, self.assertRaises(EventsTruncated) as raised:
+            next(follow_events(after=3, client=client))
+        self.assertEqual(raised.exception.after, 39)
+
+
+class SandboxEnvTests(unittest.TestCase):
+    def test_env_is_sent_at_create_and_can_be_replaced(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"PUT {VM}/env": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"GET {VM}/env": json_response(200, {"env": {"CI": "1"}}),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(env={"CI": "1"}, client=client)
+            self.assertEqual(sandbox.env(), {"CI": "1"})
+            self.assertEqual(sandbox.set_env({}), {})
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"env": {"CI": "1"}}])
+        self.assertEqual(server.bodies("PUT", f"{VM}/env"), [{"env": {}}])
+
+
+class SandboxLabelTests(unittest.TestCase):
+    def test_labels_find_sandboxes_and_delete_can_keep_a_checkpoint(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                "GET /v1/vms": json_response(200, [{**vm(), "labels": {"user": "u-1"}}]),
+                f"PUT {VM}/labels": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"DELETE {VM}": json_response(
+                    200, {"checkpoint": {"snapshot_id": str(SNAPSHOT), "name": "before delete"}}
+                ),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(labels={"user": "u-1"}, client=client)
+            found = Sandbox.find({"user": "u-1", "tier": "free"}, client=client)
+            self.assertEqual(sandbox.set_labels({}), {})
+            checkpoint = sandbox.delete(checkpoint=True)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"labels": {"user": "u-1"}}])
+        listing = next(request for request in server.requests if request.method == "GET")
+        self.assertEqual(listing.url.params.get_list("label"), ["user=u-1", "tier=free"])
+        self.assertEqual([(item.id, dict(item.labels)) for item in found], [(VM_ID, {"user": "u-1"})])
+        self.assertIsNotNone(checkpoint)
+        assert checkpoint is not None
+        self.assertEqual((checkpoint.id, checkpoint.name, checkpoint.source_vm_id), (SNAPSHOT, "before delete", VM_ID))
+        delete = server.requests[-1]
+        self.assertEqual(delete.url.params.get("checkpoint"), "true")
+
+
+class SandboxRecordingTests(unittest.TestCase):
+    def test_recording_is_asked_for_at_create_and_recordings_are_read(self) -> None:
+        listed = {
+            "recordings": [
+                {
+                    "id": str(SNAPSHOT),
+                    "kind": "exec",
+                    "summary": "echo hi",
+                    "started_at": NOW,
+                    "ended_at": NOW,
+                    "bytes": 12,
+                    "truncated": False,
+                }
+            ]
+        }
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"PUT {VM}/recording": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"GET {VM}/recordings": json_response(200, listed),
+                f"GET {VM}/recordings/{SNAPSHOT}": lambda _request: httpx.Response(200, content=b'{"t":0}\n'),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(record=True, client=client)
+            items = sandbox.recordings(kind="exec")
+            content = sandbox.recording(items[0])
+            sandbox.set_recording(False)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"record": True}])
+        self.assertEqual((items[0].summary, items[0].bytes), ("echo hi", 12))
+        self.assertEqual(content, b'{"t":0}\n')
+        listing = next(request for request in server.requests if request.url.path == f"{VM}/recordings")
+        self.assertEqual(listing.url.params.get("kind"), "exec")
+        self.assertEqual(server.bodies("PUT", f"{VM}/recording"), [{"enabled": False, "pty_input": False}])
+
+
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_secrets_match_the_sync_ones(self) -> None:
+        server = Server(
+            {
+                "PUT /v1/secrets/openai": json_response(200, SECRET),
+                "POST /v1/vms": json_response(201, vm()),
+                f"GET {VM}/secrets": json_response(200, {"secrets": ["openai"]}),
+            }
+        )
+        async with server.async_client() as client:
+            info = await AsyncSecrets(client=client).put("openai", "sk-1", hosts=["api.openai.com"])
+            sandbox = await AsyncSandbox.create(secrets=["openai"], client=client)
+            self.assertEqual(await sandbox.secrets(), ["openai"])
+        self.assertEqual(info.name, "openai")
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"secrets": ["openai"]}])
+
     async def test_the_async_sandbox_has_the_same_behaviour(self) -> None:
         body = sse(
             ("start", {"pid": 7}),

@@ -263,6 +263,12 @@ pub struct AppState {
     pub(crate) agent_limits: crate::config::AgentLimits,
     /// Resolves the host names in egress policies; see `crate::egress_names`.
     pub(crate) egress_names: Arc<crate::egress_names::EgressNames>,
+    /// Tenant secrets; disabled unless `TARIT_SECRETS_KEY_FILE` is set.
+    pub(crate) vault: Arc<crate::vault::Vault>,
+    /// Adds bound secrets to VMs' HTTPS requests; see `crate::egress_proxy`.
+    pub(crate) egress_proxy: Arc<crate::egress_proxy::EgressProxy>,
+    /// Newest cursor of the VM event feed; see `crate::events`.
+    pub(crate) events: Arc<crate::events::EventFeed>,
     pub supervisor: Arc<VmmSupervisor>,
     pub scheduler: Arc<Scheduler>,
     pub peer: Arc<PeerClient>,
@@ -770,7 +776,22 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/idle-policy",
             get(crate::idle::get_idle_policy).put(crate::idle::put_idle_policy),
         )
-        .route("/v1/vms/{id}/exec", post(crate::sandbox_api::exec_vm))
+        .route(
+            "/v1/vms/{id}/exec",
+            post(crate::sandbox_api::exec_vm).get(crate::tracked_exec::list_commands),
+        )
+        .route(
+            "/v1/vms/{id}/exec/{exec_id}",
+            get(crate::tracked_exec::get_command).delete(crate::tracked_exec::remove_command),
+        )
+        .route(
+            "/v1/vms/{id}/exec/{exec_id}/output",
+            get(crate::tracked_exec::command_output),
+        )
+        .route(
+            "/v1/vms/{id}/exec/{exec_id}/kill",
+            post(crate::tracked_exec::kill_command),
+        )
         .route(
             "/v1/vms/{id}/files",
             get(crate::sandbox_api::read_file)
@@ -832,6 +853,40 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/vms/{id}/egress-policy/resolved",
             get(crate::egress_names::get_resolved_egress),
+        )
+        .route(
+            "/v1/vms/{id}/secrets",
+            get(crate::vault::get_vm_secrets).put(crate::vault::put_vm_secrets),
+        )
+        .route("/v1/secrets", get(crate::vault::list_secrets))
+        .route(
+            "/v1/secrets/{name}",
+            get(crate::vault::get_secret)
+                .put(crate::vault::put_secret)
+                .delete(crate::vault::delete_secret),
+        )
+        .route(
+            "/v1/vms/{id}/egress-exit",
+            get(crate::egress_exits::get_exit).put(crate::egress_exits::put_exit),
+        )
+        .route("/v1/egress-exits", get(crate::egress_exits::list))
+        .route("/v1/events", get(crate::events::list_events))
+        .route(
+            "/v1/vms/{id}/env",
+            get(crate::vm_env::get_env).put(crate::vm_env::put_env),
+        )
+        .route(
+            "/v1/vms/{id}/labels",
+            get(crate::labels::get_labels).put(crate::labels::put_labels),
+        )
+        .route(
+            "/v1/vms/{id}/recording",
+            get(crate::recordings::get_policy).put(crate::recordings::put_policy),
+        )
+        .route("/v1/vms/{id}/recordings", get(crate::recordings::list))
+        .route(
+            "/v1/vms/{id}/recordings/{recording_id}",
+            get(crate::recordings::download).delete(crate::recordings::delete),
         )
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
@@ -1475,6 +1530,195 @@ pub(crate) fn volume_fleet_err(error: tarit_fleet::FleetError) -> OrchError {
     }
 }
 
+async fn read_volume(state: &AppState, owner: &str, id: Uuid) -> Result<VolumeRecord, OrchError> {
+    let found = match &state.fleet {
+        Some(fleet) => fleet
+            .get_volume(owner, id)
+            .await
+            .map_err(volume_fleet_err)?,
+        None => state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock".into()))?
+            .get_volume(owner, id)
+            .map_err(store_err)?,
+    };
+    Ok(found)
+}
+
+fn local_store_transition(
+    state: &AppState,
+    owner: &str,
+    id: Uuid,
+    from: VolumeStatus,
+    to: VolumeStatus,
+) -> Result<bool, OrchError> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock".into()))?;
+    let Ok(current) = store.get_volume(owner, id) else {
+        return Ok(false);
+    };
+    if current.status != from {
+        return Ok(false);
+    }
+    store
+        .transition_volume(
+            owner,
+            id,
+            VolumeTransition {
+                expected_status: from,
+                expected_revision: current.revision,
+                status: to,
+                last_error: None,
+                updated_at: Timestamp::now(),
+            },
+        )
+        .map_err(store_err)?;
+    Ok(true)
+}
+
+/// Mark a copy's source `copying`, in the fleet first when there is one.
+/// Refused unless the source is `available`.
+async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
+    let busy = || {
+        OrchError::Conflict(format!(
+            "volume {id} is attached or being copied; try again later"
+        ))
+    };
+    if let Some(fleet) = &state.fleet {
+        let current = fleet
+            .get_volume(owner, id)
+            .await
+            .map_err(volume_fleet_err)?;
+        if current.status != VolumeStatus::Available {
+            return Err(busy());
+        }
+        fleet
+            .transition_volume(
+                owner,
+                id,
+                VolumeTransition {
+                    expected_status: VolumeStatus::Available,
+                    expected_revision: current.revision,
+                    status: VolumeStatus::Copying,
+                    last_error: None,
+                    updated_at: Timestamp::now(),
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                // Another request changed the volume since it was read.
+                tarit_fleet::FleetError::Conflict(_) | tarit_fleet::FleetError::NotFound => busy(),
+                error => volume_fleet_err(error),
+            })?;
+        // The node's own copy is what local attachment checks read.
+        local_store_transition(
+            state,
+            owner,
+            id,
+            VolumeStatus::Available,
+            VolumeStatus::Copying,
+        )?;
+        return Ok(());
+    }
+    if !local_store_transition(
+        state,
+        owner,
+        id,
+        VolumeStatus::Available,
+        VolumeStatus::Copying,
+    )? {
+        return Err(busy());
+    }
+    Ok(())
+}
+
+async fn release_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
+    local_store_transition(
+        state,
+        owner,
+        id,
+        VolumeStatus::Copying,
+        VolumeStatus::Available,
+    )?;
+    if let Some(fleet) = &state.fleet {
+        let current = fleet
+            .get_volume(owner, id)
+            .await
+            .map_err(volume_fleet_err)?;
+        if current.status == VolumeStatus::Copying {
+            fleet
+                .transition_volume(
+                    owner,
+                    id,
+                    VolumeTransition {
+                        expected_status: VolumeStatus::Copying,
+                        expected_revision: current.revision,
+                        status: VolumeStatus::Available,
+                        last_error: None,
+                        updated_at: Timestamp::now(),
+                    },
+                )
+                .await
+                .map_err(volume_fleet_err)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies run in the taritd process: any source still `copying` at startup
+/// belongs to a copy that ended with the previous process.
+pub(crate) async fn release_unfinished_copies(state: &AppState) {
+    let local = state.store.lock().map_err(|_| ()).and_then(|store| {
+        store
+            .release_copying_volumes(&state.config.host_id, Timestamp::now())
+            .map_err(|_| ())
+    });
+    let fleet = match &state.fleet {
+        Some(fleet) => fleet
+            .release_copying_volumes(&state.config.host_id)
+            .await
+            .map(|count| count as usize)
+            .map_err(|_| ()),
+        None => Ok(0),
+    };
+    match (local, fleet) {
+        (Ok(0), Ok(0)) => {}
+        (Ok(local), Ok(fleet)) => {
+            tracing::info!(
+                local,
+                fleet,
+                "released volumes left copying by a stopped taritd"
+            )
+        }
+        _ => tracing::warn!("volumes left copying by a stopped taritd could not be released"),
+    }
+}
+
+/// A volume can be copied only while no VM has it attached.
+async fn ensure_unattached(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
+    let attachments = match &state.fleet {
+        Some(fleet) => fleet
+            .volume_attachment_count(owner, id)
+            .await
+            .map_err(volume_fleet_err)?,
+        None => state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock".into()))?
+            .volume_attachment_count(owner, id)
+            .map_err(store_err)?,
+    };
+    if attachments > 0 {
+        return Err(OrchError::Conflict(format!(
+            "volume {id} is attached to a VM; delete the VM, or use a checkpoint of it, before copying it"
+        )));
+    }
+    Ok(())
+}
+
 async fn create_volume(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
@@ -1495,6 +1739,46 @@ async fn create_volume(
         .into());
     }
     let id = request.id.unwrap_or_else(Uuid::new_v4);
+    let source = match request.source_volume_id {
+        Some(source_id) => {
+            let source = read_volume(&state, &identity.tenant, source_id).await?;
+            if source.provider != request.provider {
+                return Err(OrchError::BadRequest(format!(
+                    "a clone uses its source's provider, {:?}",
+                    source.provider
+                ))
+                .into());
+            }
+            if source.size_bytes != request.size_bytes {
+                return Err(OrchError::BadRequest(format!(
+                    "a clone has its source's size, {} bytes",
+                    source.size_bytes
+                ))
+                .into());
+            }
+            if source.status != VolumeStatus::Available {
+                return Err(OrchError::Conflict(format!(
+                    "volume {source_id} is {}, not available",
+                    source.status.as_str()
+                ))
+                .into());
+            }
+            ensure_unattached(&state, &identity.tenant, source_id).await?;
+            // The copy runs on this node with this node's provider. A
+            // volume pinned to another host is not here to copy; until a
+            // copy is forwarded, refuse it before anything is recorded.
+            if let Some(host) = crate::volume_provider::placement_target(&state.config, &source)? {
+                if host != state.config.host_id {
+                    return Err(OrchError::Conflict(format!(
+                        "volume {source_id} is on host {host}; send the copy to that host"
+                    ))
+                    .into());
+                }
+            }
+            Some(source_id)
+        }
+        None => None,
+    };
     let provider = crate::volume_provider::open(&state.config, &request.provider)?;
     let placement = crate::volume_provider::placement(&state.config, &request.provider)?;
     let capabilities = provider.capabilities();
@@ -1553,9 +1837,23 @@ async fn create_volume(
     }
 
     let size_bytes = persisted.size_bytes;
-    let provider_result = tokio::task::spawn_blocking(move || provider.create(id, size_bytes))
-        .await
-        .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")))?;
+    // While copying, the source is `copying`: it cannot be attached, so no VM
+    // writes to it, and a second copy of it waits for this one to end.
+    if let Some(source) = source {
+        reserve_copy_source(&state, &identity.tenant, source).await?;
+    }
+    let provider_result = tokio::task::spawn_blocking(move || match source {
+        Some(source) => provider.clone_volume(source, id, size_bytes),
+        None => provider.create(id, size_bytes),
+    })
+    .await
+    .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")));
+    if let Some(source) = source {
+        if let Err(error) = release_copy_source(&state, &identity.tenant, source).await {
+            tracing::error!(volume = %source, %error, "volume copy source was not released; a restart releases it");
+        }
+    }
+    let provider_result = provider_result?;
     let record = match provider_result {
         Ok(_) => {
             let authoritative = if persisted.status == VolumeStatus::Available {
@@ -1815,6 +2113,12 @@ pub(crate) async fn delete_volume_local(
         VolumeStatus::Creating => {
             return Err(OrchError::Conflict(format!("volume {id} is creating")).into())
         }
+        VolumeStatus::Copying => {
+            return Err(OrchError::Conflict(format!(
+                "volume {id} is being copied; delete it once the copy ends"
+            ))
+            .into())
+        }
     };
     if state.fleet.is_some() {
         let local = {
@@ -2002,6 +2306,26 @@ async fn create_vm_impl(
     if let Some(secs) = req.idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    // Secrets are checked against the store of the node that runs the VM,
+    // once it exists; only their names can be checked here.
+    if req.secrets.len() > crate::vault::MAX_VM_SECRETS {
+        return Err(OrchError::BadRequest(format!(
+            "a VM can be bound to at most {} secrets",
+            crate::vault::MAX_VM_SECRETS
+        ))
+        .into());
+    }
+    for name in &req.secrets {
+        crate::vault::validate_name(name)?;
+    }
+    // Exits are node-local too: a named exit is checked by the node that
+    // runs the VM, which may not be this one when volumes place it.
+    if let Some(exit) = &req.egress_exit {
+        crate::egress_exits::validate_name(exit)?;
+    }
+    crate::vm_env::validate(&req.env)?;
+    crate::labels::validate(&req.labels)?;
+    crate::volume_mounts::validate(&req.volumes)?;
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
     if let (Ok((_, created)), Some(egress)) = (&result, egress) {
@@ -2046,7 +2370,168 @@ async fn apply_create_egress(
     Ok(())
 }
 
-pub(crate) async fn inherit_source_egress(
+/// Give a fork child what its source has: egress policy and exit, and, when
+/// the source runs here, credentials and idle timeout; the environment,
+/// labels and recording policy; and the snapshot head. It runs before the
+/// fork commits, so a committed fork has all of it, and again for a child
+/// that exists but whose fork never committed: until then the child was never
+/// handed to anyone, so setting it again from the source changes nothing a
+/// caller chose. Any of them failing fails the fork: a child is the source's
+/// copy, and one that differs from it in what it may reach, what it is sent,
+/// or how it is kept must not be handed over as one.
+async fn inherit_fork_settings(
+    state: &AppState,
+    identity: &ApiIdentity,
+    source: &VmRecord,
+    source_is_local: bool,
+    child_id: Uuid,
+) -> Result<(), OrchError> {
+    inherit_fork_bindings(state, identity, source, source_is_local, child_id).await?;
+    // The child descends from whatever snapshot its source did.
+    if source_is_local {
+        if let Some(head) = ops::snapshot_head_local(state, source)? {
+            ops::set_snapshot_head_local(state, child_id, &identity.tenant, Some(head));
+        }
+    }
+    Ok(())
+}
+
+/// Everything of [`inherit_fork_settings`] but the snapshot head, which a
+/// multi-fork sets from its own capture. Each step returns `Ok` when the
+/// source has nothing to give, so a child of a source that is gone keeps
+/// what it has.
+pub(crate) async fn inherit_fork_bindings(
+    state: &AppState,
+    identity: &ApiIdentity,
+    source: &VmRecord,
+    source_is_local: bool,
+    child_id: Uuid,
+) -> Result<(), OrchError> {
+    let source_id = source.id;
+    let tenant = &identity.tenant;
+    inherit_source_egress(state, identity, source_id, child_id).await?;
+    if let (true, Some(source_owner)) = (source_is_local, source.owner_key.as_deref()) {
+        crate::egress_exits::inherit(state, source_id, source_owner, child_id, tenant).await?;
+        crate::idle::inherit_idle_timeout(state, source_id, source_owner, child_id, tenant)?;
+        crate::egress_proxy::inherit_credentials(state, source_id, source_owner, child_id, tenant)?;
+    }
+    // The environment, labels and recording come from the fleet when the
+    // source runs on another node.
+    if let Some(source_owner) = source.owner_key.as_deref() {
+        crate::vm_env::inherit(state, source_id, source_owner, child_id, tenant).await?;
+        crate::labels::inherit(state, source_id, source_owner, child_id, tenant).await?;
+        crate::recordings::inherit(state, source_id, source_owner, child_id, tenant)?;
+    }
+    Ok(())
+}
+
+/// Finish a fork whose child exists but which never committed: the child
+/// inherits its source's settings, then the fork commits. A child that
+/// cannot inherit them is removed: its network access would differ from what
+/// the fork promised. A child whose source was deleted meanwhile is kept with
+/// what it has, as before: nothing is left to inherit, and what it lacks
+/// fails closed (no policy reaches nothing, no binding sends no secret).
+async fn finish_interrupted_fork(
+    state: &AppState,
+    identity: &ApiIdentity,
+    operation: &ForkOperationRecord,
+    child: &VmRecord,
+) -> Result<(), OrchError> {
+    let source_id = operation.source_vm_id;
+    let inherited = async {
+        let owner = match cluster::resolve_owner(state, source_id).await {
+            Err(OrchError::NotFound(_)) => return Ok(false),
+            other => other?,
+        };
+        let (source, source_is_local) = match owner {
+            Owner::Local => match ops::get_local(state, source_id) {
+                Err(OrchError::NotFound(_)) => return Ok(false),
+                other => (other?, true),
+            },
+            Owner::Remote(rpc) => {
+                let peer = Arc::clone(&state.peer);
+                let request_identity = identity.clone();
+                let source = tokio::task::spawn_blocking(move || {
+                    peer.get_remote(&rpc, source_id, &request_identity)
+                })
+                .await
+                .map_err(|error| {
+                    OrchError::Internal(format!("fork source lookup join: {error}"))
+                })??;
+                (source, false)
+            }
+        };
+        inherit_fork_settings(state, identity, &source, source_is_local, child.id)
+            .await
+            .map(|()| true)
+    }
+    .await;
+    match inherited {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(vm = %child.id, source = %source_id,
+            "the source of an interrupted fork is gone; its child keeps none of its settings"),
+        Err(error) => {
+            if let Err(cleanup) = delete_owned_vm(state, identity, child.id).await {
+                tracing::error!(vm = %child.id, %cleanup,
+                    "failed to remove interrupted fork child that could not inherit its source's settings");
+            }
+            return Err(error);
+        }
+    }
+    commit_fork_operation(state, operation, child.created_at).await
+}
+
+/// After a restart, finish every fork this node was preparing whose child
+/// survived: the daemon died after the child started and before the fork
+/// committed, possibly before the child had its source's settings.
+pub(crate) async fn finish_interrupted_forks(state: &AppState) {
+    let children: Vec<VmRecord> = state
+        .vm_cache
+        .read()
+        .map(|cache| {
+            cache
+                .values()
+                .filter(|vm| vm.status == VmStatus::Running && vm.host_id == state.config.host_id)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for child in children {
+        let operation = match get_fork_operation(state, child.id).await {
+            Ok(Some(operation)) => operation,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(vm = %child.id, %error, "could not read the fork that made this VM");
+                continue;
+            }
+        };
+        if operation.status != ForkOperationStatus::Preparing
+            || operation.child_created_at.is_some()
+            || operation.target_host_id != state.config.host_id
+            || child.owner_key.as_deref() != Some(operation.owner_key.as_str())
+        {
+            continue;
+        }
+        // The fork acts for the tenant that owns the child, never as an admin.
+        let identity = ApiIdentity {
+            tenant: operation.owner_key.clone(),
+            role: crate::config::ApiRole::User,
+            max_vms: None,
+            api_key_id: child
+                .api_key_id
+                .clone()
+                .unwrap_or_else(|| "fork-recovery".into()),
+        };
+        match finish_interrupted_fork(state, &identity, &operation, &child).await {
+            Ok(()) => tracing::info!(vm = %child.id, source = %operation.source_vm_id,
+                "finished a fork interrupted by a restart"),
+            Err(error) => tracing::error!(vm = %child.id, source = %operation.source_vm_id, %error,
+                "could not finish a fork interrupted by a restart; its child was removed"),
+        }
+    }
+}
+
+async fn inherit_source_egress(
     state: &AppState,
     identity: &ApiIdentity,
     source_id: Uuid,
@@ -2108,7 +2593,23 @@ async fn create_vm_after_quota(
     req: CreateVmRequest,
 ) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
     let exact_volume_host = requested_volume_host(state, identity, &req).await?;
+    // Secrets are kept per node: another node's secret of the same name can
+    // be a different credential. A create that binds secrets runs here, on
+    // the node whose secrets were named, or not at all.
+    let pinned_by_secrets = !req.secrets.is_empty();
+    // Exits are per node as well: another node's exit of the same name can
+    // be another address. A create naming one is never spilled to a peer;
+    // one its volumes place on another host goes there, where the exit is
+    // checked against that host's own.
+    let pinned_by_exit = req.egress_exit.is_some();
     if let Some(target_host) = exact_volume_host.as_deref() {
+        if pinned_by_secrets && target_host != state.config.host_id {
+            return Err(OrchError::Conflict(format!(
+                "the requested volumes are on host {target_host}, and secrets are kept per node; \
+                 create this VM on {target_host} with secrets stored there"
+            ))
+            .into());
+        }
         if target_host != state.config.host_id {
             let target = cluster::peer_rpc(state, target_host)
                 .await?
@@ -2153,7 +2654,10 @@ async fn create_vm_after_quota(
             .into());
         }
 
-        if state.fleet.is_some() {
+        // Never to a peer with secrets or an exit: it would bind its own
+        // secrets of the same names, or use its own exit of that name. Such
+        // a create waits for room here instead.
+        if state.fleet.is_some() && !pinned_by_secrets && !pinned_by_exit {
             if let Some(record) = place_on_peer(state, &req, identity).await? {
                 return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))));
             }
@@ -2387,6 +2891,7 @@ async fn restore_vm_after_quota(
             .map_err(|e| OrchError::Internal(format!("join: {e}")))??
         }
         None => {
+            crate::egress_exits::start_on_default(state, id)?;
             ops::restore_local_with_target(
                 state,
                 &snapshot_path,
@@ -2644,7 +3149,10 @@ fn is_active_vm_status(status: VmStatus) -> bool {
 async fn list_vms(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Result<Json<Vec<PublicVmRecord>>, ApiError> {
+    let selectors = crate::labels::selectors(query.as_deref())?;
+    let mut labels = crate::labels::all_visible(&state, &identity).await?;
     if let Some(fleet) = &state.fleet {
         let owner_filter = (!identity.is_admin()).then_some(identity.tenant.as_str());
         let vms = fleet
@@ -2654,7 +3162,11 @@ async fn list_vms(
         return Ok(Json(
             vms.into_iter()
                 .filter(|vm| vm.status != VmStatus::Stopped)
-                .map(PublicVmRecord::from)
+                .map(|vm| PublicVmRecord {
+                    labels: labels.remove(&vm.id).unwrap_or_default(),
+                    ..PublicVmRecord::from(vm)
+                })
+                .filter(|vm| crate::labels::matches_all(&selectors, &vm.labels))
                 .collect(),
         ));
     }
@@ -2666,7 +3178,11 @@ async fn list_vms(
                 .filter(|vm| {
                     vm.status != VmStatus::Stopped && identity_can_access_vm(&identity, vm)
                 })
-                .map(PublicVmRecord::from)
+                .map(|vm| PublicVmRecord {
+                    labels: labels.remove(&vm.id).unwrap_or_default(),
+                    ..PublicVmRecord::from(vm)
+                })
+                .filter(|vm| crate::labels::matches_all(&selectors, &vm.labels))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -2680,16 +3196,22 @@ async fn get_vm(
 ) -> Result<Json<PublicVmRecord>, ApiError> {
     match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(&state, id)?;
+            let vm = ops::get_local_view(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
-            Ok(Json(PublicVmRecord::from(vm)))
+            Ok(Json(PublicVmRecord {
+                labels: crate::labels::of_vm(&state, &vm).await?,
+                ..PublicVmRecord::from(vm)
+            }))
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
             let vm = tokio::task::spawn_blocking(move || peer.get_remote(&rpc, id, &identity))
                 .await
                 .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
-            Ok(Json(PublicVmRecord::from(vm)))
+            Ok(Json(PublicVmRecord {
+                labels: crate::labels::of_vm(&state, &vm).await?,
+                ..PublicVmRecord::from(vm)
+            }))
         }
     }
 }
@@ -2703,7 +3225,7 @@ async fn vm_status(
 ) -> Result<Json<PublicVmRuntimeStatus>, ApiError> {
     let status = match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(&state, id)?;
+            let vm = ops::get_local_view(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
             ops::status_local(&state, &vm).await?
         }
@@ -2747,7 +3269,7 @@ async fn get_balloon(
 ) -> Result<Json<PublicBalloonState>, ApiError> {
     let balloon = match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(&state, id)?;
+            let vm = ops::get_local_view(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
             public_balloon(ops::balloon_local(&state, id).await?)
         }
@@ -2794,16 +3316,59 @@ async fn set_balloon(
     Ok(Json(balloon))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteVmQuery {
+    /// Checkpoint the VM first and answer with the checkpoint.
+    #[serde(default)]
+    checkpoint: bool,
+}
+
 async fn delete_vm(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, ApiError> {
+    Query(query): Query<DeleteVmQuery>,
+) -> Result<Response, ApiError> {
+    let mut checkpoint = None;
     match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
             let vm = ops::get_local_for_delete(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
+            if query.checkpoint {
+                // A checkpoint belongs to the caller's tenant, so only that
+                // tenant may take one, admins included.
+                ensure_vm_ancestry_owner(&identity.tenant, &vm)?;
+                let node = ops::snapshot_local_named(
+                    &state,
+                    id,
+                    &identity.tenant,
+                    Some("before delete".into()),
+                )
+                .await?;
+                audit::record(
+                    &state,
+                    &identity,
+                    audit_action::SNAPSHOT,
+                    Some(id),
+                    audit_outcome::OK,
+                    Some("before delete".into()),
+                );
+                checkpoint = Some(SnapshotResponse {
+                    snapshot_id: node.snapshot.snapshot_id,
+                    parent_snapshot_id: node.parent_snapshot_id,
+                    name: node.name,
+                });
+            }
             ops::stop_local(&state, id).await?
+        }
+        Owner::Remote(_) if query.checkpoint => {
+            return Err(OrchError::Conflict(
+                "this VM runs on another node, and a delete with a checkpoint is not forwarded \
+                 between nodes yet; send the request to the node that owns it"
+                    .into(),
+            )
+            .into())
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
@@ -2821,7 +3386,10 @@ async fn delete_vm(
         audit_outcome::OK,
         None,
     );
-    Ok(StatusCode::NO_CONTENT)
+    Ok(match checkpoint {
+        Some(checkpoint) => Json(serde_json::json!({ "checkpoint": checkpoint })).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
 async fn pause_vm(
@@ -3314,7 +3882,9 @@ async fn fork_vm(
                     // became durable but before it committed the operation.
                     // The pre-created operation plus global VM-id reservation
                     // proves this child belongs to this source-bound attempt.
-                    commit_fork_operation(&state, operation, child.created_at).await?;
+                    // It may also have died before the child inherited its
+                    // source's settings: finish that first, as the fork would.
+                    finish_interrupted_fork(&state, &identity, operation, &child).await?;
                 }
                 if matches!(
                     child.status,
@@ -3428,7 +3998,21 @@ async fn fork_vm(
     let operation_claim_us = elapsed_micros(claim_started);
     fork_phase_failpoint(child_id, "after_claim").await;
     let reserved = true;
+    // A child of a source on this node has the source's exit before it
+    // restores, so its first packet leaves from it; any other child starts
+    // on the default. Prepared only once the child's id is claimed, and only
+    // for an id no VM here has.
+    let prepare_owner = source.owner_key.clone().filter(|_| remote_source.is_none());
     let result = async {
+        match prepare_owner.as_deref() {
+            Some(source_owner) => crate::egress_exits::prepare_children(
+                &state,
+                source_id,
+                source_owner,
+                &[child_id],
+            )?,
+            None => crate::egress_exits::start_on_default(&state, child_id)?,
+        }
         let (child, source_host, execution_path, live_snapshot, snapshot_artifact_us, child_ready_us) =
             if let Some(remote_source) = remote_source {
             let snapshot_started = Instant::now();
@@ -3538,6 +4122,18 @@ async fn fork_vm(
             )
         };
         fork_phase_failpoint(child_id, "after_child").await;
+        // A committed fork has everything its source has: the commit below
+        // records that the inheritance finished.
+        if let Err(error) =
+            inherit_fork_settings(&state, &identity, &source, source_host.is_none(), child_id).await
+        {
+            if let Err(cleanup) = delete_owned_vm(&state, &identity, child_id).await {
+                tracing::error!(vm = %child_id, %cleanup,
+                    "failed to remove fork child that could not inherit its source's settings");
+            }
+            return Err(error);
+        }
+        fork_phase_failpoint(child_id, "after_inherit").await;
         let commit_started = Instant::now();
         commit_fork_operation(&state, &operation, child.created_at).await?;
         let operation_commit_us = elapsed_micros(commit_started);
@@ -3570,37 +4166,6 @@ async fn fork_vm(
             live_termination = ?metrics.live_snapshot.as_ref().map(|value| value.termination),
             "fork phase measurements"
         );
-        // A fork can reach exactly what its source could: inherit the
-        // source's egress policy, or remove the child rather than hand back a
-        // VM with different network access than the caller expects.
-        if let Err(error) = inherit_source_egress(&state, &identity, source_id, child_id).await {
-            if let Err(cleanup) = delete_owned_vm(&state, &identity, child_id).await {
-                tracing::error!(vm = %child_id, %cleanup,
-                    "failed to remove fork child whose egress policy could not be inherited");
-            }
-            return Err(error);
-        }
-        // The child also keeps the source's idle timeout. Both policies are
-        // on this node only when the source runs here; a fork from another
-        // node starts without one.
-        if let (None, Some(source_owner)) = (&source_host, source.owner_key.as_deref()) {
-            if let Err(error) = crate::idle::inherit_idle_timeout(
-                &state,
-                source_id,
-                source_owner,
-                child_id,
-                &identity.tenant,
-            ) {
-                tracing::warn!(vm = %child_id, %error,
-                    "fork child did not inherit its source's idle timeout");
-            }
-        }
-        // The child descends from whatever snapshot its source did.
-        if source_host.is_none() {
-            if let Some(head) = ops::snapshot_head_local(&state, &source)? {
-                ops::set_snapshot_head_local(&state, child_id, &identity.tenant, Some(head));
-            }
-        }
         audit::record(
             &state,
             &identity,
@@ -3628,6 +4193,9 @@ async fn fork_vm(
         ))
     }
     .await;
+    if result.is_err() {
+        crate::egress_exits::forget_children(&state, &[child_id]);
+    }
     if reserved {
         if let Err(error) = release_vm_quota(&state, &identity, child_id).await {
             tracing::warn!(vm = %child_id, tenant = %identity.tenant, %error,
@@ -4070,7 +4638,7 @@ async fn read_egress_policy(
 ) -> Result<EgressPolicyRecord, OrchError> {
     Ok(match cluster::resolve_owner(state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(state, id)?;
+            let vm = ops::get_local_view(state, id)?;
             ensure_vm_access(identity, &vm)?;
             let owner = vm.owner_key.ok_or_else(|| {
                 OrchError::BadRequest("admin-owned VM has no durable tenant policy".into())
@@ -4580,6 +5148,7 @@ async fn restore_branch(
     let result = async {
         let snapshot_path =
             ops::localize_branch_artifact(&state, &artifact, &identity, false).await?;
+        crate::egress_exits::start_on_default(&state, child_id)?;
         let child = ops::restore_local_from_surviving_artifact(
             &state,
             &snapshot_path,
@@ -4745,6 +5314,10 @@ struct UsageQuery {
     from: Option<tarit_types::Timestamp>,
     to: Option<tarit_types::Timestamp>,
     api_key_id: Option<String>,
+    /// `vm` for one row per VM; `key`, the default, for one per API key.
+    group_by: Option<String>,
+    /// One VM's usage; implies `group_by=vm`.
+    vm_id: Option<Uuid>,
 }
 
 /// Aggregated usage stats per API key, read from the primary store (or the
@@ -4764,9 +5337,23 @@ async fn usage_stats(
     } else {
         Some(identity.api_key_id.as_str())
     };
+    let per_vm = match q.group_by.as_deref() {
+        None | Some("key") => q.vm_id.is_some(),
+        Some("vm") => true,
+        Some(other) => {
+            return Err(
+                OrchError::BadRequest(format!("group_by must be key or vm, not {other:?}")).into(),
+            )
+        }
+    };
+    let filter = tarit_types::UsageFilter {
+        api_key_id: key_filter,
+        vm_id: q.vm_id,
+        per_vm,
+    };
     let out = match state.fleet.as_ref() {
         Some(fleet) => fleet
-            .usage_summary(key_filter, from, to)
+            .usage_summary(filter, from, to)
             .await
             .map_err(|e| OrchError::Internal(format!("usage summary: {e}")))?,
         // A single host without a fleet store keeps its events in the local
@@ -4775,7 +5362,7 @@ async fn usage_stats(
             .store
             .lock()
             .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-            .local_usage_summary(key_filter, from, to)
+            .local_usage_summary(filter, from, to)
             .map_err(|e| OrchError::Internal(format!("usage summary: {e}")))?,
     };
     Ok(Json(out))
@@ -5571,6 +6158,106 @@ pub(crate) mod tests {
             state.lifecycle.lock().unwrap().get(&id),
             Some(LifecycleState::Hibernating { .. })
         ));
+    }
+
+    /// A client polls a sandbox while it hibernates itself. Reads of its
+    /// record and stored settings must answer throughout, as the VM list
+    /// does, while operations still wait for the hibernation to commit.
+    #[test]
+    fn reads_answer_while_a_hibernation_runs_and_operations_still_refuse() {
+        let state = test_state();
+        let id = Uuid::new_v4();
+        insert_vm(&state, id, "tenant-a", VmStatus::Running);
+        let mut target = state.vm_cache.read().unwrap().get(&id).unwrap().clone();
+        target.status = VmStatus::Hibernated;
+        target.revision += 1;
+        let rt = test_runtime();
+        let app = router(state.clone());
+        let get = |path: String| {
+            let response = rt.block_on(request_json(
+                app.clone(),
+                "GET",
+                &path,
+                "tenant-a-key",
+                serde_json::Value::Null,
+            ));
+            let status = response.status();
+            (
+                status,
+                rt.block_on(to_bytes(response.into_body(), usize::MAX))
+                    .unwrap(),
+            )
+        };
+        let reads = [
+            format!("/v1/vms/{id}"),
+            format!("/v1/vms/{id}/idle-policy"),
+            format!("/v1/vms/{id}/labels"),
+            format!("/v1/vms/{id}/egress-policy"),
+            format!("/v1/vms/{id}/egress-exit"),
+            format!("/v1/vms/{id}/snapshots"),
+        ];
+        let record_status = |body: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(body).unwrap()["status"].clone()
+        };
+
+        // Teardown has not stopped the VMM yet: the committed record.
+        state.lifecycle.lock().unwrap().insert(
+            id,
+            LifecycleState::Hibernating {
+                record: target.clone(),
+                stopped_at: None,
+            },
+        );
+        for path in &reads {
+            let (status, body) = get(path.clone());
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        assert_eq!(record_status(&get(reads[0].clone()).1), "running");
+        // An operation still waits for the hibernation to commit.
+        let pause = rt.block_on(request_json(
+            app.clone(),
+            "POST",
+            &format!("/v1/vms/{id}/pause"),
+            "tenant-a-key",
+            serde_json::json!({}),
+        ));
+        assert_eq!(pause.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // Another tenant learns nothing, during the window as outside it.
+        let foreign = rt.block_on(request_json(
+            app.clone(),
+            "GET",
+            &reads[0],
+            "tenant-b-key",
+            serde_json::Value::Null,
+        ));
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+
+        // The VMM is stopped and the captured state durable: hibernated.
+        state.lifecycle.lock().unwrap().insert(
+            id,
+            LifecycleState::Hibernating {
+                record: target.clone(),
+                stopped_at: Some(Timestamp::now()),
+            },
+        );
+        let (status, body) = get(reads[0].clone());
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(record_status(&body), "hibernated");
+
+        // A transition that could not be observed: no record is known true.
+        state.lifecycle.lock().unwrap().insert(
+            id,
+            LifecycleState::Reconciling {
+                record: target,
+                stopped_at: None,
+            },
+        );
+        assert_eq!(get(reads[0].clone()).0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
@@ -7302,6 +7989,11 @@ pub(crate) mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            secrets: Vec::new(),
+            egress_exit: None,
+            env: Default::default(),
+            labels: Default::default(),
+            record: false,
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -7997,6 +8689,11 @@ pub(crate) mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            secrets: Vec::new(),
+            egress_exit: None,
+            env: Default::default(),
+            labels: Default::default(),
+            record: false,
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),
@@ -9046,6 +9743,7 @@ pub(crate) mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -9100,6 +9798,9 @@ pub(crate) mod tests {
                 activity: Default::default(),
                 agent_limits: Default::default(),
                 egress_names: Default::default(),
+                vault: Default::default(),
+                egress_proxy: Default::default(),
+                events: Default::default(),
                 supervisor: Arc::new(VmmSupervisor::new(config.clone())),
                 scheduler: Arc::new(Scheduler::new(config)),
                 peer: Arc::new(PeerClient::new("peer-secret".into())),
@@ -9235,5 +9936,77 @@ pub(crate) mod tests {
         assert!(detail.contains(&format!("share_id={share_id}")));
         assert!(detail.contains(&format!("guest_port={guest_port}")));
         assert!(detail.contains(&format!("visibility={visibility}")));
+    }
+
+    /// A fork child's secret bindings are part of the fork, like its egress
+    /// policy and exit: a child that cannot take them fails the inheritance,
+    /// so the fork is not committed and the caller removes the child. The
+    /// child here is missing from the store, as after a delete that won the
+    /// race, so storing its bindings fails.
+    #[test]
+    fn a_fork_child_that_cannot_take_its_sources_secrets_fails_the_fork() {
+        let state = test_state();
+        let identity = ApiIdentity {
+            tenant: "tenant-a".into(),
+            role: ApiRole::User,
+            max_vms: None,
+            api_key_id: "key-a".into(),
+        };
+        let source = Uuid::new_v4();
+        insert_vm(&state, source, "tenant-a", VmStatus::Running);
+        let created_at = ops::get_local(&state, source).unwrap().created_at;
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_vm_credentials(
+                "tenant-a",
+                source,
+                created_at,
+                &["llm".into()],
+                Timestamp::now(),
+            )
+            .unwrap();
+        let source_record = ops::get_local(&state, source).unwrap();
+        let runtime = test_runtime();
+
+        // Control: a child that exists takes the binding.
+        let child = Uuid::new_v4();
+        insert_vm(&state, child, "tenant-a", VmStatus::Running);
+        runtime
+            .block_on(inherit_fork_settings(
+                &state,
+                &identity,
+                &source_record,
+                true,
+                child,
+            ))
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_vm_credentials("tenant-a", child)
+                .unwrap(),
+            ["llm"]
+        );
+
+        // The child is known to the node but its row is gone.
+        let orphan = Uuid::new_v4();
+        let mut record = ops::get_local(&state, child).unwrap();
+        record.id = orphan;
+        state.vm_cache.write().unwrap().insert(orphan, record);
+        let inherited = runtime.block_on(inherit_fork_settings(
+            &state,
+            &identity,
+            &source_record,
+            true,
+            orphan,
+        ));
+        assert!(
+            inherited.is_err(),
+            "a child without its source's secrets was handed over: {inherited:?}"
+        );
     }
 }

@@ -33,9 +33,13 @@ class ExecRequest:
         gid (int | Unset): Numeric group id to run as.
         background (bool | Unset): Start the command and return once it is running, without waiting for it. It keeps
             running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be
-            streamed. Default: False.
-        log_path (str | Unset): Absolute path a background command's output is appended to. Discarded when absent. Only
-            with `background`.
+            streamed.
+
+            The response carries an `exec_id`. Use it with `/v1/vms/{id}/exec/{exec_id}` to wait for the command, read its
+            exit code and output, signal it or remove it. The guest keeps that record, so it is still there after the VM
+            hibernates and wakes, and a fork of the VM gets a copy.
+             Default: False.
+        log_path (str | Unset): Absolute path a background command's output is also appended to. Only with `background`.
         stream (bool | Unset): Send output as server-sent events while the command runs. `Accept: text/event-stream`
             selects the same. Default: False.
     """

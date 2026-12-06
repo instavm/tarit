@@ -8,9 +8,9 @@ use tarit_types::{
     ArtifactKind, ArtifactRecord, ArtifactReplicaRecord, ArtifactReplicaStatus,
     ArtifactReplicationState, ArtifactStatus, AuditEvent, BranchRecord, EgressPolicyRecord,
     ExecutionRecord, ExecutionStatus, ForkOperationRecord, ForkOperationStatus, ShareRecord,
-    ShareVisibility, SshKeyRecord, UsageEvent, UsageKind, UsageSummary, VmRecord, VmRuntimeLayout,
-    VmStartupPath, VmStatus, VmVolumeAttachmentRecord, VolumeAttachmentMode, VolumeCapabilities,
-    VolumeRecord, VolumeStatus, VolumeStorageClass,
+    ShareVisibility, SshKeyRecord, UsageEvent, UsageFilter, UsageKind, UsageSummary, VmRecord,
+    VmRuntimeLayout, VmStartupPath, VmStatus, VmVolumeAttachmentRecord, VolumeAttachmentMode,
+    VolumeCapabilities, VolumeRecord, VolumeStatus, VolumeStorageClass,
 };
 use uuid::Uuid;
 
@@ -133,6 +133,71 @@ pub enum StoreError {
 
 pub struct Store {
     conn: Connection,
+}
+
+/// An encrypted value: AEAD nonce and ciphertext with its tag.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedValue {
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+}
+
+impl std::fmt::Debug for SealedValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedValue")
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where and how a secret is sent. Stored in the clear: it is policy, not
+/// the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretSpec {
+    pub hosts: Vec<String>,
+    pub header: String,
+    pub format: String,
+}
+
+/// A tenant's secret as stored.
+#[derive(Debug, Clone)]
+pub struct StoredSecret {
+    pub owner_key: String,
+    pub name: String,
+    pub version: u64,
+    pub sealed: SealedValue,
+    pub spec: SecretSpec,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// One status a tenant's VM took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmEvent {
+    pub cursor: u64,
+    pub owner_key: String,
+    pub vm_id: Uuid,
+    pub status: String,
+    /// `None` for the first status the tenant sees.
+    pub previous_status: Option<String>,
+    pub at: Timestamp,
+}
+
+/// One recording of activity in a VM. The content is a file taritd keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingRecord {
+    pub id: Uuid,
+    pub vm_id: Uuid,
+    pub owner_key: String,
+    /// `exec`, `pty` or `file`.
+    pub kind: String,
+    /// The command, shell or file operation, for listings.
+    pub summary: String,
+    pub started_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
+    pub bytes: u64,
+    /// Content past the size limit was dropped.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,12 +700,182 @@ impl Store {
                 WHERE vm_id = NEW.id AND revoked_at IS NULL;
              END;",
         )?;
+        // Secret values are stored only as AES-256-GCM ciphertext under a key
+        // that is never in this database; see taritd's vault module.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS secrets (
+               owner_key TEXT NOT NULL,
+               name TEXT NOT NULL,
+               version INTEGER NOT NULL CHECK (version > 0),
+               nonce BLOB NOT NULL,
+               ciphertext BLOB NOT NULL,
+               hosts_json TEXT NOT NULL,
+               header TEXT NOT NULL,
+               format TEXT NOT NULL,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL,
+               PRIMARY KEY (owner_key, name)
+             );
+             CREATE TABLE IF NOT EXISTS vm_credentials (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               secrets_json TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS egress_ca (
+               id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+               cert_pem TEXT NOT NULL,
+               nonce BLOB NOT NULL,
+               key_ciphertext BLOB NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_credentials_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_credentials WHERE vm_id = NEW.id AND owner_key = OLD.owner_key;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_credentials_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_credentials WHERE vm_id = OLD.id AND owner_key = OLD.owner_key;
+             END;",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_egress_exit (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               exit TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_exit_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_egress_exit WHERE vm_id = NEW.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_exit_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_egress_exit WHERE vm_id = OLD.id;
+             END;",
+        )?;
+        // Creates whose VM may exist without the settings they asked for: a
+        // row from before the VM boots until its setup is done or the VM is
+        // removed. One left by a crash names a VM to remove at startup.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS create_operations (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               started_at TEXT NOT NULL
+             );",
+        )?;
+        // Guests given the egress proxy's hosts entries and CA, until they are
+        // removed again: what to clean in a guest that lost its bindings
+        // while it was not running, across restarts.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_proxy_guest_setup (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_proxy_guest_setup_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_proxy_guest_setup WHERE vm_id = NEW.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_proxy_guest_setup_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_proxy_guest_setup WHERE vm_id = OLD.id;
+             END;",
+        )?;
+        // Every status a tenant's VM takes is recorded in the same statement
+        // that writes it, so the event feed cannot miss or invent a change.
+        // A warm VM appears to its tenant when it is claimed.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_events (
+               seq INTEGER PRIMARY KEY AUTOINCREMENT,
+               owner_key TEXT NOT NULL,
+               vm_id TEXT NOT NULL,
+               status TEXT NOT NULL,
+               previous_status TEXT,
+               at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS vm_events_owner_seq ON vm_events(owner_key, seq);
+             CREATE TRIGGER IF NOT EXISTS record_vm_created
+             AFTER INSERT ON vms WHEN NEW.owner_key IS NOT NULL BEGIN
+               INSERT INTO vm_events (owner_key, vm_id, status, previous_status, at)
+               VALUES (NEW.owner_key, NEW.id, NEW.status, NULL, NEW.updated_at);
+             END;
+             CREATE TRIGGER IF NOT EXISTS record_vm_status
+             AFTER UPDATE OF status, owner_key ON vms
+             WHEN NEW.owner_key IS NOT NULL
+              AND (OLD.status IS NOT NEW.status OR OLD.owner_key IS NOT NEW.owner_key) BEGIN
+               INSERT INTO vm_events (owner_key, vm_id, status, previous_status, at)
+               VALUES (NEW.owner_key, NEW.id, NEW.status,
+                       CASE WHEN OLD.owner_key IS NEW.owner_key THEN OLD.status END,
+                       NEW.updated_at);
+             END;",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_env (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               env_json TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_env_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_env WHERE vm_id = NEW.id AND owner_key = OLD.owner_key;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_env_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_env WHERE vm_id = OLD.id AND owner_key = OLD.owner_key;
+             END;",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_labels (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               labels_json TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS vm_labels_owner ON vm_labels(owner_key);
+             CREATE TRIGGER IF NOT EXISTS delete_labels_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_labels WHERE vm_id = OLD.id AND owner_key = OLD.owner_key;
+             END;",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_recording (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               pty_input INTEGER NOT NULL DEFAULT 0,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS recordings (
+               id TEXT PRIMARY KEY NOT NULL,
+               vm_id TEXT NOT NULL,
+               owner_key TEXT NOT NULL,
+               kind TEXT NOT NULL,
+               summary TEXT NOT NULL,
+               started_at TEXT NOT NULL,
+               ended_at TEXT,
+               bytes INTEGER NOT NULL DEFAULT 0,
+               truncated INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS recordings_vm_started ON recordings(vm_id, started_at DESC);
+             CREATE TRIGGER IF NOT EXISTS stop_recording_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_recording WHERE vm_id = NEW.id;
+             END;",
+        )?;
+        ensure_column(
+            &conn,
+            "vm_recording",
+            "pty_input",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         // A watermark represents an open live-runtime interval, not VM age.
         // Triggers couple its creation to the durable status publication, across
         // all writers and retries. Paused/suspended VMMs retain their interval.
         // Inactive transitions atomically settle any unconsumed interval before
         // clearing it, including startup recovery and administrative writers.
         // A previously frozen death boundary wins over the observation time.
+        // The shape a runtime window was billed at; the triggers below write it.
+        ensure_column(&conn, "usage_outbox", "memory_mib", "INTEGER")?;
+        ensure_column(&conn, "usage_outbox", "vcpus", "INTEGER")?;
         conn.execute_batch(
             "SAVEPOINT migrate_runtime_triggers;
              CREATE TRIGGER IF NOT EXISTS start_runtime_on_vm_insert
@@ -667,10 +902,10 @@ impl Store {
              AFTER UPDATE OF status ON vms
              WHEN NEW.status NOT IN ('running','paused','suspended') BEGIN
                INSERT INTO usage_outbox
-                 (id, api_key_id, owner_key, host_id, vm_id, kind, seconds,
+                 (id, api_key_id, owner_key, host_id, vm_id, kind, memory_mib, vcpus, seconds,
                   window_start, window_end, created_at)
                SELECT lower(hex(randomblob(16))), OLD.api_key_id, OLD.owner_key,
-                      OLD.host_id, OLD.id, 'vm_runtime',
+                      OLD.host_id, OLD.id, 'vm_runtime', OLD.memory_mib, OLD.vcpus,
                       round((julianday(COALESCE(e.ended_at, NEW.updated_at)) -
                              julianday(w.last_billed_at)) * 86400000) / 1000.0,
                       w.last_billed_at, COALESCE(e.ended_at, NEW.updated_at),
@@ -687,10 +922,10 @@ impl Store {
              CREATE TRIGGER finalize_runtime_on_vm_delete
              BEFORE DELETE ON vms BEGIN
                INSERT INTO usage_outbox
-                 (id, api_key_id, owner_key, host_id, vm_id, kind, seconds,
+                 (id, api_key_id, owner_key, host_id, vm_id, kind, memory_mib, vcpus, seconds,
                   window_start, window_end, created_at)
                SELECT lower(hex(randomblob(16))), OLD.api_key_id, OLD.owner_key,
-                      OLD.host_id, OLD.id, 'vm_runtime',
+                      OLD.host_id, OLD.id, 'vm_runtime', OLD.memory_mib, OLD.vcpus,
                       round((julianday(COALESCE(e.ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) -
                              julianday(w.last_billed_at)) * 86400000) / 1000.0,
                       w.last_billed_at, COALESCE(e.ended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -1686,6 +1921,351 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Insert or replace a tenant's secret. The version starts at 1 and goes
+    /// up by one with every replacement; `seal` gets the version the row will
+    /// have, so the ciphertext can be bound to it.
+    pub fn put_secret(
+        &self,
+        owner_key: &str,
+        name: &str,
+        spec: &SecretSpec,
+        now: Timestamp,
+        seal: impl FnOnce(u64) -> Result<SealedValue, String>,
+    ) -> Result<StoredSecret, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT version, created_at FROM secrets WHERE owner_key = ?1 AND name = ?2",
+                params![owner_key, name],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let (version, created_at) = match current {
+            Some((version, created_at)) => {
+                let version = sql_i64_to_u64(version, 0, "invalid secret version")?
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Conflict("secret version overflow".into()))?;
+                (version, parse_ts(&created_at)?)
+            }
+            None => (1, now),
+        };
+        // One secret per host on a VM: new hosts must not be another secret's
+        // on any VM this one is bound to.
+        for (vm_id, bound) in self.bindings_of(owner_key)? {
+            if !bound.iter().any(|bound| bound == name) {
+                continue;
+            }
+            for other in bound.iter().filter(|other| *other != name) {
+                let Some(other_hosts) = self.secret_hosts(owner_key, other)? else {
+                    continue;
+                };
+                if let Some(host) = spec.hosts.iter().find(|host| other_hosts.contains(host)) {
+                    return Err(StoreError::Conflict(format!(
+                        "secret {name:?} would share host {host:?} with secret {other:?}, \
+                         which VM {vm_id} is also bound to"
+                    )));
+                }
+            }
+        }
+        let sealed = seal(version).map_err(StoreError::Conflict)?;
+        let hosts_json = serde_json::to_string(&spec.hosts)
+            .map_err(|error| StoreError::Conflict(format!("encode secret hosts: {error}")))?;
+        tx.execute(
+            "INSERT INTO secrets (owner_key, name, version, nonce, ciphertext, hosts_json,
+                                  header, format, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (owner_key, name) DO UPDATE SET
+               version = excluded.version, nonce = excluded.nonce,
+               ciphertext = excluded.ciphertext, hosts_json = excluded.hosts_json,
+               header = excluded.header, format = excluded.format,
+               updated_at = excluded.updated_at",
+            params![
+                owner_key,
+                name,
+                u64_to_sql_i64(version)?,
+                sealed.nonce,
+                sealed.ciphertext,
+                hosts_json,
+                spec.header,
+                spec.format,
+                created_at.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(StoredSecret {
+            owner_key: owner_key.to_owned(),
+            name: name.to_owned(),
+            version,
+            sealed,
+            spec: spec.clone(),
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    pub fn get_secret(
+        &self,
+        owner_key: &str,
+        name: &str,
+    ) -> Result<Option<StoredSecret>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT owner_key, name, version, nonce, ciphertext, hosts_json, header, format,
+                        created_at, updated_at
+                 FROM secrets WHERE owner_key = ?1 AND name = ?2",
+                params![owner_key, name],
+                row_to_secret,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// A tenant's secrets, by name.
+    pub fn list_secrets(&self, owner_key: &str) -> Result<Vec<StoredSecret>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT owner_key, name, version, nonce, ciphertext, hosts_json, header, format,
+                    created_at, updated_at
+             FROM secrets WHERE owner_key = ?1 ORDER BY name",
+        )?;
+        let rows = statement.query_map(params![owner_key], row_to_secret)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Delete a secret. VMs bound to it keep the name and stop receiving it.
+    pub fn delete_secret(&self, owner_key: &str, name: &str) -> Result<(), StoreError> {
+        match self.conn.execute(
+            "DELETE FROM secrets WHERE owner_key = ?1 AND name = ?2",
+            params![owner_key, name],
+        )? {
+            0 => Err(StoreError::NotFound),
+            _ => Ok(()),
+        }
+    }
+
+    /// The secrets bound to a VM, by name. Empty when none are.
+    pub fn get_vm_credentials(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Vec<String>, StoreError> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT secrets_json FROM vm_credentials WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match json {
+            None => Ok(Vec::new()),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode VM credentials: {error}"))),
+        }
+    }
+
+    /// The host list of one secret, if it exists.
+    fn secret_hosts(&self, owner_key: &str, name: &str) -> Result<Option<Vec<String>>, StoreError> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT hosts_json FROM secrets WHERE owner_key = ?1 AND name = ?2",
+                params![owner_key, name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        json.map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode secret hosts: {error}")))
+        })
+        .transpose()
+    }
+
+    /// Every VM of a tenant with bound secrets, and their names.
+    fn bindings_of(&self, owner_key: &str) -> Result<Vec<(Uuid, Vec<String>)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id, secrets_json FROM vm_credentials WHERE owner_key = ?1")?;
+        let rows = statement.query_map(params![owner_key], |row| {
+            let vm_id: String = row.get(0)?;
+            Ok((parse_uuid_col(&vm_id, 0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (vm_id, json) = row?;
+            let names = serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode VM credentials: {error}")))?;
+            Ok((vm_id, names))
+        })
+        .collect()
+    }
+
+    /// Replace the secrets bound to one VM incarnation: the tenant's VM with
+    /// this id and creation time, while it has not stopped. An empty list
+    /// removes the row. Refused with `Conflict` when two of the secrets share
+    /// a host, and `NotFound` when the VM is not that incarnation any more,
+    /// so a write that lost a race with deletion leaves nothing behind.
+    pub fn set_vm_credentials(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        vm_created_at: Timestamp,
+        secrets: &[String],
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.write_vm_credentials(owner_key, vm_id, vm_created_at, None, secrets, now)
+            .map(|_| ())
+    }
+
+    /// [`Self::set_vm_credentials`], only if the VM's bindings are still
+    /// `expected`, checked in the same transaction. `Ok(false)`: another
+    /// change got there first, and nothing was written.
+    pub fn replace_vm_credentials(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        vm_created_at: Timestamp,
+        expected: &[String],
+        secrets: &[String],
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.write_vm_credentials(
+            owner_key,
+            vm_id,
+            vm_created_at,
+            Some(expected),
+            secrets,
+            now,
+        )
+    }
+
+    fn write_vm_credentials(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        vm_created_at: Timestamp,
+        expected: Option<&[String]>,
+        secrets: &[String],
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(expected) = expected {
+            if self.get_vm_credentials(owner_key, vm_id)? != expected {
+                return Ok(false);
+            }
+        }
+        if secrets.is_empty() {
+            self.conn.execute(
+                "DELETE FROM vm_credentials WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        let current = self.get_vm(vm_id)?;
+        if current.owner_key.as_deref() != Some(owner_key)
+            || current.created_at != vm_created_at
+            || matches!(current.status, VmStatus::Stopped | VmStatus::Error)
+        {
+            return Err(StoreError::NotFound);
+        }
+        let mut hosts = std::collections::BTreeMap::<String, &str>::new();
+        for name in secrets {
+            for host in self.secret_hosts(owner_key, name)?.unwrap_or_default() {
+                if let Some(other) = hosts.insert(host.clone(), name) {
+                    return Err(StoreError::Conflict(format!(
+                        "secrets {other:?} and {name:?} are both for host {host:?}; bind one of them"
+                    )));
+                }
+            }
+        }
+        let json = serde_json::to_string(secrets)
+            .map_err(|error| StoreError::Conflict(format!("encode VM credentials: {error}")))?;
+        let owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner_key FROM vm_credentials WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_some_and(|owner| owner != owner_key) {
+            return Err(StoreError::Conflict(
+                "VM credentials belong to another tenant".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO vm_credentials (vm_id, owner_key, secrets_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (vm_id) DO UPDATE SET
+               secrets_json = excluded.secrets_json, updated_at = excluded.updated_at",
+            params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Every VM with bound secrets: `(vm_id, owner_key, secret names)`.
+    pub fn list_vm_credentials(&self) -> Result<Vec<(Uuid, String, Vec<String>)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id, owner_key, secrets_json FROM vm_credentials")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            let json: String = row.get(2)?;
+            let secrets = serde_json::from_str::<Vec<String>>(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok((
+                parse_uuid_col(&vm_id, 0)?,
+                row.get::<_, String>(1)?,
+                secrets,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// The node's egress CA: certificate PEM and the sealed private key.
+    pub fn get_egress_ca(&self) -> Result<Option<(String, SealedValue)>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT cert_pem, nonce, key_ciphertext FROM egress_ca WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        SealedValue {
+                            nonce: row.get(1)?,
+                            ciphertext: row.get(2)?,
+                        },
+                    ))
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Store the node's egress CA unless one exists. Returns the stored one,
+    /// which is the existing CA when another writer got there first.
+    pub fn insert_egress_ca(
+        &self,
+        cert_pem: &str,
+        key: &SealedValue,
+        now: Timestamp,
+    ) -> Result<(String, SealedValue), StoreError> {
+        self.conn.execute(
+            "INSERT INTO egress_ca (id, cert_pem, nonce, key_ciphertext, created_at)
+             VALUES (1, ?1, ?2, ?3, ?4) ON CONFLICT (id) DO NOTHING",
+            params![cert_pem, key.nonce, key.ciphertext, now.to_rfc3339()],
+        )?;
+        self.get_egress_ca()?.ok_or(StoreError::NotFound)
+    }
+
     /// Persist a desired policy with compare-and-swap semantics. A missing row
     /// behaves as the implicit default-deny revision 1 resource, so the first
     /// update must expect revision 1 and creates revision 2.
@@ -2538,6 +3118,545 @@ impl Store {
         Ok(())
     }
 
+    /// The named egress exit a VM uses, if any.
+    pub fn get_vm_exit(&self, owner_key: &str, vm_id: Uuid) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT exit FROM vm_egress_exit WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn set_vm_exit(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        exit: Option<&str>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        match exit {
+            // Only for the tenant's VM while it exists and has not stopped: a
+            // write that loses a race with deletion must not recreate the row.
+            Some(exit) => {
+                let written = self.conn.execute(
+                    "INSERT INTO vm_egress_exit (vm_id, owner_key, exit, updated_at)
+                     SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (
+                       SELECT 1 FROM vms WHERE id = ?1 AND owner_key = ?2
+                         AND status NOT IN ('stopped', 'error'))
+                     ON CONFLICT (vm_id) DO UPDATE SET exit = excluded.exit, updated_at = excluded.updated_at
+                     WHERE vm_egress_exit.owner_key = excluded.owner_key",
+                    params![vm_id.to_string(), owner_key, exit, now.to_rfc3339()],
+                )?;
+                if written == 0 {
+                    return Err(StoreError::NotFound);
+                }
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM vm_egress_exit WHERE vm_id = ?1 AND owner_key = ?2",
+                    params![vm_id.to_string(), owner_key],
+                )?;
+            }
+        };
+        Ok(())
+    }
+
+    /// Record that a create is setting up the VM with this id.
+    pub fn begin_create_operation(&self, vm_id: Uuid, now: Timestamp) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO create_operations (vm_id, started_at) VALUES (?1, ?2)
+             ON CONFLICT (vm_id) DO UPDATE SET started_at = excluded.started_at",
+            params![vm_id.to_string(), now.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// The create of this VM is over: set up, or its VM removed.
+    pub fn finish_create_operation(&self, vm_id: Uuid) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM create_operations WHERE vm_id = ?1",
+            params![vm_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Creates that began and did not finish.
+    pub fn list_create_operations(&self) -> Result<Vec<Uuid>, StoreError> {
+        let mut statement = self.conn.prepare("SELECT vm_id FROM create_operations")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            parse_uuid_col(&vm_id, 0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Record that a VM's guest is given the egress proxy's hosts entries
+    /// and CA. Written only while the VM exists and has not stopped, so a
+    /// write that loses a race with deletion leaves nothing behind.
+    pub fn mark_proxy_guest_setup(&self, vm_id: Uuid, now: Timestamp) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO vm_proxy_guest_setup (vm_id, updated_at)
+             SELECT ?1, ?2 WHERE EXISTS (
+               SELECT 1 FROM vms WHERE id = ?1 AND status NOT IN ('stopped','error'))
+             ON CONFLICT (vm_id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![vm_id.to_string(), now.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// The VM's guest no longer has the proxy's hosts entries or CA.
+    pub fn clear_proxy_guest_setup(&self, vm_id: Uuid) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM vm_proxy_guest_setup WHERE vm_id = ?1",
+            params![vm_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether [`Self::mark_proxy_guest_setup`] recorded this VM and nothing
+    /// cleared it since.
+    pub fn has_proxy_guest_setup(&self, vm_id: Uuid) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM vm_proxy_guest_setup WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Every VM whose guest may have the proxy's hosts entries and CA.
+    pub fn list_proxy_guest_setups(&self) -> Result<Vec<Uuid>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id FROM vm_proxy_guest_setup")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            parse_uuid_col(&vm_id, 0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Every VM with a named exit: `(vm_id, exit name)`.
+    pub fn list_vm_exits(&self) -> Result<Vec<(Uuid, String)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id, exit FROM vm_egress_exit")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            Ok((parse_uuid_col(&vm_id, 0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Events after `after`, oldest first, at most `limit`, for one tenant
+    /// (`None`: every tenant) and optionally one VM.
+    pub fn list_vm_events(
+        &self,
+        owner_key: Option<&str>,
+        vm_id: Option<Uuid>,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<VmEvent>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT seq, owner_key, vm_id, status, previous_status, at FROM vm_events
+              WHERE seq > ?1 AND (?2 IS NULL OR owner_key = ?2) AND (?3 IS NULL OR vm_id = ?3)
+              ORDER BY seq LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                u64_to_sql_i64(after)?,
+                owner_key,
+                vm_id.map(|id| id.to_string()),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                let vm_id: String = row.get(2)?;
+                let at: String = row.get(5)?;
+                Ok(VmEvent {
+                    cursor: sql_i64_to_u64(row.get(0)?, 0, "invalid event sequence")?,
+                    owner_key: row.get(1)?,
+                    vm_id: parse_uuid_col(&vm_id, 2)?,
+                    status: row.get(3)?,
+                    previous_status: row.get(4)?,
+                    at: parse_ts(&at)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// The newest cursor held, or 0 when there is none. One index lookup.
+    /// The newest cursor ever issued, kept by SQLite for the AUTOINCREMENT
+    /// key even after retention has removed every event. 0 before the first.
+    pub fn newest_vm_event(&self) -> Result<u64, StoreError> {
+        self.edge_vm_event("SELECT seq FROM sqlite_sequence WHERE name = 'vm_events'")
+    }
+
+    /// The newest cursor ever issued and the oldest one still held. With no
+    /// event held, the oldest is one past the newest: everything issued was
+    /// dropped. `(0, 0)` before the first event. Index and key lookups only:
+    /// MAX and MIN in one query would scan the table.
+    pub fn vm_event_bounds(&self) -> Result<(u64, u64), StoreError> {
+        let newest = self.newest_vm_event()?;
+        let oldest = self.edge_vm_event("SELECT seq FROM vm_events ORDER BY seq ASC LIMIT 1")?;
+        Ok(match (newest, oldest) {
+            (0, _) => (0, 0),
+            (newest, 0) => (newest, newest.saturating_add(1)),
+            bounds => bounds,
+        })
+    }
+
+    fn edge_vm_event(&self, query: &str) -> Result<u64, StoreError> {
+        let seq = self
+            .conn
+            .query_row(query, [], |row| row.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(sql_i64_to_u64(seq, 0, "invalid event sequence")?)
+    }
+
+    /// Delete events older than `older_than`, and the oldest beyond `keep`.
+    /// Returns how many were deleted.
+    pub fn prune_vm_events(&self, older_than: Timestamp, keep: u64) -> Result<usize, StoreError> {
+        let by_age = self.conn.execute(
+            "DELETE FROM vm_events WHERE at < ?1",
+            params![older_than.to_rfc3339()],
+        )?;
+        let by_count = self.conn.execute(
+            "DELETE FROM vm_events WHERE seq <= (SELECT MAX(seq) FROM vm_events) - ?1",
+            params![u64_to_sql_i64(keep)?],
+        )?;
+        Ok(by_age + by_count)
+    }
+
+    /// A VM's environment variables. Empty when it has none.
+    pub fn get_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT env_json FROM vm_env WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match json {
+            None => Ok(Default::default()),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode VM env: {error}"))),
+        }
+    }
+
+    /// Replace a VM's environment variables. An empty map removes them.
+    /// Replace the variables of one VM incarnation: the tenant's VM with
+    /// this id and creation time, while it has not stopped. A write that
+    /// lost a race with deletion gets `NotFound` and leaves nothing for a
+    /// later VM with the same id.
+    pub fn set_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        vm_created_at: Timestamp,
+        env: &std::collections::BTreeMap<String, String>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current = self.get_vm(vm_id)?;
+        if current.owner_key.as_deref() != Some(owner_key)
+            || current.created_at != vm_created_at
+            || matches!(current.status, VmStatus::Stopped | VmStatus::Error)
+        {
+            return Err(StoreError::NotFound);
+        }
+        let owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner_key FROM vm_env WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_some_and(|owner| owner != owner_key) {
+            return Err(StoreError::Conflict(
+                "VM env belongs to another tenant".into(),
+            ));
+        }
+        if env.is_empty() {
+            self.conn.execute(
+                "DELETE FROM vm_env WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+        } else {
+            let json = serde_json::to_string(env)
+                .map_err(|error| StoreError::Conflict(format!("encode VM env: {error}")))?;
+            self.conn.execute(
+                "INSERT INTO vm_env (vm_id, owner_key, env_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (vm_id) DO UPDATE SET env_json = excluded.env_json,
+                                                   updated_at = excluded.updated_at",
+                params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A VM's labels. Empty when it has none.
+    pub fn get_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT labels_json FROM vm_labels WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match json {
+            None => Ok(Default::default()),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode VM labels: {error}"))),
+        }
+    }
+
+    /// Labels of every labelled VM of one tenant, or of all tenants.
+    pub fn list_vm_labels(
+        &self,
+        owner_key: Option<&str>,
+    ) -> Result<
+        std::collections::HashMap<Uuid, std::collections::BTreeMap<String, String>>,
+        StoreError,
+    > {
+        let mut statement = self.conn.prepare(
+            "SELECT vm_id, labels_json FROM vm_labels WHERE ?1 IS NULL OR owner_key = ?1",
+        )?;
+        let rows = statement.query_map(params![owner_key], |row| {
+            let vm_id: String = row.get(0)?;
+            let json: String = row.get(1)?;
+            let labels = serde_json::from_str(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok((parse_uuid_col(&vm_id, 0)?, labels))
+        })?;
+        rows.collect::<Result<_, _>>().map_err(StoreError::from)
+    }
+
+    /// Replace a VM's labels. An empty map removes them.
+    pub fn set_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        labels: &std::collections::BTreeMap<String, String>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner_key FROM vm_labels WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_some_and(|owner| owner != owner_key) {
+            return Err(StoreError::Conflict(
+                "VM labels belong to another tenant".into(),
+            ));
+        }
+        if labels.is_empty() {
+            self.conn.execute(
+                "DELETE FROM vm_labels WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+            )?;
+            return Ok(());
+        }
+        let json = serde_json::to_string(labels)
+            .map_err(|error| StoreError::Conflict(format!("encode VM labels: {error}")))?;
+        self.conn.execute(
+            "INSERT INTO vm_labels (vm_id, owner_key, labels_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (vm_id) DO UPDATE SET labels_json = excluded.labels_json,
+                                               updated_at = excluded.updated_at",
+            params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// A VM's recording setting: `None` when off, else whether PTY input
+    /// is recorded too.
+    pub fn vm_recording(&self, owner_key: &str, vm_id: Uuid) -> Result<Option<bool>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pty_input FROM vm_recording WHERE vm_id = ?1 AND owner_key = ?2",
+                params![vm_id.to_string(), owner_key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|pty_input| pty_input != 0))
+    }
+
+    /// Turn recording off (`None`), or on with or without PTY input.
+    pub fn set_vm_recording(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        pty_input: Option<bool>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        match pty_input {
+            Some(pty_input) => {
+                self.conn.execute(
+                    "INSERT INTO vm_recording (vm_id, owner_key, pty_input, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (vm_id) DO UPDATE SET pty_input = excluded.pty_input,
+                                                       updated_at = excluded.updated_at
+                     WHERE vm_recording.owner_key = excluded.owner_key",
+                    params![vm_id.to_string(), owner_key, pty_input, now.to_rfc3339()],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM vm_recording WHERE vm_id = ?1 AND owner_key = ?2",
+                    params![vm_id.to_string(), owner_key],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn insert_recording(&self, recording: &RecordingRecord) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO recordings (id, vm_id, owner_key, kind, summary, started_at, ended_at,
+                                     bytes, truncated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                recording.id.to_string(),
+                recording.vm_id.to_string(),
+                recording.owner_key,
+                recording.kind,
+                recording.summary,
+                recording.started_at.to_rfc3339(),
+                recording.ended_at.map(|at| at.to_rfc3339()),
+                u64_to_sql_i64(recording.bytes)?,
+                recording.truncated,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_recording(
+        &self,
+        id: Uuid,
+        ended_at: Timestamp,
+        bytes: u64,
+        truncated: bool,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE recordings SET ended_at = ?2, bytes = ?3, truncated = ?4 WHERE id = ?1",
+            params![
+                id.to_string(),
+                ended_at.to_rfc3339(),
+                u64_to_sql_i64(bytes)?,
+                truncated
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A VM's recordings, newest first, optionally of one kind.
+    pub fn list_recordings(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RecordingRecord>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, vm_id, owner_key, kind, summary, started_at, ended_at, bytes, truncated
+               FROM recordings
+              WHERE vm_id = ?1 AND owner_key = ?2 AND (?3 IS NULL OR kind = ?3)
+              ORDER BY started_at DESC, id LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                vm_id.to_string(),
+                owner_key,
+                kind,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            row_to_recording,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn get_recording(
+        &self,
+        owner_key: &str,
+        id: Uuid,
+    ) -> Result<Option<RecordingRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, vm_id, owner_key, kind, summary, started_at, ended_at, bytes, truncated
+                   FROM recordings WHERE id = ?1 AND owner_key = ?2",
+                params![id.to_string(), owner_key],
+                row_to_recording,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn delete_recording(&self, id: Uuid) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM recordings WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Recordings to remove: started before `older_than`, or beyond the
+    /// newest `keep_per_vm` of their VM. Rows only; the caller removes files.
+    pub fn expired_recordings(
+        &self,
+        older_than: Timestamp,
+        keep_per_vm: usize,
+    ) -> Result<Vec<RecordingRecord>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, vm_id, owner_key, kind, summary, started_at, ended_at, bytes, truncated
+               FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY vm_id ORDER BY started_at DESC, id)
+                               AS position
+                       FROM recordings)
+              WHERE started_at < ?1 OR position > ?2",
+        )?;
+        let rows = statement.query_map(
+            params![
+                older_than.to_rfc3339(),
+                i64::try_from(keep_per_vm).unwrap_or(i64::MAX)
+            ],
+            row_to_recording,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn delete_vm(&self, id: Uuid) -> Result<(), StoreError> {
         let n = self
             .conn
@@ -2998,6 +4117,21 @@ impl Store {
         self.get_volume(owner_key, id)
     }
 
+    /// Return this host's volumes left `copying` by a copy that a stopped
+    /// taritd never finished to `available`. Copies run in the taritd
+    /// process, so at startup none is in progress. Returns how many.
+    pub fn release_copying_volumes(
+        &self,
+        host_id: &str,
+        now: Timestamp,
+    ) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "UPDATE volumes SET status = 'available', revision = revision + 1, updated_at = ?2
+              WHERE status = 'copying' AND (host_id = ?1 OR host_id IS NULL)",
+            params![host_id, now.to_rfc3339()],
+        )?)
+    }
+
     pub fn begin_volume_delete(
         &self,
         owner_key: &str,
@@ -3254,8 +4388,8 @@ impl Store {
         self.conn.execute(
             "INSERT OR IGNORE INTO usage_outbox (
                id, api_key_id, owner_key, host_id, vm_id, kind, seconds, duration_ms,
-               window_start, window_end, created_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+               window_start, window_end, created_at, memory_mib, vcpus
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 e.id.to_string(),
                 e.api_key_id,
@@ -3268,6 +4402,8 @@ impl Store {
                 e.window_start.to_rfc3339(),
                 e.window_end.to_rfc3339(),
                 e.created_at.to_rfc3339(),
+                e.memory_mib.map(u64_to_sql_i64).transpose()?,
+                e.vcpus,
             ],
         )?;
         Ok(())
@@ -3277,7 +4413,7 @@ impl Store {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
             "SELECT id, api_key_id, owner_key, host_id, vm_id, kind, seconds, duration_ms,
-                    window_start, window_end, created_at
+                    window_start, window_end, created_at, memory_mib, vcpus
              FROM usage_outbox WHERE sent = 0 ORDER BY created_at LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], row_to_usage)?;
@@ -3408,30 +4544,47 @@ impl Store {
     /// time order.
     pub fn local_usage_summary(
         &self,
-        api_key_id: Option<&str>,
+        filter: UsageFilter<'_>,
         from: Timestamp,
         to: Timestamp,
     ) -> Result<Vec<UsageSummary>, StoreError> {
+        // Without per_vm every VM shares the NULL group.
         let mut stmt = self.conn.prepare(
-            "SELECT api_key_id, owner_key,
+            "SELECT api_key_id, owner_key, CASE WHEN ?5 THEN vm_id END AS vm,
                COALESCE(SUM(CASE WHEN kind = 'vm_runtime' THEN seconds END), 0.0),
                COALESCE(SUM(CASE WHEN kind = 'exec' THEN 1 ELSE 0 END), 0),
-               COALESCE(SUM(CASE WHEN kind = 'exec' THEN duration_ms END), 0)
+               COALESCE(SUM(CASE WHEN kind = 'exec' THEN duration_ms END), 0),
+               COALESCE(SUM(CASE WHEN kind = 'vm_runtime' THEN seconds * vcpus END), 0.0),
+               COALESCE(SUM(CASE WHEN kind = 'vm_runtime' THEN seconds * memory_mib END), 0.0),
+               COALESCE(SUM(CASE WHEN kind = 'vm_runtime' AND (vcpus IS NULL OR memory_mib IS NULL)
+                                 THEN seconds END), 0.0)
              FROM usage_outbox
              WHERE window_end >= ?2 AND window_end < ?3
                AND (?1 IS NULL OR api_key_id = ?1)
-             GROUP BY api_key_id, owner_key
-             ORDER BY api_key_id",
+               AND (?4 IS NULL OR vm_id = ?4)
+             GROUP BY api_key_id, owner_key, vm
+             ORDER BY api_key_id, vm",
         )?;
         let rows = stmt.query_map(
-            params![api_key_id, from.to_rfc3339(), to.to_rfc3339()],
+            params![
+                filter.api_key_id,
+                from.to_rfc3339(),
+                to.to_rfc3339(),
+                filter.vm_id.map(|id| id.to_string()),
+                filter.per_vm
+            ],
             |row| {
+                let vm: Option<String> = row.get(2)?;
                 Ok(UsageSummary {
                     api_key_id: row.get(0)?,
                     owner_key: row.get(1)?,
-                    vm_runtime_seconds: row.get(2)?,
-                    exec_count: row.get(3)?,
-                    exec_duration_ms: row.get(4)?,
+                    vm_id: vm.map(|vm| parse_uuid_col(&vm, 2)).transpose()?,
+                    vm_runtime_seconds: row.get(3)?,
+                    exec_count: row.get(4)?,
+                    exec_duration_ms: row.get(5)?,
+                    vcpu_seconds: row.get(6)?,
+                    memory_mib_seconds: row.get(7)?,
+                    unshaped_runtime_seconds: row.get(8)?,
                 })
             },
         )?;
@@ -3862,6 +5015,49 @@ fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
         && left.generation == right.generation
 }
 
+fn row_to_secret(row: &rusqlite::Row<'_>) -> Result<StoredSecret, rusqlite::Error> {
+    let hosts_json: String = row.get(5)?;
+    let hosts = serde_json::from_str(&hosts_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let created_at: String = row.get(8)?;
+    let updated_at: String = row.get(9)?;
+    Ok(StoredSecret {
+        owner_key: row.get(0)?,
+        name: row.get(1)?,
+        version: sql_i64_to_u64(row.get(2)?, 2, "invalid secret version")?,
+        sealed: SealedValue {
+            nonce: row.get(3)?,
+            ciphertext: row.get(4)?,
+        },
+        spec: SecretSpec {
+            hosts,
+            header: row.get(6)?,
+            format: row.get(7)?,
+        },
+        created_at: parse_ts(&created_at)?,
+        updated_at: parse_ts(&updated_at)?,
+    })
+}
+
+fn row_to_recording(row: &rusqlite::Row<'_>) -> Result<RecordingRecord, rusqlite::Error> {
+    let id: String = row.get(0)?;
+    let vm_id: String = row.get(1)?;
+    let started_at: String = row.get(5)?;
+    let ended_at: Option<String> = row.get(6)?;
+    Ok(RecordingRecord {
+        id: parse_uuid_col(&id, 0)?,
+        vm_id: parse_uuid_col(&vm_id, 1)?,
+        owner_key: row.get(2)?,
+        kind: row.get(3)?,
+        summary: row.get(4)?,
+        started_at: parse_ts(&started_at)?,
+        ended_at: ended_at.as_deref().map(parse_ts).transpose()?,
+        bytes: sql_i64_to_u64(row.get(7)?, 7, "invalid recording size")?,
+        truncated: row.get::<_, i64>(8)? != 0,
+    })
+}
+
 fn row_to_egress_policy(row: &rusqlite::Row<'_>) -> Result<EgressPolicyRecord, rusqlite::Error> {
     let vm_id: String = row.get(0)?;
     let revision = sql_i64_to_u64(row.get(2)?, 2, "invalid egress revision")?;
@@ -4117,6 +5313,11 @@ fn row_to_usage(row: &rusqlite::Row<'_>) -> Result<UsageEvent, rusqlite::Error> 
         window_start: parse_ts(&window_start)?,
         window_end: parse_ts(&window_end)?,
         created_at: parse_ts(&created_at)?,
+        memory_mib: row
+            .get::<_, Option<i64>>(11)?
+            .map(|mib| sql_i64_to_u64(mib, 11, "invalid usage memory"))
+            .transpose()?,
+        vcpus: row.get(12)?,
     })
 }
 
@@ -5043,6 +6244,405 @@ mod tests {
     }
 
     #[test]
+    fn a_vm_exit_is_stored_per_tenant_and_dropped_when_the_vm_stops() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        store
+            .set_vm_exit("tenant-a", vm.id, Some("static-a"), Timestamp::now())
+            .unwrap();
+        assert_eq!(
+            store.get_vm_exit("tenant-a", vm.id).unwrap().as_deref(),
+            Some("static-a")
+        );
+        assert!(store.get_vm_exit("tenant-b", vm.id).unwrap().is_none());
+        // Another tenant cannot move it.
+        assert!(matches!(
+            store.set_vm_exit("tenant-b", vm.id, Some("static-b"), Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(
+            store.get_vm_exit("tenant-a", vm.id).unwrap().as_deref(),
+            Some("static-a")
+        );
+        assert_eq!(
+            store.list_vm_exits().unwrap(),
+            [(vm.id, "static-a".to_owned())]
+        );
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert!(store.list_vm_exits().unwrap().is_empty());
+        // A write that lost a race with the stop does not bring the row back.
+        assert!(matches!(
+            store.set_vm_exit("tenant-a", vm.id, Some("static-a"), Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
+        assert!(store.list_vm_exits().unwrap().is_empty());
+        let unknown = Uuid::new_v4();
+        assert!(matches!(
+            store.set_vm_exit("tenant-a", unknown, Some("static-a"), Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
+    }
+
+    /// The record that a guest has the proxy's setup outlives a hibernation
+    /// (the VM has not stopped) and goes with the VM; a write that lost a
+    /// race with the stop, or names no VM, leaves nothing.
+    #[test]
+    fn a_proxy_guest_setup_is_kept_until_cleared_or_the_vm_stops() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        store
+            .mark_proxy_guest_setup(vm.id, Timestamp::now())
+            .unwrap();
+        store
+            .mark_proxy_guest_setup(vm.id, Timestamp::now())
+            .unwrap();
+        assert!(store.has_proxy_guest_setup(vm.id).unwrap());
+        vm.status = VmStatus::Hibernated;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert_eq!(store.list_proxy_guest_setups().unwrap(), [vm.id]);
+        store.clear_proxy_guest_setup(vm.id).unwrap();
+        assert!(!store.has_proxy_guest_setup(vm.id).unwrap());
+        store
+            .mark_proxy_guest_setup(vm.id, Timestamp::now())
+            .unwrap();
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert!(store.list_proxy_guest_setups().unwrap().is_empty());
+        store
+            .mark_proxy_guest_setup(vm.id, Timestamp::now())
+            .unwrap();
+        store
+            .mark_proxy_guest_setup(Uuid::new_v4(), Timestamp::now())
+            .unwrap();
+        assert!(store.list_proxy_guest_setups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_create_operation_is_listed_until_it_finishes() {
+        let store = Store::open(":memory:").unwrap();
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        store.begin_create_operation(one, Timestamp::now()).unwrap();
+        store.begin_create_operation(two, Timestamp::now()).unwrap();
+        store.begin_create_operation(two, Timestamp::now()).unwrap();
+        let mut listed = store.list_create_operations().unwrap();
+        listed.sort();
+        let mut expected = vec![one, two];
+        expected.sort();
+        assert_eq!(listed, expected);
+        store.finish_create_operation(one).unwrap();
+        store.finish_create_operation(one).unwrap();
+        assert_eq!(store.list_create_operations().unwrap(), [two]);
+    }
+
+    #[test]
+    fn every_status_change_of_a_tenant_vm_is_one_event() {
+        let store = Store::open(":memory:").unwrap();
+        // A warm VM has no tenant yet: nothing to report.
+        let mut warm = test_vm(Uuid::new_v4(), "unused");
+        warm.owner_key = None;
+        warm.status = VmStatus::Running;
+        store.insert_vm(&warm).unwrap();
+        assert!(store.list_vm_events(None, None, 0, 100).unwrap().is_empty());
+        // Claimed by a tenant: it appears, with no previous status.
+        warm.owner_key = Some("tenant-a".into());
+        warm.revision += 1;
+        store.update_vm(&warm).unwrap();
+
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        for status in [VmStatus::Running, VmStatus::Hibernated, VmStatus::Running] {
+            vm.status = status;
+            vm.revision += 1;
+            store.update_vm(&vm).unwrap();
+        }
+        // A write that does not change the status is not an event.
+        vm.pid = Some(42);
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        let other = test_vm(Uuid::new_v4(), "tenant-b");
+        store.insert_vm(&other).unwrap();
+
+        let events = store
+            .list_vm_events(Some("tenant-a"), None, 0, 100)
+            .unwrap();
+        let seen = events
+            .iter()
+            .map(|event| {
+                (
+                    event.vm_id,
+                    event.previous_status.as_deref(),
+                    event.status.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                (warm.id, None, "running"),
+                (vm.id, None, "creating"),
+                (vm.id, Some("creating"), "running"),
+                (vm.id, Some("running"), "hibernated"),
+                (vm.id, Some("hibernated"), "running"),
+            ]
+        );
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].cursor < pair[1].cursor));
+        // Cursors, a VM filter and a limit.
+        let after = store
+            .list_vm_events(Some("tenant-a"), Some(vm.id), events[2].cursor, 1)
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].status, "hibernated");
+        assert_eq!(store.list_vm_events(None, None, 0, 100).unwrap().len(), 6);
+        assert_eq!(
+            store
+                .list_vm_events(Some("tenant-b"), None, 0, 100)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (newest, oldest) = store.vm_event_bounds().unwrap();
+        assert_eq!((newest - oldest), 5);
+        // Keep the newest two.
+        assert_eq!(store.prune_vm_events(Timestamp::MIN, 2).unwrap(), 4);
+        assert_eq!(store.vm_event_bounds().unwrap(), (newest, newest - 1));
+        assert_eq!(
+            store
+                .prune_vm_events(Timestamp::now() + time::SignedDuration::seconds(1), 100)
+                .unwrap(),
+            2
+        );
+        // With every event dropped, the feed still knows how far it went:
+        // everything through the newest cursor is gone.
+        assert_eq!(store.vm_event_bounds().unwrap(), (newest, newest + 1));
+        assert_eq!(store.newest_vm_event().unwrap(), newest);
+    }
+
+    #[test]
+    fn vm_env_belongs_to_one_tenant_and_goes_with_the_vm() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        let env = std::collections::BTreeMap::from([("A".to_owned(), "1".to_owned())]);
+        store
+            .set_vm_env("tenant-a", vm.id, vm.created_at, &env, Timestamp::now())
+            .unwrap();
+        assert_eq!(store.get_vm_env("tenant-a", vm.id).unwrap(), env);
+        assert!(store.get_vm_env("tenant-b", vm.id).unwrap().is_empty());
+        assert!(matches!(
+            store.set_vm_env("tenant-b", vm.id, vm.created_at, &env, Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
+        // Another incarnation with the same id is not this one.
+        let earlier = Timestamp::now() - time::SignedDuration::days(1);
+        assert!(matches!(
+            store.set_vm_env("tenant-a", vm.id, earlier, &env, Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert!(store.get_vm_env("tenant-a", vm.id).unwrap().is_empty());
+        // A write that lost a race with the stop leaves nothing behind.
+        assert!(matches!(
+            store.set_vm_env("tenant-a", vm.id, vm.created_at, &env, Timestamp::now()),
+            Err(StoreError::NotFound)
+        ));
+        assert!(store.get_vm_env("tenant-a", vm.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn vm_labels_are_listed_per_tenant_and_kept_until_the_vm_row_goes() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        let other = test_vm(Uuid::new_v4(), "tenant-b");
+        store.insert_vm(&other).unwrap();
+        let labels = std::collections::BTreeMap::from([("team".to_owned(), "a".to_owned())]);
+        store
+            .set_vm_labels("tenant-a", vm.id, &labels, Timestamp::now())
+            .unwrap();
+        store
+            .set_vm_labels("tenant-b", other.id, &labels, Timestamp::now())
+            .unwrap();
+        assert_eq!(store.get_vm_labels("tenant-a", vm.id).unwrap(), labels);
+        assert!(store.get_vm_labels("tenant-b", vm.id).unwrap().is_empty());
+        assert_eq!(store.list_vm_labels(Some("tenant-a")).unwrap().len(), 1);
+        assert_eq!(store.list_vm_labels(None).unwrap().len(), 2);
+        assert!(matches!(
+            store.set_vm_labels("tenant-b", vm.id, &labels, Timestamp::now()),
+            Err(StoreError::Conflict(_))
+        ));
+        // A stopped VM keeps its labels, so its record still says what it was.
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert_eq!(store.get_vm_labels("tenant-a", vm.id).unwrap(), labels);
+        store.delete_vm(vm.id).unwrap();
+        assert!(store.get_vm_labels("tenant-a", vm.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recordings_are_listed_newest_first_and_expire_by_age_and_count() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = Uuid::new_v4();
+        assert_eq!(store.vm_recording("tenant-a", vm).unwrap(), None);
+        store
+            .set_vm_recording("tenant-a", vm, Some(false), Timestamp::now())
+            .unwrap();
+        assert_eq!(store.vm_recording("tenant-a", vm).unwrap(), Some(false));
+        assert_eq!(store.vm_recording("tenant-b", vm).unwrap(), None);
+        store
+            .set_vm_recording("tenant-a", vm, Some(true), Timestamp::now())
+            .unwrap();
+        assert_eq!(store.vm_recording("tenant-a", vm).unwrap(), Some(true));
+        let now = Timestamp::now();
+        let record = |kind: &str, age_secs: i64| RecordingRecord {
+            id: Uuid::new_v4(),
+            vm_id: vm,
+            owner_key: "tenant-a".into(),
+            kind: kind.into(),
+            summary: "echo hi".into(),
+            started_at: now - time::SignedDuration::seconds(age_secs),
+            ended_at: None,
+            bytes: 0,
+            truncated: false,
+        };
+        let old = record("exec", 3600);
+        let middle = record("pty", 60);
+        let newest = record("exec", 1);
+        for recording in [&old, &middle, &newest] {
+            store.insert_recording(recording).unwrap();
+        }
+        store.finish_recording(newest.id, now, 42, true).unwrap();
+        let listed = store.list_recordings("tenant-a", vm, None, 10).unwrap();
+        assert_eq!(
+            listed.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [newest.id, middle.id, old.id]
+        );
+        assert_eq!((listed[0].bytes, listed[0].truncated), (42, true));
+        assert!(listed[0].ended_at.is_some());
+        assert_eq!(
+            store
+                .list_recordings("tenant-a", vm, Some("pty"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .list_recordings("tenant-b", vm, None, 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .get_recording("tenant-b", newest.id)
+            .unwrap()
+            .is_none());
+        // Older than 10 minutes, or beyond the newest two.
+        let expired = store
+            .expired_recordings(now - time::SignedDuration::seconds(600), 2)
+            .unwrap();
+        assert_eq!(
+            expired.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [old.id]
+        );
+        store.delete_recording(old.id).unwrap();
+        assert_eq!(
+            store
+                .list_recordings("tenant-a", vm, None, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        store
+            .set_vm_recording("tenant-a", vm, None, Timestamp::now())
+            .unwrap();
+        assert_eq!(store.vm_recording("tenant-a", vm).unwrap(), None);
+    }
+
+    #[test]
+    fn a_copying_volume_cannot_be_attached_and_is_released_at_startup() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        let now = Timestamp::now();
+        let volume = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: "workspace".into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: true,
+            },
+            host_id: Some("host-a".into()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_volume(&volume).unwrap();
+        let copying = store
+            .transition_volume(
+                "tenant-a",
+                volume.id,
+                VolumeTransition {
+                    expected_status: VolumeStatus::Available,
+                    expected_revision: volume.revision,
+                    status: VolumeStatus::Copying,
+                    last_error: None,
+                    updated_at: Timestamp::now(),
+                },
+            )
+            .unwrap();
+        let attach = VmVolumeAttachmentRecord {
+            vm_id: vm.id,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: "tenant-a".into(),
+            mode: VolumeAttachmentMode::ReadWrite,
+            volume_generation: copying.generation,
+            created_at: Timestamp::now(),
+        };
+        assert!(store
+            .bind_vm_volumes(std::slice::from_ref(&attach))
+            .is_err());
+        assert_eq!(
+            store
+                .release_copying_volumes("host-b", Timestamp::now())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .release_copying_volumes("host-a", Timestamp::now())
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store.get_volume("tenant-a", volume.id).unwrap().status,
+            VolumeStatus::Available
+        );
+        store.bind_vm_volumes(&[attach]).unwrap();
+    }
+
+    #[test]
     fn stopped_vm_shares_are_revoked_before_uuid_reuse_and_stale_publication_fails() {
         let store = Store::open(":memory:").unwrap();
         let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
@@ -5935,6 +7535,8 @@ mod tests {
             window_start: now,
             window_end: now,
             created_at: now,
+            memory_mib: None,
+            vcpus: None,
         };
         let audit = AuditEvent {
             id: Uuid::new_v4(),
@@ -5990,6 +7592,8 @@ mod tests {
             window_start: at,
             window_end: at,
             created_at: at,
+            memory_mib: None,
+            vcpus: None,
         };
         let old = now - time::SignedDuration::days(40);
         store
@@ -6010,15 +7614,121 @@ mod tests {
 
         let from = now - time::SignedDuration::days(30);
         let to = now + time::SignedDuration::seconds(1);
-        let all = store.local_usage_summary(None, from, to).unwrap();
+        let by_key = |key| UsageFilter {
+            api_key_id: key,
+            ..UsageFilter::default()
+        };
+        let all = store.local_usage_summary(by_key(None), from, to).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].api_key_id, "a");
         assert_eq!(all[0].vm_runtime_seconds, 12.5);
         assert_eq!((all[0].exec_count, all[0].exec_duration_ms), (1, 7));
         assert_eq!((all[1].vm_runtime_seconds, all[1].exec_count), (0.0, 1));
-        let only_b = store.local_usage_summary(Some("b"), from, to).unwrap();
+        let only_b = store
+            .local_usage_summary(by_key(Some("b")), from, to)
+            .unwrap();
         assert_eq!(only_b.len(), 1);
         assert_eq!(only_b[0].api_key_id, "b");
+        assert!(all.iter().all(|row| row.vm_id.is_none()));
+        // Per VM: another VM of key a is its own row; a VM filter keeps one.
+        let other_vm = Uuid::new_v4();
+        store
+            .enqueue_usage(&UsageEvent {
+                vm_id: other_vm,
+                ..usage("a", UsageKind::VmRuntime, Some(4.0), None, now)
+            })
+            .unwrap();
+        let per_vm = store
+            .local_usage_summary(
+                UsageFilter {
+                    api_key_id: Some("a"),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .unwrap();
+        let mut seen = per_vm
+            .iter()
+            .map(|row| (row.vm_id.unwrap(), row.vm_runtime_seconds))
+            .collect::<Vec<_>>();
+        seen.sort_by_key(|(vm, _)| *vm);
+        let mut wanted = vec![(vm_id, 12.5), (other_vm, 4.0)];
+        wanted.sort_by_key(|(vm, _)| *vm);
+        assert_eq!(seen, wanted);
+        let one = store
+            .local_usage_summary(
+                UsageFilter {
+                    vm_id: Some(other_vm),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(
+            (one[0].vm_id, one[0].vm_runtime_seconds),
+            (Some(other_vm), 4.0)
+        );
+        // Usage belongs to the key that caused it: runtime to the key that
+        // made the VM, a command to the key that ran it. One VM that two keys
+        // used has a row for each, and together they are the VM's usage.
+        let mut split = store
+            .local_usage_summary(
+                UsageFilter {
+                    vm_id: Some(vm_id),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.api_key_id, row.vm_runtime_seconds, row.exec_count))
+            .collect::<Vec<_>>();
+        split.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(split, [("a".to_owned(), 12.5, 1), ("b".to_owned(), 0.0, 1)]);
+        assert_eq!(
+            store
+                .local_usage_summary(by_key(Some("a")), from, to)
+                .unwrap()[0]
+                .vm_runtime_seconds,
+            16.5
+        );
+        // A shaped window counts toward vCPU and memory time; an unshaped one
+        // is reported apart.
+        let shaped_vm = Uuid::new_v4();
+        store
+            .enqueue_usage(&UsageEvent {
+                vm_id: shaped_vm,
+                memory_mib: Some(2048),
+                vcpus: Some(2),
+                ..usage("c", UsageKind::VmRuntime, Some(10.0), None, now)
+            })
+            .unwrap();
+        store
+            .enqueue_usage(&UsageEvent {
+                vm_id: shaped_vm,
+                window_end: now + time::SignedDuration::milliseconds(1),
+                ..usage("c", UsageKind::VmRuntime, Some(5.0), None, now)
+            })
+            .unwrap();
+        let shaped = store
+            .local_usage_summary(by_key(Some("c")), from, to)
+            .unwrap();
+        assert_eq!(
+            (
+                shaped[0].vm_runtime_seconds,
+                shaped[0].vcpu_seconds,
+                shaped[0].memory_mib_seconds,
+                shaped[0].unshaped_runtime_seconds
+            ),
+            (15.0, 20.0, 20480.0, 5.0)
+        );
 
         let audit = |key: &str, vm: Option<Uuid>, action: &str, at| AuditEvent {
             id: Uuid::new_v4(),
@@ -6053,9 +7763,9 @@ mod tests {
             .unwrap();
         assert_eq!(store.list_local_audit(None, None, 10).unwrap().len(), 2);
         let wide = store
-            .local_usage_summary(Some("a"), old - time::SignedDuration::days(1), to)
+            .local_usage_summary(by_key(Some("a")), old - time::SignedDuration::days(1), to)
             .unwrap();
-        assert_eq!(wide[0].vm_runtime_seconds, 12.5);
+        assert_eq!(wide[0].vm_runtime_seconds, 16.5);
     }
 
     #[test]
@@ -6204,6 +7914,8 @@ mod tests {
             window_start: start,
             window_end: end,
             created_at: end,
+            memory_mib: None,
+            vcpus: None,
         };
         assert_eq!(store.freeze_billing_end(id, end).unwrap(), Some(end));
         store.conn.execute_batch("CREATE TRIGGER reject_billing_close BEFORE DELETE ON billing_watermark BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
@@ -6256,6 +7968,8 @@ mod tests {
                     window_start: start,
                     window_end: end,
                     created_at: end,
+                    memory_mib: None,
+                    vcpus: None,
                 };
                 store.commit_runtime_usage(&event, true).unwrap();
             }
@@ -6604,6 +8318,216 @@ mod tests {
         ));
         store.set_idle_timeout("tenant-a", vm, None, now).unwrap();
         assert!(store.list_idle_timeouts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn secrets_are_tenant_scoped_and_versioned_and_seal_with_their_version() {
+        let store = Store::open(":memory:").unwrap();
+        let spec = SecretSpec {
+            hosts: vec!["api.example.com".into()],
+            header: "authorization".into(),
+            format: "Bearer {value}".into(),
+        };
+        let sealed = |version: u64| SealedValue {
+            nonce: vec![version as u8; 12],
+            ciphertext: vec![1, 2, 3],
+        };
+        let first = store
+            .put_secret("tenant-a", "llm", &spec, Timestamp::now(), |version| {
+                Ok(sealed(version))
+            })
+            .unwrap();
+        assert_eq!(first.version, 1);
+        let mut seen = 0;
+        let second = store
+            .put_secret("tenant-a", "llm", &spec, Timestamp::now(), |version| {
+                seen = version;
+                Ok(sealed(version))
+            })
+            .unwrap();
+        assert_eq!((second.version, seen), (2, 2));
+        assert_eq!(second.created_at, first.created_at);
+        let read = store.get_secret("tenant-a", "llm").unwrap().unwrap();
+        assert_eq!(read.version, 2);
+        assert_eq!(read.sealed, sealed(2));
+        assert_eq!(read.spec, spec);
+        assert!(store.get_secret("tenant-b", "llm").unwrap().is_none());
+        assert!(store.list_secrets("tenant-b").unwrap().is_empty());
+        assert_eq!(store.list_secrets("tenant-a").unwrap().len(), 1);
+        // A failed seal stores nothing.
+        assert!(store
+            .put_secret("tenant-a", "other", &spec, Timestamp::now(), |_| Err(
+                "no".into()
+            ))
+            .is_err());
+        assert!(store.get_secret("tenant-a", "other").unwrap().is_none());
+        assert!(matches!(
+            store.delete_secret("tenant-b", "llm"),
+            Err(StoreError::NotFound)
+        ));
+        store.delete_secret("tenant-a", "llm").unwrap();
+        assert!(store.get_secret("tenant-a", "llm").unwrap().is_none());
+    }
+
+    #[test]
+    fn vm_credentials_belong_to_one_tenant_and_go_with_the_vm() {
+        let store = Store::open(":memory:").unwrap();
+        let mut record = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&record).unwrap();
+        let vm = record.id;
+        let born = record.created_at;
+        let now = Timestamp::now();
+        assert!(store.get_vm_credentials("tenant-a", vm).unwrap().is_empty());
+        store
+            .set_vm_credentials("tenant-a", vm, born, &["llm".into(), "git".into()], now)
+            .unwrap();
+        assert_eq!(
+            store.get_vm_credentials("tenant-a", vm).unwrap(),
+            ["llm", "git"]
+        );
+        assert!(store.get_vm_credentials("tenant-b", vm).unwrap().is_empty());
+        assert!(matches!(
+            store.set_vm_credentials("tenant-b", vm, born, &["x".into()], now),
+            Err(StoreError::NotFound)
+        ));
+        // Another incarnation with the same id is not this one.
+        let earlier = born - time::SignedDuration::days(1);
+        assert!(matches!(
+            store.set_vm_credentials("tenant-a", vm, earlier, &["x".into()], now),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(store.list_vm_credentials().unwrap().len(), 1);
+        store
+            .set_vm_credentials("tenant-a", vm, born, &[], now)
+            .unwrap();
+        assert!(store.list_vm_credentials().unwrap().is_empty());
+        // A write that lost a race with the stop leaves nothing behind.
+        record.status = VmStatus::Stopped;
+        record.revision += 1;
+        store.update_vm(&record).unwrap();
+        assert!(matches!(
+            store.set_vm_credentials("tenant-a", vm, born, &["llm".into()], now),
+            Err(StoreError::NotFound)
+        ));
+        assert!(store.list_vm_credentials().unwrap().is_empty());
+    }
+
+    /// A binding change commits only over the bindings it started from: a
+    /// change that lost a race to another writer writes nothing.
+    #[test]
+    fn replacing_vm_credentials_compares_with_what_the_change_started_from() {
+        let store = Store::open(":memory:").unwrap();
+        let record = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&record).unwrap();
+        let (vm, born, now) = (record.id, record.created_at, Timestamp::now());
+        let llm = ["llm".to_string()];
+        let git = ["git".to_string()];
+        // From nothing to llm.
+        assert!(store
+            .replace_vm_credentials("tenant-a", vm, born, &[], &llm, now)
+            .unwrap());
+        // Another writer moved it to git meanwhile: a change from llm loses.
+        store
+            .set_vm_credentials("tenant-a", vm, born, &git, now)
+            .unwrap();
+        assert!(!store
+            .replace_vm_credentials("tenant-a", vm, born, &llm, &[], now)
+            .unwrap());
+        assert_eq!(store.get_vm_credentials("tenant-a", vm).unwrap(), git);
+        // An unbinding that started from git applies.
+        assert!(store
+            .replace_vm_credentials("tenant-a", vm, born, &git, &[], now)
+            .unwrap());
+        assert!(store.get_vm_credentials("tenant-a", vm).unwrap().is_empty());
+        // Incarnation and tenant checks still apply after the comparison.
+        let earlier = born - time::SignedDuration::days(1);
+        assert!(matches!(
+            store.replace_vm_credentials("tenant-a", vm, earlier, &[], &llm, now),
+            Err(StoreError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn a_vm_never_has_two_secrets_for_one_host() {
+        let store = Store::open(":memory:").unwrap();
+        let record = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&record).unwrap();
+        let now = Timestamp::now();
+        let put = |name: &str, hosts: &[&str]| {
+            store.put_secret(
+                "tenant-a",
+                name,
+                &SecretSpec {
+                    hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+                    header: "authorization".into(),
+                    format: "Bearer {value}".into(),
+                },
+                now,
+                |_| {
+                    Ok(SealedValue {
+                        nonce: vec![0; 12],
+                        ciphertext: vec![1],
+                    })
+                },
+            )
+        };
+        put("llm", &["api.example.com"]).unwrap();
+        put("git", &["git.example.com"]).unwrap();
+        put("other", &["api.example.com"]).unwrap();
+        // Binding two secrets for one host is refused.
+        assert!(matches!(
+            store.set_vm_credentials(
+                "tenant-a",
+                record.id,
+                record.created_at,
+                &["llm".into(), "other".into()],
+                now
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        store
+            .set_vm_credentials(
+                "tenant-a",
+                record.id,
+                record.created_at,
+                &["llm".into(), "git".into()],
+                now,
+            )
+            .unwrap();
+        // So is changing a bound secret to take another bound secret's host.
+        assert!(matches!(
+            put("git", &["git.example.com", "api.example.com"]),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(
+            store
+                .get_secret("tenant-a", "git")
+                .unwrap()
+                .unwrap()
+                .spec
+                .hosts,
+            ["git.example.com"]
+        );
+        // A secret no VM binds with it may take the host.
+        put("other", &["api.example.com", "x.example.com"]).unwrap();
+    }
+
+    #[test]
+    fn the_first_egress_ca_written_is_the_one_kept() {
+        let store = Store::open(":memory:").unwrap();
+        assert!(store.get_egress_ca().unwrap().is_none());
+        let key = |byte| SealedValue {
+            nonce: vec![byte; 12],
+            ciphertext: vec![byte; 40],
+        };
+        let first = store
+            .insert_egress_ca("PEM-A", &key(1), Timestamp::now())
+            .unwrap();
+        let second = store
+            .insert_egress_ca("PEM-B", &key(2), Timestamp::now())
+            .unwrap();
+        assert_eq!(first, ("PEM-A".to_owned(), key(1)));
+        assert_eq!(second, first);
     }
 
     #[test]

@@ -998,6 +998,8 @@ async fn internal_restore(
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
     let (owner_key, api_key_id) =
         peer_restore_attribution(identity, req.owner_key, req.api_key_id)?;
+    // Exits are node-local and a restore here starts on this node's default.
+    crate::egress_exits::start_on_default(&state, req.id)?;
     let rec = ops::restore_local_with_target(
         &state,
         &req.snapshot_path,
@@ -1069,7 +1071,7 @@ async fn internal_get(
     Path(id): Path<Uuid>,
 ) -> Result<Json<InternalVmRecord>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
-    let vm = ops::get_local(&state, id)?;
+    let vm = ops::get_local_view(&state, id)?;
     ensure_vm_access(identity, &vm)?;
     Ok(Json(vm.into()))
 }
@@ -1149,6 +1151,11 @@ async fn internal_snapshot(
         )
         .into());
     }
+    // This snapshot is for a child on another node, which cannot have this
+    // VM's exit or secret bindings yet: refused here, before anything is
+    // captured or booted.
+    crate::egress_exits::refuse_fork_elsewhere(&state, id)?;
+    crate::vault::refuse_fork_elsewhere(&state, id)?;
     let fork = ops::snapshot_local_for_fork(&state, id, &identity.tenant, child_id).await?;
     let snapshot = state
         .store
@@ -1204,7 +1211,7 @@ async fn internal_get_egress_policy(
     Path(id): Path<Uuid>,
 ) -> Result<Json<EgressPolicyRecord>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
-    let vm = ops::get_local(&state, id)?;
+    let vm = ops::get_local_view(&state, id)?;
     ensure_vm_access(identity, &vm)?;
     let owner = vm.owner_key.ok_or_else(|| {
         tarit_types::OrchError::BadRequest("admin-owned VM has no durable tenant policy".into())

@@ -129,7 +129,7 @@ fn meter_runtime_snapshot(state: &AppState, alive: Vec<VmRecord>, now: Timestamp
                     continue;
                 };
                 if end > start {
-                    let event = runtime_event(state, vm_id, api_key_id, owner_key, start, end);
+                    let event = runtime_event(state, &current, api_key_id, owner_key, start, end);
                     let _ = store.commit_runtime_usage(&event, true);
                 } else {
                     let _ = store.clear_billing_watermark(vm_id);
@@ -149,7 +149,7 @@ fn meter_runtime_snapshot(state: &AppState, alive: Vec<VmRecord>, now: Timestamp
         if seconds <= 0.0 {
             continue;
         }
-        let event = runtime_event(state, vm_id, api_key_id, owner_key, start, now);
+        let event = runtime_event(state, &current, api_key_id, owner_key, start, now);
         let _ = store.commit_runtime_usage(&event, false);
     }
 }
@@ -234,7 +234,7 @@ pub(crate) fn meter_vm_final_at(
         return Ok(());
     };
     if end > start {
-        let event = runtime_event(state, vm_id, api_key_id, owner_key, start, end);
+        let event = runtime_event(state, &current, api_key_id, owner_key, start, end);
         store
             .commit_runtime_usage(&event, true)
             .map_err(crate::api::store_err)?;
@@ -267,6 +267,8 @@ pub fn meter_exec(
         window_start: now,
         window_end: now,
         created_at: now,
+        memory_mib: None,
+        vcpus: None,
     };
     if let Err(error) = state.store_tx.try_send(StoreWrite::Usage(event.clone())) {
         state.metrics.inc_store_enqueue_failure();
@@ -281,14 +283,16 @@ pub fn meter_exec(
     }
 }
 
+/// A runtime window, with the shape the VM had while it ran.
 fn runtime_event(
     state: &AppState,
-    vm_id: Uuid,
+    vm: &VmRecord,
     api_key_id: String,
     owner_key: String,
     start: Timestamp,
     end: Timestamp,
 ) -> UsageEvent {
+    let vm_id = vm.id;
     UsageEvent {
         id: Uuid::new_v4(),
         api_key_id,
@@ -301,6 +305,8 @@ fn runtime_event(
         window_start: start,
         window_end: end,
         created_at: Timestamp::now(),
+        memory_mib: Some(vm.memory_mib),
+        vcpus: Some(vm.vcpus),
     }
 }
 

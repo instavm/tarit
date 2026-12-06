@@ -179,7 +179,9 @@ export interface paths {
         };
         /**
          * List sandboxes
-         * @description User keys list their tenant's live or recoverable VMs; admin keys list all such records. Successfully deleted VMs are not returned.
+         * @description User keys list their tenant's live or recoverable VMs; admin keys list all such records.
+         *     Successfully deleted VMs are not returned. `label` keeps the VMs that carry a label; given more
+         *     than once, all must match. In a fleet, every node lists and filters by the same labels.
          */
         get: operations["listVms"];
         put?: never;
@@ -211,6 +213,11 @@ export interface paths {
         /**
          * Stop and remove sandbox
          * @description User keys can delete only their tenant's VMs; admin keys can delete any VM.
+         *
+         *     With `checkpoint=true` the VM is checkpointed first, as with `POST /v1/vms/{id}/snapshot`
+         *     and the name `before delete`, and the response carries the checkpoint, from which
+         *     `POST /v1/restore` starts a new VM. If the checkpoint fails the VM is not deleted. Only the
+         *     VM's own tenant may ask for one, and only on the node that runs the VM.
          */
         delete: operations["deleteVm"];
         options?: never;
@@ -298,7 +305,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * List background commands
+         * @description Every background command the guest still keeps a record of, oldest first. The guest keeps every running command and the 64 most recently finished ones. A hibernated VM is woken first.
+         */
+        get: operations["listVmExecs"];
         put?: never;
         /**
          * Run a command in a VM
@@ -319,6 +330,72 @@ export interface paths {
          *     (at most 2 seconds), so `server &` returns promptly; use `background` to start a long-lived process.
          */
         post: operations["execVm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/exec/{exec_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a background command
+         * @description The command's status and exit code. With `wait_ms`, the answer comes once the command ends or the wait is over, whichever is first.
+         */
+        get: operations["getVmExec"];
+        put?: never;
+        post?: never;
+        /**
+         * Remove a background command
+         * @description Kills the command's process group if it still runs, then removes its record and output.
+         */
+        delete: operations["deleteVmExec"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/exec/{exec_id}/output": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a background command's output
+         * @description Standard output and standard error from the given byte offsets, with the command's status. Pass the returned `*_next_offset` values to the next call to read on from where this one ended; with `wait_ms`, a call waits for output past the offsets or for the command to end. Stop when `complete` is true.
+         *
+         *     Each stream keeps its newest 1 MiB. When the bytes at an offset have been dropped, the response starts at the oldest byte still kept and says so in `*_offset`.
+         */
+        get: operations["getVmExecOutput"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/exec/{exec_id}/kill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Signal a background command
+         * @description Sends a signal, `KILL` unless the body names another, to the command's process group. The body may be left out.
+         */
+        post: operations["killVmExec"];
         delete?: never;
         options?: never;
         head?: never;
@@ -892,6 +969,325 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/egress-exits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the node's named egress exits
+         * @description The source addresses the operator gave this node (`TARIT_EGRESS_EXITS`). A VM on an exit sends
+         *     its traffic from that address, so a third party can allowlist it. Empty when none are set.
+         */
+        get: operations["listEgressExits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/egress-exit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Show which exit a VM's traffic leaves from */
+        get: operations["getVmEgressExit"];
+        /**
+         * Choose the exit a VM's traffic leaves from
+         * @description A running VM's new connections leave from the exit's address as soon as this returns;
+         *     connections already open keep the address they started with. A hibernated VM uses it when it
+         *     wakes. A VM created with `egress_exit`, and a fork of a VM on an exit, has it before it boots.
+         *     The egress proxy opens the VM's credentialed connections from the same address. A VM whose exit
+         *     the node no longer has gets no network until it is given one, and taritd will not start while
+         *     a running VM uses an exit removed from its configuration. The VM's egress policy still
+         *     decides what it may reach. Needs orchestrator networking.
+         */
+        put: operations["putVmEgressExit"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the tenant's secrets
+         * @description Names, hosts and versions. Values are never returned.
+         */
+        get: operations["listSecrets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/secrets/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        /** Show a secret, without its value */
+        get: operations["getSecret"];
+        /**
+         * Store a secret for the egress proxy
+         * @description Stores or replaces a tenant secret and says where it may be sent. A VM bound to the secret
+         *     (`PUT /v1/vms/{id}/secrets`, or `secrets` at create) sends HTTPS requests to the secret's hosts through the
+         *     node's egress proxy, which adds the secret as the given header; the guest is never given it.
+         *     The proxy asks the host for unencoded responses, refuses an encoded one (`502`), and
+         *     replaces the secret's exact value in what it returns. A host that sends the value back in
+         *     another form, such as base64, passes it to the guest: bind a secret only to hosts you trust
+         *     not to echo it. A replacement takes effect on the next request.
+         *
+         *     The value is encrypted with a key held outside the database (`TARIT_SECRETS_KEY_FILE`) and
+         *     is never returned. Without that key this returns 422.
+         */
+        put: operations["putSecret"];
+        post?: never;
+        /**
+         * Delete a secret
+         * @description VMs bound to it keep the name and stop receiving the secret.
+         */
+        delete: operations["deleteSecret"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** List the secrets bound to a VM */
+        get: operations["getVmSecrets"];
+        /**
+         * Bind secrets to a VM
+         * @description Replaces the secrets the egress proxy adds to this VM's HTTPS requests. An empty list
+         *     removes them. Needs orchestrator networking. The secrets must belong to the VM's tenant, and
+         *     no two may share a host. A fork inherits its source's bindings.
+         *
+         *     For a running VM this returns once the binding works: taritd listens on the VM's TAP host
+         *     address, port 443, and writes the guest's `/etc/hosts` so the secrets' hosts resolve to it.
+         *     It also adds the node's egress CA to the guest's CA bundles and to
+         *     `/etc/tarit/egress-ca.pem`. Clients with their own CA list need it too, for example
+         *     `NODE_EXTRA_CA_CERTS=/etc/tarit/egress-ca.pem` for Node.js or
+         *     `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` for Python's `httpx`. A hibernated VM gets
+         *     the same when it next runs.
+         *
+         *     The proxy serves only the bound hosts, and only those the VM's egress policy names for HTTPS
+         *     (`host`, `host:443` or `host:443/tcp`). On every request it checks the stored secret still lists
+         *     the host, the VM is still bound to it, and the policy still allows it, so a rotation, unbinding
+         *     or policy change applies to the next request (`403` otherwise). It checks that each request
+         *     names the TLS connection's host, replaces any header of the secret's name with the secret, and
+         *     sends the
+         *     request to the real host, verified against public roots, at a public address outside the
+         *     operator's denied ranges. It does not follow redirects and does not proxy protocol upgrades
+         *     such as WebSocket. The secret's value is replaced in response headers and in uncompressed
+         *     response bodies. A guest that ignores `/etc/hosts` reaches the host directly, without the
+         *     secret, and only if its egress policy allows it.
+         */
+        put: operations["putVmSecrets"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Follow the statuses of the tenant's VMs
+         * @description Every status a VM of the tenant takes on this node, in order, each once: created, running,
+         *     hibernated, woken, stopped and so on. Read on from the `cursor` of the last event seen. Without
+         *     `after` the feed starts now; `after=0` starts at the oldest event kept. Events are kept for
+         *     7 days and at most 1,000,000 per node. A warm VM appears when the tenant gets it. An admin key
+         *     reads every tenant's VMs.
+         *
+         *     As JSON, `wait_secs` holds the request until an event arrives or the wait ends. With
+         *     `Accept: text/event-stream` the response is a stream that stays open: each event is an SSE
+         *     event of type `vm.status` whose `id` is its cursor and whose data is the event as JSON, so a
+         *     client that reconnects with `Last-Event-ID` misses nothing. Whenever a stream finds that
+         *     events past its position were dropped, at the start or after falling behind, it sends one
+         *     `truncated` event before the events after the gap. A cursor above 2^63-1 is refused with
+         *     `400`.
+         *
+         *     Each node has its own feed; a VM that moves to another node continues in that node's feed.
+         */
+        get: operations["listEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/env": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Show a VM's environment variables */
+        get: operations["getVmEnv"];
+        /**
+         * Set a VM's environment variables
+         * @description Replaces the variables given to every command started with `POST /v1/vms/{id}/exec` and to
+         *     every PTY and SSH shell opened afterwards. A command's own `env` wins over the VM's. Running
+         *     commands and shells keep what they had. An empty object removes them. Works on a hibernated VM
+         *     without waking it. A fork gets its source's variables.
+         *
+         *     taritd keeps the variables and adds them to each request; nothing is written into the guest.
+         *     They are not secret: the guest sees them and this API returns them.
+         */
+        put: operations["putVmEnv"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/labels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Show a VM's labels */
+        get: operations["getVmLabels"];
+        /**
+         * Set a VM's labels
+         * @description Replaces the labels `GET /v1/vms?label=key=value` finds the VM by. An empty object removes
+         *     them. A fork gets its source's labels. A deleted VM keeps them in its record until the record
+         *     is pruned.
+         */
+        put: operations["putVmLabels"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/recording": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Show whether a VM is recorded */
+        get: operations["getVmRecording"];
+        /**
+         * Turn a VM's recording on or off
+         * @description While on, every command started with `POST /v1/vms/{id}/exec`, every PTY and SSH session, and
+         *     every file write, move, removal and directory creation through `/v1/vms/{id}/files` becomes a
+         *     recording. Commands are newline-delimited JSON (a header with the command, cwd and the names of
+         *     its environment variables, then timestamped output, then the exit code); shells are asciicast
+         *     v2 with output, and with input only when `pty_input` is set; file operations are one JSON
+         *     document with the path and size, not the content. What the guest does on its own is not recorded. A fork inherits the setting.
+         *
+         *     Recordings are capped at 16 MiB each, kept for 7 days and at most 1,000 per VM, and stay
+         *     readable after the VM is deleted until they expire. Recording is best effort: one that cannot
+         *     be written is logged and the operation goes on.
+         */
+        put: operations["putVmRecording"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/recordings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** List a VM's recordings, newest first */
+        get: operations["listVmRecordings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vms/{id}/recordings/{recording_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                recording_id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Download a recording
+         * @description The recording as stored: newline-delimited JSON for a command, asciicast v2 for a PTY or
+         *     SSH session, one JSON object for a file operation. Several JSON documents in one body, so
+         *     clients should read it as bytes.
+         */
+        get: operations["downloadVmRecording"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a recording
+         * @description A recording whose file cannot be removed is kept, still listed, and the request fails with `500`.
+         */
+        delete: operations["deleteVmRecording"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/branches": {
         parameters: {
             query?: never;
@@ -1138,8 +1534,18 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Aggregated usage stats per API key
-         * @description Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+         * Aggregated usage stats per API key or per VM
+         * @description Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from
+         *     the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
+         *     every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+         *
+         *     Usage belongs to the key that caused it: a VM's runtime to the key that created it, a command
+         *     to the key that ran it. `group_by=vm` gives one row per key and VM, with `vm_id`, so usage can
+         *     be charged per sandbox; a VM that two keys used has a row for each, and its usage is their sum.
+         *     Each runtime window records the VM's vCPU count and configured memory when it is written, so
+         *     `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
+         *     Usage is written when each metering window closes, so the current window of a running VM is not
+         *     included yet.
          */
         get: operations["getUsage"];
         put?: never;
@@ -1252,6 +1658,96 @@ export interface components {
             /** @description Why the last lookup of the host name failed. Addresses from earlier lookups stay allowed until they expire. */
             error?: string;
         };
+        PutSecretRequest: {
+            /** @description The secret, printable ASCII. No response ever contains it. */
+            value: string;
+            /**
+             * @description The only host names the secret is sent to, over HTTPS on port 443: DNS names without
+             *     scheme, port or wildcard.
+             * @example [
+             *       "api.openai.com"
+             *     ]
+             */
+            hosts: string[];
+            /**
+             * @description The request header that carries the secret; `Authorization` when absent. Hop-by-hop and
+             *     framing headers are refused.
+             * @example x-api-key
+             */
+            header?: string;
+            /**
+             * @description The header value, with exactly one `{value}` where the secret goes. When absent,
+             *     `Bearer {value}` for `Authorization` and `{value}` for any other header.
+             * @example token {value}
+             */
+            format?: string;
+        };
+        /** @description A stored secret, without its value. */
+        SecretInfo: {
+            name: string;
+            /**
+             * Format: int64
+             * @description Starts at 1 and goes up with every replacement.
+             */
+            version: number;
+            hosts: string[];
+            /** @description Lower-cased. */
+            header: string;
+            format: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        SecretList: {
+            secrets: components["schemas"]["SecretInfo"][];
+        };
+        VmSecrets: {
+            /** @description Names of the tenant's secrets the egress proxy adds to this VM's HTTPS requests. */
+            secrets: string[];
+        };
+        VmEvent: {
+            /**
+             * Format: int64
+             * @description Position in this node's feed. Pass it as `after` to read on from here.
+             */
+            cursor: number;
+            /**
+             * @description `vm.status`. Other types may be added; skip the ones you do not know.
+             * @example vm.status
+             */
+            type: string;
+            /** Format: uuid */
+            vm_id: string;
+            /** @enum {string} */
+            status: "creating" | "running" | "paused" | "suspended" | "hibernated" | "stopped" | "error";
+            /**
+             * @description The status before. Absent for the first status the tenant sees.
+             * @enum {string}
+             */
+            previous_status?: "creating" | "running" | "paused" | "suspended" | "hibernated" | "stopped" | "error";
+            /** Format: date-time */
+            at: string;
+        };
+        VmEventPage: {
+            events: components["schemas"]["VmEvent"][];
+            /**
+             * Format: int64
+             * @description Where to read on from: the last event's cursor, or, past dropped events with none after
+             *     them, the cursor before the oldest kept, or else the one given.
+             */
+            cursor: number;
+            /**
+             * @description Events after the given cursor were dropped by retention before they were read; the page
+             *     starts at the oldest event kept. A reader that keeps state from the feed must rebuild it.
+             */
+            truncated: boolean;
+            /**
+             * @description The node whose feed this is. Cursors belong to one node's feed; pass this back as `node`
+             *     and any other node refuses the request with `409` instead of reading the wrong feed.
+             */
+            node: string;
+        };
         ResolvedEgressPolicy: {
             /** Format: uuid */
             vm_id: string;
@@ -1289,6 +1785,23 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             updated_at: string;
+            /** @description The VM's labels. Absent when it has none. */
+            labels?: {
+                [key: string]: string;
+            };
+        };
+        VmLabels: {
+            /**
+             * @description Keys are 1-63 lower-case letters, digits, `.`, `_`, `/` or `-`, starting with a letter or
+             *     digit. Values are at most 255 bytes without control characters.
+             * @example {
+             *       "user": "u-123",
+             *       "session": "s-9"
+             *     }
+             */
+            labels: {
+                [key: string]: string;
+            };
         };
         BalloonTargetRequest: {
             /**
@@ -1333,12 +1846,108 @@ export interface components {
             };
             /** @description Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`. */
             idle_timeout_secs?: number;
+            /**
+             * @description Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests, as with
+             *     `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
+             *     Secrets are kept per node, so a create with secrets is never placed on another node:
+             *     it gets `429` when this one is full and `409` when its volumes are on another host.
+             */
+            secrets?: string[];
+            /** @description The named egress exit the VM's traffic leaves from, as with `PUT /v1/vms/{id}/egress-exit`. */
+            egress_exit?: string;
+            /** @description Environment variables for every command and shell in the VM, as with `PUT /v1/vms/{id}/env`. */
+            env?: {
+                [key: string]: string;
+            };
+            /** @description Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`. */
+            labels?: {
+                [key: string]: string;
+            };
+            /**
+             * @description Record the VM's commands, shells and file operations, as with `PUT /v1/vms/{id}/recording`.
+             * @default false
+             */
+            record: boolean;
+        };
+        VmEgressExit: {
+            /** @description A name from `GET /v1/egress-exits`, or `null` for the node's default address. */
+            exit: string | null;
+        };
+        EgressExit: {
+            name: string;
+            /**
+             * Format: ipv4
+             * @description The source address traffic through this exit has.
+             */
+            address: string;
+        };
+        EgressExitList: {
+            exits: components["schemas"]["EgressExit"][];
+        };
+        VmEnv: {
+            /**
+             * @description Names are letters, digits and `_`, not starting with a digit. The `export` statements they
+             *     make, quoting included, total at most 3 KiB.
+             * @example {
+             *       "CI": "1",
+             *       "NODE_EXTRA_CA_CERTS": "/etc/tarit/egress-ca.pem"
+             *     }
+             */
+            env: {
+                [key: string]: string;
+            };
+        };
+        RecordingPolicy: {
+            enabled: boolean;
+            /**
+             * @description Record what is typed into PTY and SSH sessions too. Off unless asked for: input includes
+             *     what is typed while the terminal does not echo, such as passwords. Needs `enabled`.
+             * @default false
+             */
+            pty_input: boolean;
+        };
+        RecordingInfo: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "exec" | "pty" | "file";
+            /** @description The command, shell or file operation, cut to 256 characters. */
+            summary: string;
+            /** Format: date-time */
+            started_at: string;
+            /**
+             * Format: date-time
+             * @description Absent while the recording is still being written.
+             */
+            ended_at?: string;
+            /** Format: int64 */
+            bytes: number;
+            /**
+             * @description The recording stops early: content past the 16 MiB limit was dropped, or the node could
+             *     not write it in full (then `bytes` is what reached its disk).
+             */
+            truncated: boolean;
+        };
+        RecordingList: {
+            recordings: components["schemas"]["RecordingInfo"][];
         };
         VmVolumeAttachmentRequest: {
             /** Format: uuid */
             volume_id: string;
             /** @enum {string} */
             mode: "read_only" | "read_write";
+            /**
+             * @description Mount the volume at this absolute path in the guest once the VM runs (read-only for a
+             *     `read_only` attachment). The create fails, and leaves no VM, if the mount fails.
+             * @example /workspace
+             */
+            mount_path?: string;
+            /**
+             * @description With `mount_path`, make this filesystem first when `blkid` finds none on the volume, as on
+             *     a new volume. A volume that has one is mounted as it is. Needs `read_write`.
+             * @enum {string}
+             */
+            format?: "ext4";
         };
         VolumeCapabilities: {
             read_only_many: boolean;
@@ -1359,7 +1968,7 @@ export interface components {
             /** Format: uint64 */
             size_bytes: number;
             /** @enum {string} */
-            status: "creating" | "available" | "deleting" | "error";
+            status: "creating" | "available" | "copying" | "deleting" | "error";
             capabilities: components["schemas"]["VolumeCapabilities"];
             region?: string | null;
             zone?: string | null;
@@ -1427,6 +2036,17 @@ export interface components {
              * @enum {string}
              */
             provider: "local_block" | "nfs_v4_1_block";
+            /**
+             * Format: uuid
+             * @description Start as a copy of this volume of the same tenant and provider, for a provider whose
+             *     `clones` capability is true. `size_bytes` must be the source's size. The source must be
+             *     `available` with no VM attached; for the whole copy it is `copying`, which no VM can attach
+             *     and no request can delete, so the copy is of one instant. Refused with `409` while it is
+             *     attached or being copied. A `local_block` source is copied by the host that holds it;
+             *     another host answers `409`. Retrying with the same `id` is safe: concurrent copies into one
+             *     volume publish one complete copy.
+             */
+            source_volume_id?: string;
         };
         RestoreRequest: {
             /** @description Grow guest-visible RAM to this total within the snapshot reserved maximum. Requires a live hotplug-ready snapshot; shrinking is rejected. */
@@ -1590,10 +2210,12 @@ export interface components {
             gid?: number;
             /**
              * @description Start the command and return once it is running, without waiting for it. It keeps running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be streamed.
+             *
+             *     The response carries an `exec_id`. Use it with `/v1/vms/{id}/exec/{exec_id}` to wait for the command, read its exit code and output, signal it or remove it. The guest keeps that record, so it is still there after the VM hibernates and wakes, and a fork of the VM gets a copy.
              * @default false
              */
             background: boolean;
-            /** @description Absolute path a background command's output is appended to. Discarded when absent. Only with `background`. */
+            /** @description Absolute path a background command's output is also appended to. Only with `background`. */
             log_path?: string;
             /**
              * @description Send output as server-sent events while the command runs. `Accept: text/event-stream` selects the same.
@@ -1615,6 +2237,68 @@ export interface components {
             pid: number | null;
             /** @description The command ran past `timeout_ms` and was killed. Output it produced before that is still returned. */
             timed_out: boolean;
+            /** @description Id of a background command, for `/v1/vms/{id}/exec/{exec_id}`. `null` for a command that ran to completion, and for a background command in a VM whose guest agent predates tracked commands. */
+            exec_id?: string | null;
+        };
+        ExecInfo: {
+            exec_id: string;
+            /** @description Process id in the guest. The command leads its own process group, which has the same id. */
+            pid: number;
+            /**
+             * @description `lost` means the guest process that watched the command died without recording how it ended, for example at the hands of the guest's OOM killer.
+             * @enum {string}
+             */
+            status: "running" | "exited" | "lost";
+            /** @description Exit status, or 128 plus the signal number if a signal ended it. `null` until the command has exited. */
+            exit_code: number | null;
+            /**
+             * Format: date-time
+             * @description Start time by the guest's clock.
+             */
+            started_at: string;
+            /** Format: date-time */
+            ended_at: string | null;
+            /** @description The command line, cut to 4096 bytes. `null` when the command was given as `argv`. */
+            command: string | null;
+            /** @description The argument vector, as far as its first 4096 bytes go. `null` when the command was given as `command`. */
+            argv: string[] | null;
+            /**
+             * Format: int64
+             * @description Bytes written to standard output so far, including bytes no longer kept.
+             */
+            stdout_bytes: number;
+            /** Format: int64 */
+            stderr_bytes: number;
+        };
+        ExecList: {
+            /** @description Oldest first. */
+            commands: components["schemas"]["ExecInfo"][];
+        };
+        ExecOutput: {
+            exec: components["schemas"]["ExecInfo"];
+            /** @description Standard output from `stdout_offset`, with bytes that are not UTF-8 replaced by U+FFFD. While the command runs, a character cut at the end is left for the next read. */
+            stdout: string;
+            stderr: string;
+            /**
+             * Format: int64
+             * @description Byte offset where `stdout` starts. Later than the offset asked for when those bytes were already dropped; each stream keeps its newest 1 MiB.
+             */
+            stdout_offset: number;
+            /**
+             * Format: int64
+             * @description The `stdout_offset` to ask for next.
+             */
+            stdout_next_offset: number;
+            /** Format: int64 */
+            stderr_offset: number;
+            /** Format: int64 */
+            stderr_next_offset: number;
+            /** @description The command has ended and this response reaches the end of both streams. */
+            complete: boolean;
+        };
+        ExecKillRequest: {
+            /** @description Signal to send to the command's process group, as a number or a name such as `TERM`. Defaults to `KILL`. */
+            signal?: number | ("HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "CONT" | "STOP");
         };
         FileEntry: {
             /** @description Name within the listed directory. Empty in a stat result. */
@@ -1680,7 +2364,18 @@ export interface components {
         UsageSummary: {
             api_key_id: string;
             owner_key: string;
+            /**
+             * Format: uuid
+             * @description The VM, when usage is grouped per VM.
+             */
+            vm_id?: string;
             vm_runtime_seconds: number;
+            /** @description Runtime seconds times the VM's vCPU count, from the shape each runtime window recorded. */
+            vcpu_seconds: number;
+            /** @description Runtime seconds times the VM's configured memory in MiB, likewise. */
+            memory_mib_seconds: number;
+            /** @description Runtime from windows written before shapes were recorded; not in the two sums above. */
+            unshaped_runtime_seconds: number;
             exec_count: number;
             exec_duration_ms: number;
         };
@@ -1693,7 +2388,7 @@ export interface components {
             /** Format: uuid */
             vm_id?: string | null;
             /** @enum {string} */
-            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon";
+            action: "create" | "delete" | "pause" | "suspend" | "resume" | "snapshot" | "delete_snapshot" | "fork" | "hibernate" | "create_branch" | "update_branch" | "delete_branch" | "restore" | "rollback" | "exec" | "signal_exec" | "remove_exec" | "read_file" | "write_file" | "delete_file" | "attach_pty" | "ssh_attempt" | "update_egress" | "update_idle_policy" | "create_share" | "update_share" | "revoke_share" | "issue_share_token" | "create_volume" | "delete_volume" | "set_balloon" | "put_secret" | "delete_secret" | "set_vm_secrets" | "set_egress_exit" | "set_vm_env" | "set_vm_labels" | "set_vm_recording" | "delete_recording";
             /** @enum {string} */
             outcome: "attempt" | "ok" | "denied" | "error";
             detail?: string | null;
@@ -2119,7 +2814,10 @@ export interface operations {
     };
     listVms: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description `key=value` for that value, or `key` for any value. */
+                label?: string[];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2264,7 +2962,9 @@ export interface operations {
     };
     deleteVm: {
         parameters: {
-            query?: never;
+            query?: {
+                checkpoint?: boolean;
+            };
             header?: never;
             path: {
                 id: string;
@@ -2273,6 +2973,23 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Checkpointed, then stopped */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        checkpoint: {
+                            /** Format: uuid */
+                            snapshot_id: string;
+                            /** Format: uuid */
+                            parent_snapshot_id?: string;
+                            name?: string;
+                        };
+                    };
+                };
+            };
             /** @description Stopped */
             204: {
                 headers: {
@@ -2296,6 +3013,13 @@ export interface operations {
             };
             /** @description VM not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A checkpoint was asked for a VM that runs on another node, or the VM cannot be checkpointed now */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2591,6 +3315,63 @@ export interface operations {
             };
         };
     };
+    listVmExecs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The commands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecList"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     execVm: {
         parameters: {
             query?: never;
@@ -2658,8 +3439,271 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32) */
+            /** @description The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32), or a background command would exceed the 256 records the guest keeps */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmExec: {
+        parameters: {
+            query?: {
+                /** @description Wait up to this long for the command to end. The wait also stops 5 seconds before the server's API request deadline. */
+                wait_ms?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The command */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecInfo"];
+                };
+            };
+            /** @description `wait_ms` is out of range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or command not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteVmExec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or command not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmExecOutput: {
+        parameters: {
+            query?: {
+                stdout_offset?: number;
+                stderr_offset?: number;
+                /** @description Most bytes of each stream to return. */
+                max_bytes?: number;
+                /** @description Wait up to this long for output past the offsets, or for the command to end. The wait also stops 5 seconds before the server's API request deadline. */
+                wait_ms?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The output */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecOutput"];
+                };
+            };
+            /** @description `max_bytes` or `wait_ms` is out of range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or command not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    killVmExec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ExecKillRequest"];
+            };
+        };
+        responses: {
+            /** @description The signal was sent */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown signal */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant, or native shell access is disabled for this service tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM or command not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The command has already ended, the VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The image's guest agent predates tracked commands */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4597,6 +5641,972 @@ export interface operations {
             };
         };
     };
+    listEgressExits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The node's exits */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EgressExitList"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmEgressExit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's exit; `null` for the node's default address */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEgressExit"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putVmEgressExit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VmEgressExit"];
+            };
+        };
+        responses: {
+            /** @description The VM's exit */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEgressExit"];
+                };
+            };
+            /** @description No such exit on this node, or no orchestrator networking */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node, or is stopped */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The tenant's secrets, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretList"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The secret */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretInfo"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such secret */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutSecretRequest"];
+            };
+        };
+        responses: {
+            /** @description The stored secret, without its value */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretInfo"];
+                };
+            };
+            /** @description Bad name, value, host, header or format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Secrets are not enabled on this node */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    deleteSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such secret */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's bound secrets, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmSecrets"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putVmSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VmSecrets"];
+            };
+        };
+        responses: {
+            /** @description The VM's bound secrets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmSecrets"];
+                };
+            };
+            /** @description Unknown secret, two secrets for one host, or no network */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /**
+             * @description The VM runs on another node, or its network was set up by an older taritd; hibernate and
+             *     resume the VM to set it up again
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Secrets are not enabled, or the guest could not be set up */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    listEvents: {
+        parameters: {
+            query?: {
+                after?: number;
+                /** @description Only this VM's events. */
+                vm_id?: string;
+                /** @description Most events in one JSON page. */
+                limit?: number;
+                /** @description For JSON, how long to wait for an event when there is none yet. Capped below the request deadline. */
+                wait_secs?: number;
+                /** @description The `node` of the page the cursor came from. Another node answers `409`. */
+                node?: string;
+            };
+            header?: {
+                /** @description For a stream, the cursor to resume after. Takes precedence over `after`. */
+                "Last-Event-ID"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of events, or with `Accept text/event-stream` a stream of them */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEventPage"];
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Bad cursor or limit */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `node` names another node: the cursor belongs to that node's feed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    getVmEnv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's variables; empty when it has none */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEnv"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putVmEnv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VmEnv"];
+            };
+        };
+        responses: {
+            /** @description The VM's variables */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmEnv"];
+                };
+            };
+            /** @description Bad name or value, or too many or too large */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmLabels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's labels; empty when it has none */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmLabels"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putVmLabels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VmLabels"];
+            };
+        };
+        responses: {
+            /** @description The VM's labels */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmLabels"];
+                };
+            };
+            /** @description Bad key or value, or too many labels */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getVmRecording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's recording setting */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecordingPolicy"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putVmRecording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordingPolicy"];
+            };
+        };
+        responses: {
+            /** @description The VM's recording setting */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecordingPolicy"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listVmRecordings: {
+        parameters: {
+            query?: {
+                kind?: "exec" | "pty" | "file";
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VM's recordings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecordingList"];
+                };
+            };
+            /** @description Bad kind or limit */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    downloadVmRecording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                recording_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The recording */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
+                    "application/x-asciicast": string;
+                    "application/json": string;
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such VM or recording */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteVmRecording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                recording_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description VM belongs to a different tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such VM or recording */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The VM runs on another node (this request is not forwarded between nodes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     listBranches: {
         parameters: {
             query?: never;
@@ -5565,6 +7575,10 @@ export interface operations {
                 to?: string;
                 /** @description Admin only; filter to one API key id. */
                 api_key_id?: string;
+                /** @description One row per API key, or one per VM. */
+                group_by?: "key" | "vm";
+                /** @description One VM's usage. Implies `group_by=vm`. */
+                vm_id?: string;
             };
             header?: never;
             path?: never;
@@ -5580,6 +7594,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["UsageSummary"][];
                 };
+            };
+            /** @description `group_by` is neither `key` nor `vm` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Missing or invalid API key */
             401: {
