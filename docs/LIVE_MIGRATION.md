@@ -67,8 +67,10 @@ under a running VM: the destination can be a newer build.
 - **Disk.** The copy-on-write upper's bitmap is written through on every
   guest write. The source parks its block worker at the final stop; the
   destination opens the upper from the handed-over descriptor afterwards and
-  reads the bitmap from it. Ownership of an upper (who removes it when the VM
-  stops) passes to the destination once its VM runs, after it checks that the
+  reads the bitmap from it. The right to remove an upper when the VM stops is
+  sent per disk, and only when the source holds it for that very file: an
+  upper whose cleanup the caller took back stays the caller's. The destination
+  takes the rights it was sent once its VM runs, after checking that each
   upper's path still names the file it was handed. An upper in the source
   VMM's private runtime directory is refused up front: that directory goes
   away with the source process.
@@ -103,17 +105,29 @@ The VM runs in at most one place at any instant, and a disk is written from
 one place at a time.
 
 - Until the source has sent `State`, the VM is the source's. On any error it
-  resumes, and the destination discards what it received. A destination that
-  fails while reading answers `Failed`, so a source already waiting for the
-  answer takes the VM back.
+  resumes, and the destination discards what it received. A send that fails
+  leaves the destination an incomplete frame: the source drops whatever it
+  still had buffered and shuts its side of the socket before it resumes, so
+  nothing more can arrive later. A destination that fails while reading
+  answers `Failed`, so a source already waiting for the answer takes the VM
+  back.
+- The destination builds the VM with its block and network workers held:
+  sandboxed and ready, but touching no queue, disk or TAP. Just before it
+  releases its vCPUs it records that the VM started there (its status then
+  says so, with `migrated_vm_ran_here`, even if the VM fails afterwards),
+  releases them, then the workers, and puts the VM in its slot before it
+  answers. A rebuild that fails before that point leaves every frame in the
+  shared TAP and every request in the queues to the source.
 - Once `State` is sent, the destination owns the VM if it starts it.
   `Running`: the source stops for good. `Failed`, sent only when no vCPU ran
   on the destination: the source resumes.
 - No answer, from a timeout or a broken connection: the source cannot tell
   which happened, so it stays paused with its devices parked and reports the
-  outcome as unknown (`migration_outcome_unknown`). The caller asks the
-  destination, then resumes the source or stops it. A paused VM is
-  recoverable; a VM running twice is not.
+  outcome as unknown (`migration_outcome_unknown`). Its status says so, and a
+  plain `resume` is refused. The caller asks the destination, then calls
+  `resolve_migration` to resume the source (the destination does not run the
+  VM) or stop it (it does). A paused VM is recoverable; a VM running twice is
+  not.
 - A destination whose vCPUs ran and which then fails sends no answer: the
   guest may already have written the shared disk, so the source must not take
   the VM back on its own.
@@ -128,8 +142,13 @@ one place at a time.
   destination listens) and answers `migrated_out` with rounds, bytes, residual
   pages, downtime, handover time and the highest throttle share used; an error
   when the VM stayed; or the unknown-outcome error above.
-- `vmm --socket DST migrate-in --at PATH` and
-  `vmm --socket SRC migrate-out --to PATH` wrap the two.
+- `resolve_migration {keep_here}` on a source with an unknown outcome.
+- Status on a destination reports `migration_in_progress` while it receives
+  and `migrated_vm_ran_here` from just before its vCPUs run until the VM is in
+  its slot, or for good if it failed after running.
+- `vmm --socket DST migrate-in --at PATH`,
+  `vmm --socket SRC migrate-out --to PATH` and
+  `vmm --socket SRC resolve-migration --keep-here|--stop-here` wrap them.
 
 ### Tests
 
@@ -162,7 +181,20 @@ one place at a time.
   SIGKILLed during the bulk round: the source must keep running with its
   connection and data. Then the source is: the destination must hold no VM and
   leave no socket.
-- `VMM_MIGRATION_DOWNTIME_GATE_MS` (default 50) is the downtime both enforce.
+- `vmm/ci/live-migration-failure-e2e.py`, as root, with a `vmm` built with
+  `test-failpoints`: separate source and destination processes, a failpoint
+  (`TARIT_TEST_MIGRATION_FAIL`) in one of them. The source fails with the state
+  still buffered: the destination must never start the VM, even seconds later.
+  The destination fails just before its vCPUs run: pings sent meanwhile must
+  all be answered once the source resumes. It fails just after: it must report
+  that the VM ran there, and the source must stay fenced until resolved. It
+  never answers: the source is fenced while the destination runs the VM. A
+  disk upper whose cleanup the caller took back survives the destination's
+  stop; one the VMM owned is removed by the last owner only.
+- `VMM_MIGRATION_DOWNTIME_GATE_MS` (default 50) is the downtime the tests
+  enforce. Downtime grows on a host whose CPUs are saturated by other work:
+  the destination's build, inside the blackout, slows down with everything
+  else.
 
 ### Not yet
 
