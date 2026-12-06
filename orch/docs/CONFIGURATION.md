@@ -12,7 +12,7 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
-| `TARIT_LOG_FORMAT` | `text` or `json` | `text` | Set to `json` for one structured object per daemon tracing event. `RUST_LOG` still controls filtering. CLI output and non-tracing diagnostics are unchanged. |
+| `TARIT_LOG_FORMAT` | `text` or `json` | `text` | Set to `json` for one structured object per daemon tracing event. `RUST_LOG` still controls filtering. HTTP request spans use the route template, not the raw URI, and omit headers and query strings. CLI output and non-tracing diagnostics are unchanged. |
 | `TARIT_API_KEY` | string | unset | Single public API key. When set, it adds tenant `default`, role `admin`, and unlimited VM quota (`max_vms = 0`). Empty values are rejected. |
 | `TARIT_API_KEYS` | comma-separated string | unset | Multi-key config. Format is `key:tenant:role[:max_vms]`. `role` is `admin`, `user` or `service` (see [Service keys](#service-keys)). Omitted or `0` `max_vms` means unlimited. Entries are added to any TOML keys. |
 | `TARIT_SERVICE_SHELL_ACCESS` | bool | `false` | Enable native exec, PTY, SSH key registration and SSH gateway access for service tenants. Defaults to off in every mode, including production. See [Service keys](#service-keys). |

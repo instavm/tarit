@@ -10,6 +10,7 @@ mod config;
 mod disk;
 mod egress_names;
 mod gateway;
+mod http_trace;
 mod idle;
 mod image;
 mod internal;
