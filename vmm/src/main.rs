@@ -565,6 +565,33 @@ enum Cmd {
     #[command(alias = "info")]
     Status,
 
+    /// Move the running VM to another VMM process on this host, which waits
+    /// with `migrate-in` at the same socket path (via the API).
+    MigrateOut {
+        /// Socket the destination listens on.
+        #[arg(long, value_name = "PATH")]
+        to: String,
+        /// Stop pre-copy once the rest fits this blackout estimate.
+        #[arg(long, value_name = "MICROS")]
+        target_downtime_us: Option<u64>,
+        #[arg(long)]
+        max_rounds: Option<u32>,
+        /// Pre-copy budget before the final stop is forced.
+        #[arg(long, value_name = "SECS")]
+        timeout_secs: Option<u64>,
+    },
+
+    /// Wait for a VM migrating from another VMM process on this host and run
+    /// it in this one, which must have no VM (via the API).
+    MigrateIn {
+        /// Socket to listen on; it must not exist.
+        #[arg(long, value_name = "PATH")]
+        at: String,
+        /// How long to wait for the source.
+        #[arg(long, value_name = "MS")]
+        accept_timeout_ms: Option<u64>,
+    },
+
     /// Get or update the virtio-balloon target (via the API).
     Balloon {
         /// New balloon target in MiB. Omit to query current target/actual size.
@@ -773,6 +800,30 @@ fn main() -> Result<()> {
         Cmd::Suspend => api_request(&cli.socket, &vmm_api::types::ApiRequest::Suspend),
         Cmd::Resume => api_request(&cli.socket, &vmm_api::types::ApiRequest::Resume),
         Cmd::Status => api_request(&cli.socket, &vmm_api::types::ApiRequest::Status),
+        Cmd::MigrateOut {
+            to,
+            target_downtime_us,
+            max_rounds,
+            timeout_secs,
+        } => api_request(
+            &cli.socket,
+            &vmm_api::types::ApiRequest::MigrateOut {
+                socket: to,
+                target_downtime_us,
+                max_rounds,
+                timeout_secs,
+            },
+        ),
+        Cmd::MigrateIn {
+            at,
+            accept_timeout_ms,
+        } => api_request(
+            &cli.socket,
+            &vmm_api::types::ApiRequest::MigrateIn {
+                socket: at,
+                accept_timeout_ms,
+            },
+        ),
         Cmd::Balloon { target } => api_request(
             &cli.socket,
             &target.map_or(vmm_api::types::ApiRequest::Balloon, |target_mib| {

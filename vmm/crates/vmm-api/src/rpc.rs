@@ -225,20 +225,7 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
                     controller
                         .live_snapshot(vmm_core::LiveSnapshotConfig::default())
                         .map(|result| {
-                            let termination = match result.termination {
-                                vmm_core::LiveSnapshotTermination::Converged => {
-                                    tarit_proto::LiveSnapshotTermination::Converged
-                                }
-                                vmm_core::LiveSnapshotTermination::Diverging => {
-                                    tarit_proto::LiveSnapshotTermination::Diverging
-                                }
-                                vmm_core::LiveSnapshotTermination::Timeout => {
-                                    tarit_proto::LiveSnapshotTermination::Timeout
-                                }
-                                vmm_core::LiveSnapshotTermination::MaxRounds => {
-                                    tarit_proto::LiveSnapshotTermination::MaxRounds
-                                }
-                            };
+                            let termination = live_termination(result.termination);
                             let live_stats = tarit_proto::LiveSnapshotStats {
                                 rounds: result.rounds,
                                 pages_copied: result.pages_copied,
@@ -319,6 +306,22 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             },
             Err(e) => error_response(e),
         },
+        ApiRequest::MigrateOut {
+            socket,
+            target_downtime_us,
+            max_rounds,
+            timeout_secs,
+        } => migrate_out(
+            controller,
+            &socket,
+            target_downtime_us,
+            max_rounds,
+            timeout_secs,
+        ),
+        ApiRequest::MigrateIn {
+            socket,
+            accept_timeout_ms,
+        } => migrate_in(controller, &socket, accept_timeout_ms),
         ApiRequest::RepairGuestNetwork { network } => {
             match controller.repair_guest_network(network) {
                 Ok(()) => ApiResponse::GuestNetworkRepaired,
@@ -428,6 +431,115 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             Ok(status) => ApiResponse::Status(status),
             Err(e) => error_response(e),
         },
+    }
+}
+
+#[cfg(all(feature = "boot", target_arch = "x86_64", target_os = "linux"))]
+fn micros(duration: Duration) -> u64 {
+    duration.as_micros().try_into().unwrap_or(u64::MAX)
+}
+
+#[cfg(all(feature = "boot", target_arch = "x86_64", target_os = "linux"))]
+fn migrate_out(
+    controller: &VmmController,
+    socket: &str,
+    target_downtime_us: Option<u64>,
+    max_rounds: Option<u32>,
+    timeout_secs: Option<u64>,
+) -> ApiResponse {
+    use vmm_core::live_migrate::{MigrateOutError, MigrateOutOptions};
+    let mut options = MigrateOutOptions::default();
+    if let Some(target) = target_downtime_us {
+        options.precopy.target_downtime_us = target;
+    }
+    if let Some(rounds) = max_rounds {
+        options.precopy.max_rounds = rounds;
+    }
+    if let Some(secs) = timeout_secs {
+        options.precopy.timeout_secs = secs;
+    }
+    match controller.migrate_out(socket, &options) {
+        Ok(report) => ApiResponse::MigratedOut {
+            stats: tarit_proto::MigrationStats {
+                rounds: report.rounds,
+                termination: live_termination(report.termination),
+                bytes_sent: report.bytes_sent,
+                residual_pages: report.residual_pages,
+                state_bytes: report.state_bytes,
+                downtime_us: micros(report.downtime),
+                handover_us: micros(report.handover),
+                elapsed_us: micros(report.elapsed),
+            },
+        },
+        Err(MigrateOutError::Recovered(error)) => error_response(error),
+        Err(error @ MigrateOutError::Unknown(_)) => ApiResponse::Err {
+            msg: error.to_string(),
+            code: Some(tarit_proto::api::ApiErrorCode::MigrationOutcomeUnknown),
+        },
+    }
+}
+
+#[cfg(all(feature = "boot", target_arch = "x86_64", target_os = "linux"))]
+fn migrate_in(
+    controller: &VmmController,
+    socket: &str,
+    accept_timeout_ms: Option<u64>,
+) -> ApiResponse {
+    let timeout = Duration::from_millis(accept_timeout_ms.unwrap_or(30_000));
+    match controller.migrate_in(socket, timeout) {
+        Ok(report) => ApiResponse::MigratedIn {
+            stats: tarit_proto::MigrationInStats {
+                rounds: report.rounds,
+                bytes_received: report.bytes_received,
+                receive_us: micros(report.receive),
+                build_us: micros(report.build),
+            },
+        },
+        Err(error) => error_response(error),
+    }
+}
+
+#[cfg(not(all(feature = "boot", target_arch = "x86_64", target_os = "linux")))]
+fn migrate_out(
+    _controller: &VmmController,
+    _socket: &str,
+    _target_downtime_us: Option<u64>,
+    _max_rounds: Option<u32>,
+    _timeout_secs: Option<u64>,
+) -> ApiResponse {
+    ApiResponse::Err {
+        msg: "live migration requires the Linux x86_64 boot feature".into(),
+        code: None,
+    }
+}
+
+#[cfg(not(all(feature = "boot", target_arch = "x86_64", target_os = "linux")))]
+fn migrate_in(
+    _controller: &VmmController,
+    _socket: &str,
+    _accept_timeout_ms: Option<u64>,
+) -> ApiResponse {
+    ApiResponse::Err {
+        msg: "live migration requires the Linux x86_64 boot feature".into(),
+        code: None,
+    }
+}
+
+#[cfg(all(feature = "boot", target_arch = "x86_64", target_os = "linux"))]
+fn live_termination(
+    termination: vmm_core::LiveSnapshotTermination,
+) -> tarit_proto::LiveSnapshotTermination {
+    match termination {
+        vmm_core::LiveSnapshotTermination::Converged => {
+            tarit_proto::LiveSnapshotTermination::Converged
+        }
+        vmm_core::LiveSnapshotTermination::Diverging => {
+            tarit_proto::LiveSnapshotTermination::Diverging
+        }
+        vmm_core::LiveSnapshotTermination::Timeout => tarit_proto::LiveSnapshotTermination::Timeout,
+        vmm_core::LiveSnapshotTermination::MaxRounds => {
+            tarit_proto::LiveSnapshotTermination::MaxRounds
+        }
     }
 }
 
