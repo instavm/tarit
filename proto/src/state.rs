@@ -33,6 +33,11 @@ pub struct VmStatus {
     /// True while a vCPU thread exists and has not exited (running or paused).
     /// False before boot, after stop, or after an abnormal guest death.
     pub vcpu_alive: bool,
+    /// The VM's state went to a live migration destination that did not
+    /// answer. It is paused here and may run there; only `resolve_migration`
+    /// resumes or stops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub migration_outcome_unknown: bool,
 }
 
 impl VmState {

@@ -221,12 +221,25 @@ impl VmTransientFiles {
             .find(|path| path.starts_with(dir))
     }
 
-    /// Stop owning the disk uppers without removing them: a migration hands
-    /// them to the destination, which removes them when its VM stops.
+    /// The uppers this VM's stop would remove, by path and inode.
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-    fn hand_over_overlays(&mut self) {
+    fn owned_overlay_inodes(&self) -> Vec<(PathBuf, u64, u64)> {
+        self.owned_overlays
+            .iter()
+            .filter_map(|owned| {
+                let identity = owned.identity()?;
+                Some((owned.path().to_path_buf(), identity.device, identity.inode))
+            })
+            .collect()
+    }
+
+    /// Stop owning these uppers without removing them: a migration handed
+    /// the right to remove them to the destination.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    fn hand_over_overlays(&mut self, paths: &[PathBuf]) {
         // Dropping an OwnedScratchFile leaves its file in place.
-        self.owned_overlays.clear();
+        self.owned_overlays
+            .retain(|owned| !paths.iter().any(|path| owned.path() == path));
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
@@ -436,6 +449,27 @@ pub struct VmmController {
     /// FIFO.
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
     guest_agent: Mutex<()>,
+    /// Where a live migration in or out of this VMM stands, for status and
+    /// for refusing an unsafe resume.
+    migration: Mutex<MigrationMark>,
+}
+
+/// A live migration's standing on this side.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MigrationMark {
+    None,
+    /// Destination: receiving; no vCPU has run here.
+    Receiving,
+    /// Destination: the vCPUs were released here (or about to be), so the VM
+    /// ran here even if it no longer does. Published before the release.
+    StartedHere,
+    /// Source: the state was sent and no answer came. The VM is paused here
+    /// and may run on the destination.
+    OutcomeUnknown,
 }
 
 #[cfg_attr(
@@ -575,7 +609,20 @@ impl VmmController {
             lifecycle: Mutex::new(None),
             #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
             guest_agent: Mutex::new(()),
+            migration: Mutex::new(MigrationMark::None),
         }
+    }
+
+    fn migration_mark(&self) -> MigrationMark {
+        *self.migration.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")),
+        allow(dead_code)
+    )]
+    fn set_migration_mark(&self, mark: MigrationMark) {
+        *self.migration.lock().unwrap_or_else(|e| e.into_inner()) = mark;
     }
 
     /// Lock the VM slot, recovering from a poisoned mutex. API handlers are
@@ -1683,7 +1730,7 @@ impl VmmController {
         let _lifecycle = self
             .begin_lifecycle(LifecycleOp::Migrate)
             .map_err(Recovered)?;
-        let (running, mem, base_blob, generation, config) = {
+        let (running, mem, base_blob, generation, config, owned_uppers) = {
             let mut slot = self.lock();
             let vm = slot
                 .as_mut()
@@ -1721,8 +1768,11 @@ impl VmmController {
                 vm.state_blob.clone().unwrap_or_default(),
                 vm.generation,
                 vm.config.clone(),
+                vm.transient_files.owned_overlay_inodes(),
             )
         };
+        // Uppers whose cleanup this side hands over, filled in below.
+        let mut handed_uppers: Vec<PathBuf> = Vec::new();
 
         // Connect and hand the devices over while the guest runs.
         let prepared = (|| -> Result<_> {
@@ -1753,16 +1803,39 @@ impl VmmController {
             };
             let mut files = Vec::new();
             let mut volumes = Vec::new();
-            for device in &running.blk_devices {
+            let mut cleanup = Vec::new();
+            for (device, volume) in running.blk_devices.iter().zip(&config.volumes) {
                 let (handed, _) = device
                     .handoff_files()
                     .map_err(|error| VmmError::Device(format!("hand over a disk: {error}")))?;
+                // The right to remove an upper goes with it only if this side
+                // holds it for this very file: a caller that took the upper's
+                // cleanup back keeps it.
+                let owned = match (handed.get(1), volume.overlay.as_deref()) {
+                    (Some(upper), Some(path)) => {
+                        use std::os::unix::fs::MetadataExt;
+                        let meta = upper.metadata().map_err(|error| {
+                            VmmError::Device(format!("inspect a disk upper: {error}"))
+                        })?;
+                        owned_uppers.iter().any(|(owned, device, inode)| {
+                            owned == Path::new(path)
+                                && (*device, *inode) == (meta.dev(), meta.ino())
+                        })
+                    }
+                    _ => false,
+                };
+                if owned {
+                    handed_uppers
+                        .push(PathBuf::from(volume.overlay.as_deref().unwrap_or_default()));
+                }
+                cleanup.push(owned);
                 volumes.push(handed.len() as u8);
                 files.extend(handed);
             }
             let layout = vmm_migration::handoff::Layout {
                 taps: config.net.iter().map(|net| net.tap.clone()).collect(),
                 volumes,
+                owned_uppers: cleanup,
             };
             // SAFETY: each TAP descriptor stays open while `running` lives,
             // which outlives these borrows.
@@ -1819,7 +1892,7 @@ impl VmmController {
                         // The VM runs on the destination. Stopping a parked
                         // vCPU never enters the guest again.
                         Ok(_) => {
-                            vm.transient_files.hand_over_overlays();
+                            vm.transient_files.hand_over_overlays(&handed_uppers);
                             stop_running_vm(vm);
                             vm.state = VmState::Stopped;
                         }
@@ -1830,7 +1903,7 @@ impl VmmController {
                         // stopping this side must not remove them. A VM
                         // resumed here later leaves them behind on its stop.
                         Err(MigrateOutError::Unknown(_)) => {
-                            vm.transient_files.hand_over_overlays();
+                            vm.transient_files.hand_over_overlays(&handed_uppers);
                             match source_vcpus {
                                 LiveSourceVcpus::Held => vm.state = VmState::Paused,
                                 _ => stop_after_uncertain_pause(vm),
@@ -1843,6 +1916,10 @@ impl VmmController {
         }
         // Dropping a stale `RunningVm` stops its vCPU and I/O threads.
         drop(reclaimed);
+        if matches!(result, Err(MigrateOutError::Unknown(_))) {
+            // Only resolve_migration may run this VM again.
+            self.set_migration_mark(MigrationMark::OutcomeUnknown);
+        }
         result
     }
 
@@ -1855,17 +1932,32 @@ impl VmmController {
         socket_path: &str,
         accept_timeout: std::time::Duration,
     ) -> Result<crate::live_migrate::MigrateInReport> {
-        use std::time::{Duration, Instant};
-        use vmm_migration::wire::Outcome;
-        /// Longest silence from the source while it sends.
-        const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
         let _lifecycle = self.begin_lifecycle(LifecycleOp::Migrate)?;
         if self.lock().is_some() {
             return Err(VmmError::InvalidConfig(
                 "VM already exists (1:1 model — stop first)".into(),
             ));
         }
+        self.set_migration_mark(MigrationMark::Receiving);
+        let result = self.receive_migration(socket_path, accept_timeout);
+        // Failed before any vCPU ran here: nothing of the VM ever was.
+        if result.is_err() && self.migration_mark() == MigrationMark::Receiving {
+            self.set_migration_mark(MigrationMark::None);
+        }
+        result
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    fn receive_migration(
+        &self,
+        socket_path: &str,
+        accept_timeout: std::time::Duration,
+    ) -> Result<crate::live_migrate::MigrateInReport> {
+        use std::time::{Duration, Instant};
+        use vmm_migration::wire::Outcome;
+        /// Longest silence from the source while it sends.
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
         let runtime_dir = RuntimeDirUse::acquire();
         let stream = crate::live_migrate::Listener::bind(socket_path)?.accept(accept_timeout)?;
         let start = Instant::now();
@@ -1912,19 +2004,27 @@ impl VmmController {
             ));
         }
 
-        // Which inode each disk upper is, to adopt its path once the VM runs.
+        // The inode of each upper whose cleanup the source handed over, to
+        // adopt its path once the VM runs. Others stay the caller's.
         let uppers = devices
             .volumes
             .iter()
-            .map(|files| {
+            .zip(&devices.owned_uppers)
+            .map(|(files, owned)| {
                 use std::os::unix::fs::MetadataExt;
+                if !owned {
+                    return None;
+                }
                 files.get(1).and_then(|upper| {
                     let file = std::fs::File::from(upper.try_clone().ok()?);
                     file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
                 })
             })
             .collect::<Vec<_>>();
-        let started = std::cell::Cell::new(None);
+        let migration = MigrationStart {
+            mark: &self.migration,
+            resumed_at_ns: std::cell::Cell::new(None),
+        };
         let rebuilt = rebuild_vm(
             &mem,
             &received.state,
@@ -1943,8 +2043,9 @@ impl VmmController {
                 }),
             },
             start,
-            Some(&started),
+            Some(&migration),
         );
+        let started_here = self.migration_mark() == MigrationMark::StartedHere;
         let Rebuilt {
             config,
             state_blob,
@@ -1953,17 +2054,25 @@ impl VmmController {
             ..
         } = match rebuilt {
             Ok(rebuilt) => rebuilt,
-            Err(error) if started.get().is_none() => return Err(refuse(&mut answer, error)),
+            Err(error) if !started_here => return Err(refuse(&mut answer, error)),
             // Guest code ran here and may have written the shared disk, so the
             // source must not take the VM back on its own: no answer leaves it
-            // paused with the outcome unknown.
+            // paused with the outcome unknown, and status here says it ran.
             Err(error) => {
-                return Err(VmmError::Snapshot(format!(
+                return Err(VmmError::MigrationRanHere(format!(
                     "the migrated VM failed after it started here; the source stays paused: {error}"
                 )))
             }
         };
-        let resumed_at_ns = started
+        if crate::live_migrate::inject_failure("after_start") {
+            // Dropping `running` stops the VM that ran here.
+            drop(running);
+            return Err(VmmError::MigrationRanHere(
+                "injected failure after the vCPUs were released".into(),
+            ));
+        }
+        let resumed_at_ns = migration
+            .resumed_at_ns
             .get()
             .ok_or_else(|| VmmError::Snapshot("migrated VM did not start".into()))?;
         let build = start.elapsed().saturating_sub(receive);
@@ -1971,9 +2080,8 @@ impl VmmController {
             .as_ref()
             .is_some_and(|running| running.dirty_logging_from_start);
 
-        // Private until settled, as a restore is.
-        let staging = VmmController::new();
-        *staging.lock() = Some(VmInstance {
+        // In the slot at once: the VM runs here, and status must say so.
+        *self.lock() = Some(VmInstance {
             generation: next_vm_generation(),
             state: VmState::Running,
             created_at: Instant::now(),
@@ -1990,25 +2098,30 @@ impl VmmController {
             running,
             runtime_dir,
         });
-        // Dropping `staging` on an error stops the VM; no answer is sent.
-        staging.finish_irq_registration().map_err(|error| {
-            VmmError::Snapshot(format!(
+        if let Err(error) = self.finish_irq_registration() {
+            // Stop it; the mark still says it ran here, and no answer goes
+            // out, so the source stays paused.
+            drop(self.lock().take());
+            return Err(VmmError::MigrationRanHere(format!(
                 "the migrated VM started here and then failed; it is stopped and the source stays paused: {error}"
-            ))
-        })?;
-        // The VM runs here: the source stops for good.
-        if let Err(error) = answer.outcome(&Outcome::Running { resumed_at_ns }) {
+            )));
+        }
+        if crate::live_migrate::inject_failure("drop_answer") {
+            log::warn!("migrate: injected: not answering the source");
+        } else if let Err(error) = answer.outcome(&Outcome::Running { resumed_at_ns }) {
             log::warn!(
                 "migrate: the source did not take the answer ({error}); it stays paused while the VM runs here"
             );
         }
-        // The uppers are this side's to remove when the VM stops. A path that
-        // no longer names the file handed over is left alone.
-        if let Some(vm) = staging.lock().as_mut() {
+        // An ordinary running VM from here.
+        self.set_migration_mark(MigrationMark::None);
+        // The uppers whose cleanup was handed over are this side's to remove
+        // when the VM stops. A path that no longer names the file handed over
+        // is left alone.
+        if let Some(vm) = self.lock().as_mut() {
             let adopted = adopt_migrated_overlays(&vm.config, &uppers);
             vm.transient_files.adopt_overlays(adopted);
         }
-        *self.lock() = staging.lock().take();
         let report = crate::live_migrate::MigrateInReport {
             rounds: received.rounds,
             bytes_received: received.bytes,
@@ -2018,6 +2131,41 @@ impl VmmController {
         };
         log::info!("migrate: VM running here: {report:?}");
         Ok(report)
+    }
+
+    /// Settle a source whose migration ended with an unknown outcome, once
+    /// the caller knows whether the destination runs the VM: `keep_here`
+    /// resumes it here (the destination does not run it); otherwise it is
+    /// stopped here for good (the destination does).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    pub fn resolve_migration(&self, keep_here: bool) -> Result<()> {
+        let _lifecycle = self.begin_lifecycle(if keep_here {
+            LifecycleOp::Resume
+        } else {
+            LifecycleOp::Stop
+        })?;
+        if self.migration_mark() != MigrationMark::OutcomeUnknown {
+            return Err(VmmError::InvalidConfig(
+                "no migration with an unknown outcome to resolve".into(),
+            ));
+        }
+        let mut slot = self.lock();
+        let vm = slot
+            .as_mut()
+            .ok_or_else(|| VmmError::InvalidConfig("no VM".into()))?;
+        if keep_here {
+            resume_paused_vm(vm)?;
+        } else {
+            stop_running_vm(vm);
+            vm.state = VmState::Stopped;
+        }
+        drop(slot);
+        self.set_migration_mark(MigrationMark::None);
+        log::info!(
+            "migrate: unknown outcome resolved: the VM {} here",
+            if keep_here { "runs" } else { "stopped" }
+        );
+        Ok(())
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
@@ -2751,6 +2899,13 @@ impl VmmController {
 
     pub fn resume(&self) -> Result<()> {
         let _lifecycle = self.begin_lifecycle(LifecycleOp::Resume)?;
+        if self.migration_mark() == MigrationMark::OutcomeUnknown {
+            return Err(VmmError::MigrationOutcomeUnknown(
+                "this VM's state went to a migration destination that did not answer; it may run \
+                 there. Find out, then resolve the migration to resume it here or stop it"
+                    .into(),
+            ));
+        }
         let mut slot = self.lock();
         let vm = slot
             .as_mut()
@@ -2782,10 +2937,18 @@ impl VmmController {
     /// whose guest has stopped itself is recorded as stopped first (see
     /// [`settle_guest_stop`]), so the status reports it.
     pub fn status(&self) -> Result<crate::state::VmStatus> {
+        let mark = self.migration_mark();
         let mut slot = self.lock();
-        let vm = slot
-            .as_mut()
-            .ok_or_else(|| VmmError::InvalidConfig("no VM (boot first)".into()))?;
+        let vm = slot.as_mut().ok_or_else(|| match mark {
+            MigrationMark::Receiving => VmmError::MigrationInProgress(
+                "a VM is migrating here; none of its vCPUs has run here".into(),
+            ),
+            MigrationMark::StartedHere => VmmError::MigrationRanHere(
+                "a migrated VM's vCPUs were released here; it ran here even if it no longer does"
+                    .into(),
+            ),
+            _ => VmmError::InvalidConfig("no VM (boot first)".into()),
+        })?;
         settle_guest_stop(vm);
 
         #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
@@ -2806,6 +2969,7 @@ impl VmmController {
             nets: vm.config.net.len(),
             kernel: vm.config.kernel.path.clone(),
             vcpu_alive,
+            migration_outcome_unknown: mark == MigrationMark::OutcomeUnknown,
         })
     }
 
@@ -8915,8 +9079,8 @@ struct Rebuilt {
 /// Rebuild a VM over guest memory that already holds its RAM: decode and check
 /// the state blob, settle its config, and, when the state carries vCPUs, build
 /// and start the running VM. Shared by restore and live migration.
-/// `started`, when given, records the `CLOCK_MONOTONIC` instant the vCPUs were
-/// released; once it is set, the VM has run here even if this then fails.
+/// `started`, given for a migration, publishes the point of no return before
+/// the vCPUs are released and records the instant they were.
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 fn rebuild_vm(
     mem: &vmm_memory_backend::GuestMemory,
@@ -8924,7 +9088,7 @@ fn rebuild_vm(
     snapshot_version: u16,
     inputs: RebuildInputs<'_>,
     start: std::time::Instant,
-    started: Option<&std::cell::Cell<Option<u64>>>,
+    started: Option<&MigrationStart<'_>>,
 ) -> Result<Rebuilt> {
     let RebuildInputs {
         snapshot_path,
@@ -9135,7 +9299,15 @@ struct RestoredRuntimeState<'a> {
     /// See [`RebuildInputs::migration`].
     migration: Option<MigrationInputs>,
     /// See [`rebuild_vm`].
-    started: Option<&'a std::cell::Cell<Option<u64>>>,
+    started: Option<&'a MigrationStart<'a>>,
+}
+
+/// A migration's point of no return, shared with the build that crosses it.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+pub(crate) struct MigrationStart<'a> {
+    pub(crate) mark: &'a Mutex<MigrationMark>,
+    /// `CLOCK_MONOTONIC` when the vCPUs were released.
+    pub(crate) resumed_at_ns: std::cell::Cell<Option<u64>>,
 }
 
 /// Host resources a live migration brings for its devices: the source's open
@@ -9371,11 +9543,14 @@ fn build_running_vm(
     {
         kvm_vm.register_ioeventfd_datamatch(mmio_base + 0x50, &io_evt, 0)?;
         use std::os::fd::AsRawFd;
-        let io_loop = vmm_devices::virtio::blk_io_loop::start_blk_io_loop(
-            Arc::clone(device),
-            io_evt.as_raw_fd(),
-        )
-        .map_err(|error| {
+        // A migrated VM may still go back to its source until its vCPUs
+        // run: its workers touch nothing shared until then.
+        let start_worker = if migrating {
+            vmm_devices::virtio::blk_io_loop::start_blk_io_loop_held
+        } else {
+            vmm_devices::virtio::blk_io_loop::start_blk_io_loop
+        };
+        let io_loop = start_worker(Arc::clone(device), io_evt.as_raw_fd()).map_err(|error| {
             VmmError::Device(format!(
                 "spawn restored block I/O worker for volume {i}: {error}"
             ))
@@ -9426,10 +9601,16 @@ fn build_running_vm(
             use std::os::fd::AsRawFd;
             io_evt.as_raw_fd()
         };
-        let io_loop = vmm_devices::virtio::net_io_loop::start_net_io_loop(dev, tap_fd, kick_fd)
-            .map_err(|error| {
-                VmmError::Device(format!("spawn restored network I/O worker: {error}"))
-            })?;
+        // Frames waiting in a migrated VM's shared TAP stay there until its
+        // vCPUs run here; until then the source may resume and need them.
+        let start_worker = if migrating {
+            vmm_devices::virtio::net_io_loop::start_net_io_loop_held
+        } else {
+            vmm_devices::virtio::net_io_loop::start_net_io_loop
+        };
+        let io_loop = start_worker(dev, tap_fd, kick_fd).map_err(|error| {
+            VmmError::Device(format!("spawn restored network I/O worker: {error}"))
+        })?;
         net_io_loops.push(io_loop);
         irq_evts.push(irq_evt);
         irq_evts.push(io_evt);
@@ -9633,12 +9814,30 @@ fn build_running_vm(
             start.participant(),
         )?);
     }
+    if let Some(migration) = restored.started {
+        if crate::live_migrate::inject_failure("before_start") {
+            return Err(VmmError::Snapshot(
+                "injected failure before the vCPUs were released".into(),
+            ));
+        }
+        // The point of no return, published before any vCPU can run: from
+        // here a status call says the VM ran on this side.
+        *migration.mark.lock().unwrap_or_else(|e| e.into_inner()) = MigrationMark::StartedHere;
+    }
     start
         .release_when_ready(std::time::Duration::from_secs(5))
         .map_err(VmmError::Kvm)?;
-    // From here the guest has run on this side.
-    if let Some(started) = restored.started {
-        started.set(Some(crate::live_migrate::monotonic_ns()));
+    if let Some(migration) = restored.started {
+        migration
+            .resumed_at_ns
+            .set(Some(crate::live_migrate::monotonic_ns()));
+    }
+    // Held workers (a migration's) may now touch the shared disk and TAP.
+    for worker in &blk_io_loops {
+        worker.release_hold();
+    }
+    for worker in &net_io_loops {
+        worker.release_hold();
     }
 
     // The target was staged before vCPUs started. Signal only after every saved

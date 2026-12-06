@@ -584,6 +584,21 @@ enum Cmd {
         max_downtime_us: Option<u64>,
     },
 
+    /// Settle a VM whose migration ended with an unknown outcome, once you
+    /// know whether the destination runs it (via the API).
+    ResolveMigration {
+        /// The destination does not run the VM: resume it here.
+        #[arg(
+            long,
+            conflicts_with = "stop_here",
+            required_unless_present = "stop_here"
+        )]
+        keep_here: bool,
+        /// The destination runs the VM: stop it here.
+        #[arg(long)]
+        stop_here: bool,
+    },
+
     /// Wait for a VM migrating from another VMM process on this host and run
     /// it in this one, which must have no VM (via the API).
     MigrateIn {
@@ -818,6 +833,10 @@ fn main() -> Result<()> {
                 timeout_secs,
                 max_downtime_us,
             },
+        ),
+        Cmd::ResolveMigration { keep_here, .. } => api_request(
+            &cli.socket,
+            &vmm_api::types::ApiRequest::ResolveMigration { keep_here },
         ),
         Cmd::MigrateIn {
             at,

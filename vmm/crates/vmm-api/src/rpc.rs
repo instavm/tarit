@@ -181,9 +181,17 @@ fn error_response(error: vmm_core::error::VmmError) -> ApiResponse {
     if error.is_retryable() {
         ApiResponse::retryable_err(error)
     } else {
+        use tarit_proto::api::ApiErrorCode;
+        use vmm_core::error::VmmError;
+        let code = match &error {
+            VmmError::ReflinkRequired(_) => Some(ApiErrorCode::ReflinkRequired),
+            VmmError::MigrationInProgress(_) => Some(ApiErrorCode::MigrationInProgress),
+            VmmError::MigrationRanHere(_) => Some(ApiErrorCode::MigratedVmRanHere),
+            VmmError::MigrationOutcomeUnknown(_) => Some(ApiErrorCode::MigrationOutcomeUnknown),
+            _ => None,
+        };
         ApiResponse::Err {
-            code: matches!(error, vmm_core::error::VmmError::ReflinkRequired(_))
-                .then_some(tarit_proto::api::ApiErrorCode::ReflinkRequired),
+            code,
             msg: error.to_string(),
         }
     }
@@ -324,6 +332,7 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             socket,
             accept_timeout_ms,
         } => migrate_in(controller, &socket, accept_timeout_ms),
+        ApiRequest::ResolveMigration { keep_here } => resolve_migration(controller, keep_here),
         ApiRequest::RepairGuestNetwork { network } => {
             match controller.repair_guest_network(network) {
                 Ok(()) => ApiResponse::GuestNetworkRepaired,
@@ -503,6 +512,22 @@ fn migrate_in(
             },
         },
         Err(error) => error_response(error),
+    }
+}
+
+#[cfg(all(feature = "boot", target_arch = "x86_64", target_os = "linux"))]
+fn resolve_migration(controller: &VmmController, keep_here: bool) -> ApiResponse {
+    match controller.resolve_migration(keep_here) {
+        Ok(()) => ApiResponse::Ok,
+        Err(error) => error_response(error),
+    }
+}
+
+#[cfg(not(all(feature = "boot", target_arch = "x86_64", target_os = "linux")))]
+fn resolve_migration(_controller: &VmmController, _keep_here: bool) -> ApiResponse {
+    ApiResponse::Err {
+        msg: "live migration requires the Linux x86_64 boot feature".into(),
+        code: None,
     }
 }
 

@@ -179,6 +179,13 @@ pub enum ApiRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_downtime_us: Option<u64>,
     },
+    /// Settle a source whose migration ended with `migration_outcome_unknown`
+    /// once the caller knows whether the destination runs the VM:
+    /// `keep_here` resumes it here, otherwise it is stopped here. A plain
+    /// `resume` is refused until then.
+    ResolveMigration {
+        keep_here: bool,
+    },
     /// Listen at `socket`, which must not exist, for one VM migrating from
     /// another VMM process on this host, and run it here. This VMM must have
     /// no VM. Answers `MigratedIn` once the VM runs here.
@@ -388,6 +395,11 @@ pub enum ApiErrorCode {
     /// A live migration sent the VM state and got no answer: the VM is paused
     /// on the source and may be running on the destination.
     MigrationOutcomeUnknown,
+    /// A VM is migrating into this VMM and none of its vCPUs has run here.
+    MigrationInProgress,
+    /// A migrated VM's vCPUs were released on this VMM: it ran here even if
+    /// it no longer does.
+    MigratedVmRanHere,
     #[serde(other)]
     Unknown,
 }
@@ -596,6 +608,7 @@ mod tests {
             nets: 1,
             kernel: "/vmlinux".into(),
             vcpu_alive: true,
+            migration_outcome_unknown: false,
         };
         let r = ApiResponse::Status(st.clone());
         let s = serde_json::to_string(&r).unwrap();

@@ -32,9 +32,37 @@ pub struct Layout {
     /// Descriptors per block device, in device order: one for a raw disk, two
     /// (read-only base, then upper) for a copy-on-write disk.
     pub volumes: Vec<u8>,
+    /// Per block device, whether the source holds the right to remove its
+    /// upper when the VM stops, and hands that right over. Empty: none. An
+    /// upper whose cleanup the caller kept is never taken over.
+    #[serde(default)]
+    pub owned_uppers: Vec<bool>,
 }
 
 impl Layout {
+    fn check(&self) -> Result<usize, HandoffError> {
+        let count = self
+            .fd_count()
+            .ok_or_else(|| invalid("a volume must carry one or two descriptors"))?;
+        if !self.owned_uppers.is_empty() && self.owned_uppers.len() != self.volumes.len() {
+            return Err(invalid("cleanup rights must name every volume or none"));
+        }
+        if self
+            .owned_uppers
+            .iter()
+            .zip(&self.volumes)
+            .any(|(owned, files)| *owned && *files != 2)
+        {
+            return Err(invalid("only a copy-on-write upper has cleanup rights"));
+        }
+        Ok(count)
+    }
+
+    /// Whether the source handed over the right to remove volume `index`'s upper.
+    pub fn owns_upper(&self, index: usize) -> bool {
+        self.owned_uppers.get(index).copied().unwrap_or(false)
+    }
+
     fn fd_count(&self) -> Option<usize> {
         self.volumes
             .iter()
@@ -49,6 +77,8 @@ impl Layout {
 pub struct Received {
     pub taps: Vec<(String, OwnedFd)>,
     pub volumes: Vec<Vec<OwnedFd>>,
+    /// See [`Layout::owned_uppers`], one entry per volume.
+    pub owned_uppers: Vec<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,9 +99,7 @@ pub fn send(
     layout: &Layout,
     fds: &[BorrowedFd<'_>],
 ) -> Result<(), HandoffError> {
-    let expected = layout
-        .fd_count()
-        .ok_or_else(|| invalid("a volume must carry one or two descriptors"))?;
+    let expected = layout.check()?;
     if expected != fds.len() || fds.len() > MAX_HANDOFF_FDS {
         return Err(invalid(format!(
             "layout names {expected} descriptors, {} given (at most {MAX_HANDOFF_FDS})",
@@ -193,9 +221,7 @@ pub fn recv(stream: &UnixStream) -> Result<(Layout, Received), HandoffError> {
     (&*stream).read_exact(&mut body)?;
     let layout: Layout =
         serde_json::from_slice(&body).map_err(|error| invalid(format!("layout: {error}")))?;
-    let expected = layout
-        .fd_count()
-        .ok_or_else(|| invalid("a volume must carry one or two descriptors"))?;
+    let expected = layout.check()?;
     if expected != fds.len() {
         return Err(invalid(format!(
             "layout names {expected} descriptors, {} arrived",
@@ -213,7 +239,17 @@ pub fn recv(stream: &UnixStream) -> Result<(Layout, Received), HandoffError> {
         .iter()
         .map(|files| (0..*files).map(|_| fds.next().expect("counted")).collect())
         .collect();
-    Ok((layout, Received { taps, volumes }))
+    let owned_uppers = (0..layout.volumes.len())
+        .map(|index| layout.owns_upper(index))
+        .collect();
+    Ok((
+        layout,
+        Received {
+            taps,
+            volumes,
+            owned_uppers,
+        },
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -260,7 +296,39 @@ mod tests {
         Layout {
             taps: taps.iter().map(|tap| tap.to_string()).collect(),
             volumes: volumes.to_vec(),
+            owned_uppers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn cleanup_rights_travel_per_disk_and_only_for_uppers() {
+        let (source, dest) = UnixStream::pair().unwrap();
+        let files = [
+            temp_file(b"a"),
+            temp_file(b"b"),
+            temp_file(b"c"),
+            temp_file(b"d"),
+            temp_file(b"e"),
+        ];
+        let mut sent = layout(&[], &[2, 1, 2]);
+        sent.owned_uppers = vec![true, false, false];
+        let fds: Vec<_> = files.iter().map(|file| file.as_fd()).collect();
+        send(&source, &sent, &fds).unwrap();
+        let (got, received) = recv(&dest).unwrap();
+        assert!(got.owns_upper(0) && !got.owns_upper(1) && !got.owns_upper(2));
+        assert_eq!(received.owned_uppers, vec![true, false, false]);
+
+        // A raw disk has no upper to hand over, and rights name every disk.
+        let mut raw = layout(&[], &[1]);
+        raw.owned_uppers = vec![true];
+        assert!(send(&source, &raw, &fds[..1]).is_err());
+        let mut short = layout(&[], &[2, 2]);
+        short.owned_uppers = vec![true];
+        assert!(send(&source, &short, &fds[..4]).is_err());
+        // An old source sends none: nothing is taken over.
+        let (source, dest) = UnixStream::pair().unwrap();
+        send(&source, &layout(&[], &[2]), &fds[..2]).unwrap();
+        assert_eq!(recv(&dest).unwrap().1.owned_uppers, vec![false]);
     }
 
     fn temp_file(contents: &[u8]) -> std::fs::File {

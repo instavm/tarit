@@ -12146,6 +12146,7 @@ mod tests {
                 nets: 0,
                 kernel: "kernel".into(),
                 vcpu_alive: true,
+                migration_outcome_unknown: false,
             });
             let encoded = serde_json::to_vec(&response).unwrap();
             stream
@@ -12285,6 +12286,7 @@ mod tests {
                 nets: 0,
                 kernel: "kernel".into(),
                 vcpu_alive: true,
+                migration_outcome_unknown: false,
             });
             let encoded = serde_json::to_vec(&response).unwrap();
             stream
