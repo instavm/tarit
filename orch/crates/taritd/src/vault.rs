@@ -575,6 +575,27 @@ pub(crate) fn check_bindings(
     Ok(names)
 }
 
+/// A fork child on another node does not get its source's secret bindings:
+/// secrets live in each node's vault, and binding them across nodes is not
+/// built. Rather than make a child that silently lacks them, a source with
+/// bindings is refused before any snapshot is taken for it.
+pub(crate) fn refuse_fork_elsewhere(state: &AppState, source_id: Uuid) -> Result<(), OrchError> {
+    let source = crate::ops::get_local(state, source_id)?;
+    let Some(owner) = source.owner_key.as_deref() else {
+        return Ok(());
+    };
+    let bound = with_store(state, |store| store.get_vm_credentials(owner, source_id))?;
+    if bound.is_empty() {
+        return Ok(());
+    }
+    Err(OrchError::Conflict(format!(
+        "VM {source_id} has secrets bound ({}), which a fork on another node cannot have; fork \
+         it through its own node ({}), or unbind them first",
+        bound.join(", "),
+        state.config.host_id
+    )))
+}
+
 /// One binding change at a time per VM.
 fn binding_writer(id: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     static WRITERS: std::sync::LazyLock<
@@ -788,6 +809,32 @@ mod tests {
                 .change_bindings(&state, id, Default::default(), || Ok(false)),
         );
         assert!(matches!(result, Err(OrchError::Conflict(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_fork_on_another_node_of_a_vm_with_secrets_is_refused() {
+        let state = secrets_state();
+        let (bound, unbound) = (Uuid::new_v4(), Uuid::new_v4());
+        crate::api::tests::insert_vm(&state, bound, "tenant-a", tarit_types::VmStatus::Running);
+        crate::api::tests::insert_vm(&state, unbound, "tenant-a", tarit_types::VmStatus::Running);
+        let vm = crate::ops::get_local(&state, bound).unwrap();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_vm_credentials(
+                "tenant-a",
+                bound,
+                vm.created_at,
+                &["llm".into()],
+                Timestamp::now(),
+            )
+            .unwrap();
+        assert!(matches!(
+            refuse_fork_elsewhere(&state, bound),
+            Err(OrchError::Conflict(message)) if message.contains("llm")
+        ));
+        assert!(refuse_fork_elsewhere(&state, unbound).is_ok());
     }
 
     #[test]
