@@ -3913,9 +3913,9 @@ impl VmmSupervisor {
                 config.vm_net_quota.clone(),
                 tap_owners,
                 &config.deny_egress_cidrs,
+                &config.egress_exits,
             )?;
             tracing::info!(uplink = provisioner.uplink(), "per-VM networking enabled");
-            crate::net::check_exits_on_uplink(provisioner.uplink(), &config.egress_exits)?;
             Some(provisioner)
         } else {
             None

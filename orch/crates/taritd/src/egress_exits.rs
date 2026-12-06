@@ -104,15 +104,16 @@ pub(crate) async fn set(
 }
 
 /// Give the network layer every stored exit, so a VM that wakes or is
-/// recovered gets its network set up on the right address.
-pub(crate) fn load(state: &AppState) {
-    let exits = match state.store.lock().map(|store| store.list_vm_exits()) {
-        Ok(Ok(exits)) => exits,
-        _ => {
-            tracing::warn!("stored egress exits could not be read");
-            return;
-        }
-    };
+/// recovered gets its network set up on the right address. Stored exits
+/// that cannot be read fail startup: a VM must not come up on the default
+/// address in place of the exit it names.
+pub(crate) fn load(state: &AppState) -> Result<(), OrchError> {
+    let exits = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .list_vm_exits()
+        .map_err(|error| OrchError::Internal(format!("read stored egress exits: {error}")))?;
     for (vm_id, name) in exits {
         match state.config.egress_exits.get(&name) {
             Some(address) => {
@@ -127,6 +128,7 @@ pub(crate) fn load(state: &AppState) {
             }
         }
     }
+    Ok(())
 }
 
 /// Give fork children their source's exit before they restore, so their
