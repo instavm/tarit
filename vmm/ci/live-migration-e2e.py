@@ -138,7 +138,22 @@ class EchoServer:
         return sum(1 for t in self.arrivals if t > instant)
 
 
-def serve(vmm, workdir, name):
+def vm_config(kernel, rootfs, overlay, vcpus=2):
+    return {
+        "kernel": {"path": kernel, "cmdline": CMDLINE, "initramfs": None},
+        "memory": {"size_mib": 256, "boot_size_mib": None},
+        "vcpus": {"count": vcpus},
+        "volumes": [{"path": rootfs, "read_only": True, "overlay": overlay, "inherited_fd": None}],
+        "net": [{"tap": TAP, "guest_ip": GUEST_IP}],
+    }
+
+
+def ping_ok(count=2):
+    return subprocess.run(["ping", "-c", str(count), "-W", "2", GUEST_IP],
+                          stdout=subprocess.DEVNULL).returncode == 0
+
+
+def serve(vmm, workdir, name, env=None):
     sock = os.path.join(workdir, f"{name}.api")
     # A process killed in an earlier run leaves its socket behind; waiting
     # for the path alone would race the new process.
@@ -149,7 +164,7 @@ def serve(vmm, workdir, name):
         [vmm, "--socket", sock, "serve"],
         stdout=log,
         stderr=subprocess.STDOUT,
-        env={**os.environ, "RUST_LOG": os.environ.get("RUST_LOG", "info")},
+        env={**os.environ, "RUST_LOG": os.environ.get("RUST_LOG", "info"), **(env or {})},
     )
     for _ in range(200):
         try:
@@ -264,14 +279,7 @@ def main():
         overlay = os.path.join(workdir, "rootfs.cow")
         if os.path.exists(overlay):
             os.unlink(overlay)
-        config = {
-            "kernel": {"path": kernel, "cmdline": CMDLINE, "initramfs": None},
-            "memory": {"size_mib": 256, "boot_size_mib": None},
-            "vcpus": {"count": 2},
-            "volumes": [{"path": rootfs, "read_only": True, "overlay": overlay, "inherited_fd": None}],
-            "net": [{"tap": TAP, "guest_ip": GUEST_IP}],
-        }
-        created = api(a, {"op": "create", "config": config})
+        created = api(a, {"op": "create", "config": vm_config(kernel, rootfs, overlay)})
         check(created.get("status") == "ok", f"create: {created}")
         guest(a, "true", retry_for=90)
         guest(a, "bash -c 'mkdir -p /run/m && mount -t tmpfs -o size=64m tmpfs /run/m && "

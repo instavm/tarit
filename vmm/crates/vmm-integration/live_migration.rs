@@ -330,8 +330,22 @@ fn no_answer_after_the_state_leaves_the_source_paused_and_resumable() {
         source.exec("true", 1_000).is_err(),
         "a paused guest runs nothing"
     );
-    // The caller learned the destination does not run it: resume here.
-    source.resume().expect("resume");
+    // Nobody may just resume it: the destination might run it.
+    let refused = source.resume().expect_err("a plain resume is refused");
+    assert!(
+        matches!(
+            refused,
+            vmm_core::error::VmmError::MigrationOutcomeUnknown(_)
+        ),
+        "{refused}"
+    );
+    assert!(source.status().unwrap().migration_outcome_unknown);
+    // The caller learned the destination does not run it: keep it here.
+    source
+        .resolve_migration(true)
+        .expect("resolve to keep it here");
+    assert!(!source.status().unwrap().migration_outcome_unknown);
+    assert_eq!(state(&source), VmState::Running);
     assert_eq!(digests(&source), before, "the VM is whole after the resume");
     guest_stdout(&source, "bash -c 'echo ok > /root/again && sync'");
     source.stop().expect("stop");
