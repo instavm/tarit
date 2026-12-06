@@ -341,7 +341,7 @@ fn snapshots_of_a_moved_vm_restore() {
 /// Four vCPUs each rewriting memory nonstop: the worst case for pre-copy.
 #[test]
 #[ignore = "needs Linux+KVM + VMM_TEST_KERNEL/VMM_TEST_ROOTFS"]
-fn four_busy_vcpus_dirtying_memory_still_move() {
+fn four_busy_vcpus_move_quickly_or_not_at_all() {
     let mut config = agent_vm_config(1024);
     config.vcpus.count = 4;
     let source = boot(config);
@@ -356,7 +356,38 @@ fn four_busy_vcpus_dirtying_memory_still_move() {
     std::thread::sleep(Duration::from_secs(1));
     let mut options = MigrateOutOptions::default();
     options.precopy.timeout_secs = 5;
-    let (moved, report) = migrate(&source, "four-busy", &options);
+    // On a host whose CPUs are busy with other work the throttle may not
+    // bring the rest under the default limit in time. Then the move must be
+    // refused with the guest still running here: either way, no long stop.
+    let path = socket_path("four-busy");
+    let dest_path = path.to_string_lossy().into_owned();
+    let destination = std::thread::spawn(move || {
+        let controller = VmmController::new();
+        let report = controller.migrate_in(&dest_path, Duration::from_secs(60));
+        (controller, report)
+    });
+    let started = std::time::Instant::now();
+    let outcome = source.migrate_out(&path.to_string_lossy(), &options);
+    let (moved, incoming) = destination.join().expect("destination thread");
+    let report = match outcome {
+        Ok(report) => report,
+        Err(vmm_core::live_migrate::MigrateOutError::Recovered(error)) => {
+            eprintln!(
+                "four busy vCPUs: refused after {:?}: {error}",
+                started.elapsed()
+            );
+            assert!(incoming.is_err(), "the destination runs nothing");
+            assert_eq!(source.status().unwrap().state, VmState::Running);
+            assert_loops_alive(&source);
+            stop_loops(&source);
+            assert_payloads(&source, &before, "after a refused move");
+            source.stop().unwrap();
+            return;
+        }
+        Err(error) => panic!("four busy vCPUs: {error}"),
+    };
+    incoming.expect("migrate_in");
+    assert_eq!(source.status().unwrap().state, VmState::Stopped);
     assert_payloads(&moved, &before, "four busy vCPUs");
     assert_loops_alive(&moved);
     eprintln!(

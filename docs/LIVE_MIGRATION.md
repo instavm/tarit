@@ -40,11 +40,13 @@ A guest that writes memory faster than it can be sent never converges on its
 own. From the third round, or as soon as the dirty rate passes the bandwidth,
 the source slows it: a thread pauses every vCPU for a share of each 5 ms
 period, 30% at first and 20 points more each round that does not converge, up
-to 95%. The guest keeps running, slower, until the rest fits. A caller that
-would rather not move than stop the guest longer than a limit passes
-`max_downtime_us`: when pre-copy ends without converging and the rest would
-take longer than that to send, the move fails and the VM keeps running on the
-source.
+to 95%. The guest keeps running, slower, until the rest fits. If pre-copy
+still ends without converging (round limit, time budget, or a guest that
+outruns the strongest throttle), the source estimates the blackout: the last
+round's dirty pages at the measured bandwidth plus 10 ms for capture and the
+destination's part. Over `max_downtime_us`, 50 ms unless the caller sets it,
+the move fails and the VM keeps running on the source. A caller that would
+rather complete the move whatever the pause passes a large value.
 
 The guest's clocks cover the blackout. The source sends its `CLOCK_REALTIME`
 at capture with the state; the destination moves kvmclock forward by the time
@@ -180,7 +182,8 @@ one place at a time.
   numbered log through the move, read back past its page cache, in order with
   nothing missing; a hotplug VM with memory plugged that still grows and
   shrinks after the move; live and full snapshots of a moved VM that restore;
-  four vCPUs rewriting memory, which needs the throttle; the guest clock,
+  four vCPUs rewriting memory, which needs the throttle and either moves
+  within the downtime gate or is refused with the VM running; the guest clock,
   monotonic and within 10 ms of the host's after the move; thirty moves with
   no descriptor or thread leak, where only the last owner's stop removes the
   disk upper; a command running during the move that ends instead of hanging;

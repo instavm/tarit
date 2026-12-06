@@ -468,10 +468,10 @@ fn migrate_out(
     max_downtime_us: Option<u64>,
 ) -> ApiResponse {
     use vmm_core::live_migrate::{MigrateOutError, MigrateOutOptions};
-    let mut options = MigrateOutOptions {
-        max_downtime: max_downtime_us.map(Duration::from_micros),
-        ..MigrateOutOptions::default()
-    };
+    let mut options = MigrateOutOptions::default();
+    if let Some(limit) = max_downtime_us {
+        options.max_downtime = Some(Duration::from_micros(limit));
+    }
     if let Some(target) = target_downtime_us {
         options.precopy.target_downtime_us = target;
     }

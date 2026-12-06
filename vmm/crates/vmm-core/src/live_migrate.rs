@@ -48,9 +48,37 @@ pub struct MigrateOutOptions {
     /// sent. Past it the outcome is unknown and the VM stays paused here.
     pub outcome_timeout: Duration,
     /// Refuse to stop the guest when pre-copy ends without converging and
-    /// the rest would take longer than this to send: the VM keeps running
-    /// here and the migration fails. `None` always completes the move.
+    /// the blackout would last longer than this: the VM keeps running here
+    /// and the migration fails. [`DEFAULT_MAX_DOWNTIME`] unless set; `None`
+    /// always completes the move.
     pub max_downtime: Option<Duration>,
+}
+
+/// The longest blackout a migration accepts unless the caller says otherwise.
+pub const DEFAULT_MAX_DOWNTIME: Duration = Duration::from_millis(50);
+
+/// What the blackout costs besides sending the residual pages: capturing the
+/// state, and the destination attaching devices, applying the state and
+/// starting its vCPUs. An allowance, since the source cannot measure the
+/// destination's part before it happens.
+const FINAL_STOP_ALLOWANCE: Duration = Duration::from_millis(10);
+
+/// The blackout a final stop would cause, if it is over `limit` and pre-copy
+/// did not converge. A converged pre-copy always proceeds: its residual fits
+/// the target by definition.
+fn blackout_over_limit(
+    termination: LiveSnapshotTermination,
+    residual_bytes: u64,
+    bandwidth_bps: u64,
+    limit: Option<Duration>,
+) -> Option<Duration> {
+    let limit = limit?;
+    if termination == LiveSnapshotTermination::Converged {
+        return None;
+    }
+    let projected = Duration::from_secs_f64(residual_bytes as f64 / bandwidth_bps.max(1) as f64)
+        .saturating_add(FINAL_STOP_ALLOWANCE);
+    (projected > limit).then_some(projected)
 }
 
 /// Residual a migration's pre-copy aims for, as time to send it. Looser than a
@@ -68,7 +96,7 @@ impl Default for MigrateOutOptions {
             },
             connect_timeout: Duration::from_secs(10),
             outcome_timeout: Duration::from_secs(10),
-            max_downtime: None,
+            max_downtime: Some(DEFAULT_MAX_DOWNTIME),
         }
     }
 }
@@ -586,18 +614,20 @@ where
     precopy.map_err(Recovered)?;
 
     // Do not stop a guest for longer than the caller allows: give up while
-    // it still runs here.
-    if let Some(limit) = options.max_downtime {
-        let projected = Duration::from_secs_f64(
-            (last_dirty_bytes + carried.len() as u64 * PAGE_SIZE) as f64 / bandwidth.max(1) as f64,
-        );
-        if termination != LiveSnapshotTermination::Converged && projected > limit {
-            return Err(Recovered(VmmError::Snapshot(format!(
-                "pre-copy did not converge ({termination:?}, throttle {throttle_percent}%): \
-                 the rest would take about {projected:?} to send, over the {limit:?} limit; \
-                 the VM keeps running here"
-            ))));
-        }
+    // it still runs here. The last round's dirty set stands for what the
+    // guest writes before the stop.
+    if let Some(projected) = blackout_over_limit(
+        termination,
+        last_dirty_bytes + carried.len() as u64 * PAGE_SIZE,
+        bandwidth,
+        options.max_downtime,
+    ) {
+        return Err(Recovered(VmmError::Snapshot(format!(
+            "pre-copy did not converge ({termination:?}, throttle {throttle_percent}%): \
+             the guest would stop for about {projected:?}, over the {:?} limit; \
+             the VM keeps running here",
+            options.max_downtime.unwrap_or_default()
+        ))));
     }
 
     // Final stop: vCPUs, then device workers. Everything from here to the
@@ -953,5 +983,88 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB_PER_SEC: u64 = 1 << 30;
+
+    #[test]
+    fn a_move_is_limited_by_default() {
+        assert_eq!(
+            MigrateOutOptions::default().max_downtime,
+            Some(DEFAULT_MAX_DOWNTIME)
+        );
+    }
+
+    #[test]
+    fn a_residual_too_large_for_the_limit_refuses_the_stop() {
+        // 64 MiB at 1 GiB/s is 62.5 ms, plus the allowance.
+        let projected = blackout_over_limit(
+            LiveSnapshotTermination::MaxRounds,
+            64 << 20,
+            GIB_PER_SEC,
+            Some(DEFAULT_MAX_DOWNTIME),
+        )
+        .expect("over the limit");
+        assert!(projected >= Duration::from_millis(72), "{projected:?}");
+        for termination in [
+            LiveSnapshotTermination::Timeout,
+            LiveSnapshotTermination::Diverging,
+        ] {
+            assert!(blackout_over_limit(
+                termination,
+                64 << 20,
+                GIB_PER_SEC,
+                Some(DEFAULT_MAX_DOWNTIME)
+            )
+            .is_some());
+        }
+    }
+
+    #[test]
+    fn the_allowance_counts_against_the_limit() {
+        // 40 ms of pages alone fits 45 ms, but not with the rest of the stop.
+        let bytes = GIB_PER_SEC / 25;
+        let limit = Some(Duration::from_millis(45));
+        assert!(
+            blackout_over_limit(LiveSnapshotTermination::Timeout, bytes, GIB_PER_SEC, limit)
+                .is_some()
+        );
+        assert!(blackout_over_limit(
+            LiveSnapshotTermination::Timeout,
+            bytes,
+            GIB_PER_SEC,
+            Some(Duration::from_millis(60))
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_converged_or_unlimited_move_always_proceeds() {
+        assert!(blackout_over_limit(
+            LiveSnapshotTermination::Converged,
+            1 << 30,
+            GIB_PER_SEC,
+            Some(Duration::from_micros(1))
+        )
+        .is_none());
+        assert!(
+            blackout_over_limit(LiveSnapshotTermination::MaxRounds, 1 << 30, 1, None).is_none()
+        );
+    }
+
+    #[test]
+    fn no_measured_bandwidth_counts_as_a_long_stop() {
+        assert!(blackout_over_limit(
+            LiveSnapshotTermination::Timeout,
+            1 << 20,
+            0,
+            Some(DEFAULT_MAX_DOWNTIME)
+        )
+        .is_some());
     }
 }
