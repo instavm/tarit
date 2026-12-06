@@ -751,10 +751,12 @@ mod tests {
             use std::io::Read;
             let (mut connected, _) = listener.accept().unwrap();
             cache.write().unwrap().get_mut(&id).unwrap().owner_key = Some("tenant-b".into());
-            let _ = rebound_tx.send(());
+            // Set this before letting the client reject and close the socket.
+            // macOS can reject setsockopt on a socket the peer already closed.
             connected
                 .set_read_timeout(Some(std::time::Duration::from_secs(1)))
                 .unwrap();
+            let _ = rebound_tx.send(());
             let mut received = [0_u8; 64];
             connected.read(&mut received).unwrap_or(0)
         });

@@ -484,6 +484,8 @@ fn live_snapshot_phase_failures_resume_source_and_remove_artifacts() {
         "final_pause",
         "state_capture",
         "precopy_complete",
+        "output_allocate",
+        "output_prepare",
         "snapshot_written",
         "snapshot_published",
         "integrity_written",
