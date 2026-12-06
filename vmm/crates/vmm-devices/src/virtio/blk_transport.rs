@@ -222,6 +222,19 @@ impl VirtioBlkMmio {
         self.fail_device(context);
     }
 
+    /// Duplicates of the files behind this disk and whether it is read-only,
+    /// for a live migration on one host; see [`BlkBackend::handoff_files`].
+    pub fn handoff_files(&self) -> std::io::Result<(Vec<std::fs::File>, bool)> {
+        let backend = self
+            .backend
+            .lock()
+            .map_err(|_| std::io::Error::other("block backend lock poisoned"))?;
+        let backend = backend
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("block device has no backend"))?;
+        Ok((backend.handoff_files()?, backend.read_only))
+    }
+
     #[cfg(feature = "test-failpoints")]
     pub fn set_test_service_delay(&self, delay: std::time::Duration) -> MmioWriteResult {
         let mut backend = self.try_lock_state(&self.backend, "backend")?;
