@@ -1644,10 +1644,23 @@ where
     Err(cause)
 }
 
-fn lifecycle_cancelled_error() -> OrchError {
-    OrchError::Overloaded {
-        message: "VM lifecycle cancelled by delete or shutdown".into(),
-        retry_after_secs: 1,
+/// A lifecycle step that was cancelled under the request waiting on it.
+/// During shutdown the request can be sent again, to this node once it is
+/// back or to another: 429 with a retry hint. Otherwise the VM was deleted
+/// or stopped under it, and asking again cannot succeed: it answers as every
+/// later request will, that the VM is gone. A wake racing a delete used to
+/// get 429, which told clients to back off and retry a VM that no longer
+/// existed.
+fn lifecycle_cancelled_error(state: &AppState, id: Uuid) -> OrchError {
+    if state.supervisor.is_shutting_down() {
+        OrchError::Overloaded {
+            message: "VM lifecycle cancelled by shutdown".into(),
+            retry_after_secs: 1,
+        }
+    } else {
+        OrchError::NotFound(format!(
+            "vm {id} was deleted while this request was waiting for it"
+        ))
     }
 }
 
@@ -2054,7 +2067,7 @@ async fn create_local_owned(
                             state,
                             record.id,
                             task,
-                            lifecycle_cancelled_error(),
+                            lifecycle_cancelled_error(state, record.id),
                         )
                         .await;
                     }
@@ -2133,8 +2146,14 @@ async fn create_local_owned(
     let boot = ticket.identity();
     task.attach_boot(boot.clone());
     if task.is_cancelled() {
-        return cancel_unstarted_lifecycle(state, id, &ticket, task, lifecycle_cancelled_error())
-            .await;
+        return cancel_unstarted_lifecycle(
+            state,
+            id,
+            &ticket,
+            task,
+            lifecycle_cancelled_error(state, id),
+        )
+        .await;
     }
     let resolved_request =
         image::resolve_request_image(&state.store, req, &state.config.image_admission_policy).await;
@@ -2170,8 +2189,14 @@ async fn create_local_owned(
         unreachable!("failed lifecycle helper always returns an error")
     }
     if task.is_cancelled() {
-        return cancel_unstarted_lifecycle(state, id, &ticket, task, lifecycle_cancelled_error())
-            .await;
+        return cancel_unstarted_lifecycle(
+            state,
+            id,
+            &ticket,
+            task,
+            lifecycle_cancelled_error(state, id),
+        )
+        .await;
     }
     let sup = Arc::clone(&state.supervisor);
     let cfg = spawn_cfg.clone();
@@ -2238,7 +2263,8 @@ async fn create_local_owned(
         }
     };
     if task.is_cancelled() {
-        return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error()).await;
+        return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error(state, id))
+            .await;
     }
     mark_running(state, record.clone())?;
     tracing::info!(id = %id, host = %state.config.host_id, "create: cold start");
@@ -2636,7 +2662,7 @@ async fn restore_local_owned(
                 id,
                 &ticket,
                 task,
-                lifecycle_cancelled_error(),
+                lifecycle_cancelled_error(state, id),
             )
             .await;
         }
@@ -2646,7 +2672,7 @@ async fn restore_local_owned(
                 id,
                 &ticket,
                 task,
-                lifecycle_cancelled_error(),
+                lifecycle_cancelled_error(state, id),
             )
             .await;
         }
@@ -2725,7 +2751,13 @@ async fn restore_local_owned(
             }
         };
         if task.is_cancelled() {
-            return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error()).await;
+            return finish_cancelled_lifecycle(
+                state,
+                id,
+                task,
+                lifecycle_cancelled_error(state, id),
+            )
+            .await;
         }
         mark_running(state, record.clone())?;
         tracing::info!(id = %id, host = %state.config.host_id, "restore: from snapshot");
@@ -3933,7 +3965,7 @@ async fn restore_hibernated_vm(
         return Err(release_failed_activation_reservation(
             state,
             id,
-            lifecycle_cancelled_error(),
+            lifecycle_cancelled_error(state, id),
         ));
     }
     let path = hibernation.snapshot_path.clone();
@@ -4250,7 +4282,13 @@ async fn hibernate_onto_snapshot(
         let record = terminal_record(state, id, VmStatus::Hibernated)?;
         if task.is_cancelled() {
             let _terminal_gate = state.terminal_transition_gate.lock().await;
-            return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error()).await;
+            return finish_cancelled_lifecycle(
+                state,
+                id,
+                task,
+                lifecycle_cancelled_error(state, id),
+            )
+            .await;
         }
         let now = Timestamp::now();
         {
@@ -8160,6 +8198,29 @@ mod tests {
     #[test]
     fn delete_during_failed_hibernation_capture_converges_without_resume() {
         check_hibernation_capture(None, true, true, HibernateTrigger::Request);
+    }
+
+    /// A request waiting on a wake that a delete cancelled hears that the VM
+    /// is gone; one cancelled by shutdown is told to retry.
+    #[test]
+    fn a_lifecycle_cancelled_by_delete_is_gone_and_one_cancelled_by_shutdown_is_retried() {
+        let state = crate::api::tests::test_state();
+        let id = Uuid::new_v4();
+        let deleted = lifecycle_cancelled_error(&state, id);
+        assert!(matches!(deleted, OrchError::NotFound(_)), "{deleted:?}");
+        assert_eq!(deleted.http_status(), 404);
+        state.supervisor.begin_shutdown();
+        let shutdown = lifecycle_cancelled_error(&state, id);
+        assert!(
+            matches!(
+                shutdown,
+                OrchError::Overloaded {
+                    retry_after_secs: 1,
+                    ..
+                }
+            ),
+            "{shutdown:?}"
+        );
     }
 
     #[test]
