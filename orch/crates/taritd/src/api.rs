@@ -887,7 +887,7 @@ pub fn router(state: AppState) -> Router {
         .route("/docs", get(openapi::docs))
         .merge(admitted)
         .fallback(not_found)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(crate::http_trace::request_span))
         .with_state(state)
 }
 
