@@ -6,7 +6,8 @@
 #   1. with an exit address that is not on the uplink, taritd refuses to
 #      start, and the recovered VM sends nothing meanwhile;
 #   2. with the exit removed from the configuration while the VM still uses
-#      it, taritd refuses to start, names the VM, and the VM sends nothing;
+#      it, or renamed on the same address, taritd refuses to start, names
+#      the VM, and the VM sends nothing;
 #   3. with the exit configured again the VM runs on; moved to the default
 #      exit, it leaves from the host's address, and taritd then starts
 #      without the exit.
@@ -193,10 +194,24 @@ if start_taritd ""; then
 else
   check ok "taritd refuses to start while a running VM uses a removed exit"
 fi
-grep -q "running VMs leave from egress exit addresses no longer in TARIT_EGRESS_EXITS: VM $VM" "$DIR/taritd.log" &&
+grep -q "VM $VM leaves from $EXIT, which no exit has" "$DIR/taritd.log" &&
   check ok "and names the VM" || check fail "and names the VM" "$(tail -3 "$DIR/taritd.log")"
 sources=$(syn_sources "$ADDRESS" 6)
 [ -z "$sources" ] && check ok "the VM sends nothing meanwhile" || check fail "the VM sends nothing meanwhile" "$sources"
+
+echo "== restart with exit second renamed, on the same address"
+# The address is still configured, but under a name the VM was never given.
+if start_taritd "renamed=$EXIT"; then
+  check fail "taritd refuses to start while a running VM names a renamed exit" "it started"
+  stop_taritd
+else
+  check ok "taritd refuses to start while a running VM names a renamed exit"
+fi
+grep -q "VM $VM names exit \"second\", which is not configured" "$DIR/taritd.log" &&
+  check ok "and names the VM and its exit" || check fail "and names the VM and its exit" "$(tail -3 "$DIR/taritd.log")"
+sources=$(syn_sources "$ADDRESS" 6)
+[ -z "$sources" ] && check ok "the VM sends nothing from the renamed address meanwhile" ||
+  check fail "the VM sends nothing from the renamed address meanwhile" "$sources"
 
 echo "== the exit configured again, the VM moved to the default, the exit removed"
 start_taritd "second=$EXIT" || fail "taritd did not start with the exit back"
