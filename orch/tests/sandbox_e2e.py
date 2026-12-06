@@ -559,7 +559,7 @@ def stage_secrets(run: Run) -> None:
     run.secrets.extend([twin, side])
     secrets.put(twin, "tarit-e2e-twin", hosts=[host])
     secrets.put(side, "tarit-e2e-side", hosts=[side_host])
-    run.refused(409, "binding two secrets for one host", lambda: sbx.set_secrets([name, twin]))
+    run.refused(400, "binding two secrets for one host", lambda: sbx.set_secrets([name, twin]))
     run.check(sbx.secrets() == [name], "and the binding stays as it was", sbx.secrets())
 
     # A binding the running VM cannot take is rolled back: with the guest's
