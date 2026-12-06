@@ -2368,6 +2368,184 @@ async fn apply_create_egress(
     Ok(())
 }
 
+/// Give a fork child what its source has: egress policy and exit, and, when
+/// the source runs here, credentials and idle timeout; the environment,
+/// labels and recording policy; and the snapshot head. It runs before the
+/// fork commits, so a committed fork has all of it, and again for a child
+/// that exists but whose fork never committed: until then the child was never
+/// handed to anyone, so setting it again from the source changes nothing a
+/// caller chose. The policy and the exit decide what the child can reach and
+/// from which address, so either failing fails the fork.
+async fn inherit_fork_settings(
+    state: &AppState,
+    identity: &ApiIdentity,
+    source: &VmRecord,
+    source_is_local: bool,
+    child_id: Uuid,
+) -> Result<(), OrchError> {
+    let source_id = source.id;
+    inherit_source_egress(state, identity, source_id, child_id).await?;
+    if let (true, Some(source_owner)) = (source_is_local, source.owner_key.as_deref()) {
+        crate::egress_exits::inherit(state, source_id, source_owner, child_id, &identity.tenant)
+            .await?;
+        if let Err(error) = crate::idle::inherit_idle_timeout(
+            state,
+            source_id,
+            source_owner,
+            child_id,
+            &identity.tenant,
+        ) {
+            tracing::warn!(vm = %child_id, %error,
+                "fork child did not inherit its source's idle timeout");
+        }
+        if let Err(error) = crate::egress_proxy::inherit_credentials(
+            state,
+            source_id,
+            source_owner,
+            child_id,
+            &identity.tenant,
+        ) {
+            tracing::warn!(vm = %child_id, %error,
+                "fork child did not inherit its source's credentials");
+        }
+    }
+    // The environment, labels and recording come from the fleet when the
+    // source runs on another node.
+    if let Some(source_owner) = source.owner_key.as_deref() {
+        if let Err(error) =
+            crate::vm_env::inherit(state, source_id, source_owner, child_id, &identity.tenant).await
+        {
+            tracing::warn!(vm = %child_id, %error,
+                "fork child did not inherit its source's environment");
+        }
+        if let Err(error) =
+            crate::labels::inherit(state, source_id, source_owner, child_id, &identity.tenant).await
+        {
+            tracing::warn!(vm = %child_id, %error,
+                "fork child did not inherit its source's labels");
+        }
+        if let Err(error) =
+            crate::recordings::inherit(state, source_id, source_owner, child_id, &identity.tenant)
+        {
+            tracing::warn!(vm = %child_id, %error,
+                "fork child did not inherit its source's recording");
+        }
+    }
+    // The child descends from whatever snapshot its source did.
+    if source_is_local {
+        if let Some(head) = ops::snapshot_head_local(state, source)? {
+            ops::set_snapshot_head_local(state, child_id, &identity.tenant, Some(head));
+        }
+    }
+    Ok(())
+}
+
+/// Finish a fork whose child exists but which never committed: the child
+/// inherits its source's settings, then the fork commits. A child that
+/// cannot inherit them is removed: its network access would differ from what
+/// the fork promised. A child whose source was deleted meanwhile is kept with
+/// what it has, as before: nothing is left to inherit, and what it lacks
+/// fails closed (no policy reaches nothing, no binding sends no secret).
+async fn finish_interrupted_fork(
+    state: &AppState,
+    identity: &ApiIdentity,
+    operation: &ForkOperationRecord,
+    child: &VmRecord,
+) -> Result<(), OrchError> {
+    let source_id = operation.source_vm_id;
+    let inherited = async {
+        let owner = match cluster::resolve_owner(state, source_id).await {
+            Err(OrchError::NotFound(_)) => return Ok(false),
+            other => other?,
+        };
+        let (source, source_is_local) = match owner {
+            Owner::Local => match ops::get_local(state, source_id) {
+                Err(OrchError::NotFound(_)) => return Ok(false),
+                other => (other?, true),
+            },
+            Owner::Remote(rpc) => {
+                let peer = Arc::clone(&state.peer);
+                let request_identity = identity.clone();
+                let source = tokio::task::spawn_blocking(move || {
+                    peer.get_remote(&rpc, source_id, &request_identity)
+                })
+                .await
+                .map_err(|error| {
+                    OrchError::Internal(format!("fork source lookup join: {error}"))
+                })??;
+                (source, false)
+            }
+        };
+        inherit_fork_settings(state, identity, &source, source_is_local, child.id)
+            .await
+            .map(|()| true)
+    }
+    .await;
+    match inherited {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(vm = %child.id, source = %source_id,
+            "the source of an interrupted fork is gone; its child keeps none of its settings"),
+        Err(error) => {
+            if let Err(cleanup) = delete_owned_vm(state, identity, child.id).await {
+                tracing::error!(vm = %child.id, %cleanup,
+                    "failed to remove interrupted fork child that could not inherit its source's settings");
+            }
+            return Err(error);
+        }
+    }
+    commit_fork_operation(state, operation, child.created_at).await
+}
+
+/// After a restart, finish every fork this node was preparing whose child
+/// survived: the daemon died after the child started and before the fork
+/// committed, possibly before the child had its source's settings.
+pub(crate) async fn finish_interrupted_forks(state: &AppState) {
+    let children: Vec<VmRecord> = state
+        .vm_cache
+        .read()
+        .map(|cache| {
+            cache
+                .values()
+                .filter(|vm| vm.status == VmStatus::Running && vm.host_id == state.config.host_id)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for child in children {
+        let operation = match get_fork_operation(state, child.id).await {
+            Ok(Some(operation)) => operation,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(vm = %child.id, %error, "could not read the fork that made this VM");
+                continue;
+            }
+        };
+        if operation.status != ForkOperationStatus::Preparing
+            || operation.child_created_at.is_some()
+            || operation.target_host_id != state.config.host_id
+            || child.owner_key.as_deref() != Some(operation.owner_key.as_str())
+        {
+            continue;
+        }
+        // The fork acts for the tenant that owns the child, never as an admin.
+        let identity = ApiIdentity {
+            tenant: operation.owner_key.clone(),
+            role: crate::config::ApiRole::User,
+            max_vms: None,
+            api_key_id: child
+                .api_key_id
+                .clone()
+                .unwrap_or_else(|| "fork-recovery".into()),
+        };
+        match finish_interrupted_fork(state, &identity, &operation, &child).await {
+            Ok(()) => tracing::info!(vm = %child.id, source = %operation.source_vm_id,
+                "finished a fork interrupted by a restart"),
+            Err(error) => tracing::error!(vm = %child.id, source = %operation.source_vm_id, %error,
+                "could not finish a fork interrupted by a restart; its child was removed"),
+        }
+    }
+}
+
 pub(crate) async fn inherit_source_egress(
     state: &AppState,
     identity: &ApiIdentity,
@@ -3712,7 +3890,9 @@ async fn fork_vm(
                     // became durable but before it committed the operation.
                     // The pre-created operation plus global VM-id reservation
                     // proves this child belongs to this source-bound attempt.
-                    commit_fork_operation(&state, operation, child.created_at).await?;
+                    // It may also have died before the child inherited its
+                    // source's settings: finish that first, as the fork would.
+                    finish_interrupted_fork(&state, &identity, operation, &child).await?;
                 }
                 if matches!(
                     child.status,
@@ -3943,6 +4123,18 @@ async fn fork_vm(
             )
         };
         fork_phase_failpoint(child_id, "after_child").await;
+        // A committed fork has everything its source has: the commit below
+        // records that the inheritance finished.
+        if let Err(error) =
+            inherit_fork_settings(&state, &identity, &source, source_host.is_none(), child_id).await
+        {
+            if let Err(cleanup) = delete_owned_vm(&state, &identity, child_id).await {
+                tracing::error!(vm = %child_id, %cleanup,
+                    "failed to remove fork child that could not inherit its source's settings");
+            }
+            return Err(error);
+        }
+        fork_phase_failpoint(child_id, "after_inherit").await;
         let commit_started = Instant::now();
         commit_fork_operation(&state, &operation, child.created_at).await?;
         let operation_commit_us = elapsed_micros(commit_started);
@@ -3975,100 +4167,6 @@ async fn fork_vm(
             live_termination = ?metrics.live_snapshot.as_ref().map(|value| value.termination),
             "fork phase measurements"
         );
-        // A fork can reach exactly what its source could: inherit the
-        // source's egress policy, or remove the child rather than hand back a
-        // VM with different network access than the caller expects.
-        if let Err(error) = inherit_source_egress(&state, &identity, source_id, child_id).await {
-            if let Err(cleanup) = delete_owned_vm(&state, &identity, child_id).await {
-                tracing::error!(vm = %child_id, %cleanup,
-                    "failed to remove fork child whose egress policy could not be inherited");
-            }
-            return Err(error);
-        }
-        // The child also keeps the source's idle timeout. Both policies are
-        // on this node only when the source runs here; a fork from another
-        // node starts without one.
-        if let (None, Some(source_owner)) = (&source_host, source.owner_key.as_deref()) {
-            if let Err(error) = crate::idle::inherit_idle_timeout(
-                &state,
-                source_id,
-                source_owner,
-                child_id,
-                &identity.tenant,
-            ) {
-                tracing::warn!(vm = %child_id, %error,
-                    "fork child did not inherit its source's idle timeout");
-            }
-            if let Err(error) = crate::egress_proxy::inherit_credentials(
-                &state,
-                source_id,
-                source_owner,
-                child_id,
-                &identity.tenant,
-            ) {
-                tracing::warn!(vm = %child_id, %error,
-                    "fork child did not inherit its source's credentials");
-            }
-            if let Err(error) = crate::egress_exits::inherit(
-                &state,
-                source_id,
-                source_owner,
-                child_id,
-                &identity.tenant,
-            )
-            .await
-            {
-                tracing::warn!(vm = %child_id, %error,
-                    "fork child did not inherit its source's egress exit");
-            }
-        }
-        // The environment comes from the fleet when the source runs on
-        // another node.
-        if let Some(source_owner) = source.owner_key.as_deref() {
-            if let Err(error) = crate::vm_env::inherit(
-                &state,
-                source_id,
-                source_owner,
-                child_id,
-                &identity.tenant,
-            )
-            .await
-            {
-                tracing::warn!(vm = %child_id, %error,
-                    "fork child did not inherit its source's environment");
-            }
-        }
-        // Labels come from the fleet when the source runs on another node.
-        if let Some(source_owner) = source.owner_key.as_deref() {
-            if let Err(error) = crate::labels::inherit(
-                &state,
-                source_id,
-                source_owner,
-                child_id,
-                &identity.tenant,
-            )
-            .await
-            {
-                tracing::warn!(vm = %child_id, %error,
-                    "fork child did not inherit its source's labels");
-            }
-            if let Err(error) = crate::recordings::inherit(
-                &state,
-                source_id,
-                source_owner,
-                child_id,
-                &identity.tenant,
-            ) {
-                tracing::warn!(vm = %child_id, %error,
-                    "fork child did not inherit its source's recording");
-            }
-        }
-        // The child descends from whatever snapshot its source did.
-        if source_host.is_none() {
-            if let Some(head) = ops::snapshot_head_local(&state, &source)? {
-                ops::set_snapshot_head_local(&state, child_id, &identity.tenant, Some(head));
-            }
-        }
         audit::record(
             &state,
             &identity,

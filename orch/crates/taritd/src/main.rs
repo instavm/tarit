@@ -1002,6 +1002,10 @@ async fn run_server(
         shutdown_rx.clone(),
     );
     let vm_exit_reconciler = spawn_vm_exit_reconciler(state.clone(), shutdown_rx.clone());
+    {
+        let state = state.clone();
+        tokio::spawn(async move { api::finish_interrupted_forks(&state).await });
+    }
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
     let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
     egress_exits::load(&state).context("load stored egress exits")?;
