@@ -44,6 +44,9 @@ SOCKET_ROOT="${TARIT_TEST_SOCKET_ROOT:-/tmp}"
 ENABLE_NET="${TARIT_TEST_ENABLE_NET:-0}"
 PORT="${SANDBOX_E2E_PORT:-}"
 KEY="sandbox-e2e-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+# Two ordinary tenants besides the admin key, for the cross-tenant stage.
+TENANT_A_KEY="sandbox-e2e-a-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+TENANT_B_KEY="sandbox-e2e-b-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -140,6 +143,7 @@ chmod 0444 "$STAGED_ROOTFS"
 echo "== start taritd on $BASE_URL (net=$ENABLE_NET${UPLINK:+ uplink=$UPLINK})"
 SERVER_ENV=(
   "TARIT_API_KEY=$KEY"
+  "TARIT_API_KEYS=$TENANT_A_KEY:e2e-tenant-a:user,$TENANT_B_KEY:e2e-tenant-b:user"
   "TARIT_LISTEN=127.0.0.1:$PORT"
   "TARIT_VMM_BIN=$VMM"
   "TARIT_KERNEL=$KERNEL"
@@ -151,7 +155,8 @@ SERVER_ENV=(
   "TARIT_IMAGES_DIR=$DIR/images"
   "TARIT_CONFIG=$DIR/none.toml"
   "TARIT_WARM_POOL=0"
-  "TARIT_MAX_VMS=16"
+  # A fork of sixteen and its source.
+  "TARIT_MAX_VMS=20"
   "TARIT_REAP_ON_SHUTDOWN=true"
   "TARIT_PRODUCTION=0"
   "TARIT_USAGE_METER_INTERVAL_SECS=2"
@@ -188,7 +193,7 @@ echo "== run sandbox_e2e.py"
 ARGS=()
 [ "$ENABLE_NET" != 1 ] || ARGS+=(--net)
 ARGS+=("$@")
-export TARIT_URL="$BASE_URL" TARIT_API_KEY="$KEY"
+export TARIT_URL="$BASE_URL" TARIT_API_KEY="$KEY" SANDBOX_E2E_TENANT_KEYS="$TENANT_A_KEY,$TENANT_B_KEY"
 # Root-owned bytecode in the checkout would get in the way of later builds.
 export PYTHONDONTWRITEBYTECODE=1
 SCRIPT="$ROOT/orch/tests/sandbox_e2e.py"

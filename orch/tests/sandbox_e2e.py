@@ -1209,6 +1209,224 @@ def stage_volumes(run: Run) -> None:
     run.check(run.vm_count() == before, "leaves no sandbox behind")
 
 
+def guest_fetch(sandbox: Sandbox, url: str) -> Any:
+    return sandbox.run(f"curl -sS --max-time 20 -H 'X-Tarit-E2e: from-guest' {url}", timeout=40)
+
+
+def stage_rotation(run: Run) -> None:
+    """Rotate a bound secret while the guest uses it, while the VM forks and while it hibernates.
+
+    The proxy redacts only a secret's current value in what comes back. A
+    request sent with an older value and answered after a rotation would show
+    that value to the guest in clear, so every value is looked for in what
+    the guest received.
+    """
+    url = run.args.echo_url
+    host = urlsplit(url).hostname or ""
+    secrets = Secrets(client=run.client)
+    name = f"e2e-rot-{uuid.uuid4().hex[:8]}"
+    prefix = f"tarit-rot-{uuid.uuid4().hex[:6]}-"
+    values: list[str] = []
+    lock = threading.Lock()
+
+    def rotate(number: int) -> None:
+        value = f"{prefix}{number:03d}"
+        with lock:
+            values.append(value)
+        secrets.put(name, value, hosts=[host], header="X-Tarit-E2e", format="tok {value}")
+
+    def rotate_many(first: int, count: int) -> None:
+        for number in range(first, first + count):
+            rotate(number)
+            time.sleep(0.2)
+
+    run.secrets.append(name)
+    rotate(0)
+    sbx = run.sandbox(secrets=[name], egress=[f"{host}:443"])
+    run.need(
+        wait_for(lambda: f"tok {REDACTED}" in guest_fetch(sbx, url).stdout, 20),
+        "the guest uses the secret through the proxy",
+    )
+    loop = (
+        "setsid sh -c 'while [ ! -e /tmp/rot.stop ]; do "
+        f"curl -sS --max-time 10 -H \"X-Tarit-E2e: from-guest\" {url}; echo; echo ===; done' "
+        "> /tmp/rot.log 2>&1 < /dev/null &"
+    )
+    run.need(sbx.run(loop).ok, "the guest calls the host in a loop")
+
+    rotate_many(1, 15)
+    rotations = threading.Thread(target=rotate_many, args=(100, 10))
+    rotations.start()
+    child = sbx.fork()
+    rotations.join()
+    run.adopt(child)
+    rotations = threading.Thread(target=rotate_many, args=(200, 10))
+    rotations.start()
+    sbx.hibernate()
+    rotations.join()
+    rotate(300)
+    run.check(sbx.run("true").ok, "the source wakes after rotating while it hibernated")
+    time.sleep(5)
+
+    for sandbox, label in ((sbx, "source"), (child, "fork")):
+        sandbox.run("touch /tmp/rot.stop")
+        time.sleep(1)
+        log = sandbox.run("cat /tmp/rot.log").stdout
+        asks = log.count("===")
+        leaked = sorted(value for value in values if value in log)
+        run.check(asks >= 10, f"the {label} kept calling the host through the rotations", asks)
+        run.check(not leaked, f"the {label} never saw a value of the secret, old or new", leaked[:3])
+        run.check(f"tok {REDACTED}" in log, f"and its requests carried the secret", log[:300])
+        run.check(
+            wait_for(lambda: f"tok {REDACTED}" in guest_fetch(sandbox, url).stdout, 20),
+            f"the {label} sends the last value once the rotations stop",
+        )
+    run.check(child.secrets() == [name], "the fork kept the binding through the rotations", child.secrets())
+
+
+def stage_tenants(run: Run) -> None:
+    """Two tenants allow the same host and bind secrets of the same name for it.
+
+    Each tenant's secret has its own header format, so a request carrying the
+    other tenant's secret shows the other prefix even though the value itself
+    is redacted.
+    """
+    keys = [key for key in os.environ.get("SANDBOX_E2E_TENANT_KEYS", "").split(",") if key]
+    run.need(len(keys) == 2, "two tenant keys are configured in SANDBOX_E2E_TENANT_KEYS", len(keys))
+    url = run.args.echo_url
+    host = urlsplit(url).hostname or ""
+    name = f"e2e-shared-{uuid.uuid4().hex[:8]}"
+    prefixes = ("a-tok", "b-tok")
+    clients = [TaritClient(run.args.url, key) for key in keys]
+    vaults = [Secrets(client=client) for client in clients]
+    sandboxes: list[Sandbox] = []
+    try:
+        for vault, prefix in zip(vaults, prefixes):
+            vault.put(name, f"tarit-{prefix}-{uuid.uuid4().hex}", hosts=[host], header="X-Tarit-E2e",
+                      format=prefix + " {value}")
+        for client in clients:
+            options: dict[str, Any] = {"secrets": [name], "egress": [f"{host}:443"]}
+            if run.args.image is not None:
+                options["image"] = run.args.image
+            sandboxes.append(Sandbox.create(client=client, **options))
+        for sandbox, own, other in ((sandboxes[0], *prefixes), (sandboxes[1], *reversed(prefixes))):
+            body = guest_fetch(sandbox, url).stdout
+            run.check(f"{own} {REDACTED}" in body, f"a {own[0]} sandbox sends its own tenant's secret", body[:300])
+            run.check(other not in body, "and never the other tenant's", body[:300])
+            run.check("tarit-" not in body.replace(REDACTED, ""), "and sees no value", body[:300])
+
+        first, second = sandboxes
+        foreign = clients[1].raw.get_httpx_client()
+        run.check(foreign.get(f"/v1/vms/{first.id}").status_code in (403, 404),
+                  "a tenant cannot read the other's sandbox")
+        run.check(foreign.post(f"/v1/vms/{first.id}/exec", json={"command": "true"}).status_code in (403, 404),
+                  "nor run a command in it")
+        run.check(foreign.get(f"/v1/vms/{first.id}/secrets").status_code in (403, 404),
+                  "nor read its secret binding")
+
+        first.set_egress([])
+        status = first.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {url}").stdout.strip()
+        run.check(status in ("403", "000"), "one tenant closing the host shuts out only its sandbox", status)
+        run.check(f"b-tok {REDACTED}" in guest_fetch(second, url).stdout,
+                  "while the other tenant's sandbox still reaches it with its secret")
+        vaults[0].delete(name)
+        run.check(
+            wait_for(lambda: f"b-tok {REDACTED}" in guest_fetch(second, url).stdout, 15),
+            "and deleting one tenant's secret leaves the other's of the same name in use",
+        )
+    finally:
+        for sandbox in sandboxes:
+            try:
+                sandbox.delete()
+            except Exception as error:  # noqa: BLE001 - report and keep cleaning
+                print(f"  warning: could not delete sandbox {sandbox.id}: {error}", flush=True)
+        for client in clients:
+            client.raw.get_httpx_client().delete(f"/v1/secrets/{name}")
+            client.close()
+
+
+def snat_rules() -> str:
+    return subprocess.run(
+        ["nft", "list", "chain", "ip", "taritd_nat", "post"], capture_output=True, text=True, check=False
+    ).stdout
+
+
+def guest_address(sandbox: Sandbox) -> str:
+    return sandbox.run("ip -4 -o addr show dev eth0 | awk '{split($4, a, \"/\"); print a[1]}'").stdout.strip()
+
+
+def stage_races(run: Run) -> None:
+    """A fork of sixteen on a named exit, and wakes racing deletes."""
+    http = run.client.raw.get_httpx_client()
+    exits = http.get("/v1/egress-exits").json()["exits"]
+    run.need(bool(exits), "the node lists its egress exits", exits)
+    name, address = exits[-1]["name"], exits[-1]["address"]
+    host = run.args.egress_host
+    source = run.sandbox(egress=[f"{host}:443"], egress_exit=name)
+    children = source.fork_many(16)
+    run.adopt(*children)
+    run.check(len(children) == 16, "a fork of sixteen starts sixteen children", len(children))
+    run.check(all(child.egress_exit() == name for child in children), "every child is on the source's exit")
+    can_read_nft = os.geteuid() == 0 and shutil.which("nft") is not None
+    addresses = {child.id: guest_address(child) for child in children}
+    run.check(len(set(addresses.values())) == 16, "each child has its own address", sorted(addresses.values()))
+    if can_read_nft:
+        rules = snat_rules()
+        missing = [ip for ip in addresses.values() if not any(
+            f"saddr {ip} " in line and f"snat to {address}" in line for line in rules.splitlines())]
+        run.check(not missing, f"each child's traffic is SNATed to {address}", missing[:4])
+    uplink = os.environ.get("SANDBOX_E2E_UPLINK", "")
+    resolved = next(iter(source.egress().rules[0].addresses), "")
+    if uplink and resolved and shutil.which("tcpdump"):
+        def connect_all() -> None:
+            for child in children:
+                child.run(f"timeout 3 bash -c 'exec 3<>/dev/tcp/{resolved}/443' || true", timeout=15)
+        sources = {syn[0] for syn in outgoing_syns(uplink, connect_all) if syn[1] == resolved}
+        run.check(sources == {address}, f"and every child's packets leave from {address}", sorted(sources))
+    for child in children:
+        child.delete()
+        run.sandboxes.remove(child)
+    if can_read_nft:
+        rules = snat_rules()
+        left = [ip for ip in addresses.values() if f"saddr {ip} " in rules]
+        run.check(not left, "deleting the children removes every one of their rules", left[:4])
+        run.check(f"saddr {guest_address(source)} " in rules, "and keeps the source's")
+
+    before = run.vm_count()
+    for attempt in range(6):
+        sbx = run.sandbox()
+        sbx.hibernate()
+        outcome: dict[str, object] = {}
+
+        def wake() -> None:
+            try:
+                outcome["exec"] = sbx.run("echo up").stdout
+            except TaritApiError as error:
+                outcome["exec"] = error.status_code
+
+        def remove() -> None:
+            time.sleep(0.05 * attempt)
+            try:
+                sbx.delete()
+                outcome["delete"] = 204
+            except TaritApiError as error:
+                outcome["delete"] = error.status_code
+
+        threads = [threading.Thread(target=wake), threading.Thread(target=remove)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=200)
+        run.check(outcome.get("delete") == 204, f"race {attempt}: the delete succeeds", outcome)
+        run.check(outcome.get("exec") in ("up\n", 404, 409, 410), f"race {attempt}: the wake ends cleanly", outcome)
+        run.sandboxes.remove(sbx)
+        gone = http.get(f"/v1/vms/{sbx.id}").status_code
+        run.check(gone == 404, f"race {attempt}: the sandbox is gone", gone)
+        leftover = subprocess.run(["pgrep", "-f", str(sbx.id)], capture_output=True, text=True).stdout.split()
+        run.check(not leftover, f"race {attempt}: no VMM process of it is left", leftover)
+    run.check(run.vm_count() == before, "the races leave no sandbox behind", run.vm_count())
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "processes": stage_processes,
@@ -1226,8 +1444,11 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "egress": stage_egress,
     "secrets": stage_secrets,
     "exits": stage_exits,
+    "rotation": stage_rotation,
+    "tenants": stage_tenants,
+    "races": stage_races,
 }
-NET_STAGES = ("egress", "secrets", "exits")
+NET_STAGES = ("egress", "secrets", "exits", "rotation", "tenants", "races")
 
 
 def cleanup(run: Run) -> None:
