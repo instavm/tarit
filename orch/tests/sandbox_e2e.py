@@ -1403,6 +1403,7 @@ def stage_races(run: Run) -> None:
                 outcome["exec"] = sbx.run("echo up").stdout
             except TaritApiError as error:
                 outcome["exec"] = error.status_code
+                outcome["exec_error"] = str(error)
 
         def remove() -> None:
             time.sleep(0.05 * attempt)
@@ -1418,7 +1419,9 @@ def stage_races(run: Run) -> None:
         for thread in threads:
             thread.join(timeout=200)
         run.check(outcome.get("delete") == 204, f"race {attempt}: the delete succeeds", outcome)
-        run.check(outcome.get("exec") in ("up\n", 404, 409, 410), f"race {attempt}: the wake ends cleanly", outcome)
+        # Woken before the delete, or told the sandbox is gone: never a
+        # retry hint for a sandbox that no longer exists.
+        run.check(outcome.get("exec") in ("up\n", 404), f"race {attempt}: the wake ends cleanly", outcome)
         run.sandboxes.remove(sbx)
         gone = http.get(f"/v1/vms/{sbx.id}").status_code
         run.check(gone == 404, f"race {attempt}: the sandbox is gone", gone)
