@@ -30,7 +30,8 @@ ECHO_URL="${E2E_ECHO_URL:-https://httpbin.org/headers}"
 ECHO_HOST=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname)' "$ECHO_URL")
 SOCKET_ROOT="${TARIT_TEST_SOCKET_ROOT:-/tmp}"
 KEY="crash-points-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
-PHASES="${E2E_FORK_PHASES:-after_claim after_snapshot after_localize after_bind after_child after_commit}"
+# after_localize and after_bind are on the cross-node path only.
+PHASES="${E2E_FORK_PHASES:-after_claim after_snapshot after_child after_inherit after_commit}"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || fail "run as root"
@@ -97,7 +98,26 @@ status_of() { tail -n1 <<<"$1"; }
 body_of() { sed '$d' <<<"$1"; }
 json() { python3 -c "import json, sys; print(eval(sys.argv[1], {}, {'d': json.load(sys.stdin)}))" "$1"; }
 exec_in() { api POST "/v1/vms/$1/exec" "$(python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1], "timeout_ms": 20000}))' "$2")"; }
-vm_status() { body_of "$(api GET "/v1/vms/$1")" | json "d.get('status')" 2>/dev/null || echo gone; }
+vm_status() {
+  local out
+  out=$(api GET "/v1/vms/$1")
+  case "$(status_of "$out")" in
+    200) body_of "$out" | json "d.get('status')" ;;
+    404) echo gone ;;
+    *) echo "http-$(status_of "$out"):$(body_of "$out" | head -c 200)" ;;
+  esac
+}
+# What a VM inherits from its source, as one line to compare.
+settings() {
+  local vm=$1
+  printf 'exit=%s policy=%s secrets=%s idle=%s' \
+    "$(body_of "$(api GET "/v1/vms/$vm/egress-exit")" | json "d.get('exit')")" \
+    "$(body_of "$(api GET "/v1/vms/$vm/egress-policy")" | json "sorted(d.get('allowlist', []))")" \
+    "$(body_of "$(api GET "/v1/vms/$vm/secrets")" | json "sorted(d.get('secrets', []))")" \
+    "$(body_of "$(api GET "/v1/vms/$vm/idle-policy")" | json "d.get('idle_timeout_secs')")"
+}
+guest_ip() { body_of "$(exec_in "$1" "ip -4 -o addr show dev eth0 | awk '{split(\$4, a, \"/\"); print a[1]}'")" | json "d.get('stdout', '').strip()"; }
+nat_of() { nft list chain ip taritd_nat post 2>/dev/null | grep "saddr $1 " | sed 's/^[[:space:]]*//;s/ comment.*//'; }
 wait_running() {
   for _ in $(seq 1 150); do [ "$(vm_status "$1")" = running ] && return 0; sleep 0.2; done
   return 1
@@ -156,6 +176,14 @@ created=$(api POST /v1/vms "{\"egress\":{\"allowlist\":[\"$ECHO_HOST:443\"]},\"e
 SOURCE=$(body_of "$created" | json "d['id']")
 wait_running "$SOURCE" || fail "the source did not start"
 exec_in "$SOURCE" "echo marker-\$(hostname) > /root/marker && sync" >/dev/null
+api PUT "/v1/vms/$SOURCE/idle-policy" '{"idle_timeout_secs":3600}' >/dev/null
+for name in crash-a crash-b; do
+  put=$(api PUT "/v1/secrets/$name" "{\"value\":\"tarit-$name-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')\",\"hosts\":[\"$name.example.com\"]}")
+  [ "$(status_of "$put")" = 200 ] || fail "store $name: $put"
+done
+bound=$(api PUT "/v1/vms/$SOURCE/secrets" '{"secrets":["crash-a"]}')
+[ "$(status_of "$bound")" = 200 ] || fail "bind crash-a: $bound"
+echo "   source settings: $(settings "$SOURCE")"
 stop_taritd
 
 for phase in $PHASES; do
@@ -185,8 +213,12 @@ for phase in $PHASES; do
       check ok "the child exists whole (running)"
       got=$(exec_in "$child" "cat /root/marker")
       [ "$(status_of "$got")" = 200 ] && check ok "and takes commands" || check fail "and takes commands" "$got"
-      ex=$(body_of "$(api GET "/v1/vms/$child/egress-exit")" | json "d.get('exit')")
-      [ "$ex" = second ] && check ok "on the source's exit" || check fail "on the source's exit" "$ex"
+      want=$(settings "$SOURCE"); got=$(settings "$child")
+      [ "$got" = "$want" ] && check ok "with everything its source has ($got)" ||
+        check fail "with everything its source has" "child: $got; source: $want"
+      nat=$(nat_of "$(guest_ip "$child")")
+      grep -q "snat to $EXIT" <<<"$nat" && check ok "and its traffic SNATed to the exit" ||
+        check fail "and its traffic SNATed to the exit" "${nat:-no rule}"
       api DELETE "/v1/vms/$child" >/dev/null ;;
     gone) check ok "the child does not exist" ;;
     *) check fail "the child exists whole or not at all" "$state" ;;
@@ -198,12 +230,6 @@ done
 
 echo "== taritd killed while a secret binding is being set up"
 start_taritd || fail "taritd did not start"
-for name in crash-a crash-b; do
-  put=$(api PUT "/v1/secrets/$name" "{\"value\":\"tarit-$name-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')\",\"hosts\":[\"$name.example.com\"]}")
-  [ "$(status_of "$put")" = 200 ] || fail "store $name: $put"
-done
-bound=$(api PUT "/v1/vms/$SOURCE/secrets" '{"secrets":["crash-a"]}')
-[ "$(status_of "$bound")" = 200 ] || fail "bind crash-a: $bound"
 held=$(exec_in "$SOURCE" "mkfifo /etc/hosts.tarit-tmp")
 [ "$(status_of "$held")" = 200 ] || fail "hold setup open: $held"
 ( api PUT "/v1/vms/$SOURCE/secrets" '{"secrets":["crash-a","crash-b"]}' >"$DIR/bind.out" 2>&1 || true ) &
