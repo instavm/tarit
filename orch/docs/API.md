@@ -1436,7 +1436,9 @@ that received it, the one whose secrets were named: it is never placed on a
 peer, so it waits for room there and then gets `429`, and one whose volumes
 are on another host gets `409`. A binding change that cannot be applied to a
 running VM leaves its previous bindings in place. Two secrets bound to one VM
-never share a host: a binding or a secret change that would do so gets `409`. A VM whose network was set up by a taritd
+never share a host: a binding that names two such secrets gets `400`, and a
+secret change that would give a bound secret another bound secret's host gets
+`409`. A VM whose network was set up by a taritd
 from before the egress proxy gets `409` until it is hibernated and resumed.
 
 ### `GET /v1/cluster`
