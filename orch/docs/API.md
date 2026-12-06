@@ -1520,7 +1520,12 @@ key is sealed the same way, so every taritd on the node issues certificates
 the node's guests already trust.
 
 Limits: secrets and bindings live on the node that stores them, and requests
-for a VM on another node get `409`. A VM whose network was set up by a taritd
+for a VM on another node get `409`. A create with `secrets` runs on the node
+that received it, the one whose secrets were named: it is never placed on a
+peer, so it waits for room there and then gets `429`, and one whose volumes
+are on another host gets `409`. A binding change that cannot be applied to a
+running VM leaves its previous bindings in place. Two secrets bound to one VM
+never share a host: a binding or a secret change that would do so gets `409`. A VM whose network was set up by a taritd
 from before the egress proxy gets `409` until it is hibernated and resumed.
 
 ### Egress exits: `/v1/egress-exits` and `/v1/vms/{id}/egress-exit`

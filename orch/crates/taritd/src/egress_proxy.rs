@@ -72,7 +72,7 @@ const DROPPED_HEADERS: &[&str] = &[
 ];
 
 /// Host name to the secret that is sent to it.
-type Routes = BTreeMap<String, String>;
+pub(crate) type Routes = BTreeMap<String, String>;
 
 #[derive(Default)]
 pub(crate) struct EgressProxy {
@@ -152,6 +152,11 @@ impl EgressProxy {
                 // connects from the host, past the TAP's guards.
                 denied: crate::net::denied_egress_destinations(&state.config.deny_egress_cidrs),
             }))
+            // Bodies arrive as sent, so a compressed one is refused rather
+            // than decoded by a client feature enabled elsewhere.
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .read_timeout(UPSTREAM_READ_TIMEOUT)
             .http1_only();
@@ -169,6 +174,13 @@ impl EgressProxy {
     /// secrets. Errors are for the caller that just changed the binding.
     pub(crate) async fn reconcile_vm(&self, state: &AppState, id: Uuid) -> Result<(), OrchError> {
         let _gate = self.gate.lock().await;
+        // A caller waiting on this change gets a real attempt, not the
+        // background retry delay left by an earlier failure.
+        if let Ok(mut vms) = self.vms.lock() {
+            if let Some(entry) = vms.get_mut(&id) {
+                entry.retry_at = None;
+            }
+        }
         let desired = desired_for(state, id)?;
         self.reconcile_one(state, id, desired).await
     }
@@ -382,6 +394,7 @@ pub(crate) fn inherit_credentials(
     if source_owner != child_owner {
         return Ok(());
     }
+    let child = crate::ops::get_local(state, child_id)?;
     let store = state
         .store
         .lock()
@@ -391,7 +404,13 @@ pub(crate) fn inherit_credentials(
         .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
     if !names.is_empty() {
         store
-            .set_vm_credentials(child_owner, child_id, &names, tarit_types::Timestamp::now())
+            .set_vm_credentials(
+                child_owner,
+                child_id,
+                child.created_at,
+                &names,
+                tarit_types::Timestamp::now(),
+            )
             .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
         state.egress_proxy.secrets_changed();
     }
@@ -417,21 +436,34 @@ fn desired_for(state: &AppState, id: Uuid) -> Result<Routes, OrchError> {
 
 /// Hosts of the named secrets that still exist. A deleted secret's hosts are
 /// no longer served.
-fn routes_for(state: &AppState, owner: &str, names: &[String]) -> Result<Routes, OrchError> {
+pub(crate) fn routes_for(
+    state: &AppState,
+    owner: &str,
+    names: &[String],
+) -> Result<Routes, OrchError> {
     let store = state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
     let mut routes = Routes::new();
+    let mut ambiguous = std::collections::BTreeSet::new();
     for name in names {
         let secret = store
             .get_secret(owner, name)
             .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
         if let Some(secret) = secret {
             for host in secret.spec.hosts {
-                routes.entry(host).or_insert_with(|| name.clone());
+                if routes.insert(host.clone(), name.clone()).is_some() {
+                    ambiguous.insert(host);
+                }
             }
         }
+    }
+    // Writes refuse two secrets for one host. Should a VM still have that,
+    // its host is served by neither rather than by an arbitrary one.
+    for host in ambiguous {
+        tracing::warn!(%host, "two bound secrets name one host; the proxy serves neither");
+        routes.remove(&host);
     }
     Ok(routes)
 }
@@ -1037,19 +1069,20 @@ async fn handle(
             );
         }
     };
-    let needle = Arc::new(value);
-    let status = response.status();
-    let mut headers = forwardable_headers(response.headers());
-    redact_headers(&mut headers, &needle);
     // The request asked for identity. A compressed body would carry the
-    // secret past redaction, so one that comes anyway is not passed on.
-    if !inspectable(&headers) {
+    // secret past redaction, so one that comes anyway is not passed on. The
+    // upstream's own headers decide, before any are filtered.
+    if !inspectable(response.headers()) {
         tracing::info!(vm = %context.vm_id, %host, "egress proxy refused an encoded response");
         return refusal(
             StatusCode::BAD_GATEWAY,
             &format!("{host} sent an encoded response the proxy cannot check for the secret"),
         );
     }
+    let needle = Arc::new(value);
+    let status = response.status();
+    let mut headers = forwardable_headers(response.headers());
+    redact_headers(&mut headers, &needle);
     let stream = response.bytes_stream();
     // Redaction can change the length; the body is sent without one.
     if !head_request {
@@ -1106,16 +1139,22 @@ fn upstream_headers(guest: &HeaderMap, name: HeaderName, value: HeaderValue) -> 
     headers
 }
 
-/// Whether a response body can be searched for the secret as it is.
+/// Whether a response body, as the upstream sent it, can be searched for the
+/// secret: no content coding but identity, and no transfer coding but
+/// chunked, which the HTTP client removes.
 fn inspectable(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(hyper::header::CONTENT_ENCODING)
-        .iter()
-        .all(|encoding| {
-            encoding
-                .to_str()
-                .is_ok_and(|encoding| encoding.trim().eq_ignore_ascii_case("identity"))
+    let codings = |name, allowed: &[&str]| {
+        headers.get_all(name).iter().all(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .all(|coding| allowed.iter().any(|ok| coding.eq_ignore_ascii_case(ok)))
+            })
         })
+    };
+    codings(hyper::header::CONTENT_ENCODING, &["identity"])
+        && codings(hyper::header::TRANSFER_ENCODING, &["chunked", "identity"])
 }
 
 /// The upstream URL for `host`, only if the parsed URL still names that DNS
@@ -1368,6 +1407,15 @@ mod tests {
         assert!(!with(&["gzip"]));
         assert!(!with(&["br"]));
         assert!(!with(&["identity", "gzip"]));
+        assert!(!with(&["identity, gzip"]));
+        let transfer = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("transfer-encoding", HeaderValue::from_static(value));
+            inspectable(&headers)
+        };
+        assert!(transfer("chunked"));
+        assert!(!transfer("gzip, chunked"));
+        assert!(!transfer("deflate"));
     }
 
     #[test]
