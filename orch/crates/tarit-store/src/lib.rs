@@ -1788,6 +1788,24 @@ impl Store {
             }
             None => (1, now),
         };
+        // One secret per host on a VM: new hosts must not be another secret's
+        // on any VM this one is bound to.
+        for (vm_id, bound) in self.bindings_of(owner_key)? {
+            if !bound.iter().any(|bound| bound == name) {
+                continue;
+            }
+            for other in bound.iter().filter(|other| *other != name) {
+                let Some(other_hosts) = self.secret_hosts(owner_key, other)? else {
+                    continue;
+                };
+                if let Some(host) = spec.hosts.iter().find(|host| other_hosts.contains(host)) {
+                    return Err(StoreError::Conflict(format!(
+                        "secret {name:?} would share host {host:?} with secret {other:?}, \
+                         which VM {vm_id} is also bound to"
+                    )));
+                }
+            }
+        }
         let sealed = seal(version).map_err(StoreError::Conflict)?;
         let hosts_json = serde_json::to_string(&spec.hosts)
             .map_err(|error| StoreError::Conflict(format!("encode secret hosts: {error}")))?;
@@ -1886,20 +1904,79 @@ impl Store {
         }
     }
 
-    /// Replace the secrets bound to a VM. An empty list removes the row.
+    /// The host list of one secret, if it exists.
+    fn secret_hosts(&self, owner_key: &str, name: &str) -> Result<Option<Vec<String>>, StoreError> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT hosts_json FROM secrets WHERE owner_key = ?1 AND name = ?2",
+                params![owner_key, name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        json.map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode secret hosts: {error}")))
+        })
+        .transpose()
+    }
+
+    /// Every VM of a tenant with bound secrets, and their names.
+    fn bindings_of(&self, owner_key: &str) -> Result<Vec<(Uuid, Vec<String>)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id, secrets_json FROM vm_credentials WHERE owner_key = ?1")?;
+        let rows = statement.query_map(params![owner_key], |row| {
+            let vm_id: String = row.get(0)?;
+            Ok((parse_uuid_col(&vm_id, 0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (vm_id, json) = row?;
+            let names = serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode VM credentials: {error}")))?;
+            Ok((vm_id, names))
+        })
+        .collect()
+    }
+
+    /// Replace the secrets bound to one VM incarnation: the tenant's VM with
+    /// this id and creation time, while it has not stopped. An empty list
+    /// removes the row. Refused with `Conflict` when two of the secrets share
+    /// a host, and `NotFound` when the VM is not that incarnation any more,
+    /// so a write that lost a race with deletion leaves nothing behind.
     pub fn set_vm_credentials(
         &self,
         owner_key: &str,
         vm_id: Uuid,
+        vm_created_at: Timestamp,
         secrets: &[String],
         now: Timestamp,
     ) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
         if secrets.is_empty() {
             self.conn.execute(
                 "DELETE FROM vm_credentials WHERE vm_id = ?1 AND owner_key = ?2",
                 params![vm_id.to_string(), owner_key],
             )?;
+            tx.commit()?;
             return Ok(());
+        }
+        let current = self.get_vm(vm_id)?;
+        if current.owner_key.as_deref() != Some(owner_key)
+            || current.created_at != vm_created_at
+            || matches!(current.status, VmStatus::Stopped | VmStatus::Error)
+        {
+            return Err(StoreError::NotFound);
+        }
+        let mut hosts = std::collections::BTreeMap::<String, &str>::new();
+        for name in secrets {
+            for host in self.secret_hosts(owner_key, name)?.unwrap_or_default() {
+                if let Some(other) = hosts.insert(host.clone(), name) {
+                    return Err(StoreError::Conflict(format!(
+                        "secrets {other:?} and {name:?} are both for host {host:?}; bind one of them"
+                    )));
+                }
+            }
         }
         let json = serde_json::to_string(secrets)
             .map_err(|error| StoreError::Conflict(format!("encode VM credentials: {error}")))?;
@@ -1923,6 +2000,7 @@ impl Store {
                secrets_json = excluded.secrets_json, updated_at = excluded.updated_at",
             params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -6984,11 +7062,14 @@ mod tests {
     #[test]
     fn vm_credentials_belong_to_one_tenant_and_go_with_the_vm() {
         let store = Store::open(":memory:").unwrap();
-        let vm = Uuid::new_v4();
+        let mut record = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&record).unwrap();
+        let vm = record.id;
+        let born = record.created_at;
         let now = Timestamp::now();
         assert!(store.get_vm_credentials("tenant-a", vm).unwrap().is_empty());
         store
-            .set_vm_credentials("tenant-a", vm, &["llm".into(), "git".into()], now)
+            .set_vm_credentials("tenant-a", vm, born, &["llm".into(), "git".into()], now)
             .unwrap();
         assert_eq!(
             store.get_vm_credentials("tenant-a", vm).unwrap(),
@@ -6996,12 +7077,94 @@ mod tests {
         );
         assert!(store.get_vm_credentials("tenant-b", vm).unwrap().is_empty());
         assert!(matches!(
-            store.set_vm_credentials("tenant-b", vm, &["x".into()], now),
-            Err(StoreError::Conflict(_))
+            store.set_vm_credentials("tenant-b", vm, born, &["x".into()], now),
+            Err(StoreError::NotFound)
+        ));
+        // Another incarnation with the same id is not this one.
+        let earlier = born - time::SignedDuration::days(1);
+        assert!(matches!(
+            store.set_vm_credentials("tenant-a", vm, earlier, &["x".into()], now),
+            Err(StoreError::NotFound)
         ));
         assert_eq!(store.list_vm_credentials().unwrap().len(), 1);
-        store.set_vm_credentials("tenant-a", vm, &[], now).unwrap();
+        store
+            .set_vm_credentials("tenant-a", vm, born, &[], now)
+            .unwrap();
         assert!(store.list_vm_credentials().unwrap().is_empty());
+        // A write that lost a race with the stop leaves nothing behind.
+        record.status = VmStatus::Stopped;
+        record.revision += 1;
+        store.update_vm(&record).unwrap();
+        assert!(matches!(
+            store.set_vm_credentials("tenant-a", vm, born, &["llm".into()], now),
+            Err(StoreError::NotFound)
+        ));
+        assert!(store.list_vm_credentials().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_vm_never_has_two_secrets_for_one_host() {
+        let store = Store::open(":memory:").unwrap();
+        let record = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&record).unwrap();
+        let now = Timestamp::now();
+        let put = |name: &str, hosts: &[&str]| {
+            store.put_secret(
+                "tenant-a",
+                name,
+                &SecretSpec {
+                    hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+                    header: "authorization".into(),
+                    format: "Bearer {value}".into(),
+                },
+                now,
+                |_| {
+                    Ok(SealedValue {
+                        nonce: vec![0; 12],
+                        ciphertext: vec![1],
+                    })
+                },
+            )
+        };
+        put("llm", &["api.example.com"]).unwrap();
+        put("git", &["git.example.com"]).unwrap();
+        put("other", &["api.example.com"]).unwrap();
+        // Binding two secrets for one host is refused.
+        assert!(matches!(
+            store.set_vm_credentials(
+                "tenant-a",
+                record.id,
+                record.created_at,
+                &["llm".into(), "other".into()],
+                now
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        store
+            .set_vm_credentials(
+                "tenant-a",
+                record.id,
+                record.created_at,
+                &["llm".into(), "git".into()],
+                now,
+            )
+            .unwrap();
+        // So is changing a bound secret to take another bound secret's host.
+        assert!(matches!(
+            put("git", &["git.example.com", "api.example.com"]),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(
+            store
+                .get_secret("tenant-a", "git")
+                .unwrap()
+                .unwrap()
+                .spec
+                .hosts,
+            ["git.example.com"]
+        );
+        // A secret no VM binds with it may take the host.
+        put("other", &["api.example.com", "x.example.com"]).unwrap();
     }
 
     #[test]

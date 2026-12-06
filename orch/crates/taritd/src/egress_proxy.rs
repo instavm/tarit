@@ -72,7 +72,7 @@ const DROPPED_HEADERS: &[&str] = &[
 ];
 
 /// Host name to the secret that is sent to it.
-type Routes = BTreeMap<String, String>;
+pub(crate) type Routes = BTreeMap<String, String>;
 
 #[derive(Default)]
 pub(crate) struct EgressProxy {
@@ -163,6 +163,13 @@ impl EgressProxy {
     /// secrets. Errors are for the caller that just changed the binding.
     pub(crate) async fn reconcile_vm(&self, state: &AppState, id: Uuid) -> Result<(), OrchError> {
         let _gate = self.gate.lock().await;
+        // A caller waiting on this change gets a real attempt, not the
+        // background retry delay left by an earlier failure.
+        if let Ok(mut vms) = self.vms.lock() {
+            if let Some(entry) = vms.get_mut(&id) {
+                entry.retry_at = None;
+            }
+        }
         let desired = desired_for(state, id)?;
         self.reconcile_one(state, id, desired).await
     }
@@ -377,6 +384,7 @@ pub(crate) fn inherit_credentials(
     if source_owner != child_owner {
         return Ok(());
     }
+    let child = crate::ops::get_local(state, child_id)?;
     let store = state
         .store
         .lock()
@@ -386,7 +394,13 @@ pub(crate) fn inherit_credentials(
         .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
     if !names.is_empty() {
         store
-            .set_vm_credentials(child_owner, child_id, &names, tarit_types::Timestamp::now())
+            .set_vm_credentials(
+                child_owner,
+                child_id,
+                child.created_at,
+                &names,
+                tarit_types::Timestamp::now(),
+            )
             .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
         state.egress_proxy.secrets_changed();
     }
@@ -412,21 +426,34 @@ fn desired_for(state: &AppState, id: Uuid) -> Result<Routes, OrchError> {
 
 /// Hosts of the named secrets that still exist. A deleted secret's hosts are
 /// no longer served.
-fn routes_for(state: &AppState, owner: &str, names: &[String]) -> Result<Routes, OrchError> {
+pub(crate) fn routes_for(
+    state: &AppState,
+    owner: &str,
+    names: &[String],
+) -> Result<Routes, OrchError> {
     let store = state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
     let mut routes = Routes::new();
+    let mut ambiguous = std::collections::BTreeSet::new();
     for name in names {
         let secret = store
             .get_secret(owner, name)
             .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
         if let Some(secret) = secret {
             for host in secret.spec.hosts {
-                routes.entry(host).or_insert_with(|| name.clone());
+                if routes.insert(host.clone(), name.clone()).is_some() {
+                    ambiguous.insert(host);
+                }
             }
         }
+    }
+    // Writes refuse two secrets for one host. Should a VM still have that,
+    // its host is served by neither rather than by an arbitrary one.
+    for host in ambiguous {
+        tracing::warn!(%host, "two bound secrets name one host; the proxy serves neither");
+        routes.remove(&host);
     }
     Ok(routes)
 }

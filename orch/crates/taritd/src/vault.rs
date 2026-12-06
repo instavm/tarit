@@ -575,7 +575,23 @@ pub(crate) fn check_bindings(
     Ok(names)
 }
 
-/// Store a VM's bindings and, for a running VM, return once they work.
+/// One binding change at a time per VM, so a failed change's rollback
+/// cannot undo another's.
+fn binding_writer(id: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static WRITERS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut writers = WRITERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    writers.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+    std::sync::Arc::clone(writers.entry(id).or_default())
+}
+
+/// Store a VM's bindings and, for a running VM, return once they work. If
+/// the running VM cannot be set up, the previous bindings are put back, so a
+/// failed change never becomes active later; the proxy authorizes each
+/// request against the stored bindings, so the new ones stop at once.
 pub(crate) async fn bind(
     state: &AppState,
     id: Uuid,
@@ -583,11 +599,41 @@ pub(crate) async fn bind(
     requested: &[String],
 ) -> Result<Vec<String>, OrchError> {
     let names = check_bindings(state, owner, requested)?;
+    let writer = binding_writer(id);
+    let _held = writer.lock().await;
+    let vm = crate::ops::get_local(state, id)?;
+    let previous = with_store(state, |store| store.get_vm_credentials(owner, id))?;
     with_store(state, |store| {
-        store.set_vm_credentials(owner, id, &names, Timestamp::now())
+        store.set_vm_credentials(owner, id, vm.created_at, &names, Timestamp::now())
+    })
+    .map_err(|error| match error {
+        OrchError::NotFound(_) => OrchError::NotFound(format!("VM {id} is gone")),
+        error => error,
     })?;
-    if crate::ops::get_local(state, id)?.status == tarit_types::VmStatus::Running {
-        state.egress_proxy.reconcile_vm(state, id).await?;
+    if vm.status == tarit_types::VmStatus::Running {
+        if let Err(error) = state.egress_proxy.reconcile_vm(state, id).await {
+            let restored = with_store(state, |store| {
+                if store.get_vm_credentials(owner, id)? != names {
+                    return Ok(false);
+                }
+                store
+                    .set_vm_credentials(owner, id, vm.created_at, &previous, Timestamp::now())
+                    .map(|()| true)
+            });
+            match restored {
+                Ok(true) => {
+                    if let Err(again) = state.egress_proxy.reconcile_vm(state, id).await {
+                        tracing::warn!(vm = %id, %again,
+                            "previous secret bindings restored but not yet applied to the guest");
+                    }
+                }
+                Ok(false) => {}
+                Err(restore) => {
+                    tracing::error!(vm = %id, %restore, "failed secret binding could not be rolled back");
+                }
+            }
+            return Err(error);
+        }
     }
     Ok(names)
 }
@@ -629,6 +675,7 @@ pub(crate) async fn put_vm_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn request(
         value: &str,
@@ -642,6 +689,99 @@ mod tests {
             header: (!header.is_empty()).then(|| header.into()),
             format: format.map(Into::into),
         }
+    }
+
+    /// A test node with the vault on and orchestrator networking enabled,
+    /// and secrets `llm` and `git` for tenant-a on different hosts.
+    fn secrets_state() -> AppState {
+        let mut state = crate::api::tests::test_state();
+        state.vault = Arc::new(Vault::for_tests());
+        state.config.enable_net = true;
+        for (name, host) in [("llm", "api.example.com"), ("git", "git.example.com")] {
+            let spec = SecretSpec {
+                hosts: vec![host.into()],
+                header: "authorization".into(),
+                format: "Bearer {value}".into(),
+            };
+            let vault = Arc::clone(&state.vault);
+            state
+                .store
+                .lock()
+                .unwrap()
+                .put_secret("tenant-a", name, &spec, Timestamp::now(), |version| {
+                    vault
+                        .seal_secret("tenant-a", name, version, b"sk-test")
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn a_binding_a_running_vm_cannot_take_is_rolled_back() {
+        let state = secrets_state();
+        let id = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", tarit_types::VmStatus::Running);
+        let vm = crate::ops::get_local(&state, id).unwrap();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_vm_credentials(
+                "tenant-a",
+                id,
+                vm.created_at,
+                &["llm".into()],
+                Timestamp::now(),
+            )
+            .unwrap();
+        // The test VM has no network, so setting it up for the proxy fails.
+        let result = crate::api::tests::test_runtime().block_on(bind(
+            &state,
+            id,
+            "tenant-a",
+            &["llm".into(), "git".into()],
+        ));
+        assert!(result.is_err());
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_vm_credentials("tenant-a", id)
+                .unwrap(),
+            ["llm"]
+        );
+    }
+
+    #[test]
+    fn a_host_two_bound_secrets_name_is_served_by_neither() {
+        let state = secrets_state();
+        let spec = SecretSpec {
+            hosts: vec!["api.example.com".into(), "only.example.com".into()],
+            header: "authorization".into(),
+            format: "{value}".into(),
+        };
+        let vault = Arc::clone(&state.vault);
+        state
+            .store
+            .lock()
+            .unwrap()
+            .put_secret("tenant-a", "other", &spec, Timestamp::now(), |version| {
+                vault
+                    .seal_secret("tenant-a", "other", version, b"sk-other")
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let routes =
+            crate::egress_proxy::routes_for(&state, "tenant-a", &["llm".into(), "other".into()])
+                .unwrap();
+        assert!(!routes.contains_key("api.example.com"));
+        assert_eq!(
+            routes.get("only.example.com").map(String::as_str),
+            Some("other")
+        );
     }
 
     #[test]
