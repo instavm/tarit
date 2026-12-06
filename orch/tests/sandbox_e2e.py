@@ -488,10 +488,28 @@ def stage_idle(run: Run) -> None:
     sbx.run("sleep 9")
     run.check(sbx.status == "running", "a command longer than the timeout is not cut short", sbx.status)
 
+    # Poll hard through the self-hibernation: every read of the sandbox and
+    # its settings must answer while it hibernates, not only before and after.
     started = time.monotonic()
-    slept = wait_for(lambda: sbx.status == "hibernated", 60, interval=1)
-    run.need(slept, "an unused sandbox hibernates by itself", sbx.status)
+    seen: list[str] = []
+    errors: list[str] = []
+    while time.monotonic() - started < 60:
+        try:
+            status = sbx.status
+            sbx.idle()
+        except Exception as error:  # noqa: BLE001 - every failure is the finding
+            errors.append(f"{time.monotonic() - started:.2f}s: {error}")
+            time.sleep(0.05)
+            continue
+        if not seen or seen[-1] != status:
+            seen.append(status)
+        if status == "hibernated":
+            break
+        time.sleep(0.05)
+    run.need(seen[-1:] == ["hibernated"], "an unused sandbox hibernates by itself", seen)
     run.note(f"hibernated {time.monotonic() - started:.1f}s after its last use (timeout 5s)")
+    run.check(not errors, "reads keep answering while it hibernates", errors[:3])
+    run.check(seen == ["running", "hibernated"], "and report running, then hibernated", seen)
     run.check(sbx.idle().timeout == 5, "the timeout survives hibernation", sbx.idle())
 
     run.check(sbx.run("echo up").stdout == "up\n", "the next command wakes it")
