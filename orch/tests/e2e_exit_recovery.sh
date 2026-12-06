@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Real-KVM check that a named egress exit fails closed across a taritd
+# restart. A VM on an exit keeps calling a host while taritd is stopped and
+# started again with VMs left running:
+#
+#   1. with an exit address that is not on the uplink, taritd refuses to
+#      start, and the recovered VM sends nothing meanwhile;
+#   2. with the exit removed from the configuration, taritd starts and the
+#      VM sends nothing, directly or otherwise;
+#   3. hibernated, given the default exit and resumed, it leaves from the
+#      host's default address.
+#
+# What leaves the host is read on the uplink with tcpdump.
+#
+# Build first, as your own user (never under sudo):  make build
+# Then, as root, from the repository root:
+#
+#   TARIT_KERNEL=guest-assets/vmlinux TARIT_ROOTFS=guest-assets/rootfs.ext4 \
+#   TARIT_TEST_EXIT_ADDRESS=<a second IPv4 address already on the uplink> \
+#     orch/tests/e2e_exit_recovery.sh
+#
+#   TARIT_TEST_UPLINK            the uplink, when the default route is not it
+#   TARIT_TEST_UNSERVED_ADDRESS  an address not on the uplink (192.0.2.77)
+#   E2E_EGRESS_HOST              a public HTTPS host the guest calls (example.com)
+#   TARIT_TEST_KEEP_DIR=1        keep the run directory, taritd log included
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TARITD="${TARITD_BIN:-$ROOT/orch/target/release/taritd}"
+VMM="${TARIT_VMM_BIN:-$ROOT/vmm/target/release/vmm}"
+KERNEL="${TARIT_KERNEL:?set TARIT_KERNEL to a KVM guest kernel}"
+ROOTFS="${TARIT_ROOTFS:?set TARIT_ROOTFS to an ext4 rootfs with the guest agent as init}"
+AGENT="${TARIT_TEST_GUEST_AGENT_BIN-$ROOT/vmm/guest/agent/vmm-agent}"
+EXIT="${TARIT_TEST_EXIT_ADDRESS:?set TARIT_TEST_EXIT_ADDRESS to a second address on the uplink}"
+UNSERVED="${TARIT_TEST_UNSERVED_ADDRESS:-192.0.2.77}"
+HOST="${E2E_EGRESS_HOST:-example.com}"
+SOCKET_ROOT="${TARIT_TEST_SOCKET_ROOT:-/tmp}"
+KEY="exit-recovery-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || fail "run as root: staging the rootfs, KVM, nftables and tcpdump need it"
+for required in curl python3 setsid tcpdump ip nft timeout mount e2fsck; do
+  command -v "$required" >/dev/null || fail "missing $required"
+done
+[ -x "$TARITD" ] && [ -x "$VMM" ] || fail "build first: make build"
+UPLINK="${TARIT_TEST_UPLINK:-$(ip route show default | awk '{print $5; exit}')}"
+[ -n "$UPLINK" ] || fail "no default route; set TARIT_TEST_UPLINK"
+DEFAULT=$(ip -4 -o addr show dev "$UPLINK" | awk '{split($4, a, "/"); print a[1]; exit}')
+ip -4 -o addr show dev "$UPLINK" | grep -qw "$EXIT" || fail "$EXIT is not an address of $UPLINK"
+if ip -4 -o addr show dev "$UPLINK" | grep -qw "$UNSERVED"; then
+  fail "$UNSERVED is an address of $UPLINK; pick one that is not"
+fi
+
+PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+BASE="http://127.0.0.1:$PORT"
+DIR=$(mktemp -d "$SOCKET_ROOT/tarit-exit-recovery.XXXXXX")
+chmod 700 "$DIR"
+mkdir -m 700 "$DIR/sockets"
+TARITD_PID=""
+VM=""
+PASSED=0
+FAILED=0
+
+check() {
+  if [ "$1" = ok ]; then
+    PASSED=$((PASSED + 1)); echo "  ok   $2"
+  else
+    FAILED=$((FAILED + 1)); echo "  FAIL $2: ${3:-}"
+  fi
+}
+
+stop_taritd() {
+  [ -n "$TARITD_PID" ] || return 0
+  kill -TERM -- "-$TARITD_PID" 2>/dev/null || true
+  for _ in $(seq 1 150); do kill -0 "$TARITD_PID" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL -- "-$TARITD_PID" 2>/dev/null || true
+  wait "$TARITD_PID" 2>/dev/null || true
+  TARITD_PID=""
+}
+
+# start_taritd EXITS: 0 once healthy, 1 if it exits first.
+start_taritd() {
+  local env=(
+    "TARIT_API_KEY=$KEY" "TARIT_LISTEN=127.0.0.1:$PORT" "TARIT_VMM_BIN=$VMM"
+    "TARIT_KERNEL=$KERNEL" "TARIT_ROOTFS=$DIR/rootfs.ext4" "TARIT_ROOTFS_READONLY=0"
+    "TARIT_ENABLE_NET=1" "TARIT_UPLINK=$UPLINK" "TARIT_SOCKET_DIR=$DIR/sockets"
+    "TARIT_DB=$DIR/taritd.db" "TARIT_IMAGES_DIR=$DIR/images" "TARIT_CONFIG=$DIR/none.toml"
+    "TARIT_WARM_POOL=0" "TARIT_MAX_VMS=4" "TARIT_PRODUCTION=0"
+    # VMs outlive taritd, so the next start recovers them.
+    "TARIT_REAP_ON_SHUTDOWN=false" "RUST_LOG=taritd=info"
+  )
+  [ -z "$1" ] || env+=("TARIT_EGRESS_EXITS=$1")
+  echo "== start taritd (exits: ${1:-none})" >>"$DIR/taritd.log"
+  setsid env "${env[@]}" "$TARITD" serve >>"$DIR/taritd.log" 2>&1 &
+  TARITD_PID=$!
+  for _ in $(seq 1 150); do
+    if ! kill -0 "$TARITD_PID" 2>/dev/null; then
+      wait "$TARITD_PID" 2>/dev/null || true
+      TARITD_PID=""
+      return 1
+    fi
+    curl -fsS --max-time 1 "$BASE/health" >/dev/null 2>&1 && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+api() {
+  local method=$1 path=$2 body=${3:-}
+  curl -sS --max-time 190 -X "$method" -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+    ${body:+--data "$body"} -w '\n%{http_code}' "$BASE$path"
+}
+status_of() { tail -n1 <<<"$1"; }
+body_of() { sed '$d' <<<"$1"; }
+json() { python3 -c "import json, sys; print(eval(sys.argv[1], {}, {'d': json.load(sys.stdin)}))" "$1"; }
+
+wait_status() {
+  for _ in $(seq 1 150); do
+    [ "$(body_of "$(api GET "/v1/vms/$VM")" | json "d.get('status')" 2>/dev/null)" = "$1" ] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# Source addresses of SYNs to $1:443 leaving the uplink within $2 seconds.
+syn_sources() {
+  timeout "$2" tcpdump -n -l -i "$UPLINK" \
+    "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn and dst host $1 and dst port 443" 2>/dev/null |
+    awk '{for (i = 1; i < NF; i++) if ($(i + 1) == ">") { split($i, a, "."); print a[1] "." a[2] "." a[3] "." a[4] }}' |
+    sort -u | tr '\n' ' ' | sed 's/ $//' || true
+}
+
+cleanup() {
+  local status=$?
+  if [ -n "$VM" ]; then
+    # Whatever state the run ended in, remove the VM with a taritd that reaps.
+    [ -n "$TARITD_PID" ] || start_taritd "second=$EXIT" || start_taritd "" || true
+    [ -z "$TARITD_PID" ] || api DELETE "/v1/vms/$VM" >/dev/null 2>&1 || true
+  fi
+  stop_taritd
+  # A VMM this run left behind, if taritd could not remove it.
+  pkill -KILL -f -- "$DIR/sockets" 2>/dev/null || true
+  if [ "$status" -ne 0 ] || [ "$FAILED" -ne 0 ]; then
+    echo "--- last lines of $DIR/taritd.log" >&2
+    tail -60 "$DIR/taritd.log" >&2 || true
+  fi
+  if [ "${TARIT_TEST_KEEP_DIR:-0}" = 1 ]; then echo "kept $DIR" >&2; else rm -rf "$DIR"; fi
+}
+trap cleanup EXIT
+
+echo "== stage rootfs"
+cp --reflink=auto --sparse=always -- "$ROOTFS" "$DIR/rootfs.ext4"
+if [ -n "$AGENT" ]; then
+  mkdir -m 700 "$DIR/mnt"
+  mount -o loop,rw "$DIR/rootfs.ext4" "$DIR/mnt"
+  install -D -m 0755 "$AGENT" "$DIR/mnt/usr/sbin/vmm-agent"
+  sync -f "$DIR/mnt/usr/sbin/vmm-agent"
+  umount "$DIR/mnt"
+  e2fsck -pf "$DIR/rootfs.ext4" >/dev/null || [ $? -le 1 ] || fail "staged rootfs did not pass e2fsck"
+fi
+chmod 0444 "$DIR/rootfs.ext4"
+
+echo "== a VM on exit second ($EXIT) calls $HOST in a loop"
+start_taritd "second=$EXIT" || fail "taritd did not start"
+created=$(api POST /v1/vms "{\"egress\":{\"allowlist\":[\"$HOST:443\"]},\"egress_exit\":\"second\"}")
+[ "$(status_of "$created")" = 201 ] || fail "create: $created"
+VM=$(body_of "$created" | json "d['id']")
+wait_status running || fail "the VM did not start"
+ADDRESS=$(body_of "$(api GET "/v1/vms/$VM/egress-policy/resolved")" | json "d['rules'][0]['addresses'][0]")
+loop="while :; do curl -s -o /dev/null --max-time 3 --resolve $HOST:443:$ADDRESS https://$HOST/; sleep 1; done"
+started=$(api POST "/v1/vms/$VM/exec" "$(python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1], "background": True}))' "$loop")")
+[ "$(status_of "$started")" = 200 ] || fail "start the loop: $started"
+sources=$(syn_sources "$ADDRESS" 6)
+[ "$sources" = "$EXIT" ] && check ok "its traffic leaves from the exit" || check fail "its traffic leaves from the exit" "$sources"
+
+echo "== restart with exit second on an address the uplink does not have"
+stop_taritd
+if start_taritd "second=$UNSERVED"; then
+  check fail "taritd refuses to start with an exit it cannot serve" "it started"
+  stop_taritd
+else
+  check ok "taritd refuses to start with an exit it cannot serve"
+fi
+sources=$(syn_sources "$ADDRESS" 6)
+[ -z "$sources" ] && check ok "and the recovered VM sends nothing meanwhile" ||
+  check fail "and the recovered VM sends nothing meanwhile" "$sources"
+
+echo "== restart with exit second removed from the configuration"
+start_taritd "" || fail "taritd did not start without exits"
+wait_status running && check ok "the VM is recovered" || check fail "the VM is recovered"
+sources=$(syn_sources "$ADDRESS" 6)
+[ -z "$sources" ] && check ok "it sends nothing while its exit is gone" ||
+  check fail "it sends nothing while its exit is gone" "$sources"
+put=$(api PUT "/v1/vms/$VM/egress-exit" '{"exit":"second"}')
+[ "$(status_of "$put")" = 400 ] && check ok "the missing exit cannot be chosen again" ||
+  check fail "the missing exit cannot be chosen again" "$put"
+
+echo "== hibernate, the default exit, resume"
+hibernated=$(api POST "/v1/vms/$VM/hibernate")
+[ "$(status_of "$hibernated")" = 200 ] || check fail "hibernate" "$hibernated"
+put=$(api PUT "/v1/vms/$VM/egress-exit" '{"exit":null}')
+[ "$(status_of "$put")" = 200 ] && check ok "a hibernated VM can be given the default" ||
+  check fail "a hibernated VM can be given the default" "$put"
+resumed=$(api POST "/v1/vms/$VM/resume")
+[ "$(status_of "$resumed")" = 200 ] || check fail "resume" "$resumed"
+wait_status running || check fail "the VM runs again"
+sources=$(syn_sources "$ADDRESS" 8)
+[ "$sources" = "$DEFAULT" ] && check ok "it leaves from the host's default address" ||
+  check fail "it leaves from the host's default address" "$sources"
+
+deleted=$(api DELETE "/v1/vms/$VM")
+[ "$(status_of "$deleted")" = 204 ] && VM=""
+
+if [ "$FAILED" -eq 0 ]; then
+  echo "EXIT_RECOVERY_PASS checks=$PASSED"
+else
+  echo "EXIT_RECOVERY_FAIL $FAILED of $((PASSED + FAILED)) checks failed"
+  exit 1
+fi

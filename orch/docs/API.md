@@ -1468,9 +1468,14 @@ api -X PUT -d '{"exit":null}' "$TARIT_URL/v1/vms/$VM/egress-exit"   # back to th
   where traffic comes from, not what it may reach.
 - The egress proxy opens a VM's credentialed connections from the same exit
   address, so a vendor sees one address for both kinds of call.
-- taritd refuses to start if an exit's address is not on the uplink. A VM that
-  names an exit the node no longer has gets no network, rather than the
-  default address, until it is given an exit the node has.
+- taritd refuses to start if an exit's address is not on the uplink, and
+  checks it while the networks of VMs that survived the restart are still
+  contained, so none of them forwards meanwhile. A VM that names an exit the
+  node no longer has gets no network, rather than the default address, until
+  it is given an exit the node has. One that was running when its exit was
+  removed loses its network at the restart: hibernate it, give it an exit or
+  the default with `PUT /v1/vms/{id}/egress-exit`, and resume it.
+  `orch/tests/e2e_exit_recovery.sh` checks this on KVM.
 - Names are 1-32 lower-case letters, digits and `-`. Exits are per node, and
   requests for a VM on another node get `409`.
 

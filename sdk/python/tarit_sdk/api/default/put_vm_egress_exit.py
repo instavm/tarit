@@ -92,7 +92,8 @@ def sync_detailed(
     connections already open keep the address they started with. A hibernated VM uses it when it
     wakes. A VM created with `egress_exit`, and a fork of a VM on an exit, has it before it boots.
     The egress proxy opens the VM's credentialed connections from the same address. A VM whose exit
-    the node no longer has gets no network until it is given one. The VM's egress policy still
+    the node no longer has gets no network until it is given one; one that was running when its
+    exit was removed is given one while hibernated. The VM's egress policy still
     decides what it may reach. Needs orchestrator networking.
 
     Args:
@@ -131,7 +132,8 @@ def sync(
     connections already open keep the address they started with. A hibernated VM uses it when it
     wakes. A VM created with `egress_exit`, and a fork of a VM on an exit, has it before it boots.
     The egress proxy opens the VM's credentialed connections from the same address. A VM whose exit
-    the node no longer has gets no network until it is given one. The VM's egress policy still
+    the node no longer has gets no network until it is given one; one that was running when its
+    exit was removed is given one while hibernated. The VM's egress policy still
     decides what it may reach. Needs orchestrator networking.
 
     Args:
@@ -165,7 +167,8 @@ async def asyncio_detailed(
     connections already open keep the address they started with. A hibernated VM uses it when it
     wakes. A VM created with `egress_exit`, and a fork of a VM on an exit, has it before it boots.
     The egress proxy opens the VM's credentialed connections from the same address. A VM whose exit
-    the node no longer has gets no network until it is given one. The VM's egress policy still
+    the node no longer has gets no network until it is given one; one that was running when its
+    exit was removed is given one while hibernated. The VM's egress policy still
     decides what it may reach. Needs orchestrator networking.
 
     Args:
@@ -202,7 +205,8 @@ async def asyncio(
     connections already open keep the address they started with. A hibernated VM uses it when it
     wakes. A VM created with `egress_exit`, and a fork of a VM on an exit, has it before it boots.
     The egress proxy opens the VM's credentialed connections from the same address. A VM whose exit
-    the node no longer has gets no network until it is given one. The VM's egress policy still
+    the node no longer has gets no network until it is given one; one that was running when its
+    exit was removed is given one while hibernated. The VM's egress policy still
     decides what it may reach. Needs orchestrator networking.
 
     Args:
