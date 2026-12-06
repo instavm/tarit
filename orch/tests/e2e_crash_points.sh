@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# Real-KVM check that taritd killed at any step of a fork or of a secret
-# binding change comes back to a state that is true: VMs keep running, a
-# child either exists whole or not at all, no VMM process or NAT rule
-# outlives its VM, and a binding is the old one or the new one, never served
-# before it was stored.
+# Real-KVM check that taritd killed at any step of a fork, of a secret
+# binding change or of a create's setup comes back to a state that is true:
+# VMs keep running, a child or a new VM either exists whole or not at all, no
+# VMM process or NAT rule outlives its VM, and a binding is the old one or the
+# new one, never served before it was stored.
 #
 # Only taritd is killed (SIGKILL), not its VMMs, as when the daemon crashes.
+#
+# Then, without a crash: a fork whose children cannot take their source's
+# secrets fails and leaves no child; a restore under the id of a VM that died
+# on an exit starts on the default; a guest that does not answer holds up no
+# other VM's binding and its own setup ends at a deadline; and a binding
+# removed while its VM sleeps, across a restart, is removed from the guest
+# when it wakes.
 #
 # Build first, as your own user (never under sudo):
 #   (cd orch && cargo build --release -p taritd --features test-failpoints)
@@ -17,6 +24,8 @@
 #
 #   E2E_ECHO_URL   an HTTPS URL answering with the request's headers (https://httpbin.org/headers)
 #   TARIT_TEST_KEEP_DIR=1   keep the run directory, taritd log included
+#   E2E_FORK_PHASES   fork phases to crash at ("" for none)
+#   E2E_STAGES        later stages to run: inherit create restore proxy
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -31,7 +40,10 @@ ECHO_HOST=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlsplit(sy
 SOCKET_ROOT="${TARIT_TEST_SOCKET_ROOT:-/tmp}"
 KEY="crash-points-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 # after_localize and after_bind are on the cross-node path only.
-PHASES="${E2E_FORK_PHASES:-after_claim after_snapshot after_child after_inherit after_commit}"
+PHASES="${E2E_FORK_PHASES-after_claim after_snapshot after_child after_inherit after_commit}"
+# Later stages, by name: inherit create restore proxy (default: all).
+STAGES="${E2E_STAGES:-inherit create restore proxy}"
+wants() { [[ " $STAGES " == *" $1 "* ]]; }
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || fail "run as root"
@@ -257,6 +269,182 @@ fi
 again=$(api PUT "/v1/vms/$SOURCE/secrets" '{"secrets":["crash-a","crash-b"]}')
 [ "$(status_of "$again")" = 200 ] && check ok "the same change applies once setup can run" || check fail "the same change applies once setup can run" "$again"
 consistent "after a crash during a binding change"
+
+stop_taritd
+
+# The VMM process of a VM, found by the VM's id on its command line.
+vmm_pid_of() {
+  local pid exe
+  exe=$(readlink -f "$VMM")
+  for pid in $(pgrep -f -- "$1"); do
+    [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null)" = "$exe" ] && { echo "$pid"; return 0; }
+  done
+  return 1
+}
+new_vms() { comm -13 <(tr ' ' '\n' <<<"$1" | sed 's/:.*//' | sort) <(tr ' ' '\n' <<<"$(listed_vms)" | sed 's/:.*//' | sort) | grep . || true; }
+delete_vms() { for vm in "$@"; do api DELETE "/v1/vms/$vm" >/dev/null; done; }
+
+if wants inherit; then
+echo "== a fork whose children cannot take their source's secrets fails whole"
+start_taritd "TARIT_TEST_FORK_INHERIT_FAIL=1" || fail "taritd did not start"
+before=$(listed_vms)
+for body in '{}' '{"count":3}'; do
+  out=$(api POST "/v1/vms/$SOURCE/fork" "$body")
+  code=$(status_of "$out")
+  case "$code" in
+    200|201)
+      check fail "a fork $body whose children cannot take the secrets fails" "$code"
+      delete_vms $(body_of "$out" | json "' '.join(v['id'] for v in d.get('vms', []))") ;;
+    *) check ok "a fork $body whose children cannot take the secrets fails ($code)" ;;
+  esac
+  sleep 2
+  left=$(new_vms "$before")
+  [ -z "$left" ] && check ok "and leaves no child" || { check fail "and leaves no child" "$left"; delete_vms $left; }
+done
+[ "$(vm_status "$SOURCE")" = running ] && check ok "the source still runs" || check fail "the source still runs" "$(vm_status "$SOURCE")"
+consistent "after forks whose children could not inherit"
+stop_taritd
+fi
+
+if wants create; then
+echo "== taritd killed while a create sets its VM up: the VM is whole or gone"
+start_taritd "TARIT_TEST_CREATE_PAUSE_AFTER_BOOT_MS=60000" || fail "taritd did not start"
+before=$(listed_vms)
+( api POST /v1/vms '{"secrets":["crash-a"],"egress_exit":"second","labels":{"stage":"create"},"idle_timeout_secs":3600}' >"$DIR/create.out" 2>&1 || true ) &
+creator=$!
+paused=no
+for _ in $(seq 1 300); do
+  grep -q "test create paused after its VM was published" "$DIR/taritd.log" && { paused=yes; break; }
+  sleep 0.2
+done
+[ "$paused" = yes ] && check ok "the create reached its setup" || check fail "the create reached its setup" "$(tail -3 "$DIR/taritd.log")"
+crash_taritd
+wait "$creator" 2>/dev/null || true
+start_taritd || fail "taritd did not start after a crash during a create"
+check ok "taritd starts again after a crash during a create"
+sleep 5
+made=$(new_vms "$before")
+[ -z "$made" ] && check ok "the interrupted create left no VM"
+for vm in $made; do
+  got=$(settings "$vm")
+  labels=$(body_of "$(api GET "/v1/vms/$vm/labels")" | json "d.get('labels', {}).get('stage')")
+  case "$got/$labels" in
+    "exit=second "*"secrets=['crash-a'] idle=3600/create") check ok "the VM it left has everything asked for ($got)" ;;
+    *) check fail "the VM it left has everything asked for" "$got labels=$labels" ;;
+  esac
+done
+delete_vms $made
+sleep 2
+consistent "after a crash during a create"
+stop_taritd
+fi
+
+if wants restore; then
+echo "== a restore under a dead VM's id starts on the default exit"
+start_taritd || fail "taritd did not start"
+plain=$(api POST /v1/vms '{}')
+PLAIN=$(body_of "$plain" | json "d['id']")
+wait_running "$PLAIN" || fail "a VM without an exit did not start"
+snap=$(api POST "/v1/vms/$PLAIN/snapshot" '{}')
+SNAP=$(body_of "$snap" | json "d.get('snapshot_id')")
+case "$(status_of "$snap")" in 200|201) ;; *) fail "snapshot: $snap" ;; esac
+dying=$(api POST /v1/vms '{"egress_exit":"second"}')
+DYING=$(body_of "$dying" | json "d['id']")
+wait_running "$DYING" || fail "a VM on the exit did not start"
+# Its VMM dies while taritd runs, so the exit reconciler is the path that
+# ends it. An id is reusable only once the stopped VM's row is pruned, so the
+# row is aged while taritd is down and the first prune after a start removes it.
+pid=$(vmm_pid_of "$DYING") || fail "no VMM process for $DYING"
+kill -KILL "$pid"
+for _ in $(seq 1 150); do case "$(vm_status "$DYING")" in error|stopped|gone) break ;; esac; sleep 0.2; done
+echo "   the VM on the exit is $(vm_status "$DYING") after its VMM died"
+api DELETE "/v1/vms/$DYING" >/dev/null
+stop_taritd
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE vms SET updated_at=? WHERE id=?", ("2000-01-01T00:00:00Z", sys.argv[2])); c.commit()' "$DIR/taritd.db" "$DYING"
+start_taritd "TARIT_STOPPED_VM_RETENTION_HOURS=1" || fail "taritd did not start"
+again=""
+for _ in $(seq 1 50); do
+  again=$(api POST /v1/restore "{\"snapshot_id\":\"$SNAP\",\"id\":\"$DYING\"}")
+  [ "$(status_of "$again")" = 409 ] || break
+  sleep 0.2
+done
+case "$(status_of "$again")" in
+  200|201)
+    wait_running "$DYING" || true
+    got=$(body_of "$(api GET "/v1/vms/$DYING/egress-exit")" | json "d.get('exit')")
+    nat=$(nat_of "$(guest_ip "$DYING")")
+    [ "$got" = None ] && grep -q "masquerade" <<<"$nat" && ! grep -q "snat to" <<<"$nat" &&
+      check ok "a restore under the dead VM's id starts on the default ($nat)" ||
+      check fail "a restore under the dead VM's id starts on the default" "exit=$got nat=${nat:-no rule}" ;;
+  *) check fail "a restore under the dead VM's id is accepted" "$again" ;;
+esac
+delete_vms "$DYING" "$PLAIN"
+api DELETE "/v1/snapshots/$SNAP" >/dev/null
+sleep 2
+consistent "after a restore under a dead VM's id"
+stop_taritd
+fi
+
+if wants proxy; then
+echo "== a guest that does not answer holds up no other VM's binding"
+start_taritd || fail "taritd did not start"
+other=$(api POST /v1/vms '{}')
+OTHER=$(body_of "$other" | json "d['id']")
+wait_running "$OTHER" || fail "a second VM did not start"
+pid=$(vmm_pid_of "$SOURCE") || fail "no VMM process for $SOURCE"
+kill -STOP "$pid"
+moved=$(api PUT /v1/secrets/crash-a "{\"value\":\"tarit-crash-a-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')\",\"hosts\":[\"crash-a.example.com\",\"crash-a2.example.com\"]}")
+[ "$(status_of "$moved")" = 200 ] || check fail "a bound secret's hosts change" "$moved"
+sleep 2
+started=$(date +%s%N)
+bound=$(api PUT "/v1/vms/$OTHER/secrets" '{"secrets":["crash-b"]}')
+took=$(( ($(date +%s%N) - started) / 1000000 ))
+[ "$(status_of "$bound")" = 200 ] && [ "$took" -lt 5000 ] &&
+  check ok "another VM's binding applies while that guest is stuck (${took} ms)" ||
+  check fail "another VM's binding applies while that guest is stuck" "$(status_of "$bound") after ${took} ms"
+# The stuck guest's setup ends at its deadline instead of waiting forever.
+gave_up=no
+for _ in $(seq 1 30); do
+  grep -q "vm=$SOURCE.*egress proxy is not serving this VM\|egress proxy is not serving this VM.*$SOURCE" "$DIR/taritd.log" && { gave_up=yes; break; }
+  sleep 1
+done
+kill -CONT "$pid"
+[ "$gave_up" = yes ] && check ok "the stuck guest's setup gave up at its deadline" || check fail "the stuck guest's setup gave up at its deadline" "$(grep -c "not serving" "$DIR/taritd.log")"
+hosts=$(body_of "$(exec_in "$OTHER" "cat /etc/hosts")" | json "d.get('stdout', '')")
+grep -q "crash-b.example.com" <<<"$hosts" && check ok "and the other guest has its host entry" || check fail "and the other guest has its host entry" "$hosts"
+out=$(exec_in "$SOURCE" "true")
+[ "$(status_of "$out")" = 200 ] && check ok "the stuck guest takes commands once it runs again" || check fail "the stuck guest takes commands once it runs again" "$out"
+fixed=no
+for _ in $(seq 1 40); do
+  hosts=$(body_of "$(exec_in "$SOURCE" "cat /etc/hosts")" | json "d.get('stdout', '')")
+  grep -q "crash-a2.example.com" <<<"$hosts" && { fixed=yes; break; }
+  sleep 1
+done
+[ "$fixed" = yes ] && check ok "and is set up for the secret's new host once it answers" || check fail "and is set up for the secret's new host once it answers" "$hosts"
+
+echo "== a binding removed while its VM sleeps is removed from the guest when it wakes"
+hib=$(api POST "/v1/vms/$OTHER/hibernate" '{}')
+case "$(status_of "$hib")" in 200|201|202) ;; *) fail "hibernate: $hib" ;; esac
+for _ in $(seq 1 150); do [ "$(vm_status "$OTHER")" = hibernated ] && break; sleep 0.2; done
+[ "$(vm_status "$OTHER")" = hibernated ] || fail "the VM did not hibernate: $(vm_status "$OTHER")"
+cleared=$(api PUT "/v1/vms/$OTHER/secrets" '{"secrets":[]}')
+[ "$(status_of "$cleared")" = 200 ] && check ok "its binding is removed while it sleeps" || check fail "its binding is removed while it sleeps" "$cleared"
+# A restart in between: nothing in memory remembers the guest's old setup.
+stop_taritd
+start_taritd || fail "taritd did not start"
+exec_in "$OTHER" "true" >/dev/null
+gone=no
+for _ in $(seq 1 30); do
+  hosts=$(body_of "$(exec_in "$OTHER" "cat /etc/hosts; ls /etc/tarit 2>/dev/null")" | json "d.get('stdout', '')")
+  grep -q "crash-b.example.com\|egress-ca.pem" <<<"$hosts" || { gone=yes; break; }
+  sleep 1
+done
+[ "$gone" = yes ] && check ok "the woken guest no longer has the host entry or the CA" || check fail "the woken guest no longer has the host entry or the CA" "$hosts"
+delete_vms "$OTHER"
+sleep 2
+consistent "after the proxy checks"
+stop_taritd
+fi
 
 if [ "$FAILED" -eq 0 ]; then
   echo "CRASH_POINTS_PASS checks=$PASSED"
