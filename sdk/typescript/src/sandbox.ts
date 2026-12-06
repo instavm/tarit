@@ -39,6 +39,8 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   idleTimeoutSecs?: number;
   /** What the sandbox may reach: `"pypi.org:443"`, `"10.0.0.0/8"`, `"1.1.1.1:53/udp"`. Nothing, when omitted. */
   egress?: readonly string[];
+  /** Names of secrets (see `Secrets`) the server adds to the sandbox's HTTPS requests to their hosts. */
+  secrets?: readonly string[];
   id?: string;
   /** Further create fields, such as `volumes`, sent as given. */
   options?: Record<string, unknown>;
@@ -143,6 +145,26 @@ export interface Egress {
   holdSecs: number;
 }
 
+/** A stored secret, without its value. */
+export interface SecretInfo {
+  name: string;
+  version: number;
+  hosts: string[];
+  header: string;
+  format: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PutSecretOptions {
+  /** The only host names the secret is sent to, over HTTPS. */
+  hosts: readonly string[];
+  /** The request header that carries it. `Authorization` when omitted. */
+  header?: string;
+  /** The header value with `{value}` for the secret. `Bearer {value}` for `Authorization`, else `{value}`. */
+  format?: string;
+}
+
 export interface SandboxInfo {
   id: string;
   status: string;
@@ -182,6 +204,7 @@ interface RequestOptions {
   body?: BodyInit;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  redirect?: RequestRedirect;
 }
 
 function connection(options: SandboxConnectionOptions): Connection {
@@ -209,6 +232,7 @@ async function send(link: Connection, method: string, path: string, options: Req
     headers,
     signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
   };
+  if (options.redirect !== undefined) init.redirect = options.redirect;
   if (options.json !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(options.json);
@@ -512,6 +536,7 @@ export class Sandbox {
     if (options.image !== undefined) body.image = options.image;
     if (options.idleTimeoutSecs !== undefined) body.idle_timeout_secs = options.idleTimeoutSecs;
     if (options.egress !== undefined) body.egress = { allowlist: [...options.egress] };
+    if (options.secrets !== undefined) body.secrets = [...options.secrets];
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
     return new Sandbox(String((await object("create sandbox", response, 201, 200)).id), link);
@@ -750,8 +775,84 @@ export class Sandbox {
     return this.egress();
   }
 
+  /** Names of the secrets the server adds to this sandbox's HTTPS requests. */
+  async secrets(): Promise<string[]> {
+    return names(await object("get secrets", await this.request("GET", "/secrets")));
+  }
+
+  /** Replace the bound secrets. An empty list removes them. Resolves once they work. */
+  async setSecrets(secrets: readonly string[]): Promise<string[]> {
+    const response = await this.request("PUT", "/secrets", {
+      json: { secrets: [...secrets] },
+      timeoutMs: LIFECYCLE_TIMEOUT_MS,
+    });
+    return names(await object("set secrets", response));
+  }
+
   /** Stop and remove the sandbox. A sandbox that is already gone is not an error. */
   async delete(): Promise<void> {
     await empty("delete sandbox", await this.request("DELETE", "", { timeoutMs: LIFECYCLE_TIMEOUT_MS }), 204, 404);
   }
+}
+
+/**
+ * The tenant's secrets for the egress proxy. Values are write-only.
+ *
+ *     await new Secrets().put("openai", key, { hosts: ["api.openai.com"] });
+ *     const sbx = await Sandbox.create({ secrets: ["openai"], egress: ["api.openai.com:443"] });
+ */
+export class Secrets {
+  private readonly link: Connection;
+
+  constructor(options: SandboxConnectionOptions = {}) {
+    this.link = connection(options);
+  }
+
+  /** Store or replace a secret. */
+  async put(name: string, value: string, options: PutSecretOptions): Promise<SecretInfo> {
+    const body: Json = { value, hosts: [...options.hosts] };
+    if (options.header !== undefined) body.header = options.header;
+    if (options.format !== undefined) body.format = options.format;
+    // A redirect would replay the plaintext value to wherever it points.
+    const response = await send(this.link, "PUT", secretPath(name), { json: body, redirect: "error" });
+    return secretOf(await object("put secret", response));
+  }
+
+  async get(name: string): Promise<SecretInfo> {
+    return secretOf(await object("get secret", await send(this.link, "GET", secretPath(name))));
+  }
+
+  async list(): Promise<SecretInfo[]> {
+    const body = await object("list secrets", await send(this.link, "GET", "/v1/secrets"));
+    return Array.isArray(body.secrets) ? body.secrets.map((item) => secretOf(item as Json)) : [];
+  }
+
+  /** Delete a secret. Sandboxes bound to it stop receiving it. A missing secret is not an error. */
+  async delete(name: string): Promise<void> {
+    await empty("delete secret", await send(this.link, "DELETE", secretPath(name)), 204, 404);
+  }
+}
+
+function secretPath(name: string): string {
+  // The server's grammar for a secret name.
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) {
+    throw new TypeError(`bad secret name ${JSON.stringify(name)}: use 1-64 letters, digits, '_', '-' or '.', starting with a letter or digit`);
+  }
+  return `/v1/secrets/${encodeURIComponent(name)}`;
+}
+
+function secretOf(body: Json): SecretInfo {
+  return {
+    name: String(body.name),
+    version: Number(body.version),
+    hosts: Array.isArray(body.hosts) ? body.hosts.map(String) : [],
+    header: String(body.header),
+    format: String(body.format),
+    createdAt: String(body.created_at),
+    updatedAt: String(body.updated_at),
+  };
+}
+
+function names(body: Json): string[] {
+  return Array.isArray(body.secrets) ? body.secrets.map(String) : [];
 }

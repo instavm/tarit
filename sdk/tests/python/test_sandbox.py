@@ -13,9 +13,11 @@ import httpx
 from tarit_sdk.high_level import AsyncTaritClient, TaritApiError, TaritClient
 from tarit_sdk.sandbox import (
     AsyncSandbox,
+    AsyncSecrets,
     CommandFailed,
     Exited,
     Sandbox,
+    Secrets,
     Started,
     Stderr,
     Stdout,
@@ -457,7 +459,94 @@ class SandboxEgressTests(unittest.TestCase):
         self.assertEqual(len(server.bodies("PUT", f"{VM}/egress-policy")), 1)
 
 
+SECRET: dict[str, object] = {
+    "name": "openai",
+    "version": 2,
+    "hosts": ["api.openai.com"],
+    "header": "authorization",
+    "format": "Bearer {value}",
+    "created_at": NOW,
+    "updated_at": NOW,
+}
+
+
+class SecretTests(unittest.TestCase):
+    def test_secrets_send_only_what_was_given_and_leave_defaults_to_the_server(self) -> None:
+        server = Server(
+            {
+                "PUT /v1/secrets/openai": json_response(200, SECRET),
+                "PUT /v1/secrets/gh": json_response(200, {**SECRET, "name": "gh"}),
+                "GET /v1/secrets": json_response(200, {"secrets": [SECRET]}),
+                "DELETE /v1/secrets/openai": lambda _request: httpx.Response(204),
+                "DELETE /v1/secrets/gone": json_response(404, {"error": "secret not found"}),
+            }
+        )
+        with server.client() as client:
+            secrets = Secrets(client=client)
+            info = secrets.put("openai", "sk-1", hosts=["api.openai.com"])
+            secrets.put("gh", "ghp-1", hosts=["api.github.com"], format="token {value}")
+            listed = secrets.list()
+            secrets.delete("openai")
+            secrets.delete("gone")
+        self.assertEqual(server.bodies("PUT", "/v1/secrets/openai"), [{"value": "sk-1", "hosts": ["api.openai.com"]}])
+        self.assertEqual(
+            server.bodies("PUT", "/v1/secrets/gh"),
+            [{"value": "ghp-1", "hosts": ["api.github.com"], "format": "token {value}"}],
+        )
+        self.assertEqual((info.version, info.hosts, info.format), (2, ("api.openai.com",), "Bearer {value}"))
+        self.assertEqual([secret.name for secret in listed], ["openai"])
+
+    def test_an_empty_secrets_list_overrides_options_and_bad_names_are_refused(self) -> None:
+        server = Server({"POST /v1/vms": json_response(201, vm())})
+        with server.client() as client:
+            Sandbox.create(client=client, secrets=[], options={"secrets": ["inherited"]})
+            secrets = Secrets(client=client)
+            for bad in ["", "../vms", "a/b", ".hidden", "x" * 65, "a?b"]:
+                with self.assertRaises(ValueError, msg=bad):
+                    secrets.delete(bad)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"secrets": []}])
+        self.assertEqual([request.method for request in server.requests], ["POST"])
+
+    def test_a_secret_request_does_not_show_its_value(self) -> None:
+        from tarit_sdk.models.put_secret_request import PutSecretRequest
+
+        request = PutSecretRequest(value="sk-very-secret", hosts=["api.openai.com"])
+        self.assertNotIn("sk-very-secret", repr(request))
+        self.assertEqual(request.to_dict()["value"], "sk-very-secret")
+
+    def test_a_sandbox_is_created_with_its_secrets_and_can_change_them(self) -> None:
+        server = Server(
+            {
+                "POST /v1/vms": json_response(201, vm()),
+                f"PUT {VM}/secrets": lambda request: httpx.Response(200, json=json.loads(request.content)),
+                f"GET {VM}/secrets": json_response(200, {"secrets": ["openai"]}),
+            }
+        )
+        with server.client() as client:
+            sandbox = Sandbox.create(secrets=["openai"], client=client)
+            self.assertEqual(sandbox.secrets(), ["openai"])
+            self.assertEqual(sandbox.set_secrets([]), [])
+        # One create carries the binding; there is no separate call to undo.
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"secrets": ["openai"]}])
+        self.assertEqual(server.bodies("PUT", f"{VM}/secrets"), [{"secrets": []}])
+
+
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_secrets_match_the_sync_ones(self) -> None:
+        server = Server(
+            {
+                "PUT /v1/secrets/openai": json_response(200, SECRET),
+                "POST /v1/vms": json_response(201, vm()),
+                f"GET {VM}/secrets": json_response(200, {"secrets": ["openai"]}),
+            }
+        )
+        async with server.async_client() as client:
+            info = await AsyncSecrets(client=client).put("openai", "sk-1", hosts=["api.openai.com"])
+            sandbox = await AsyncSandbox.create(secrets=["openai"], client=client)
+            self.assertEqual(await sandbox.secrets(), ["openai"])
+        self.assertEqual(info.name, "openai")
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"secrets": ["openai"]}])
+
     async def test_the_async_sandbox_has_the_same_behaviour(self) -> None:
         body = sse(
             ("start", {"pid": 7}),

@@ -221,7 +221,7 @@ pub(crate) fn domain_rules(declared: &[String]) -> Vec<DomainRule> {
 /// link-local or otherwise special address, whatever its DNS zone answers:
 /// whoever controls the zone must not be able to point a sandbox at the
 /// host's own networks. Those are allowed by CIDR, deliberately.
-fn is_public(address: Ipv4Addr) -> bool {
+pub(crate) fn is_public(address: Ipv4Addr) -> bool {
     let [a, b, c, _] = address.octets();
     !(address.is_private()
         || address.is_loopback()

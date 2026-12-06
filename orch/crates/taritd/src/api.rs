@@ -263,6 +263,10 @@ pub struct AppState {
     pub(crate) agent_limits: crate::config::AgentLimits,
     /// Resolves the host names in egress policies; see `crate::egress_names`.
     pub(crate) egress_names: Arc<crate::egress_names::EgressNames>,
+    /// Tenant secrets; disabled unless `TARIT_SECRETS_KEY_FILE` is set.
+    pub(crate) vault: Arc<crate::vault::Vault>,
+    /// Adds bound secrets to VMs' HTTPS requests; see `crate::egress_proxy`.
+    pub(crate) egress_proxy: Arc<crate::egress_proxy::EgressProxy>,
     pub supervisor: Arc<VmmSupervisor>,
     pub scheduler: Arc<Scheduler>,
     pub peer: Arc<PeerClient>,
@@ -832,6 +836,17 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/vms/{id}/egress-policy/resolved",
             get(crate::egress_names::get_resolved_egress),
+        )
+        .route(
+            "/v1/vms/{id}/secrets",
+            get(crate::vault::get_vm_secrets).put(crate::vault::put_vm_secrets),
+        )
+        .route("/v1/secrets", get(crate::vault::list_secrets))
+        .route(
+            "/v1/secrets/{name}",
+            get(crate::vault::get_secret)
+                .put(crate::vault::put_secret)
+                .delete(crate::vault::delete_secret),
         )
         .route("/v1/shares", post(create_share).get(list_shares))
         .route(
@@ -2002,6 +2017,18 @@ async fn create_vm_impl(
     if let Some(secs) = req.idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
+    // Secrets are checked against the store of the node that runs the VM,
+    // once it exists; only their names can be checked here.
+    if req.secrets.len() > crate::vault::MAX_VM_SECRETS {
+        return Err(OrchError::BadRequest(format!(
+            "a VM can be bound to at most {} secrets",
+            crate::vault::MAX_VM_SECRETS
+        ))
+        .into());
+    }
+    for name in &req.secrets {
+        crate::vault::validate_name(name)?;
+    }
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let mut result = create_vm_after_quota(state, identity, req).await;
     if let (Ok((_, created)), Some(egress)) = (&result, egress) {
@@ -2108,7 +2135,18 @@ async fn create_vm_after_quota(
     req: CreateVmRequest,
 ) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
     let exact_volume_host = requested_volume_host(state, identity, &req).await?;
+    // Secrets are kept per node: another node's secret of the same name can
+    // be a different credential. A create that binds secrets runs here, on
+    // the node whose secrets were named, or not at all.
+    let pinned_by_secrets = !req.secrets.is_empty();
     if let Some(target_host) = exact_volume_host.as_deref() {
+        if pinned_by_secrets && target_host != state.config.host_id {
+            return Err(OrchError::Conflict(format!(
+                "the requested volumes are on host {target_host}, and secrets are kept per node; \
+                 create this VM on {target_host} with secrets stored there"
+            ))
+            .into());
+        }
         if target_host != state.config.host_id {
             let target = cluster::peer_rpc(state, target_host)
                 .await?
@@ -2153,7 +2191,9 @@ async fn create_vm_after_quota(
             .into());
         }
 
-        if state.fleet.is_some() {
+        // Never to a peer with secrets: it would bind its own secrets of the
+        // same names. Such a create waits for room here instead.
+        if state.fleet.is_some() && !pinned_by_secrets {
             if let Some(record) = place_on_peer(state, &req, identity).await? {
                 return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))));
             }
@@ -3593,6 +3633,16 @@ async fn fork_vm(
             ) {
                 tracing::warn!(vm = %child_id, %error,
                     "fork child did not inherit its source's idle timeout");
+            }
+            if let Err(error) = crate::egress_proxy::inherit_credentials(
+                &state,
+                source_id,
+                source_owner,
+                child_id,
+                &identity.tenant,
+            ) {
+                tracing::warn!(vm = %child_id, %error,
+                    "fork child did not inherit its source's credentials");
             }
         }
         // The child descends from whatever snapshot its source did.
@@ -7302,6 +7352,7 @@ pub(crate) mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            secrets: Vec::new(),
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -7997,6 +8048,7 @@ pub(crate) mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            secrets: Vec::new(),
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),
@@ -9100,6 +9152,8 @@ pub(crate) mod tests {
                 activity: Default::default(),
                 agent_limits: Default::default(),
                 egress_names: Default::default(),
+                vault: Default::default(),
+                egress_proxy: Default::default(),
                 supervisor: Arc::new(VmmSupervisor::new(config.clone())),
                 scheduler: Arc::new(Scheduler::new(config)),
                 peer: Arc::new(PeerClient::new("peer-secret".into())),

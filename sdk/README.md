@@ -88,7 +88,7 @@ try {
 
 | Python | TypeScript | Does |
 |---|---|---|
-| `Sandbox.create(...)` | `Sandbox.create({...})` | Start a VM. `idle_timeout` / `idleTimeoutSecs` hibernates it when unused; `egress` is what it may reach. |
+| `Sandbox.create(...)` | `Sandbox.create({...})` | Start a VM. `idle_timeout` / `idleTimeoutSecs` hibernates it when unused; `egress` is what it may reach; `secrets` are added to its HTTPS requests. |
 | `Sandbox.connect(id)` | `Sandbox.connect(id)` | Attach to an existing VM. |
 | `Sandbox.restore(checkpoint)` | `Sandbox.restore(checkpoint)` | Start a new VM from a checkpoint. |
 | `run(cmd, env=, cwd=, stdin=, timeout=, check=)` | `run(cmd, {env, cwd, stdin, timeoutMs, check})` | Run and wait. A string runs under `sh -c`; a list is an exact argument vector. |
@@ -100,6 +100,8 @@ try {
 | `hibernate()`, `resume()`, `pause()`, `info()` | same | Lifecycle. |
 | `idle()`, `set_idle_timeout(secs)` | `idle()`, `setIdleTimeout(secs)` | Idle hibernation policy. |
 | `egress()`, `set_egress([...])` | `egress()`, `setEgress([...])` | Egress policy, with what each host name resolves to. |
+| `secrets()`, `set_secrets([...])` | `secrets()`, `setSecrets([...])` | Secrets the egress proxy adds to the VM's HTTPS requests; the VM is never given them. |
+| `Secrets().put / get / list / delete` | `new Secrets().put / get / list / delete` | The tenant's secrets: a value, the hosts it may go to, and the header that carries it. Values are write-only. |
 | `pty(...)` | `pty({...})` | Interactive terminal. |
 | `delete()` | `delete()` | Stop and remove the VM. |
 
