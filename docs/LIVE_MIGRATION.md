@@ -219,8 +219,30 @@ one place at a time.
 
 - The destination builds the KVM VM and devices after the state arrives;
   building them during pre-copy would take most of step 4 out of the blackout.
-- A jailed source and destination need a socket path both jails reach; the
-  tests run unjailed.
+- A jailed KVM check is available, but an actual jailed run is still required.
+  On a disposable Linux x86_64 KVM machine using a boot-enabled VMM and
+  compatible guest kernel/rootfs, create a fresh, root-owned 0700 scratch
+  parent on local disk. Reserve a non-root UID/GID solely for this synthetic
+  VM. Run as root (including access to its child processes' procfs):
+
+  ```sh
+  python3 vmm/ci/live-migration-jailed.py "$VMM" "$KERNEL" "$ROOTFS" "$SCRATCH" \
+    --uid "$TEST_VM_UID" --gid "$TEST_VM_GID"
+  ```
+
+  Both incarnations run the real jailer and seccomp filters in separate
+  mount, PID, and network namespaces, using just one logical VM identity. The
+  receiver's private one-shot Unix socket gets a hard link inside the source
+  jail; neither jail sees the other's directory. The gate checks the API
+  peers' kernel-reported identities, roots, namespaces, capabilities and
+  seccomp, the stopped/running handoff, a RAM marker, durable guest bytes
+  after dropping the guest page cache, and observed downtime. A hardware
+  failure or missing prerequisite fails the command; only a successful real
+  run emits a JSON pass. Local `test_live_migration_jailed.py` tests the
+  harness, not migration. This fixture does **not** qualify TAP continuity,
+  named exits, cross-host transfer, cgroup limits, daemon ownership handoff
+  or restart recovery; publish the Git revision and hardware-run output
+  before treating jail migration as qualified.
 - taritd does not drive it yet.
 
 ## Milestone 2: across hosts
