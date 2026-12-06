@@ -163,3 +163,76 @@ attachment and replaces the VMM's inherited descriptor on same-host resume.
   requests that imply unsupported POSIX, locking, or block semantics.
 - Product cutover requires a separate CRUD test against the public API with
   legacy Firecracker/VMD processes disabled.
+
+### Witnessing storage faults on disposable infrastructure
+
+`orch/tests/storage_fault_witness.py` exercises the **data path**, not just an
+API status. It never creates a volume, interrupts networking, unexports a path,
+or reboots anything. Use an already approved, isolated lab. The marker has a
+fresh UUID, is created exclusively and is never a provider backing file. Save
+the command's JSON output, exact Tarit revision, provider/volume generation,
+and independently timestamped fault and recovery evidence on a third machine.
+
+**Block-volume host loss.** Inside a guest, mount a separate disposable Tarit
+data volume. Obtain the *worker host's* boot ID out-of-band (not guest
+`/proc/sys/kernel/random/boot_id`) and the actual logical volume ID from Tarit.
+
+```sh
+python3 storage_fault_witness.py block-seed /mnt/probe --disposable-test-volume \
+  --volume "$VOLUME_UUID" --host-boot "$WORKER_BOOT_BEFORE"
+```
+
+Copy the `block_write_synced` JSON line to the off-host witness **before**
+the fault. It is emitted only after a 64 KiB random write, file fsync and
+directory fsync. For a qualifying run, independently capture the provider's
+flush completion, abruptly lose the **worker host** in the approved lab, fence
+the old writer, and reattach the same logical volume under the expected
+generation. In the recovered guest, supply the witness copy and the observed
+post-fault worker boot ID:
+
+```sh
+python3 storage_fault_witness.py block-verify /mnt/probe --disposable-test-volume \
+  --volume "$VOLUME_UUID" --host-boot "$WORKER_BOOT_AFTER" --receipt /tmp/witness.json
+```
+
+The verifier requires the changed worker boot ID and checks length and digest;
+it is read-only. A daemon restart, a graceful shutdown, a guest reboot, or a
+manually changed ID does **not** qualify a host-crash run. A guest fsync is
+not itself provider flush evidence.
+
+**Independent NFS server.** Run the client probe on the worker against the
+specific disposable NFS mount used by the provider, never a live volume's
+backing file. It requires an exact, writable, hard NFSv4.1 `sec=krb5p` mount;
+loopback and local routes are refused. Independently verify separate failure
+domains (a container or network namespace on the same host is not sufficient).
+
+* `python3 storage_fault_witness.py nfs-outage /mnt/test-export --disposable-test-volume`:
+  after the first JSON event, independently confirm the server is unavailable,
+  then type `DOWN`. Restore the same server/export **only after**
+  `write_still_pending` (five seconds). Recovery must complete within 60
+  seconds and match the exact digest. Verify the named file's SHA-256 and
+  length again on the **server or an independent fresh client**; a readback
+  on the writer can come from cache. This observes write + fsync as a unit,
+  not which syscall blocked.
+* `python3 storage_fault_witness.py nfs-stale /mnt/test-export --disposable-test-volume`:
+  after the first JSON event, the fixture holds its original descriptor.
+  Use the lab controller to replace the disposable export's backing identity
+  while preserving its exported pathname, restore it and create the indicated
+  marker on the replacement with the exact printed ASCII bytes, **no newline**.
+  Type `REPLACED`. The old descriptor must return `ESTALE`, and a new lookup
+  must read the untouched replacement. An ordinary rename that leaves the
+  old inode valid is not stale-handle evidence.
+
+Keep an independent controller available to restore a hard-mounted server
+even if the client blocks. On any error or interruption, restore service
+first. After collecting evidence, remove only the fresh `tarit-fault-<run>`
+marker(s) on the disposable export/volume, then retire the fixture via its
+normal lifecycle. No recursive deletion or cleanup is attempted by the probe.
+The NFS tests qualify the host mount's observations only; combine them with
+Tarit's provider-level attach/teardown tests. They do not qualify managed
+block or S3/Azure Blob; real conditional-write and remote-recovery tests for
+those transports still require actual adapters.
+
+Verifier-only tests (no infrastructure): `python3 -m unittest discover -s orch/tests
+-p 'test_storage_fault_witness.py'`. A green verifier test is not a production
+durability pass.
