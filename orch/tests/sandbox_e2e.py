@@ -532,6 +532,61 @@ def stage_secrets(run: Run) -> None:
     unbound = sbx.run(f"curl -sS --max-time 10 --resolve example.com:443:{proxy} https://example.com/")
     run.check(not unbound.ok, "the proxy offers no TLS for a host without a bound secret", unbound.stdout[:200])
 
+    # A body the proxy cannot search for the secret never reaches the guest:
+    # httpbin's /gzip is compressed whatever the request asks for.
+    if run.args.gzip_url and urlsplit(run.args.gzip_url).hostname == host:
+        gzip_status = sbx.run(
+            f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {run.args.gzip_url}"
+        ).stdout.strip()
+        run.check(gzip_status == "502", "an encoded response is refused with 502", gzip_status)
+
+    # Another sandbox cannot use this one's proxy.
+    other = run.sandbox(egress=[f"{host}:443"])
+    foreign = other.run(f"curl -sS --max-time 10 --resolve {host}:443:{proxy} -k {url}")
+    run.check(
+        not foreign.ok and REDACTED not in foreign.stdout,
+        "another sandbox cannot reach this one's proxy",
+        foreign.stdout[:200] + foreign.stderr[:200],
+    )
+    other.delete()
+    run.sandboxes.remove(other)
+
+    # One secret per host on a VM, at binding and at a secret change; a
+    # refused change leaves what is stored as it was.
+    twin = f"e2e-twin-{uuid.uuid4().hex[:6]}"
+    side = f"e2e-side-{uuid.uuid4().hex[:6]}"
+    side_host = f"side-{uuid.uuid4().hex[:6]}.example.com"
+    run.secrets.extend([twin, side])
+    secrets.put(twin, "tarit-e2e-twin", hosts=[host])
+    secrets.put(side, "tarit-e2e-side", hosts=[side_host])
+    run.refused(409, "binding two secrets for one host", lambda: sbx.set_secrets([name, twin]))
+    run.check(sbx.secrets() == [name], "and the binding stays as it was", sbx.secrets())
+
+    # A binding the running VM cannot take is rolled back: with the guest's
+    # /etc/hosts read-only, setting it up fails.
+    lock = sbx.run("mount --bind /etc/hosts /etc/hosts && mount -o remount,bind,ro /etc/hosts")
+    run.need(lock.ok, "the guest's /etc/hosts can be made read-only for the test", lock.stderr)
+    failed: str | None = None
+    try:
+        sbx.set_secrets([name, side])
+    except TaritApiError as error:
+        failed = str(error)
+    run.check(failed is not None, "a binding the running VM cannot be set up for fails", failed)
+    run.check(sbx.secrets() == [name], "the previous binding stays", sbx.secrets())
+    served = sbx.run(f"curl -sS --max-time 10 --resolve {side_host}:443:{proxy} https://{side_host}/")
+    run.check(not served.ok, "and the proxy does not serve the new host", served.stdout[:200])
+    run.check(wait_for(lambda: f"tok {REDACTED}" in fetch(sbx).stdout, 15), "while the old binding still works")
+    sbx.run("umount /etc/hosts")
+    run.check(sbx.set_secrets([name, side]) == sorted([name, side]), "once setup can succeed the same change applies")
+    run.check(f" {side_host}" in sbx.run("cat /etc/hosts").stdout, "with the new host's entry")
+    run.refused(
+        409,
+        "changing a bound secret to another bound secret's host",
+        lambda: secrets.put(side, "tarit-e2e-side", hosts=[side_host, host]),
+    )
+    run.check(secrets.get(side).hosts == (side_host,), "and the secret keeps its hosts", secrets.get(side).hosts)
+    sbx.set_secrets([name])
+
     sbx.set_egress([])
     denied = sbx.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {url}")
     run.check(denied.stdout.strip() == "403", "a host the egress policy no longer allows gets 403", denied.stdout)
@@ -756,6 +811,11 @@ def main() -> int:
         "--echo-url",
         default="https://httpbin.org/headers",
         help="an HTTPS URL that answers with the request's headers, for the secrets stage",
+    )
+    parser.add_argument(
+        "--gzip-url",
+        default="https://httpbin.org/gzip",
+        help="an HTTPS URL on the --echo-url host that always answers gzip-encoded; empty to skip",
     )
     args = parser.parse_args()
     if not args.url or not args.api_key:
