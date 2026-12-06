@@ -3026,7 +3026,7 @@ async fn get_vm(
 ) -> Result<Json<PublicVmRecord>, ApiError> {
     match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(&state, id)?;
+            let vm = ops::get_local_view(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
             Ok(Json(PublicVmRecord {
                 labels: crate::labels::of_vm(&state, &vm).await?,
@@ -3055,7 +3055,7 @@ async fn vm_status(
 ) -> Result<Json<PublicVmRuntimeStatus>, ApiError> {
     let status = match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(&state, id)?;
+            let vm = ops::get_local_view(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
             ops::status_local(&state, &vm).await?
         }
@@ -3099,7 +3099,7 @@ async fn get_balloon(
 ) -> Result<Json<PublicBalloonState>, ApiError> {
     let balloon = match cluster::resolve_owner(&state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(&state, id)?;
+            let vm = ops::get_local_view(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
             public_balloon(ops::balloon_local(&state, id).await?)
         }
@@ -4541,7 +4541,7 @@ async fn read_egress_policy(
 ) -> Result<EgressPolicyRecord, OrchError> {
     Ok(match cluster::resolve_owner(state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(state, id)?;
+            let vm = ops::get_local_view(state, id)?;
             ensure_vm_access(identity, &vm)?;
             let owner = vm.owner_key.ok_or_else(|| {
                 OrchError::BadRequest("admin-owned VM has no durable tenant policy".into())
@@ -6060,6 +6060,106 @@ pub(crate) mod tests {
             state.lifecycle.lock().unwrap().get(&id),
             Some(LifecycleState::Hibernating { .. })
         ));
+    }
+
+    /// A client polls a sandbox while it hibernates itself. Reads of its
+    /// record and stored settings must answer throughout, as the VM list
+    /// does, while operations still wait for the hibernation to commit.
+    #[test]
+    fn reads_answer_while_a_hibernation_runs_and_operations_still_refuse() {
+        let state = test_state();
+        let id = Uuid::new_v4();
+        insert_vm(&state, id, "tenant-a", VmStatus::Running);
+        let mut target = state.vm_cache.read().unwrap().get(&id).unwrap().clone();
+        target.status = VmStatus::Hibernated;
+        target.revision += 1;
+        let rt = test_runtime();
+        let app = router(state.clone());
+        let get = |path: String| {
+            let response = rt.block_on(request_json(
+                app.clone(),
+                "GET",
+                &path,
+                "tenant-a-key",
+                serde_json::Value::Null,
+            ));
+            let status = response.status();
+            (
+                status,
+                rt.block_on(to_bytes(response.into_body(), usize::MAX))
+                    .unwrap(),
+            )
+        };
+        let reads = [
+            format!("/v1/vms/{id}"),
+            format!("/v1/vms/{id}/idle-policy"),
+            format!("/v1/vms/{id}/labels"),
+            format!("/v1/vms/{id}/egress-policy"),
+            format!("/v1/vms/{id}/egress-exit"),
+            format!("/v1/vms/{id}/snapshots"),
+        ];
+        let record_status = |body: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(body).unwrap()["status"].clone()
+        };
+
+        // Teardown has not stopped the VMM yet: the committed record.
+        state.lifecycle.lock().unwrap().insert(
+            id,
+            LifecycleState::Hibernating {
+                record: target.clone(),
+                stopped_at: None,
+            },
+        );
+        for path in &reads {
+            let (status, body) = get(path.clone());
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        assert_eq!(record_status(&get(reads[0].clone()).1), "running");
+        // An operation still waits for the hibernation to commit.
+        let pause = rt.block_on(request_json(
+            app.clone(),
+            "POST",
+            &format!("/v1/vms/{id}/pause"),
+            "tenant-a-key",
+            serde_json::json!({}),
+        ));
+        assert_eq!(pause.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // Another tenant learns nothing, during the window as outside it.
+        let foreign = rt.block_on(request_json(
+            app.clone(),
+            "GET",
+            &reads[0],
+            "tenant-b-key",
+            serde_json::Value::Null,
+        ));
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+
+        // The VMM is stopped and the captured state durable: hibernated.
+        state.lifecycle.lock().unwrap().insert(
+            id,
+            LifecycleState::Hibernating {
+                record: target.clone(),
+                stopped_at: Some(Timestamp::now()),
+            },
+        );
+        let (status, body) = get(reads[0].clone());
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(record_status(&body), "hibernated");
+
+        // A transition that could not be observed: no record is known true.
+        state.lifecycle.lock().unwrap().insert(
+            id,
+            LifecycleState::Reconciling {
+                record: target,
+                stopped_at: None,
+            },
+        );
+        assert_eq!(get(reads[0].clone()).0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

@@ -235,6 +235,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Json<EgressExitList> 
 }
 
 async fn local_vm(
+    lookup: fn(&AppState, Uuid) -> Result<tarit_types::VmRecord, OrchError>,
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -246,7 +247,7 @@ async fn local_vm(
                 .into(),
         ));
     }
-    let vm = crate::ops::get_local(state, id)?;
+    let vm = lookup(state, id)?;
     ensure_vm_access(identity, &vm)?;
     let owner = vm
         .owner_key
@@ -261,7 +262,7 @@ pub(crate) async fn get_exit(
     Extension(identity): Extension<ApiIdentity>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<VmEgressExit>, ApiError> {
-    let (_, owner) = local_vm(&state, &identity, id).await?;
+    let (_, owner) = local_vm(crate::ops::get_local_view, &state, &identity, id).await?;
     let exit = state
         .store
         .lock()
@@ -278,7 +279,7 @@ pub(crate) async fn put_exit(
     Path(id): Path<Uuid>,
     Json(request): Json<VmEgressExit>,
 ) -> Result<Json<VmEgressExit>, ApiError> {
-    let (vm, owner) = local_vm(&state, &identity, id).await?;
+    let (vm, owner) = local_vm(crate::ops::get_local, &state, &identity, id).await?;
     if !matches!(
         vm.status,
         VmStatus::Running | VmStatus::Hibernated | VmStatus::Paused | VmStatus::Suspended

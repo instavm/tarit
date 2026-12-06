@@ -1069,7 +1069,7 @@ async fn internal_get(
     Path(id): Path<Uuid>,
 ) -> Result<Json<InternalVmRecord>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
-    let vm = ops::get_local(&state, id)?;
+    let vm = ops::get_local_view(&state, id)?;
     ensure_vm_access(identity, &vm)?;
     Ok(Json(vm.into()))
 }
@@ -1209,7 +1209,7 @@ async fn internal_get_egress_policy(
     Path(id): Path<Uuid>,
 ) -> Result<Json<EgressPolicyRecord>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
-    let vm = ops::get_local(&state, id)?;
+    let vm = ops::get_local_view(&state, id)?;
     ensure_vm_access(identity, &vm)?;
     let owner = vm.owner_key.ok_or_else(|| {
         tarit_types::OrchError::BadRequest("admin-owned VM has no durable tenant policy".into())

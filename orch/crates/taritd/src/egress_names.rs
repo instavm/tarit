@@ -633,7 +633,7 @@ pub(crate) async fn get_resolved_egress(
     use crate::cluster::Owner;
     let vm =
         match crate::cluster::resolve_owner(&state, id).await? {
-            Owner::Local => crate::ops::get_local(&state, id)?,
+            Owner::Local => crate::ops::get_local_view(&state, id)?,
             Owner::Remote(_) => return Err(OrchError::Conflict(
                 "this VM runs on another node, and its resolved egress policy is not forwarded \
                  between nodes yet; send the request to the node that owns it"

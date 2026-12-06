@@ -25,7 +25,8 @@ use axum::{Extension, Json};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tarit_types::{
-    audit_action, audit_outcome, OrchError, VmStatus, MAX_IDLE_TIMEOUT_SECS, MIN_IDLE_TIMEOUT_SECS,
+    audit_action, audit_outcome, OrchError, VmRecord, VmStatus, MAX_IDLE_TIMEOUT_SECS,
+    MIN_IDLE_TIMEOUT_SECS,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -93,7 +94,7 @@ pub(crate) struct IdlePolicyRequest {
 }
 
 fn local_policy(state: &AppState, id: Uuid, owner_key: &str) -> Result<IdlePolicy, OrchError> {
-    let running = ops::get_local(state, id)?.status == VmStatus::Running;
+    let running = ops::get_local_view(state, id)?.status == VmStatus::Running;
     Ok(IdlePolicy {
         vm_id: id,
         idle_timeout_secs: ops::idle_timeout_local(state, id, owner_key)?,
@@ -107,13 +108,14 @@ fn local_policy(state: &AppState, id: Uuid, owner_key: &str) -> Result<IdlePolic
 
 /// Authorize the caller for a VM this node runs and return its owner.
 async fn local_owner(
+    lookup: fn(&AppState, Uuid) -> Result<VmRecord, OrchError>,
     state: &AppState,
     id: Uuid,
     identity: &ApiIdentity,
 ) -> Result<String, OrchError> {
     match cluster::resolve_owner(state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(state, id)?;
+            let vm = lookup(state, id)?;
             ensure_vm_access(identity, &vm)?;
             vm.owner_key
                 .ok_or_else(|| OrchError::Conflict(format!("VM {id} has no tenant owner")))
@@ -132,7 +134,7 @@ pub(crate) async fn get_idle_policy(
     Extension(identity): Extension<ApiIdentity>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<IdlePolicy>, ApiError> {
-    let owner = local_owner(&state, id, &identity).await?;
+    let owner = local_owner(ops::get_local_view, &state, id, &identity).await?;
     Ok(Json(local_policy(&state, id, &owner)?))
 }
 
@@ -146,7 +148,7 @@ pub(crate) async fn put_idle_policy(
     if let Some(secs) = request.idle_timeout_secs {
         validate_idle_timeout(secs)?;
     }
-    let owner = local_owner(&state, id, &identity).await?;
+    let owner = local_owner(ops::get_local, &state, id, &identity).await?;
     // The reaper hibernates as the owner, and hibernation is owner-bound for
     // every role, so only the owner may arm it. Checked on the same record
     // the owner was read from.

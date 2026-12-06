@@ -5689,6 +5689,27 @@ pub fn get_local(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
     vm_get(state, id)
 }
 
+/// A VM's record for a read, which neither waits for nor joins an operation.
+///
+/// While a hibernation runs, reads answer as the VM list does: with the
+/// committed record until teardown has stopped the VMM, and with the
+/// hibernated record from then on, when the captured state is already durable.
+/// [`get_local`] refuses both, which made a client polling a sandbox that
+/// hibernated itself fail with 503. A transition that could not be observed
+/// still refuses: no record is known to be true.
+pub fn get_local_view(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
+    match lifecycle_state(state, id)? {
+        Some(LifecycleState::Reconciling { .. }) => Err(OrchError::Unavailable(format!(
+            "vm {id} lifecycle reconciliation is pending"
+        ))),
+        Some(LifecycleState::Hibernating {
+            record,
+            stopped_at: Some(_),
+        }) => Ok(record),
+        _ => vm_get(state, id),
+    }
+}
+
 /// Live VMM status for a locally-owned VM (state/uptime/vcpus/mem/vcpu_alive),
 /// queried from the `vmm serve` process over its UDS.
 pub async fn status_local(

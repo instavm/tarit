@@ -270,7 +270,9 @@ async fn local_vm(
                 .into(),
         ));
     }
-    let vm = crate::ops::get_local(state, id)?;
+    // Labels are durable data, never live VM state: like the VM's other
+    // stored settings they stay readable and writable while it hibernates.
+    let vm = crate::ops::get_local_view(state, id)?;
     ensure_vm_access(identity, &vm)?;
     let owner = vm
         .owner_key

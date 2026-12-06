@@ -46,9 +46,19 @@ async fn local_vm(
     identity: &ApiIdentity,
     what: &str,
 ) -> Result<VmRecord, OrchError> {
+    local_vm_with(ops::get_local, state, id, identity, what).await
+}
+
+async fn local_vm_with(
+    lookup: fn(&AppState, Uuid) -> Result<VmRecord, OrchError>,
+    state: &AppState,
+    id: Uuid,
+    identity: &ApiIdentity,
+    what: &str,
+) -> Result<VmRecord, OrchError> {
     match cluster::resolve_owner(state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(state, id)?;
+            let vm = lookup(state, id)?;
             ensure_vm_access(identity, &vm)?;
             ensure_vm_ancestry_owner(&identity.tenant, &vm)?;
             Ok(vm)
@@ -66,7 +76,14 @@ pub(crate) async fn list_vm_snapshots(
     Extension(identity): Extension<ApiIdentity>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<VmSnapshots>, ApiError> {
-    let vm = local_vm(&state, id, &identity, "its snapshot list").await?;
+    let vm = local_vm_with(
+        ops::get_local_view,
+        &state,
+        id,
+        &identity,
+        "its snapshot list",
+    )
+    .await?;
     let (head_snapshot_id, snapshots) = ops::vm_snapshots_local(&state, &vm)?;
     Ok(Json(VmSnapshots {
         vm_id: id,
