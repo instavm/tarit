@@ -17,6 +17,11 @@ socket. Checked on every hop:
 - a RAM-only payload and a disk file have the same digests;
 - the guest answers ping on the same address.
 
+Then the processes are killed mid-move (SIGKILL during pre-copy, which an
+unreachable downtime target keeps going): a killed destination must leave
+the VM running on the source with its connection and data; a killed source
+must leave the destination with no VM and no socket.
+
 Exit status 0 only if every check passes. Addresses are RFC 5737 test ranges.
 """
 
@@ -135,6 +140,10 @@ class EchoServer:
 
 def serve(vmm, workdir, name):
     sock = os.path.join(workdir, f"{name}.api")
+    # A process killed in an earlier run leaves its socket behind; waiting
+    # for the path alone would race the new process.
+    if os.path.exists(sock):
+        os.unlink(sock)
     log = open(os.path.join(workdir, f"{name}.log"), "w")
     proc = subprocess.Popen(
         [vmm, "--socket", sock, "serve"],
@@ -143,10 +152,59 @@ def serve(vmm, workdir, name):
         env={**os.environ, "RUST_LOG": os.environ.get("RUST_LOG", "info")},
     )
     for _ in range(200):
-        if os.path.exists(sock):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.connect(sock)
             return proc, sock
-        time.sleep(0.05)
+        except OSError:
+            time.sleep(0.05)
     raise RuntimeError(f"vmm serve {name} did not start")
+
+
+def safe_api(sock_path, request):
+    try:
+        return api(sock_path, request, timeout=120)
+    except (OSError, RuntimeError) as error:
+        return {"status": "err", "msg": str(error)}
+
+
+# Into a bulk round of ~270 MB, which takes ~175 ms on the test host.
+KILL_AFTER = 0.06
+
+
+def await_accepted(path, timeout=10.0):
+    """The destination's socket appears when it listens and goes when it
+    accepts a source. Returns once both happened, or False."""
+    started = time.monotonic()
+    seen = False
+    while time.monotonic() - started < timeout:
+        exists = os.path.exists(path)
+        seen = seen or exists
+        if seen and not exists:
+            print(f"  accepted {time.monotonic() - started:.3f} s after the requests", flush=True)
+            return True
+        time.sleep(0.001)
+    print(f"  not accepted within {timeout} s (listened: {seen})", flush=True)
+    return False
+
+
+def kill_mid_move(src, dst, dst_proc, path):
+    """SIGKILL the destination shortly after it took the source, while the
+    bulk round of a large RAM payload is still being sent."""
+    result = {}
+    receiver = threading.Thread(target=lambda: result.update(
+        incoming=safe_api(dst, {"op": "migrate_in", "socket": path, "accept_timeout_ms": 30000})))
+    receiver.start()
+    sender = threading.Thread(target=lambda: result.update(
+        outgoing=api(src, {"op": "migrate_out", "socket": path})))
+    sender.start()
+    time.sleep(KILL_AFTER)
+    check(sender.is_alive(), "the move was still running when the destination was killed")
+    dst_proc.kill()
+    sender.join(timeout=90)
+    receiver.join(timeout=10)
+    print(f"  migrate_in on the killed destination -> {result.get('incoming')}", flush=True)
+    return result.get("outgoing", {"status": "missing"})
 
 
 def digests(sock):
@@ -240,7 +298,50 @@ def main():
                                  stdout=subprocess.DEVNULL).returncode == 0, f"{label}: ping after the move")
         for label, (downtime, gap) in results:
             print(f"SUMMARY {label}: downtime_ms={downtime:.2f} network_gap_ms={gap}", flush=True)
-        api(c, {"op": "stop"})
+
+        # The kill phases strike during the bulk round: a large RAM payload
+        # makes it last long enough to be sure of that.
+        guest(c, "bash -c 'mkdir -p /run/big && mount -t tmpfs -o size=200m tmpfs /run/big && "
+                 "dd if=/dev/urandom of=/run/big/fill bs=1M count=180 status=none'")
+        # Kill the destination during pre-copy: the VM stays on c.
+        d_proc, d = serve(vmm, workdir, "d")
+        procs.append(d_proc)
+        outcome = kill_mid_move(c, d, d_proc, os.path.join(workdir, "kill-dst.sock"))
+        print(f"kill destination: migrate_out -> {json.dumps(outcome)}", flush=True)
+        check(outcome.get("status") == "err" and outcome.get("code") != "migration_outcome_unknown",
+              "a killed destination fails the move without an unknown outcome")
+        check("connect to the migration destination" not in outcome.get("msg", ""),
+              "the destination died mid-stream, not before the source connected")
+        check(state(c) == "running", "the source still runs after its destination died")
+        mark = time.monotonic()
+        time.sleep(1.5)
+        check(not echo.closed.is_set() and echo.count_after(mark) > 50,
+              "the TCP connection kept flowing on the source")
+        check(digests(c) == before, "RAM and disk intact on the source")
+        check(not os.path.exists(os.path.join(workdir, "kill-dst.sock")), "the dead destination's socket is gone")
+
+        # Kill the source during pre-copy: the destination must not run it.
+        e_proc, e = serve(vmm, workdir, "e")
+        procs.append(e_proc)
+        result = {}
+        path = os.path.join(workdir, "kill-src.sock")
+        receiver = threading.Thread(target=lambda: result.update(
+            incoming=api(e, {"op": "migrate_in", "socket": path, "accept_timeout_ms": 30000})))
+        receiver.start()
+        sender = threading.Thread(target=lambda: result.update(
+            outgoing=safe_api(c, {"op": "migrate_out", "socket": path})))
+        sender.start()
+        time.sleep(KILL_AFTER)
+        check(sender.is_alive(), "the move was still running when the source was killed")
+        c_proc.kill()
+        receiver.join(timeout=60)
+        print(f"kill source: migrate_in -> {json.dumps(result.get('incoming'))}", flush=True)
+        check((result.get("incoming") or {}).get("status") == "err", "a killed source fails migrate_in")
+        status = api(e, {"op": "status"})
+        check(status.get("status") == "err", f"the destination holds no VM ({status})")
+        check(not os.path.exists(path), "the destination removed its socket")
+        check(subprocess.run(["ip", "link", "show", TAP], stdout=subprocess.DEVNULL).returncode == 0,
+              "the TAP survives both processes")
     finally:
         for proc in procs:
             proc.terminate()

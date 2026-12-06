@@ -23,10 +23,29 @@ Inside the blackout the time goes to:
    starting its vCPUs.
 
 Step 2 is the part that varies with the guest. Pre-copy keeps it small by
-copying RAM while the guest runs, in rounds, until the measured dirty rate set
-against the measured copy bandwidth says the rest fits the target. The
-decision is `vmm_snapshot::live::decide`, the same one live snapshots use.
-Step 4 is the fixed cost of this implementation.
+copying RAM while the guest runs, in rounds, until the rest would take no
+longer than the residual target (2 ms by default) to send at the measured copy
+bandwidth. The decision is `vmm_snapshot::live::decide`, the same one live
+snapshots use; reaching the round limit is reported as such, not as
+convergence. Step 4 is the fixed cost of this implementation.
+
+A guest that writes memory faster than it can be sent never converges on its
+own. From the third round, or as soon as the dirty rate passes the bandwidth,
+the source slows it: a thread pauses every vCPU for a share of each 5 ms
+period, 30% at first and 20 points more each round that does not converge, up
+to 95%. The guest keeps running, slower, until the rest fits. A caller that
+would rather not move than stop the guest longer than a limit passes
+`max_downtime_us`: when pre-copy ends without converging and the rest would
+take longer than that to send, the move fails and the VM keeps running on the
+source.
+
+The guest's clocks cover the blackout. The source sends its `CLOCK_REALTIME`
+at capture with the state; the destination moves kvmclock forward by the time
+since, and every vCPU's TSC by the same interval at the guest's TSC rate, so a
+guest keeps wall time whichever clocksource it uses. This is explicit rather
+than `KVM_CLOCK_REALTIME`, which KVM offers only when the host's clocksource is
+the TSC. A restore does not do this: a snapshot may be restored much later,
+and its guest must not jump ahead.
 
 ## Milestone 1: two VMM processes on one host
 
@@ -104,15 +123,29 @@ one place at a time.
 - `migrate_in {socket, accept_timeout_ms?}` on the destination VMM, which must
   have no VM. It listens at `socket`, which must not exist, takes one source,
   and answers `migrated_in` with its receive and build times once the VM runs.
-- `migrate_out {socket, target_downtime_us?, max_rounds?, timeout_secs?}` on
-  the source. It connects (retrying until the destination listens) and answers
-  `migrated_out` with rounds, bytes, residual pages, downtime and handover
-  time; an error when the VM stayed; or the unknown-outcome error above.
+- `migrate_out {socket, target_downtime_us?, max_rounds?, timeout_secs?,
+  max_downtime_us?}` on the source. It connects (retrying until the
+  destination listens) and answers `migrated_out` with rounds, bytes, residual
+  pages, downtime, handover time and the highest throttle share used; an error
+  when the VM stayed; or the unknown-outcome error above.
 - `vmm --socket DST migrate-in --at PATH` and
   `vmm --socket SRC migrate-out --to PATH` wrap the two.
 
 ### Tests
 
+- `vmm/crates/vmm-integration/live_migration_scenarios.rs`, on KVM: a VM
+  restored lazily and eagerly from a snapshot (lazy restore needs access to
+  `/dev/userfaultfd`, so it runs as root); a guest appending and syncing a
+  numbered log through the move, read back past its page cache, in order with
+  nothing missing; a hotplug VM with memory plugged that still grows and
+  shrinks after the move; live and full snapshots of a moved VM that restore;
+  four vCPUs rewriting memory, which needs the throttle; the guest clock,
+  monotonic and within 10 ms of the host's after the move; thirty moves with
+  no descriptor or thread leak, where only the last owner's stop removes the
+  disk upper; a command running during the move that ends instead of hanging;
+  and a move that cannot meet `max_downtime_us`, which leaves the VM running.
+  Live snapshots need a reflink-capable directory (`VMM_TEST_OVERLAY_DIR` and
+  `TMPDIR`).
 - `vmm/crates/vmm-integration/live_migration.rs`, two controllers in one
   process on KVM (`--features kvm`, `--ignored`): a RAM payload and a disk file
   keep their digests; the source ends Stopped; a guest rewriting memory in a
@@ -125,7 +158,10 @@ one place at a time.
   and a TCP connection from the guest to the host that writes a line every few
   milliseconds, moved A to B to C. The connection must survive, lines must keep
   flowing, the longest gap on the host is reported next to the VMM's downtime,
-  and digests and ping are checked after each move.
+  and digests and ping are checked after each move. Then the destination is
+  SIGKILLed during the bulk round: the source must keep running with its
+  connection and data. Then the source is: the destination must hold no VM and
+  leave no socket.
 - `VMM_MIGRATION_DOWNTIME_GATE_MS` (default 50) is the downtime both enforce.
 
 ### Not yet
