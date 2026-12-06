@@ -285,10 +285,15 @@ pub(crate) struct ApiTrafficLimits {
     timeout: Duration,
 }
 
+// Each active or recently used delegated tenant occupies one slot. Configured
+// tenants use their preallocated buckets, never this cache.
+const MAX_SERVICE_TRAFFIC_BUDGETS: usize = 4096;
+
 // Only authenticated service tenants need dynamically allocated buckets.
 struct ServiceTrafficBudgets {
     entries: HashMap<String, (Instant, TrafficBudget)>,
     last_sweep: Instant,
+    capacity: usize,
 }
 
 #[derive(Clone)]
@@ -370,6 +375,7 @@ impl ApiTrafficLimits {
             service_tenants: Arc::new(Mutex::new(ServiceTrafficBudgets {
                 entries: HashMap::new(),
                 last_sweep: Instant::now(),
+                capacity: MAX_SERVICE_TRAFFIC_BUDGETS,
             })),
             config: Arc::new(config.clone()),
             tenant_isolation: true,
@@ -387,8 +393,16 @@ impl ApiTrafficLimits {
         if !identity.is_service() {
             return Some(self.unauthenticated.clone());
         }
+        self.delegated_budget(&identity.tenant, Instant::now)
+    }
+
+    fn delegated_budget(
+        &self,
+        tenant: &str,
+        clock: impl FnOnce() -> Instant,
+    ) -> Option<TrafficBudget> {
         let mut tenants = self.service_tenants.lock().ok()?;
-        let now = Instant::now();
+        let now = clock();
         // After one second the rate bucket is full again. Active requests
         // hold the semaphore even if their caller has already timed out.
         let refill = Duration::from_secs(1);
@@ -398,20 +412,23 @@ impl ApiTrafficLimits {
             });
             tenants.last_sweep = now;
         }
-        let (used, budget) = tenants
+        if let Some((used, budget)) = tenants.entries.get_mut(tenant) {
+            *used = now;
+            return Some(budget.clone());
+        }
+        // No eviction of a live budget and no allocation for a refused key.
+        // Evicting one would reset its tokens or forget in-flight requests.
+        if tenants.entries.len() >= tenants.capacity {
+            return None;
+        }
+        let budget = TrafficBudget::new(
+            self.config.api_requests_per_second,
+            (self.config.api_max_in_flight / 2).max(1),
+        );
+        tenants
             .entries
-            .entry(identity.tenant.clone())
-            .or_insert_with(|| {
-                (
-                    now,
-                    TrafficBudget::new(
-                        self.config.api_requests_per_second,
-                        (self.config.api_max_in_flight / 2).max(1),
-                    ),
-                )
-            });
-        *used = now;
-        Some(budget.clone())
+            .insert(tenant.to_owned(), (now, budget.clone()));
+        Some(budget)
     }
 }
 
@@ -7446,6 +7463,80 @@ pub(crate) mod tests {
             )
             .await;
             assert_eq!(response.status(), StatusCode::CREATED);
+        });
+    }
+
+    #[test]
+    fn delegated_budget_capacity_keeps_existing_tenants_and_reclaims_only_idle_slots() {
+        let state = service_test_state();
+        let limits = ApiTrafficLimits::new(&state.config);
+        let start = Instant::now();
+        limits.service_tenants.lock().unwrap().capacity = 2;
+        let take = |tenant: &str, seconds| {
+            limits.delegated_budget(tenant, || start + Duration::from_secs(seconds))
+        };
+        let first = take("svc.first", 0).unwrap();
+        let permit = first.concurrency.clone().try_acquire_owned().unwrap();
+        drop(first);
+        drop(take("svc.second", 0).unwrap());
+        assert!(take("svc.third", 0).is_none());
+        assert!(take("svc.second", 0).is_some());
+        // Independent preconfigured and anonymous traffic never enters this map.
+        assert!(limits
+            .budget(Some(&acting_for(&state, "svc.alice")))
+            .is_some());
+        assert!(limits.budget(None).is_some());
+        assert_eq!(limits.service_tenants.lock().unwrap().entries.len(), 2);
+
+        // Only the idle second slot is reclaimable at the refill boundary.
+        let third = take("svc.third", 1).unwrap();
+        assert!(take("svc.second", 1).is_none());
+        let retained = take("svc.first", 1).unwrap();
+        assert_eq!(
+            retained.concurrency.available_permits() + 1,
+            third.concurrency.available_permits()
+        );
+        drop(retained);
+        drop(permit);
+        assert!(take("svc.fourth", 2).is_some());
+        assert_eq!(limits.service_tenants.lock().unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn delegated_budget_capacity_refuses_only_new_dynamic_identities_over_http() {
+        let state = service_test_state();
+        let limits = ApiTrafficLimits::new(&state.config);
+        limits.service_tenants.lock().unwrap().capacity = 1;
+        // Keep the sole dynamic slot active for this entire test. No sleeps or
+        // assumptions about host speed: even a full refill cannot evict it.
+        let _held = limits.budget(Some(&acting_for(&state, "svc.bob"))).unwrap();
+        let app = Router::new()
+            .route("/admitted", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(limits, enforce_api_traffic));
+        test_runtime().block_on(async {
+            let full = send_as(
+                &app,
+                "GET",
+                "/admitted",
+                "service-key",
+                &["svc.carol"],
+                None,
+            )
+            .await;
+            assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(full.headers()[header::RETRY_AFTER], "1");
+            for (key, tenants) in [
+                ("service-key", &["svc.bob"][..]),
+                ("service-key", &["svc.alice"][..]),
+                ("alice-key", &[][..]),
+            ] {
+                assert_eq!(
+                    send_as(&app, "GET", "/admitted", key, tenants, None)
+                        .await
+                        .status(),
+                    StatusCode::OK
+                );
+            }
         });
     }
 
