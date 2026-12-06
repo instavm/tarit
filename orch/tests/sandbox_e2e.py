@@ -805,6 +805,36 @@ def wire_check_exit(run: Run, exits: list[dict[str, Any]]) -> None:
     run.check(any(source == address for source, _ in syns), "and so does a credentialed call through the proxy", syns)
     run.check(not from_host, "neither leaves from the host's default address", syns)
 
+    # A fork whose child id is an existing VM's is refused, and that VM keeps
+    # its network: its exit, its NAT rule and the address its packets leave
+    # from. Preparing the child's exit must not touch it.
+    bystander = run.sandbox(egress=[f"{host}:443"])
+    guest = bystander.run("ip -4 -o addr show dev eth0 | awk '{split($4, a, \"/\"); print a[1]}'").stdout.strip()
+
+    def bystander_rule() -> str:
+        listing = subprocess.run(
+            ["nft", "list", "chain", "ip", "taritd_nat", "post"], capture_output=True, text=True, check=False
+        ).stdout
+        return next((line.strip() for line in listing.splitlines() if f"saddr {guest} " in line), "")
+
+    before = bystander_rule()
+    http = run.client.raw.get_httpx_client()
+    collision = http.post(f"/v1/vms/{sbx.id}/fork", json={"id": str(bystander.id)}, timeout=190.0)
+    run.check(
+        collision.status_code in (400, 409), "a fork naming an existing VM as its child is refused", collision.text
+    )
+    run.check(bystander.egress_exit() is None, "the existing VM keeps its exit", bystander.egress_exit())
+    run.check(bystander_rule() == before and "masquerade" in before, "and its NAT rule", bystander_rule())
+    bystander_resolved = next(iter(bystander.egress().rules[0].addresses), "")
+    syns = outgoing_syns(
+        uplink,
+        lambda: bystander.run(
+            f"curl -sS -o /dev/null --max-time 20 --resolve {host}:443:{bystander_resolved} https://{host}/", timeout=40
+        ),
+    )
+    sources = {source for source, destination in syns if destination == bystander_resolved}
+    run.check(sources == {default}, "and its packets still leave from the default address", syns)
+
 
 def stage_events(run: Run) -> None:
     sbx = run.sandbox()

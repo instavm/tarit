@@ -3821,17 +3821,19 @@ async fn fork_vm(
         operation.target_boot_session_id = Some(state.config.host_session_id);
         operation.updated_at = now;
     }
-    // A child of a source on this node has the source's exit before it
-    // restores, so its first packet leaves from it.
-    if let (None, Some(source_owner)) = (&remote_source, source.owner_key.as_deref()) {
-        crate::egress_exits::prepare_children(&state, source_id, source_owner, &[child_id]);
-    }
     let claim_started = Instant::now();
     claim_fork_operation(&state, &identity, &operation).await?;
     let operation_claim_us = elapsed_micros(claim_started);
     fork_phase_failpoint(child_id, "after_claim").await;
     let reserved = true;
+    // A child of a source on this node has the source's exit before it
+    // restores, so its first packet leaves from it. Prepared only once the
+    // child's id is claimed, and only for an id no VM here has.
+    let prepare_owner = source.owner_key.clone().filter(|_| remote_source.is_none());
     let result = async {
+        if let Some(source_owner) = prepare_owner.as_deref() {
+            crate::egress_exits::prepare_children(&state, source_id, source_owner, &[child_id])?;
+        }
         let (child, source_host, execution_path, live_snapshot, snapshot_artifact_us, child_ready_us) =
             if let Some(remote_source) = remote_source {
             let snapshot_started = Instant::now();
@@ -4094,6 +4096,9 @@ async fn fork_vm(
         ))
     }
     .await;
+    if result.is_err() {
+        crate::egress_exits::forget_children(&state, &[child_id]);
+    }
     if reserved {
         if let Err(error) = release_vm_quota(&state, &identity, child_id).await {
             tracing::warn!(vm = %child_id, tenant = %identity.tenant, %error,

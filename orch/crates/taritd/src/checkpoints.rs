@@ -131,9 +131,6 @@ pub(crate) async fn fork_many(
         .into());
     }
     let children = (0..count).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
-    if let Some(source_owner) = source.owner_key.as_deref() {
-        crate::egress_exits::prepare_children(state, source.id, source_owner, &children);
-    }
     // One reservation per child: the request is admitted only if the tenant
     // has room for all of them.
     let mut reserved = Vec::with_capacity(children.len());
@@ -148,10 +145,24 @@ pub(crate) async fn fork_many(
             }
         }
     }
+    // The children have the source's exit before they restore; prepared
+    // once admitted, and undone for any child the fork did not make.
+    let result = match result {
+        Ok(()) => match source.owner_key.as_deref() {
+            Some(owner) => {
+                crate::egress_exits::prepare_children(state, source.id, owner, &children)
+            }
+            None => Ok(()),
+        },
+        Err(error) => Err(error),
+    };
     let result = match result {
         Ok(()) => fork_many_reserved(state, identity, &source, &children, keep_snapshot).await,
         Err(error) => Err(error),
     };
+    if result.is_err() {
+        crate::egress_exits::forget_children(state, &children);
+    }
     for child in reserved {
         if let Err(error) = release_vm_quota(state, identity, child).await {
             tracing::warn!(vm = %child, tenant = %identity.tenant, %error,

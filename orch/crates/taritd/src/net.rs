@@ -174,7 +174,14 @@ impl NetProvisioner {
         live_vm_ids: impl IntoIterator<Item = Uuid>,
         quota: VmNetQuotaConfig,
     ) -> Result<Self, OrchError> {
-        Self::new_with_tap_owners(state_path, live_vm_ids, quota, HashMap::new(), &[])
+        Self::new_with_tap_owners(
+            state_path,
+            live_vm_ids,
+            quota,
+            HashMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
     }
 
     pub fn new_with_tap_owners(
@@ -183,6 +190,7 @@ impl NetProvisioner {
         quota: VmNetQuotaConfig,
         recovered_tap_owners: HashMap<Uuid, (u32, u32)>,
         deny_egress_cidrs: &[Ipv4Net],
+        egress_exits: &BTreeMap<String, std::net::Ipv4Addr>,
     ) -> Result<Self, OrchError> {
         let live_vm_ids = live_vm_ids.into_iter().collect::<HashSet<_>>();
         // Verify the dependency before changing live networking. Once that
@@ -255,9 +263,50 @@ impl NetProvisioner {
                 error,
             ));
         }
-        if let Err(error) =
-            provisioner.delete_recovery_quarantine_atomically(&recovered_allocations)
-        {
+        // Named exits are checked while every recovered network is still
+        // quarantined: a configuration that cannot be served leaves them all
+        // contained, not forwarding while startup fails.
+        if let Err(error) = check_exits_on_uplink(&provisioner.uplink, egress_exits) {
+            return Err(provisioner.recovery_failure_after_cleanup(
+                &recovered_allocations,
+                "check configured egress exits before quarantine release",
+                error,
+            ));
+        }
+        // A recovered network that leaves from an address no exit names any
+        // more stays without a network: its TAP goes, and it gets one again
+        // only once given an exit that exists. Nothing it sends, directly or
+        // through the egress proxy on that TAP, leaves meanwhile.
+        let configured = egress_exits.values().copied().collect::<HashSet<_>>();
+        let mut released = Vec::with_capacity(recovered_allocations.len());
+        for alloc in &recovered_allocations {
+            let exit = match provisioner.egress_policy_for(alloc) {
+                Ok(policy) => policy.exit,
+                Err(error) => {
+                    return Err(provisioner.recovery_failure_after_cleanup(
+                        &recovered_allocations,
+                        "read a recovered network's egress exit before quarantine release",
+                        error,
+                    ));
+                }
+            };
+            match exit {
+                Some(address) if !configured.contains(&address) => {
+                    tracing::warn!(vm = %alloc.vm_id, %address,
+                        "recovered VM leaves from an egress exit no longer configured; it has no network until given an existing exit");
+                    if let Err(error) = provisioner.quarantine_allocation(alloc) {
+                        return Err(provisioner.recovery_failure_after_cleanup(
+                            &recovered_allocations,
+                            "contain a recovered network whose egress exit is gone",
+                            error,
+                        ));
+                    }
+                    provisioner.block_exit(alloc.vm_id);
+                }
+                _ => released.push(alloc.clone()),
+            }
+        }
+        if let Err(error) = provisioner.delete_recovery_quarantine_atomically(&released) {
             return Err(provisioner.recovery_failure_after_cleanup(
                 &recovered_allocations,
                 "release recovered allocation quarantine",
