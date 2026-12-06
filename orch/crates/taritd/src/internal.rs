@@ -1149,6 +1149,9 @@ async fn internal_snapshot(
         )
         .into());
     }
+    // This snapshot is for a child on another node, which cannot have this
+    // VM's exit yet: refused here, before anything is captured or booted.
+    crate::egress_exits::refuse_fork_elsewhere(&state, id)?;
     let fork = ops::snapshot_local_for_fork(&state, id, &identity.tenant, child_id).await?;
     let snapshot = state
         .store

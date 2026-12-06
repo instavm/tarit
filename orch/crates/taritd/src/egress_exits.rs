@@ -160,6 +160,33 @@ pub(crate) fn prepare_children(
     Ok(())
 }
 
+/// A fork child on another node does not get its source's exit: exits are
+/// node-local, and inheriting one across nodes is not built yet. Such a
+/// child would leave from that node's default address instead of the exit
+/// its source was granted, so a source with an exit is refused before any
+/// snapshot is taken for it.
+pub(crate) fn refuse_fork_elsewhere(state: &AppState, source_id: Uuid) -> Result<(), OrchError> {
+    let source = crate::ops::get_local(state, source_id)?;
+    let Some(owner) = source.owner_key.as_deref() else {
+        return Ok(());
+    };
+    let exit = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .get_vm_exit(owner, source_id)
+        .map_err(|error| OrchError::Internal(format!("store: {error}")))?;
+    match exit {
+        Some(name) => Err(OrchError::Conflict(format!(
+            "VM {source_id} leaves from egress exit {name:?}, which a fork on another node \
+             cannot have yet; fork it through its own node ({}), or give it the default exit \
+             first",
+            state.config.host_id
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Undo [`prepare_children`] for children that were never made.
 pub(crate) fn forget_children(state: &AppState, children: &[Uuid]) {
     for child in children {
@@ -277,6 +304,33 @@ pub(crate) async fn put_exit(
 mod tests {
     use super::*;
     use tarit_types::VmStatus;
+
+    /// A child on another node would leave from that node's default
+    /// address: a source with an exit is refused for it, one without is not.
+    #[test]
+    fn a_fork_on_another_node_of_a_vm_with_an_exit_is_refused() {
+        let mut state = crate::api::tests::test_state();
+        state
+            .config
+            .egress_exits
+            .insert("second".into(), "192.0.2.20".parse().unwrap());
+        let (with_exit, without) = (Uuid::new_v4(), Uuid::new_v4());
+        crate::api::tests::insert_vm(&state, with_exit, "tenant-a", VmStatus::Running);
+        crate::api::tests::insert_vm(&state, without, "tenant-a", VmStatus::Running);
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_vm_exit("tenant-a", with_exit, Some("second"), Timestamp::now())
+            .unwrap();
+        match refuse_fork_elsewhere(&state, with_exit) {
+            Err(OrchError::Conflict(message)) => {
+                assert!(message.contains("\"second\""), "{message}")
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert!(refuse_fork_elsewhere(&state, without).is_ok());
+    }
 
     #[test]
     fn a_fork_child_id_that_names_an_existing_vm_changes_nothing() {
