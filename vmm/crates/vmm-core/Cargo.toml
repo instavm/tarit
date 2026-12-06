@@ -22,6 +22,7 @@ vmm-loader = { path = "../vmm-loader" }
 vmm-devices = { path = "../vmm-devices" }
 vmm-net = { path = "../vmm-net" }
 vmm-snapshot = { path = "../vmm-snapshot" }
+vmm-migration = { path = "../vmm-migration" }
 vmm-jailer = { path = "../vmm-jailer" }
 vm-memory.workspace = true
 vmm-sys-util.workspace = true

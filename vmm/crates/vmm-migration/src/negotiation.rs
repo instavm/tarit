@@ -33,6 +33,14 @@ pub struct NegotiationRequest {
     pub device_model_hash: [u8; 32],
     #[serde(deserialize_with = "deserialize_volume_ids")]
     pub volume_ids: Vec<String>,
+    /// Exact guest memory size in bytes: the destination allocates this
+    /// before any page arrives. Zero means `ram_mib` MiB.
+    #[serde(default)]
+    pub memory_bytes: u64,
+    /// Boot RAM of a hotplug-capable layout, whose memory beyond it is the
+    /// virtio-mem region. `None` for a plain layout.
+    #[serde(default)]
+    pub hotplug_boot_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +59,18 @@ impl NegotiationRequest {
         validate_string_len("vmm_version", &self.vmm_version, MAX_VMM_VERSION_BYTES)?;
         validate_string_len("cpu_template", &self.cpu_template, MAX_CPU_TEMPLATE_BYTES)?;
         if !(MIN_RAM_MIB..=MAX_RAM_MIB).contains(&self.ram_mib) {
+            return Err(NegotiationError::InvalidRamMiB(self.ram_mib));
+        }
+        if self.memory_bytes != 0
+            && (!self.memory_bytes.is_multiple_of(1 << 20)
+                || self.memory_bytes / (1 << 20) != self.ram_mib)
+        {
+            return Err(NegotiationError::InvalidRamMiB(self.ram_mib));
+        }
+        if self
+            .hotplug_boot_bytes
+            .is_some_and(|boot| boot == 0 || boot > self.ram_mib.saturating_mul(1 << 20))
+        {
             return Err(NegotiationError::InvalidRamMiB(self.ram_mib));
         }
         if !(MIN_VCPU_COUNT..=MAX_VCPU_COUNT).contains(&self.vcpu_count) {
@@ -250,6 +270,8 @@ mod tests {
             vcpu_count: 1,
             device_model_hash: [0xAB; 32],
             volume_ids: vec!["vol-1".into(), "vol-2".into()],
+            memory_bytes: 0,
+            hotplug_boot_bytes: None,
         };
         let s = serde_json::to_string(&r).unwrap();
         let back: NegotiationRequest = serde_json::from_str(&s).unwrap();
@@ -299,6 +321,8 @@ mod tests {
             vcpu_count: 1,
             device_model_hash: [0; 32],
             volume_ids: vec![],
+            memory_bytes: 0,
+            hotplug_boot_bytes: None,
         };
         assert!(matches!(
             bad_ram.validate(),
@@ -316,6 +340,8 @@ mod tests {
             vcpu_count: 1,
             device_model_hash: [0; 32],
             volume_ids: vec!["vol".into(); MAX_VOLUME_IDS + 1],
+            memory_bytes: 0,
+            hotplug_boot_bytes: None,
         };
         assert!(matches!(
             r.validate(),

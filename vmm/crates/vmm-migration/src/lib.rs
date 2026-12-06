@@ -12,8 +12,11 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+#[cfg(unix)]
+pub mod handoff;
 pub mod negotiation;
 pub mod state;
 pub mod transport;
+pub mod wire;
 
 pub use state::{MigrationPhase, MigrationPlan, MigrationState};
