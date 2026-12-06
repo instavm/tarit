@@ -36,6 +36,10 @@ pub struct BlkIoLoop {
     /// touches no device state or guest memory then, and checks for a pause
     /// before it does again, so it counts as parked.
     in_host_flush: Arc<AtomicBool>,
+    /// Set while a worker started held may not touch its queue, disk or
+    /// TAP. A live migration's destination holds them until its vCPUs run:
+    /// before that the VM may still go back to the source.
+    hold: Arc<AtomicBool>,
     wake_evt: EventFd,
     handle: Option<JoinHandle<()>>,
     startup: Option<super::worker_startup::PendingStartup>,
@@ -43,6 +47,11 @@ pub struct BlkIoLoop {
 }
 
 impl BlkIoLoop {
+    /// Let a worker from [`start_blk_io_loop_held`] serve its queue.
+    pub fn release_hold(&self) {
+        self.hold.store(false, Ordering::SeqCst);
+    }
+
     /// Wait for a worker from [`start_blk_io_loop`] to report that its
     /// sandbox is installed. Required before the guest runs.
     pub fn wait_ready(&mut self) -> io::Result<()> {
@@ -176,6 +185,17 @@ pub fn spawn_blk_io_loop(device: Arc<VirtioBlkMmio>, kick_fd: RawFd) -> io::Resu
 /// [`spawn_blk_io_loop`] without waiting for the worker's startup report;
 /// call [`BlkIoLoop::wait_ready`] before the guest runs.
 pub fn start_blk_io_loop(device: Arc<VirtioBlkMmio>, kick_fd: RawFd) -> io::Result<BlkIoLoop> {
+    start(device, kick_fd, false)
+}
+
+/// [`start_blk_io_loop`] for a worker that installs its sandbox and reports
+/// ready, then serves nothing, not even requests already in the restored
+/// queue, until [`BlkIoLoop::release_hold`].
+pub fn start_blk_io_loop_held(device: Arc<VirtioBlkMmio>, kick_fd: RawFd) -> io::Result<BlkIoLoop> {
+    start(device, kick_fd, true)
+}
+
+fn start(device: Arc<VirtioBlkMmio>, kick_fd: RawFd, held: bool) -> io::Result<BlkIoLoop> {
     // SAFETY: F_GETFD inspects the descriptor without retaining it. The
     // controller owns the descriptor for the returned worker's lifetime.
     if unsafe { libc::fcntl(kick_fd, libc::F_GETFD) } < 0 {
@@ -189,7 +209,9 @@ pub fn start_blk_io_loop(device: Arc<VirtioBlkMmio>, kick_fd: RawFd) -> io::Resu
     let pause_req = Arc::new(AtomicBool::new(false));
     let pause_ack = Arc::new(AtomicBool::new(false));
     let in_host_flush = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(held));
     let wake_evt = EventFd::new(libc::EFD_NONBLOCK)?;
+    let hold_t = Arc::clone(&hold);
 
     let stop_t = Arc::clone(&stop);
     let pause_req_t = Arc::clone(&pause_req);
@@ -210,6 +232,9 @@ pub fn start_blk_io_loop(device: Arc<VirtioBlkMmio>, kick_fd: RawFd) -> io::Resu
             }
             if ready_tx.send(Ok(())).is_err() {
                 return;
+            }
+            while hold_t.load(Ordering::SeqCst) && !stop_t.load(Ordering::SeqCst) {
+                std::thread::sleep(PAUSE_POLL);
             }
             let stop_health = Arc::clone(&stop_t);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -238,6 +263,7 @@ pub fn start_blk_io_loop(device: Arc<VirtioBlkMmio>, kick_fd: RawFd) -> io::Resu
         pause_req,
         pause_ack,
         in_host_flush,
+        hold,
         wake_evt,
         handle: Some(handle),
         startup: Some(super::worker_startup::PendingStartup::new(
@@ -511,6 +537,7 @@ mod tests {
             pause_req,
             pause_ack,
             in_host_flush: Arc::new(AtomicBool::new(false)),
+            hold: Arc::new(AtomicBool::new(false)),
             wake_evt,
             handle: Some(handle),
             startup: None,
@@ -600,6 +627,7 @@ mod tests {
             pause_req,
             pause_ack: pause_ack.clone(),
             in_host_flush,
+            hold: Arc::new(AtomicBool::new(false)),
             wake_evt,
             handle: Some(handle),
             startup: None,
