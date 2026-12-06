@@ -43,7 +43,11 @@ use zeroize::Zeroizing;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const GUEST_CONFIG_RETRY: Duration = Duration::from_secs(15);
+/// The whole of one guest setup: opening the session, running the script
+/// and reading its result.
 const GUEST_CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
+/// Guest setups the background reconcile runs at once, each for another VM.
+const MAX_CONCURRENT_GUEST_SETUPS: usize = 8;
 const TLS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(300);
@@ -80,8 +84,11 @@ pub(crate) struct EgressProxy {
     ca: Mutex<Option<Arc<Ca>>>,
     /// One client per source address: the node's default, or an exit.
     clients: Mutex<HashMap<Option<std::net::Ipv4Addr>, reqwest::Client>>,
-    /// Serializes reconciliation; held across awaits.
-    gate: tokio::sync::Mutex<()>,
+    /// One reconciliation of a VM at a time, held across its guest setup.
+    /// Per VM, so a guest that is slow to answer holds up only its own VM.
+    vm_gates: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// When to try again to remove the setup of a guest that has no entry.
+    cleanup_retry: Mutex<HashMap<Uuid, Instant>>,
     wake: tokio::sync::Notify,
 }
 
@@ -112,9 +119,19 @@ struct GuestConfig {
 }
 
 impl EgressProxy {
-    /// Look again soon: a secret changed.
+    /// Look again soon: a secret changed, or a VM started running again.
     pub(crate) fn secrets_changed(&self) {
         self.wake.notify_one();
+    }
+
+    fn vm_gate(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .vm_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Drop gates nobody holds or waits for.
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        Arc::clone(gates.entry(id).or_default())
     }
 
     fn ca(&self, state: &AppState) -> Result<Arc<Ca>, OrchError> {
@@ -171,8 +188,8 @@ impl EgressProxy {
     }
 
     /// Change a running VM's bindings so that no new credential is served
-    /// before the guest is set up for it. Under the gate, so no other
-    /// reconcile runs in between:
+    /// before the guest is set up for it. Under the VM's gate, so no other
+    /// reconcile of it runs in between:
     ///
     /// 1. the guest is set up for `staged` (the old and the new hosts) while
     ///    the store still binds the old secrets, so the proxy refuses every
@@ -193,7 +210,8 @@ impl EgressProxy {
         staged: Routes,
         commit: impl FnOnce() -> Result<bool, OrchError>,
     ) -> Result<(), OrchError> {
-        let _gate = self.gate.lock().await;
+        let gate = self.vm_gate(id);
+        let _gate = gate.lock().await;
         if let Ok(mut vms) = self.vms.lock() {
             if let Some(entry) = vms.get_mut(&id) {
                 entry.retry_at = None;
@@ -234,50 +252,91 @@ impl EgressProxy {
         }
     }
 
+    /// Bring every VM that has bindings, an entry, or a guest set up for
+    /// the proxy in line with what is stored. Each VM is reconciled under its
+    /// own gate, a bounded number at once, with what is stored read under
+    /// that gate, so a binding change that ran meanwhile is not undone.
     async fn reconcile_all(&self, state: &AppState) {
-        let _gate = self.gate.lock().await;
-        let bound = match state.store.lock() {
-            Ok(store) => store.list_vm_credentials(),
+        let listed = match state.store.lock() {
+            Ok(store) => store
+                .list_vm_credentials()
+                .and_then(|bound| Ok((bound, store.list_proxy_guest_setups()?))),
             Err(_) => return,
         };
-        let bound = match bound {
-            Ok(bound) => bound,
+        let (bound, set_up) = match listed {
+            Ok(listed) => listed,
             Err(error) => {
                 tracing::warn!(%error, "egress proxy could not list VM credentials");
                 return;
             }
         };
-        let mut seen = Vec::with_capacity(bound.len());
-        for (id, owner, names) in bound {
-            seen.push(id);
-            let desired = match crate::ops::get_local(state, id) {
-                Ok(vm) if vm.status == VmStatus::Running => routes_for(state, &owner, &names),
-                _ => Ok(Routes::new()),
-            };
-            let result = match desired {
-                Ok(routes) => self.reconcile_one(state, id, routes).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                tracing::warn!(vm = %id, %error, "egress proxy is not serving this VM");
-            }
+        let mut ids = bound.into_iter().map(|(id, _, _)| id).collect::<Vec<_>>();
+        ids.extend(set_up);
+        if let Ok(vms) = self.vms.lock() {
+            ids.extend(vms.keys().copied());
         }
-        // Bindings that were removed, or VMs that are gone.
-        let stale = self
-            .vms
-            .lock()
-            .map(|vms| {
-                vms.keys()
-                    .filter(|id| !seen.contains(id))
-                    .copied()
-                    .collect::<Vec<_>>()
+        ids.sort_unstable();
+        ids.dedup();
+        futures_util::stream::iter(ids)
+            .for_each_concurrent(MAX_CONCURRENT_GUEST_SETUPS, |id| async move {
+                let gate = self.vm_gate(id);
+                let _gate = gate.lock().await;
+                let result = match desired_for(state, id) {
+                    Ok(routes) => self.reconcile_one(state, id, routes).await,
+                    // A VM that is gone gets its listener closed.
+                    Err(OrchError::NotFound(_)) => {
+                        self.reconcile_one(state, id, Routes::new()).await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    tracing::warn!(vm = %id, %error, "egress proxy is not serving this VM");
+                }
             })
-            .unwrap_or_default();
-        for id in stale {
-            if let Err(error) = self.reconcile_one(state, id, Routes::new()).await {
-                tracing::warn!(vm = %id, %error, "egress proxy cleanup did not finish");
-            }
+            .await;
+    }
+
+    /// Whether the store records that this VM's guest was given the
+    /// proxy's hosts and CA and not cleaned since.
+    fn guest_set_up(&self, state: &AppState, id: Uuid) -> Result<bool, OrchError> {
+        state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .has_proxy_guest_setup(id)
+            .map_err(|error| OrchError::Internal(format!("store: {error}")))
+    }
+
+    /// Remove the proxy's hosts entries and CA from a running guest, then
+    /// the record that it has them. A failure is tried again after a pause.
+    async fn remove_guest_setup(
+        &self,
+        state: &AppState,
+        id: Uuid,
+        host_ip: &str,
+    ) -> Result<(), OrchError> {
+        let due = self
+            .cleanup_retry
+            .lock()
+            .map(|retry| retry.get(&id).is_none_or(|at| *at <= Instant::now()))
+            .unwrap_or(true);
+        if !due {
+            return Ok(());
         }
+        let result = write_guest_config(state, id, host_ip, &[], "").await;
+        if let Ok(mut retry) = self.cleanup_retry.lock() {
+            match &result {
+                Ok(()) => retry.remove(&id),
+                Err(_) => retry.insert(id, Instant::now() + GUEST_CONFIG_RETRY),
+            };
+        }
+        result?;
+        state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .clear_proxy_guest_setup(id)
+            .map_err(|error| OrchError::Internal(format!("store: {error}")))
     }
 
     async fn reconcile_one(
@@ -292,11 +351,15 @@ impl EgressProxy {
         if routes.is_empty() || alloc.is_none() || !running {
             let entry = self.vms.lock().ok().and_then(|mut vms| vms.remove(&id));
             // A running VM whose last binding went away gets its hosts entries
-            // and CA removed; a stopped or hibernated one keeps them until
-            // it runs again with bindings.
-            if let (Some(entry), Some(alloc), true) = (entry, alloc, running) {
-                if entry.guest_config.is_some() {
-                    write_guest_config(state, id, &alloc.host_ip, &[], "").await?;
+            // and CA removed. A stopped or hibernated one keeps them, and
+            // the store keeps the record that it has them, so they are
+            // removed when it runs again, even after a restart.
+            if let (Some(alloc), true) = (alloc.as_ref(), running) {
+                let entry_set_up = entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.guest_config.is_some());
+                if routes.is_empty() && (entry_set_up || self.guest_set_up(state, id)?) {
+                    self.remove_guest_setup(state, id, &alloc.host_ip).await?;
                 }
             }
             if !routes.is_empty() && running {
@@ -388,8 +451,15 @@ impl EgressProxy {
                 && entry.retry_at.is_none_or(|at| at <= Instant::now())
         };
         if write {
-            let result =
-                write_guest_config(state, id, &wanted.host_ip, &wanted.hosts, &wanted.ca_pem).await;
+            // Recorded before the guest is written: a guest that may have the
+            // hosts and CA always has a record that it does.
+            let result = match mark_guest_set_up(state, id) {
+                Ok(()) => {
+                    write_guest_config(state, id, &wanted.host_ip, &wanted.hosts, &wanted.ca_pem)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
             let mut vms = self
                 .vms
                 .lock()
@@ -523,8 +593,19 @@ pub(crate) fn routes_for(
     Ok(routes)
 }
 
+/// Record that a VM's guest is being given the proxy's hosts and CA.
+fn mark_guest_set_up(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .mark_proxy_guest_setup(id, tarit_types::Timestamp::now())
+        .map_err(|error| OrchError::Internal(format!("store: {error}")))
+}
+
 /// Write the guest's hosts entries and CA bundles. Empty `hosts` and
-/// `ca_pem` remove what an earlier call wrote.
+/// `ca_pem` remove what an earlier call wrote. One deadline covers opening
+/// the session, running the script and reading its result.
 async fn write_guest_config(
     state: &AppState,
     id: Uuid,
@@ -549,10 +630,22 @@ async fn write_guest_config(
         ],
         ..ExecSpec::default()
     };
-    let session = AgentSession::open(state, &vm, spec.to_open()).await?;
-    let mut events = spawn_exec(session, &spec, GUEST_CONFIG_TIMEOUT);
+    let deadline = tokio::time::Instant::now() + GUEST_CONFIG_TIMEOUT;
+    let timed_out =
+        || OrchError::Unprocessable("setting up the guest for the egress proxy timed out".into());
+    let session = tokio::time::timeout_at(deadline, AgentSession::open(state, &vm, spec.to_open()))
+        .await
+        .map_err(|_| timed_out())??;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let mut events = spawn_exec(session, &spec, remaining);
     let mut stderr = Vec::new();
-    while let Some(event) = events.recv().await {
+    loop {
+        let Ok(event) = tokio::time::timeout_at(deadline, events.recv()).await else {
+            return Err(timed_out());
+        };
+        let Some(event) = event else {
+            break;
+        };
         match event {
             ExecEvent::Exited { exit_code: 0, .. } => return Ok(()),
             ExecEvent::Exited { exit_code, .. } => {

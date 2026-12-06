@@ -3941,6 +3941,9 @@ async fn wake_hibernated_local(
             // Stamp the use while this worker still holds the activation gate,
             // so an idle hibernation cannot slip in before the caller's use.
             worker_state.activity.touch(id);
+            // The egress proxy sets the woken guest up for its bindings, or
+            // removes a setup whose bindings went while it slept.
+            worker_state.egress_proxy.secrets_changed();
         }
         Ok(woken)
     })

@@ -763,6 +763,23 @@ impl Store {
                started_at TEXT NOT NULL
              );",
         )?;
+        // Guests given the egress proxy's hosts entries and CA, until they are
+        // removed again: what to clean in a guest that lost its bindings
+        // while it was not running, across restarts.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vm_proxy_guest_setup (
+               vm_id TEXT PRIMARY KEY NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_proxy_guest_setup_on_terminal_vm
+             AFTER UPDATE OF status ON vms WHEN NEW.status IN ('stopped','error') BEGIN
+               DELETE FROM vm_proxy_guest_setup WHERE vm_id = NEW.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_proxy_guest_setup_on_vm_removal
+             AFTER DELETE ON vms BEGIN
+               DELETE FROM vm_proxy_guest_setup WHERE vm_id = OLD.id;
+             END;",
+        )?;
         // Every status a tenant's VM takes is recorded in the same statement
         // that writes it, so the event feed cannot miss or invent a change.
         // A warm VM appears to its tenant when it is claimed.
@@ -3169,6 +3186,56 @@ impl Store {
     /// Creates that began and did not finish.
     pub fn list_create_operations(&self) -> Result<Vec<Uuid>, StoreError> {
         let mut statement = self.conn.prepare("SELECT vm_id FROM create_operations")?;
+        let rows = statement.query_map([], |row| {
+            let vm_id: String = row.get(0)?;
+            parse_uuid_col(&vm_id, 0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Record that a VM's guest is given the egress proxy's hosts entries
+    /// and CA. Written only while the VM exists and has not stopped, so a
+    /// write that loses a race with deletion leaves nothing behind.
+    pub fn mark_proxy_guest_setup(&self, vm_id: Uuid, now: Timestamp) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO vm_proxy_guest_setup (vm_id, updated_at)
+             SELECT ?1, ?2 WHERE EXISTS (
+               SELECT 1 FROM vms WHERE id = ?1 AND status NOT IN ('stopped','error'))
+             ON CONFLICT (vm_id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![vm_id.to_string(), now.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// The VM's guest no longer has the proxy's hosts entries or CA.
+    pub fn clear_proxy_guest_setup(&self, vm_id: Uuid) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM vm_proxy_guest_setup WHERE vm_id = ?1",
+            params![vm_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether [`Self::mark_proxy_guest_setup`] recorded this VM and nothing
+    /// cleared it since.
+    pub fn has_proxy_guest_setup(&self, vm_id: Uuid) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM vm_proxy_guest_setup WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Every VM whose guest may have the proxy's hosts entries and CA.
+    pub fn list_proxy_guest_setups(&self) -> Result<Vec<Uuid>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id FROM vm_proxy_guest_setup")?;
         let rows = statement.query_map([], |row| {
             let vm_id: String = row.get(0)?;
             parse_uuid_col(&vm_id, 0)
@@ -6217,6 +6284,43 @@ mod tests {
             store.set_vm_exit("tenant-a", unknown, Some("static-a"), Timestamp::now()),
             Err(StoreError::NotFound)
         ));
+    }
+
+    /// The record that a guest has the proxy's setup outlives a hibernation
+    /// (the VM has not stopped) and goes with the VM; a write that lost a
+    /// race with the stop, or names no VM, leaves nothing.
+    #[test]
+    fn a_proxy_guest_setup_is_kept_until_cleared_or_the_vm_stops() {
+        let store = Store::open(":memory:").unwrap();
+        let mut vm = test_vm(Uuid::new_v4(), "tenant-a");
+        store.insert_vm(&vm).unwrap();
+        store
+            .mark_proxy_guest_setup(vm.id, Timestamp::now())
+            .unwrap();
+        store
+            .mark_proxy_guest_setup(vm.id, Timestamp::now())
+            .unwrap();
+        assert!(store.has_proxy_guest_setup(vm.id).unwrap());
+        vm.status = VmStatus::Hibernated;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert_eq!(store.list_proxy_guest_setups().unwrap(), [vm.id]);
+        store.clear_proxy_guest_setup(vm.id).unwrap();
+        assert!(!store.has_proxy_guest_setup(vm.id).unwrap());
+        store
+            .mark_proxy_guest_setup(vm.id, Timestamp::now())
+            .unwrap();
+        vm.status = VmStatus::Stopped;
+        vm.revision += 1;
+        store.update_vm(&vm).unwrap();
+        assert!(store.list_proxy_guest_setups().unwrap().is_empty());
+        store
+            .mark_proxy_guest_setup(vm.id, Timestamp::now())
+            .unwrap();
+        store
+            .mark_proxy_guest_setup(Uuid::new_v4(), Timestamp::now())
+            .unwrap();
+        assert!(store.list_proxy_guest_setups().unwrap().is_empty());
     }
 
     #[test]
