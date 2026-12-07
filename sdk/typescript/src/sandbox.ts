@@ -22,6 +22,9 @@ const COMMAND_GRACE_MS = 30_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const EGRESS_UPDATE_ATTEMPTS = 4;
+// The server waits at most 60 s on a long poll. Asking for less keeps each request well inside
+// proxies' idle timeouts; a longer wait is made of several polls.
+const PROCESS_POLL_MS = 30_000;
 
 export interface SandboxConnectionOptions {
   /** Server address. `TARIT_URL` when omitted. */
@@ -39,6 +42,16 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   idleTimeoutSecs?: number;
   /** What the sandbox may reach: `"pypi.org:443"`, `"10.0.0.0/8"`, `"1.1.1.1:53/udp"`. Nothing, when omitted. */
   egress?: readonly string[];
+  /** Names of secrets (see `Secrets`) the server adds to the sandbox's HTTPS requests to their hosts. */
+  secrets?: readonly string[];
+  /** The node's named exit its traffic leaves from; see `GET /v1/egress-exits`. */
+  egressExit?: string;
+  /** Variables for every command and shell in the sandbox. */
+  env?: Record<string, string>;
+  /** Labels `Sandbox.find` finds it by. */
+  labels?: Record<string, string>;
+  /** Record its commands, shells and file operations; see `recordings()`. */
+  record?: boolean;
   id?: string;
   /** Further create fields, such as `volumes`, sent as given. */
   options?: Record<string, unknown>;
@@ -75,6 +88,49 @@ export interface CommandResult {
   stderrTruncated: boolean;
   /** Exited with status 0 within its timeout. */
   ok: boolean;
+}
+
+export type ProcessStatus = "running" | "exited" | "lost";
+
+/** A background command the sandbox keeps a record of. */
+export interface ProcessInfo {
+  id: string;
+  /** Process id in the guest. The command leads a process group with the same id. */
+  pid: number;
+  /** `lost`: the guest process that watched the command died without recording how it ended. */
+  status: ProcessStatus;
+  /** Exit status, or 128 plus the signal number. `null` until the command exits. */
+  exitCode: number | null;
+  startedAt: Date | null;
+  endedAt: Date | null;
+  command: string | null;
+  argv: string[] | null;
+  /** Bytes written to standard output so far, including bytes no longer kept. */
+  stdoutBytes: number;
+  stderrBytes: number;
+  running: boolean;
+}
+
+/** Output of a background command from given byte offsets. */
+export interface ProcessOutput {
+  process: ProcessInfo;
+  stdout: string;
+  stderr: string;
+  /** Where `stdout` starts: later than asked when those bytes were dropped (each stream keeps 1 MiB). */
+  stdoutOffset: number;
+  stdoutNextOffset: number;
+  stderrOffset: number;
+  stderrNextOffset: number;
+  /** The command has ended and there is nothing more to read. */
+  complete: boolean;
+}
+
+export interface ProcessOutputOptions {
+  stdoutOffset?: number;
+  stderrOffset?: number;
+  /** Wait up to this long for more output or the end of the command. */
+  waitMs?: number;
+  maxBytes?: number;
 }
 
 export type ExecEvent =
@@ -143,6 +199,53 @@ export interface Egress {
   holdSecs: number;
 }
 
+/** A stored secret, without its value. */
+export interface SecretInfo {
+  name: string;
+  version: number;
+  hosts: string[];
+  header: string;
+  format: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PutSecretOptions {
+  /** The only host names the secret is sent to, over HTTPS. */
+  hosts: readonly string[];
+  /** The request header that carries it. `Authorization` when omitted. */
+  header?: string;
+  /** The header value with `{value}` for the secret. `Bearer {value}` for `Authorization`, else `{value}`. */
+  format?: string;
+}
+
+/** A status a sandbox took. `cursor` orders events; pass it as `after` to read on. */
+export interface VmEvent {
+  cursor: number;
+  type: string;
+  vmId: string;
+  status: string;
+  previousStatus?: string;
+  at: string;
+}
+
+export interface FollowEventsOptions extends SandboxConnectionOptions {
+  /** Start after this cursor. Now, when omitted. */
+  after?: number;
+  vmId?: string;
+}
+
+/** One recorded command (`exec`), shell session (`pty`) or file operation (`file`). */
+export interface Recording {
+  id: string;
+  kind: string;
+  summary: string;
+  startedAt: string;
+  endedAt?: string;
+  bytes: number;
+  truncated: boolean;
+}
+
 export interface SandboxInfo {
   id: string;
   status: string;
@@ -151,6 +254,7 @@ export interface SandboxInfo {
   createdAt: string;
   updatedAt: string;
   startupPath?: string;
+  labels: Record<string, string>;
 }
 
 /** A command exited non-zero or ran out of time. `result` holds its output. */
@@ -182,6 +286,7 @@ interface RequestOptions {
   body?: BodyInit;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  redirect?: RequestRedirect;
 }
 
 function connection(options: SandboxConnectionOptions): Connection {
@@ -209,6 +314,7 @@ async function send(link: Connection, method: string, path: string, options: Req
     headers,
     signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
   };
+  if (options.redirect !== undefined) init.redirect = options.redirect;
   if (options.json !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(options.json);
@@ -264,6 +370,7 @@ function info(body: Json): SandboxInfo {
     createdAt: String(body.created_at),
     updatedAt: String(body.updated_at),
     ...(startupPath === undefined ? {} : { startupPath }),
+    labels: (body.labels as Record<string, string> | undefined) ?? {},
   };
 }
 
@@ -340,6 +447,133 @@ function execEvent(name: string, data: string): ExecEvent | undefined {
       throw new TaritApiError("exec", 200, text(payload.error) ?? "command failed", payload);
     default:
       return undefined;
+  }
+}
+
+function time(value: unknown): Date | null {
+  return typeof value === "string" ? new Date(value) : null;
+}
+
+function waitMs(ms: number): number {
+  return Math.max(0, Math.min(Math.floor(ms), 60_000));
+}
+
+function processInfo(body: Json): ProcessInfo {
+  const status = String(body.status) as ProcessStatus;
+  return {
+    id: String(body.exec_id),
+    pid: Number(body.pid),
+    status,
+    exitCode: integer(body.exit_code),
+    startedAt: time(body.started_at),
+    endedAt: time(body.ended_at),
+    command: text(body.command) ?? null,
+    argv: Array.isArray(body.argv) ? body.argv.map(String) : null,
+    stdoutBytes: Number(body.stdout_bytes ?? 0),
+    stderrBytes: Number(body.stderr_bytes ?? 0),
+    running: status === "running",
+  };
+}
+
+function processOutput(body: Json): ProcessOutput {
+  return {
+    process: processInfo(body.exec as Json),
+    stdout: text(body.stdout) ?? "",
+    stderr: text(body.stderr) ?? "",
+    stdoutOffset: Number(body.stdout_offset),
+    stdoutNextOffset: Number(body.stdout_next_offset),
+    stderrOffset: Number(body.stderr_offset),
+    stderrNextOffset: Number(body.stderr_next_offset),
+    complete: body.complete === true,
+  };
+}
+
+/**
+ * A background command started with {@link Sandbox.start}. The guest keeps the command's record, so
+ * this handle works across a hibernation and wake, and {@link Sandbox.process} rebuilds one from `id`.
+ */
+export class Process {
+  constructor(
+    private readonly request: (method: string, suffix: string, options?: RequestOptions) => Promise<Response>,
+    readonly id: string,
+    public pid: number | null = null,
+  ) {
+    // The guest agent's grammar for a command id, checked before it goes into a URL path.
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      throw new TypeError(`bad process id ${JSON.stringify(id)}: use 1-64 letters, digits, '-' or '_'`);
+    }
+  }
+
+  private send(method: string, suffix: string, options?: RequestOptions): Promise<Response> {
+    return this.request(method, `/exec/${encodeURIComponent(this.id)}${suffix}`, options);
+  }
+
+  private async poll(wait: number): Promise<ProcessInfo> {
+    const response = await this.send("GET", "", {
+      query: { wait_ms: waitMs(wait) },
+      timeoutMs: wait + COMMAND_GRACE_MS,
+    });
+    const found = processInfo(await object("get process", response));
+    this.pid = found.pid;
+    return found;
+  }
+
+  info(): Promise<ProcessInfo> {
+    return this.poll(0);
+  }
+
+  /** Wait for the command to end and return its record. Rejects after `timeoutMs`. */
+  async wait(timeoutMs?: number): Promise<ProcessInfo> {
+    const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+    for (;;) {
+      const left = deadline === undefined ? PROCESS_POLL_MS : Math.min(PROCESS_POLL_MS, deadline - Date.now());
+      const found = await this.poll(Math.max(left, 0));
+      if (!found.running) return found;
+      if (deadline !== undefined && Date.now() >= deadline) {
+        throw new Error(`process ${this.id} still running after ${timeoutMs} ms`);
+      }
+    }
+  }
+
+  /** Output from byte offsets. With `waitMs`, waits for more output or the end of the command. */
+  async output(options: ProcessOutputOptions = {}): Promise<ProcessOutput> {
+    const wait = options.waitMs ?? 0;
+    const response = await this.send("GET", "/output", {
+      query: {
+        stdout_offset: options.stdoutOffset ?? 0,
+        stderr_offset: options.stderrOffset ?? 0,
+        wait_ms: waitMs(wait),
+        max_bytes: options.maxBytes,
+      },
+      timeoutMs: wait + COMMAND_GRACE_MS,
+    });
+    return processOutput(await object("process output", response));
+  }
+
+  /** Yield output as it arrives, until the command has ended and all of it was read. */
+  async *logs(
+    offsets: { stdoutOffset?: number; stderrOffset?: number } = {},
+  ): AsyncGenerator<{ type: "stdout" | "stderr"; data: string }, ProcessInfo, void> {
+    let stdoutOffset = offsets.stdoutOffset ?? 0;
+    let stderrOffset = offsets.stderrOffset ?? 0;
+    for (;;) {
+      const chunk = await this.output({ stdoutOffset, stderrOffset, waitMs: PROCESS_POLL_MS });
+      if (chunk.stdout) yield { type: "stdout", data: chunk.stdout };
+      if (chunk.stderr) yield { type: "stderr", data: chunk.stderr };
+      stdoutOffset = chunk.stdoutNextOffset;
+      stderrOffset = chunk.stderrNextOffset;
+      if (chunk.complete) return chunk.process;
+    }
+  }
+
+  /** Send a signal, by number or name such as `"TERM"`, to the command's process group. */
+  async kill(signal: number | string = "KILL"): Promise<void> {
+    await empty("kill process", await this.send("POST", "/kill", { json: { signal } }));
+  }
+
+  /** Kill the command if it runs, and forget it. */
+  async remove(): Promise<void> {
+    await empty("remove process", await this.send("DELETE", "", { timeoutMs: COMMAND_GRACE_MS }));
   }
 }
 
@@ -512,9 +746,26 @@ export class Sandbox {
     if (options.image !== undefined) body.image = options.image;
     if (options.idleTimeoutSecs !== undefined) body.idle_timeout_secs = options.idleTimeoutSecs;
     if (options.egress !== undefined) body.egress = { allowlist: [...options.egress] };
+    if (options.secrets !== undefined) body.secrets = [...options.secrets];
+    if (options.egressExit !== undefined) body.egress_exit = options.egressExit;
+    if (options.env !== undefined) body.env = { ...options.env };
+    if (options.labels !== undefined) body.labels = { ...options.labels };
+    if (options.record) body.record = true;
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
     return new Sandbox(String((await object("create sandbox", response, 201, 200)).id), link);
+  }
+
+  /** The tenant's sandboxes that carry every one of `labels`; all of them without. */
+  static async find(labels: Record<string, string> = {}, options: SandboxConnectionOptions = {}): Promise<SandboxInfo[]> {
+    const link = connection(options);
+    const url = new URLSearchParams(Object.entries(labels).map(([key, value]) => ["label", `${key}=${value}`]));
+    const query = url.toString();
+    const response = await send(link, "GET", query ? `/v1/vms?${query}` : "/v1/vms");
+    if (response.status !== 200) throw await failure("find sandboxes", response);
+    const body: unknown = await response.json();
+    if (!Array.isArray(body)) throw new TaritApiError("find sandboxes", response.status, "response is not a JSON array", body);
+    return body.map((item) => info(item as Json));
   }
 
   /** Attach to a sandbox that already exists. */
@@ -617,7 +868,47 @@ export class Sandbox {
     throw new TaritApiError("exec", 200, "the event stream ended before the command exited", undefined);
   }
 
-  /** Start a long-lived command and return its process id without waiting for it. */
+  /**
+   * Start a command in the background and return a handle to wait for it, read its output or kill it.
+   * The guest keeps its exit code and the newest 1 MiB of each output stream. `logPath` also appends
+   * the output to that file in the guest.
+   */
+  async start(command: string | readonly string[], options: SpawnOptions = {}): Promise<Process> {
+    const { logPath, ...rest } = options;
+    const json: Json = { ...execBody(command, rest), background: true };
+    if (logPath !== undefined) json.log_path = logPath;
+    const response = await this.request("POST", "/exec", { json, timeoutMs: COMMAND_GRACE_MS });
+    const body = await object("exec", response);
+    const pid = integer(body.pid);
+    const execId = text(body.exec_id);
+    if (pid === null) throw new TaritApiError("exec", 200, "the server did not report a process id", undefined);
+    if (execId === undefined) {
+      throw new TaritApiError(
+        "exec",
+        200,
+        `the command started as pid ${pid}, but this sandbox's guest agent cannot track commands; ` +
+          "use an image built with the current agent",
+        body,
+      );
+    }
+    return new Process((method, suffix, opts) => this.request(method, suffix, opts), execId, pid);
+  }
+
+  /** A handle to a background command started earlier, by its id. */
+  process(id: string): Process {
+    return new Process((method, suffix, opts) => this.request(method, suffix, opts), id);
+  }
+
+  /** Every background command the guest keeps a record of, oldest first. */
+  async processes(): Promise<ProcessInfo[]> {
+    const body = await object("list processes", await this.request("GET", "/exec"));
+    return Array.isArray(body.commands) ? body.commands.map((item) => processInfo(item as Json)) : [];
+  }
+
+  /**
+   * Start a long-lived command and return its process id without waiting for it. Its output is
+   * appended to `logPath`; {@link Sandbox.start} also returns a handle to its exit code and output.
+   */
   async spawn(command: string | readonly string[], options: SpawnOptions = {}): Promise<number> {
     const { logPath, ...rest } = options;
     const json: Json = { ...execBody(command, rest), background: true };
@@ -750,8 +1041,219 @@ export class Sandbox {
     return this.egress();
   }
 
-  /** Stop and remove the sandbox. A sandbox that is already gone is not an error. */
-  async delete(): Promise<void> {
-    await empty("delete sandbox", await this.request("DELETE", "", { timeoutMs: LIFECYCLE_TIMEOUT_MS }), 204, 404);
+  /** Record what is done in the sandbox from now on, or stop. `ptyInput` also records what is typed into shells. */
+  async setRecording(enabled: boolean, options: { ptyInput?: boolean } = {}): Promise<void> {
+    const json = { enabled, pty_input: options.ptyInput ?? false };
+    await object("set recording", await this.request("PUT", "/recording", { json }));
+  }
+
+  /** Recordings of commands, shells and file operations, newest first. */
+  async recordings(options: { kind?: "exec" | "pty" | "file" } = {}): Promise<Recording[]> {
+    const body = await object("list recordings", await this.request("GET", "/recordings", { query: { kind: options.kind } }));
+    return (Array.isArray(body.recordings) ? (body.recordings as Json[]) : []).map((item) => ({
+      id: String(item.id),
+      kind: String(item.kind),
+      summary: String(item.summary),
+      startedAt: String(item.started_at),
+      ...(text(item.ended_at) === undefined ? {} : { endedAt: String(item.ended_at) }),
+      bytes: Number(item.bytes),
+      truncated: Boolean(item.truncated),
+    }));
+  }
+
+  /** A recording's content: NDJSON for a command, asciicast v2 for a shell, JSON for a file operation. */
+  async recording(recording: Recording | string): Promise<Uint8Array> {
+    const id = typeof recording === "string" ? recording : recording.id;
+    const response = await this.request("GET", `/recordings/${encodeURIComponent(id)}`);
+    if (response.status !== 200) throw await failure("read recording", response);
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  /** Names of the secrets the server adds to this sandbox's HTTPS requests. */
+  async secrets(): Promise<string[]> {
+    return names(await object("get secrets", await this.request("GET", "/secrets")));
+  }
+
+  /** Replace the bound secrets. An empty list removes them. Resolves once they work. */
+  async setSecrets(secrets: readonly string[]): Promise<string[]> {
+    const response = await this.request("PUT", "/secrets", {
+      json: { secrets: [...secrets] },
+      timeoutMs: LIFECYCLE_TIMEOUT_MS,
+    });
+    return names(await object("set secrets", response));
+  }
+
+  /** The named exit the sandbox's traffic leaves from; `null` for the node's default. */
+  async egressExit(): Promise<string | null> {
+    const body = await object("get egress exit", await this.request("GET", "/egress-exit"));
+    return typeof body.exit === "string" ? body.exit : null;
+  }
+
+  /** Send new connections from another exit; `null` for the node's default. */
+  async setEgressExit(exit: string | null): Promise<void> {
+    await object("set egress exit", await this.request("PUT", "/egress-exit", { json: { exit } }));
+  }
+
+  /** This sandbox's statuses as it takes them; see `followEvents`. */
+  events(options: { after?: number } = {}): AsyncGenerator<VmEvent> {
+    return followLink(this.link, options.after, this.id);
+  }
+
+  /** Variables given to every command and shell in the sandbox. */
+  async env(): Promise<Record<string, string>> {
+    return (await object("get env", await this.request("GET", "/env"))).env as Record<string, string>;
+  }
+
+  /** Replace them. Commands and shells started afterwards get the new ones; `{}` removes them. */
+  async setEnv(env: Record<string, string>): Promise<Record<string, string>> {
+    const response = await this.request("PUT", "/env", { json: { env } });
+    return (await object("set env", response)).env as Record<string, string>;
+  }
+
+  async labels(): Promise<Record<string, string>> {
+    return (await object("get labels", await this.request("GET", "/labels"))).labels as Record<string, string>;
+  }
+
+  /** Replace the labels `Sandbox.find` finds the sandbox by. `{}` removes them. */
+  async setLabels(labels: Record<string, string>): Promise<Record<string, string>> {
+    const response = await this.request("PUT", "/labels", { json: { labels } });
+    return (await object("set labels", response)).labels as Record<string, string>;
+  }
+
+  /**
+   * Stop and remove the sandbox. A sandbox that is already gone is not an error.
+   * With `checkpoint` it is checkpointed first, and the checkpoint is returned for `Sandbox.restore`.
+   */
+  async delete(options: { checkpoint?: boolean } = {}): Promise<Checkpoint | undefined> {
+    const response = await this.request("DELETE", "", {
+      timeoutMs: LIFECYCLE_TIMEOUT_MS,
+      ...(options.checkpoint ? { query: { checkpoint: true } } : {}),
+    });
+    if (response.status === 200) {
+      const checkpoint = (await object("delete sandbox", response)).checkpoint as Json;
+      return {
+        id: String(checkpoint.snapshot_id),
+        ...(text(checkpoint.name) === undefined ? {} : { name: String(checkpoint.name) }),
+        ...(text(checkpoint.parent_snapshot_id) === undefined ? {} : { parentId: String(checkpoint.parent_snapshot_id) }),
+        sourceVmId: this.id,
+        isHead: false,
+      };
+    }
+    await empty("delete sandbox", response, 204, 404);
+    return undefined;
+  }
+}
+
+/**
+ * The tenant's secrets for the egress proxy. Values are write-only.
+ *
+ *     await new Secrets().put("openai", key, { hosts: ["api.openai.com"] });
+ *     const sbx = await Sandbox.create({ secrets: ["openai"], egress: ["api.openai.com:443"] });
+ */
+export class Secrets {
+  private readonly link: Connection;
+
+  constructor(options: SandboxConnectionOptions = {}) {
+    this.link = connection(options);
+  }
+
+  /** Store or replace a secret. */
+  async put(name: string, value: string, options: PutSecretOptions): Promise<SecretInfo> {
+    const body: Json = { value, hosts: [...options.hosts] };
+    if (options.header !== undefined) body.header = options.header;
+    if (options.format !== undefined) body.format = options.format;
+    // A redirect would replay the plaintext value to wherever it points.
+    const response = await send(this.link, "PUT", secretPath(name), { json: body, redirect: "error" });
+    return secretOf(await object("put secret", response));
+  }
+
+  async get(name: string): Promise<SecretInfo> {
+    return secretOf(await object("get secret", await send(this.link, "GET", secretPath(name))));
+  }
+
+  async list(): Promise<SecretInfo[]> {
+    const body = await object("list secrets", await send(this.link, "GET", "/v1/secrets"));
+    return Array.isArray(body.secrets) ? body.secrets.map((item) => secretOf(item as Json)) : [];
+  }
+
+  /** Delete a secret. Sandboxes bound to it stop receiving it. A missing secret is not an error. */
+  async delete(name: string): Promise<void> {
+    await empty("delete secret", await send(this.link, "DELETE", secretPath(name)), 204, 404);
+  }
+}
+
+function secretPath(name: string): string {
+  // The server's grammar for a secret name.
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) {
+    throw new TypeError(`bad secret name ${JSON.stringify(name)}: use 1-64 letters, digits, '_', '-' or '.', starting with a letter or digit`);
+  }
+  return `/v1/secrets/${encodeURIComponent(name)}`;
+}
+
+function secretOf(body: Json): SecretInfo {
+  return {
+    name: String(body.name),
+    version: Number(body.version),
+    hosts: Array.isArray(body.hosts) ? body.hosts.map(String) : [],
+    header: String(body.header),
+    format: String(body.format),
+    createdAt: String(body.created_at),
+    updatedAt: String(body.updated_at),
+  };
+}
+
+function names(body: Json): string[] {
+  return Array.isArray(body.secrets) ? body.secrets.map(String) : [];
+}
+
+const EVENT_WAIT_SECS = 25;
+
+/** Events were dropped by retention before they were read: rebuild state, then follow on from `after`. */
+export class EventsTruncated extends Error {
+  readonly after: number;
+
+  constructor(after: number) {
+    super(`events were dropped by retention; rebuild state, then follow from cursor ${after}`);
+    this.name = "EventsTruncated";
+    this.after = after;
+  }
+}
+
+/**
+ * The statuses the tenant's sandboxes take, in order, until the caller stops.
+ * Keep the last `cursor` to resume without missing anything. Throws `EventsTruncated` if
+ * events were dropped by retention before they were read.
+ */
+export function followEvents(options: FollowEventsOptions = {}): AsyncGenerator<VmEvent> {
+  return followLink(connection(options), options.after, options.vmId);
+}
+
+async function* followLink(link: Connection, start: number | undefined, vmId: string | undefined): AsyncGenerator<VmEvent> {
+  let after = start;
+  let node: string | undefined;
+  for (;;) {
+    const response = await send(link, "GET", "/v1/events", {
+      query: { after, vm_id: vmId, wait_secs: EVENT_WAIT_SECS, node },
+      timeoutMs: (EVENT_WAIT_SECS + 30) * 1000,
+    });
+    const body = await object("read events", response);
+    const items = Array.isArray(body.events) ? (body.events as Json[]) : [];
+    if (body.truncated === true) {
+      throw new EventsTruncated(items.length > 0 ? Number(items[0]?.cursor) - 1 : Number(body.cursor));
+    }
+    after = Number(body.cursor);
+    node = text(body.node);
+    for (const item of items) {
+      const event: VmEvent = {
+        cursor: Number(item.cursor),
+        type: String(item.type),
+        vmId: String(item.vm_id),
+        status: String(item.status),
+        at: String(item.at),
+      };
+      const previous = text(item.previous_status);
+      if (previous !== undefined) event.previousStatus = previous;
+      yield event;
+    }
   }
 }

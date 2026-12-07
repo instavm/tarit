@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end check of the sandbox API against a running taritd, through the Python SDK.
 
-It covers what unit tests cannot: commands and files in a real guest, a checkpoint
-tree with in-place rollback, forks of a running VM, hibernate and wake, the idle
-timeout, and (with --net) egress by host name.
+It covers what unit tests cannot: commands and files in a real guest, background
+commands tracked by the guest, a checkpoint tree with in-place rollback, forks of a
+running VM, hibernate and wake, the idle timeout, and (with --net) egress by host name
+and secrets added by the egress proxy.
 
 Run it on a KVM host with taritd up and an image whose guest agent is from the
 same build as taritd:
@@ -12,8 +13,9 @@ same build as taritd:
         uv run --project sdk/python python orch/tests/sandbox_e2e.py
 
     ... sandbox_e2e.py --only exec,files      # some stages
-    ... sandbox_e2e.py --net                  # also egress; needs TARIT_ENABLE_NET=1
-                                              # on the server and outbound access
+    ... sandbox_e2e.py --net                  # also egress and secrets; needs TARIT_ENABLE_NET=1
+                                              # and TARIT_SECRETS_KEY_FILE on the server, and
+                                              # outbound access
     ... sandbox_e2e.py --keep                 # leave VMs and checkpoints for inspection
 
 `orch/tests/e2e_sandbox.sh` starts a throwaway taritd and runs this against it.
@@ -27,19 +29,25 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
-from tarit_sdk.high_level import TaritApiError, TaritClient
+from tarit_sdk.high_level import PtyData, PtyExit, TaritApiError, TaritClient
 from tarit_sdk.sandbox import (
     Checkpoint,
     Exited,
     Sandbox,
+    Secrets,
     Started,
     Stderr,
     Stdout,
@@ -58,6 +66,8 @@ class Run:
         self.args = args
         self.sandboxes: list[Sandbox] = []
         self.checkpoints: list[Checkpoint] = []
+        self.secrets: list[str] = []
+        self.volumes: list[str] = []
         self.failures: list[str] = []
         self.stage = ""
         self.checks = 0
@@ -206,6 +216,74 @@ def stage_exec(run: Run) -> None:
     run.check(len(lines) >= 2, "its output is appended to log_path", lines)
     sbx.run(f"kill {pid}")
     run.check(wait_for(lambda: not alive(sbx, pid), 5), "and it can be killed by pid")
+
+
+def stage_processes(run: Run) -> None:
+    sbx = run.sandbox()
+
+    started = time.monotonic()
+    build = sbx.start("echo begin; sleep 2; echo end; echo warn >&2; exit 4")
+    run.check(time.monotonic() - started < 2, "start returns before the command ends")
+    seen: list[tuple[float, Stdout | Stderr]] = []
+    logs = build.logs()
+    while True:
+        try:
+            seen.append((time.monotonic() - started, next(logs)))
+        except StopIteration as stop:
+            final = stop.value
+            break
+    stdout = "".join(chunk.data for _, chunk in seen if isinstance(chunk, Stdout))
+    stderr = "".join(chunk.data for _, chunk in seen if isinstance(chunk, Stderr))
+    run.check((stdout, stderr) == ("begin\nend\n", "warn\n"), "logs carry stdout and stderr", (stdout, stderr))
+    run.check(
+        bool(seen) and seen[0][0] < 1.5,
+        "logs deliver output while the command still runs",
+        [f"{at:.2f}" for at, _ in seen],
+    )
+    run.check(final.status == "exited" and final.exit_code == 4, "logs end with the command's record", final)
+    done = build.wait(timeout=10)
+    run.check(done.exit_code == 4 and done.ended_at is not None, "wait returns the exit code", done)
+    listed = {info.id: info for info in sbx.processes()}
+    run.check(build.id in listed and listed[build.id].command is not None, "the command is listed", listed)
+
+    sleeper = sbx.start(["sleep", "1000"])
+    run.check(sleeper.info().running and sleeper.info().argv == ("sleep", "1000"), "an argument vector is kept")
+    sleeper.kill("TERM")
+    ended = sleeper.wait(timeout=10)
+    run.check(ended.exit_code == 128 + 15, "kill sends the signal it names", ended)
+    run.refused(409, "killing a command that has ended", lambda: sleeper.kill())
+
+    doomed = sbx.start("sleep 1000")
+    pid = doomed.pid
+    doomed.remove()
+    run.check(pid is not None and not alive(sbx, pid), "remove kills a running command")
+    run.refused(404, "a removed command", doomed.info)
+
+    flood = sbx.start("head -c 3000000 /dev/zero | tr '\\000' x")
+    info = flood.wait(timeout=30)
+    run.check(info.stdout_bytes == 3_000_000, "every byte of a large output is counted", info.stdout_bytes)
+    chunk = flood.output(max_bytes=10)
+    run.check(
+        chunk.stdout_offset >= 3_000_000 - 1_200_000 and chunk.stdout == "x" * 10,
+        "a stream keeps only its newest bytes, at their own offsets",
+        (chunk.stdout_offset, chunk.stdout),
+    )
+
+    ticker = sbx.start("for i in 1 2 3 4 5 6; do echo $i; sleep 1; done")
+    sbx.hibernate()
+    run.check(sbx.status == "hibernated", "the sandbox hibernates while a command runs")
+    after = ticker.wait(timeout=60)
+    run.check(after.status == "exited" and after.exit_code == 0, "the command finishes after the wake", after)
+    text = ticker.output().stdout
+    run.check(text == "1\n2\n3\n4\n5\n6\n", "with all of its output", text)
+
+    forked = sbx.start("sleep 3; echo forked")
+    child = sbx.fork()
+    run.adopt(child)
+    in_child = child.process(forked.id).wait(timeout=30)
+    run.check(in_child.exit_code == 0, "a fork has its own copy of a running command", in_child)
+    run.check(child.process(forked.id).output().stdout == "forked\n", "with its own output")
+    run.check(forked.wait(timeout=30).exit_code == 0, "and the parent's copy finishes too")
 
 
 def stage_files(run: Run) -> None:
@@ -410,10 +488,28 @@ def stage_idle(run: Run) -> None:
     sbx.run("sleep 9")
     run.check(sbx.status == "running", "a command longer than the timeout is not cut short", sbx.status)
 
+    # Poll hard through the self-hibernation: every read of the sandbox and
+    # its settings must answer while it hibernates, not only before and after.
     started = time.monotonic()
-    slept = wait_for(lambda: sbx.status == "hibernated", 60, interval=1)
-    run.need(slept, "an unused sandbox hibernates by itself", sbx.status)
+    seen: list[str] = []
+    errors: list[str] = []
+    while time.monotonic() - started < 60:
+        try:
+            status = sbx.status
+            sbx.idle()
+        except Exception as error:  # noqa: BLE001 - every failure is the finding
+            errors.append(f"{time.monotonic() - started:.2f}s: {error}")
+            time.sleep(0.05)
+            continue
+        if not seen or seen[-1] != status:
+            seen.append(status)
+        if status == "hibernated":
+            break
+        time.sleep(0.05)
+    run.need(seen[-1:] == ["hibernated"], "an unused sandbox hibernates by itself", seen)
     run.note(f"hibernated {time.monotonic() - started:.1f}s after its last use (timeout 5s)")
+    run.check(not errors, "reads keep answering while it hibernates", errors[:3])
+    run.check(seen == ["running", "hibernated"], "and report running, then hibernated", seen)
     run.check(sbx.idle().timeout == 5, "the timeout survives hibernation", sbx.idle())
 
     run.check(sbx.run("echo up").stdout == "up\n", "the next command wakes it")
@@ -483,15 +579,879 @@ def stage_egress(run: Run) -> None:
     )
 
 
+REDACTED = "[redacted by tarit]"
+
+
+def stage_secrets(run: Run) -> None:
+    url = run.args.echo_url
+    host = urlsplit(url).hostname or ""
+    secrets = Secrets(client=run.client)
+    name = f"e2e-{uuid.uuid4().hex[:8]}"
+    token = f"tarit-e2e-{uuid.uuid4().hex}"
+    run.secrets.append(name)
+    info = secrets.put(name, token, hosts=[host], header="X-Tarit-E2e", format="tok {value}")
+    run.check(info.version == 1 and info.hosts == (host,), "a secret is stored", info)
+    run.check(token not in repr(secrets.list()) + repr(secrets.get(name)), "no response carries its value")
+
+    # The policy allows the host and no resolver: the guest finds the host
+    # only through /etc/hosts, that is through the proxy.
+    sbx = run.sandbox(secrets=[name], egress=[f"{host}:443"])
+    run.check(sbx.secrets() == [name], "a sandbox is created with the secret bound", sbx.secrets())
+    hosts = sbx.run("cat /etc/hosts").stdout
+    line = next((entry for entry in hosts.splitlines() if entry.endswith(f" {host}")), "")
+    run.need(bool(line), f"the guest resolves {host} to its proxy", hosts)
+    proxy = line.split()[0]
+    run.check(sbx.files.exists("/etc/tarit/egress-ca.pem"), "and has the egress CA")
+
+    def fetch(sandbox: Sandbox, extra: str = "") -> Any:
+        return sandbox.run(f"curl -sS --max-time 20 -H 'X-Tarit-E2e: from-guest' {extra} {url}", timeout=40)
+
+    result = fetch(sbx)
+    run.need(result.ok, "the guest reaches the host through the proxy, over verified TLS", result.stderr)
+    run.check(
+        f"tok {REDACTED}" in result.stdout,
+        "the upstream got the secret in place of the guest's header",
+        result.stdout[:400],
+    )
+    run.check(token not in result.stdout and "from-guest" not in result.stdout, "and the guest never saw the value")
+    run.check(not sbx.run(f"grep -rqs {token} /etc /run /tmp /root").ok, "nor is it anywhere in the guest's files")
+
+    status = sbx.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 -H 'Host: example.com' {url}")
+    run.check(status.stdout.strip() == "421", "a request naming another host is refused with 421", status.stdout)
+    unbound = sbx.run(f"curl -sS --max-time 10 --resolve example.com:443:{proxy} https://example.com/")
+    run.check(not unbound.ok, "the proxy offers no TLS for a host without a bound secret", unbound.stdout[:200])
+
+    # A body the proxy cannot search for the secret never reaches the guest:
+    # httpbin's /gzip is compressed whatever the request asks for.
+    if run.args.gzip_url and urlsplit(run.args.gzip_url).hostname == host:
+        gzip_status = sbx.run(
+            f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {run.args.gzip_url}"
+        ).stdout.strip()
+        run.check(gzip_status == "502", "an encoded response is refused with 502", gzip_status)
+
+    # Another sandbox cannot use this one's proxy.
+    other = run.sandbox(egress=[f"{host}:443"])
+    foreign = other.run(f"curl -sS --max-time 10 --resolve {host}:443:{proxy} -k {url}")
+    run.check(
+        not foreign.ok and REDACTED not in foreign.stdout,
+        "another sandbox cannot reach this one's proxy",
+        foreign.stdout[:200] + foreign.stderr[:200],
+    )
+    other.delete()
+    run.sandboxes.remove(other)
+
+    # One secret per host on a VM, at binding and at a secret change; a
+    # refused change leaves what is stored as it was.
+    twin = f"e2e-twin-{uuid.uuid4().hex[:6]}"
+    side = f"e2e-side-{uuid.uuid4().hex[:6]}"
+    side_host = f"side-{uuid.uuid4().hex[:6]}.example.com"
+    run.secrets.extend([twin, side])
+    secrets.put(twin, "tarit-e2e-twin", hosts=[host])
+    secrets.put(side, "tarit-e2e-side", hosts=[side_host])
+    run.refused(400, "binding two secrets for one host", lambda: sbx.set_secrets([name, twin]))
+    run.check(sbx.secrets() == [name], "and the binding stays as it was", sbx.secrets())
+
+    # A binding the running VM cannot take is not stored: with the guest's
+    # /etc/hosts read-only, setting it up fails.
+    lock = sbx.run("mount --bind /etc/hosts /etc/hosts && mount -o remount,bind,ro /etc/hosts")
+    run.need(lock.ok, "the guest's /etc/hosts can be made read-only for the test", lock.stderr)
+    failed: str | None = None
+    try:
+        sbx.set_secrets([name, side])
+    except TaritApiError as error:
+        failed = str(error)
+    run.check(failed is not None, "a binding the running VM cannot be set up for fails", failed)
+    run.check(sbx.secrets() == [name], "the previous binding stays", sbx.secrets())
+    served = sbx.run(f"curl -sS --max-time 10 --resolve {side_host}:443:{proxy} https://{side_host}/")
+    run.check(not served.ok, "and the proxy does not serve the new host", served.stdout[:200])
+    run.check(wait_for(lambda: f"tok {REDACTED}" in fetch(sbx).stdout, 15), "while the old binding still works")
+    sbx.run("umount /etc/hosts")
+    run.check(sbx.set_secrets([name, side]) == sorted([name, side]), "once setup can succeed the same change applies")
+    run.check(f" {side_host}" in sbx.run("cat /etc/hosts").stdout, "with the new host's entry")
+
+    # No new secret is served while its setup is still running: a FIFO where
+    # the setup script writes its temporary hosts file holds setup open until
+    # it times out, while the guest asks the proxy for the real host with the
+    # secret not yet bound, as fast as it can.
+    window = run.sandbox(secrets=[side], egress=[f"{host}:443"])
+    window_proxy = next(
+        (entry.split()[0] for entry in window.run("cat /etc/hosts").stdout.splitlines()
+         if entry.endswith(f" {side_host}")),
+        "",
+    )
+    run.need(bool(window_proxy), "a sandbox bound to another secret has its proxy", window_proxy)
+    hold = window.run(
+        "mkfifo /etc/hosts.tarit-tmp && setsid sh -c 'while [ ! -e /tmp/window.stop ]; do "
+        f"curl -sk --max-time 2 --resolve {host}:443:{window_proxy} -H \"X-Tarit-E2e: from-guest\" {url}; "
+        "echo; echo ===; done' > /tmp/window.log 2>&1 < /dev/null &"
+    )
+    run.need(hold.ok, "the guest holds setup open and asks the proxy in a loop", hold.stderr)
+    started = time.monotonic()
+    held: str | None = None
+    try:
+        window.set_secrets([side, name])
+    except TaritApiError as error:
+        held = str(error)
+    held_for = time.monotonic() - started
+    window.run("touch /tmp/window.stop; sleep 3; rm -f /etc/hosts.tarit-tmp")
+    log = window.run("cat /tmp/window.log").stdout
+    asks = log.count("===")
+    run.check(held is not None and held_for >= 10, "the change fails once setup times out",
+              f"{held!r} after {held_for:.1f}s")
+    run.check(asks >= 20, "the guest asked the proxy throughout the setup", f"{asks} requests")
+    run.check(f"tok {REDACTED}" not in log, "and never got the new secret before setup finished",
+              log[:400])
+    run.check(window.secrets() == [side], "the stored binding stays the previous one", window.secrets())
+    run.check(window.set_secrets([side, name]) == sorted([side, name]), "the same change applies once setup can run")
+    run.check(wait_for(lambda: f"tok {REDACTED}" in fetch(window).stdout, 15), "and then the secret is used")
+    window.delete()
+    run.sandboxes.remove(window)
+    run.refused(
+        409,
+        "changing a bound secret to another bound secret's host",
+        lambda: secrets.put(side, "tarit-e2e-side", hosts=[side_host, host]),
+    )
+    run.check(secrets.get(side).hosts == (side_host,), "and the secret keeps its hosts", secrets.get(side).hosts)
+    sbx.set_secrets([name])
+
+    sbx.set_egress([])
+    denied = sbx.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {url}")
+    run.check(denied.stdout.strip() == "403", "a host the egress policy no longer allows gets 403", denied.stdout)
+    sbx.set_egress([f"{host}:443"])
+    moved = f"other-{uuid.uuid4().hex[:6]}.example.com"
+    secrets.put(name, token, hosts=[moved], header="X-Tarit-E2e", format="tok {value}")
+    moved_status = sbx.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {url}").stdout.strip()
+    run.check(moved_status in ("403", "000"), "a secret rotated away from the host is not sent to it", moved_status)
+    rotated = f"tarit-e2e-{uuid.uuid4().hex}"
+    secrets.put(name, rotated, hosts=[host], header="X-Tarit-E2e", format="tok {value}")
+    # The host came back to the secret: the guest gets its hosts entry again
+    # within a reconcile tick. Only the current value is redacted, so a
+    # redacted echo means the new one was sent.
+    run.check(
+        wait_for(lambda: f"tok {REDACTED}" in fetch(sbx).stdout, 15),
+        "a replaced secret is used once its host is back",
+    )
+
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.secrets() == [name], "a fork inherits the binding", child.secrets())
+    run.check(wait_for(lambda: f"tok {REDACTED}" in fetch(child).stdout, 20), "and uses it through its own proxy")
+
+    sbx.hibernate()
+    run.check(wait_for(lambda: f"tok {REDACTED}" in fetch(sbx).stdout, 20), "the binding works again after a wake")
+
+    run.check(sbx.set_secrets([]) == [], "a binding can be removed")
+    run.check(f" {host}" not in sbx.run("cat /etc/hosts").stdout, "which removes the guest's hosts entry")
+    run.check(not fetch(sbx).ok, "after which the host is out of reach")
+
+    secrets.delete(name)
+    run.secrets.remove(name)
+    run.check(wait_for(lambda: f"tok {REDACTED}" not in fetch(child).stdout, 15), "a deleted secret is no longer sent")
+
+    run.refused(400, "binding an unknown secret", lambda: sbx.set_secrets(["no-such-secret"]))
+    before = run.vm_count()
+    run.refused(
+        400,
+        "creating a sandbox with an unknown secret",
+        lambda: Sandbox.create(secrets=["no-such-secret"], client=run.client),
+    )
+    run.check(run.vm_count() == before, "leaves no sandbox behind")
+
+
+def stage_exits(run: Run) -> None:
+    http = run.client.raw.get_httpx_client()
+    exits = http.get("/v1/egress-exits").json()["exits"]
+    run.need(bool(exits), "the node lists its egress exits", exits)
+    name, address = exits[0]["name"], exits[0]["address"]
+    host = run.args.egress_host
+    sbx = run.sandbox(egress=[f"{host}:443"], egress_exit=name)
+    run.check(sbx.egress_exit() == name, "a sandbox is created on an exit", sbx.egress_exit())
+
+    def nat_rule() -> str:
+        listing = subprocess.run(
+            ["nft", "list", "chain", "ip", "taritd_nat", "post"], capture_output=True, text=True, check=False
+        ).stdout
+        # The guest's address is in its own NAT rule only.
+        guest = sbx.run("ip -4 -o addr show dev eth0 | awk '{split($4, a, \"/\"); print a[1]}'").stdout.strip()
+        return next((line.strip() for line in listing.splitlines() if f"saddr {guest} " in line), "")
+
+    can_read_nft = os.geteuid() == 0 and shutil.which("nft") is not None
+    if can_read_nft:
+        run.check(f"snat to {address}" in nat_rule(), "its traffic is SNATed to the exit's address", nat_rule())
+    else:
+        run.note("not root or no nft: NAT rule checks skipped")
+    # The policy allows only the host on 443, not a resolver: use the
+    # address taritd resolved for it.
+    resolved = next(iter(sbx.egress().rules[0].addresses), "")
+    reach = sbx.run(
+        f"curl -sS -o /dev/null -w '%{{http_code}}' --max-time 20 --resolve {host}:443:{resolved} https://{host}/"
+    )
+    run.check(reach.stdout.strip().startswith(("2", "3")), f"it reaches {host} through the exit", reach.stdout)
+
+    sbx.set_egress_exit(None)
+    run.check(sbx.egress_exit() is None, "it can go back to the default")
+    if can_read_nft:
+        run.check(
+            nat_rule().endswith("masquerade") or " masquerade " in nat_rule(),
+            "with a masquerade rule again",
+            nat_rule(),
+        )
+    sbx.set_egress_exit(name)
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.egress_exit() == name, "a fork leaves from its source's exit", child.egress_exit())
+    sbx.hibernate()
+    sbx.resume()
+    run.check(sbx.egress_exit() == name, "and so does a sandbox after a wake")
+    if can_read_nft:
+        run.check(f"snat to {address}" in nat_rule(), "with the exit's rule on its new network", nat_rule())
+    run.refused(400, "an exit the node does not have", lambda: sbx.set_egress_exit("no-such-exit"))
+    wire_check_exit(run, exits)
+
+
+def outgoing_syns(uplink: str, action: Callable[[], object]) -> list[tuple[str, str]]:
+    """(source, destination) addresses of TCP SYNs to port 443 leaving the uplink during `action`."""
+    capture = subprocess.Popen(
+        ["tcpdump", "-n", "-l", "-i", uplink, "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn and dst port 443"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    time.sleep(1.5)
+    try:
+        action()
+        time.sleep(1.5)
+    finally:
+        capture.terminate()
+    output, _ = capture.communicate(timeout=10)
+    syns = []
+    for line in output.splitlines():
+        # "12:00:00.000 IP 192.0.2.9.40000 > 1.2.3.4.443: Flags [S], ..."
+        parts = line.split()
+        if "IP" in parts and ">" in parts:
+            at = parts.index(">")
+            source, destination = parts[at - 1].rsplit(".", 1)[0], parts[at + 1].rstrip(":").rsplit(".", 1)[0]
+            syns.append((source, destination))
+    return syns
+
+
+def wire_check_exit(run: Run, exits: list[dict[str, Any]]) -> None:
+    """With an exit other than the host's address, look at the packets that leave the host."""
+    default = os.environ.get("SANDBOX_E2E_DEFAULT_ADDRESS", "")
+    uplink = os.environ.get("SANDBOX_E2E_UPLINK", "")
+    second = next((item for item in exits if item["address"] != default), None)
+    if second is None or not uplink or os.geteuid() != 0 or shutil.which("tcpdump") is None:
+        run.note("no second exit address, not root, or no tcpdump: wire checks skipped")
+        return
+    name, address = second["name"], second["address"]
+    host = urlsplit(run.args.echo_url).hostname or ""
+    secrets = Secrets(client=run.client)
+    secret = f"e2e-exit-{uuid.uuid4().hex[:8]}"
+    run.secrets.append(secret)
+    secrets.put(secret, "exit-token", hosts=[host], header="X-Tarit-E2e")
+    sbx = run.sandbox(egress=[f"{host}:443"], egress_exit=name, secrets=[secret])
+    resolved = next(iter(sbx.egress().rules[0].addresses), "")
+    direct = f"curl -sS -o /dev/null --max-time 20 --resolve {host}:443:{resolved} https://{host}/"
+    syns = outgoing_syns(uplink, lambda: sbx.run(direct, timeout=40))
+    sources = {source for source, destination in syns if destination == resolved}
+    run.check(sources == {address}, f"a direct call leaves the host from exit {name} ({address})", syns)
+    through_proxy = f"curl -sS -o /dev/null --max-time 20 {run.args.echo_url}"
+    syns = outgoing_syns(uplink, lambda: sbx.run(through_proxy, timeout=40))
+    from_host = [source for source, _ in syns if source == default]
+    run.check(any(source == address for source, _ in syns), "and so does a credentialed call through the proxy", syns)
+    run.check(not from_host, "neither leaves from the host's default address", syns)
+
+    # A fork whose child id is an existing VM's is refused, and that VM keeps
+    # its network: its exit, its NAT rule and the address its packets leave
+    # from. Preparing the child's exit must not touch it.
+    bystander = run.sandbox(egress=[f"{host}:443"])
+    guest = bystander.run("ip -4 -o addr show dev eth0 | awk '{split($4, a, \"/\"); print a[1]}'").stdout.strip()
+
+    def bystander_rule() -> str:
+        listing = subprocess.run(
+            ["nft", "list", "chain", "ip", "taritd_nat", "post"], capture_output=True, text=True, check=False
+        ).stdout
+        return next((line.strip() for line in listing.splitlines() if f"saddr {guest} " in line), "")
+
+    before = bystander_rule()
+    http = run.client.raw.get_httpx_client()
+    collision = http.post(f"/v1/vms/{sbx.id}/fork", json={"id": str(bystander.id)}, timeout=190.0)
+    run.check(
+        collision.status_code in (400, 409), "a fork naming an existing VM as its child is refused", collision.text
+    )
+    run.check(bystander.egress_exit() is None, "the existing VM keeps its exit", bystander.egress_exit())
+    run.check(bystander_rule() == before and "masquerade" in before, "and its NAT rule", bystander_rule())
+    bystander_resolved = next(iter(bystander.egress().rules[0].addresses), "")
+    syns = outgoing_syns(
+        uplink,
+        lambda: bystander.run(
+            f"curl -sS -o /dev/null --max-time 20 --resolve {host}:443:{bystander_resolved} https://{host}/", timeout=40
+        ),
+    )
+    sources = {source for source, destination in syns if destination == bystander_resolved}
+    run.check(sources == {default}, "and its packets still leave from the default address", syns)
+
+
+def stage_events(run: Run) -> None:
+    sbx = run.sandbox()
+    sbx.hibernate()
+    sbx.resume()
+    sbx.delete()
+    run.sandboxes.remove(sbx)
+    http = run.client.raw.get_httpx_client()
+
+    def page(after: int) -> list[dict[str, Any]]:
+        response = http.get("/v1/events", params={"after": after, "vm_id": str(sbx.id), "limit": 100})
+        response.raise_for_status()
+        events: list[dict[str, Any]] = response.json()["events"]
+        return events
+
+    events: list[dict[str, Any]] = []
+    deadline = time.monotonic() + 10
+    # Status writes can land just after the calls return.
+    while not (events and events[-1]["status"] == "stopped") and time.monotonic() < deadline:
+        events.extend(page(int(events[-1]["cursor"]) if events else 0))
+        time.sleep(0.2)
+    statuses = [event["status"] for event in events]
+    cursors = [int(event["cursor"]) for event in events]
+    run.need(len(events) >= 4, "the sandbox's events are in the feed", events)
+    run.check(all(event["vm_id"] == str(sbx.id) for event in events), "and name only it")
+    run.check(statuses[0] in ("creating", "running"), "the feed starts with the new sandbox", statuses)
+    wanted = ["running", "hibernated", "running", "stopped"]
+    run.check(statuses[-4:] == wanted, "then hibernated, running again and stopped, in order", statuses)
+    run.check(cursors == sorted(set(cursors)), "with cursors that only go up", cursors)
+    # The SDK resumes from a cursor, exactly after it.
+    rest = sbx.events(after=cursors[0])
+    again = [next(rest).cursor for _ in range(len(cursors) - 1)]
+    rest.close()
+    run.check(again == cursors[1:], "a cursor resumes exactly after itself", again)
+
+
+def stage_env(run: Run) -> None:
+    sbx = run.sandbox(env={"TARIT_E2E": "from the vm", "QUOTED": "it's $HOME; `x`"})
+    run.check(sbx.env() == {"TARIT_E2E": "from the vm", "QUOTED": "it's $HOME; `x`"}, "a sandbox starts with its env")
+    shown = sbx.run('printf \'%s|%s\' "$TARIT_E2E" "$QUOTED"').stdout
+    run.check(shown == "from the vm|it's $HOME; `x`", "a command gets it, exactly", shown)
+    shown = sbx.run('printf %s "$TARIT_E2E"', env={"TARIT_E2E": "from the command"}).stdout
+    run.check(shown == "from the command", "a command's own env wins", shown)
+
+    pty = sbx.pty()
+    try:
+        pty.write("printf '<%s>' \"$TARIT_E2E\"; exit\n")
+        output = b""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            message = pty.read(timeout=10)
+            if isinstance(message, PtyData):
+                output += message.data
+            elif isinstance(message, PtyExit):
+                break
+        run.check(b"<from the vm>" in output, "a PTY shell gets it too", output[-300:])
+    finally:
+        pty.close()
+
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.env() == sbx.env(), "a fork inherits it", child.env())
+    sbx.hibernate()
+    run.check(sbx.set_env({"OTHER": "1"}) == {"OTHER": "1"}, "it can be replaced while the sandbox sleeps")
+    shown = sbx.run('printf \'%s|%s\' "${TARIT_E2E-unset}" "$OTHER"').stdout
+    run.check(shown == "unset|1", "and the next command gets only the new one", shown)
+    run.refused(400, "a variable name that is not an identifier", lambda: sbx.set_env({"1BAD": "x"}))
+
+
+def stage_labels(run: Run) -> None:
+    tag = uuid.uuid4().hex[:12]
+    sbx = run.sandbox(labels={"e2e": tag, "role": "parent"})
+    run.check(sbx.labels() == {"e2e": tag, "role": "parent"}, "a sandbox starts with its labels", sbx.labels())
+    found = Sandbox.find({"e2e": tag}, client=run.client)
+    run.check([item.id for item in found] == [sbx.id], "find returns it by label", found)
+    run.check(dict(found[0].labels) == {"e2e": tag, "role": "parent"}, "with its labels", found)
+
+    child = sbx.fork()
+    run.adopt(child)
+    run.check(child.labels() == sbx.labels(), "a fork inherits the labels", child.labels())
+    child.set_labels({"e2e": tag, "role": "child"})
+    by_role = Sandbox.find({"e2e": tag, "role": "child"}, client=run.client)
+    run.check([item.id for item in by_role] == [child.id], "every given label must match", by_role)
+    run.check(len(Sandbox.find({"e2e": tag}, client=run.client)) == 2, "a key alone matches both")
+    run.refused(400, "a label key with upper-case letters", lambda: sbx.set_labels({"Bad": "x"}))
+
+    child.run("echo kept > /root/kept")
+    checkpoint = child.delete(checkpoint=True)
+    run.sandboxes.remove(child)
+    run.need(checkpoint is not None, "a delete can keep a checkpoint", checkpoint)
+    assert checkpoint is not None
+    run.remember(checkpoint)
+    run.check(checkpoint.name == "before delete", "named for what it is", checkpoint)
+    run.check(child.id not in [item.id for item in Sandbox.find({"e2e": tag}, client=run.client)], "the VM is gone")
+    restored = Sandbox.restore(checkpoint, client=run.client)
+    run.adopt(restored)
+    shown = restored.run("cat /root/kept").stdout.strip()
+    run.check(shown == "kept", "and a new sandbox starts from the checkpoint", shown)
+
+
+def stage_usage(run: Run) -> None:
+    sbx = run.sandbox()
+    run.check(sbx.run("true").ok, "a sandbox runs a command")
+    http = run.client.raw.get_httpx_client()
+
+    def usage(**params: str) -> list[dict[str, Any]]:
+        response = http.get("/v1/usage", params=params)
+        response.raise_for_status()
+        rows: list[dict[str, Any]] = response.json()
+        return rows
+
+    vm = str(sbx.id)
+    # Usage is written as each metering window closes.
+    run.check(
+        # A node not started by e2e_sandbox.sh meters every 30 s by default, and a fleet
+        # flushes within 10 s more.
+        wait_for(lambda: any(row.get("vm_runtime_seconds", 0) > 0 for row in usage(vm_id=vm)), 60),
+        "a running sandbox's runtime is metered per VM",
+    )
+    rows = usage(vm_id=vm)
+    run.check(len(rows) == 1 and rows[0].get("vm_id") == vm, "one row, for that VM", rows)
+    run.check(rows[0].get("exec_count", 0) >= 1, "with its command", rows)
+    shape = sbx.info()
+    seconds = rows[0]["vm_runtime_seconds"]
+    run.check(
+        abs(rows[0]["vcpu_seconds"] - seconds * shape.vcpus) < 1e-6
+        and abs(rows[0]["memory_mib_seconds"] - seconds * shape.memory_mib) < 1e-3
+        and rows[0]["unshaped_runtime_seconds"] == 0,
+        "and with the VM's shape in vCPU and memory time",
+        rows,
+    )
+    sbx.hibernate()
+    sbx.resume()
+    sbx.delete()
+    run.sandboxes.remove(sbx)
+    wait_for(lambda: usage(vm_id=vm)[0]["vm_runtime_seconds"] > seconds, 10)
+    after = usage(vm_id=vm)
+    run.check(
+        after[0]["vm_runtime_seconds"] > seconds
+        and abs(after[0]["vcpu_seconds"] - after[0]["vm_runtime_seconds"] * shape.vcpus) < 1e-6
+        and abs(after[0]["memory_mib_seconds"] - after[0]["vm_runtime_seconds"] * shape.memory_mib) < 1e-3,
+        "hibernate, resume and delete keep the shape in every window",
+        after,
+    )
+    per_vm = usage(group_by="vm")
+    run.check(any(row.get("vm_id") == vm for row in per_vm), "group_by=vm lists it among the tenant's VMs")
+    by_key = usage()
+    run.check(bool(by_key) and all("vm_id" not in row for row in by_key), "the default stays one row per key", by_key)
+    response = http.get("/v1/usage", params={"group_by": "host"})
+    run.check(response.status_code == 400, "an unknown grouping is refused with 400", response.status_code)
+
+
+def stage_recordings(run: Run) -> None:
+    sbx = run.sandbox(record=True)
+    sbx.run("echo recorded-output; exit 3")
+    sbx.files.write("/root/recorded.txt", "hello")
+    pty = sbx.pty()
+    try:
+        pty.write("echo from-the-shell; exit\n")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if isinstance(pty.read(timeout=10), PtyExit):
+                break
+    finally:
+        pty.close()
+
+    def by_kind() -> dict[str, list[Any]]:
+        found: dict[str, list[Any]] = {}
+        for item in sbx.recordings():
+            found.setdefault(item.kind, []).append(item)
+        return found
+
+    # A shell's recording is closed when its relay ends, just after the session.
+    run.check(
+        wait_for(lambda: all(by_kind().get(kind) for kind in ("exec", "pty", "file")), 10),
+        "a command, a shell and a file write are each recorded",
+        by_kind(),
+    )
+    kinds = by_kind()
+    command = next((item for item in kinds.get("exec", []) if "recorded-output" in item.summary), None)
+    run.need(command is not None, "the command's recording names it", kinds.get("exec"))
+    assert command is not None
+    lines = [json.loads(line) for line in sbx.recording(command).decode().splitlines()]
+    run.check(lines[0].get("kind") == "exec", "it starts with a header", lines[:1])
+    run.check(any("recorded-output" in line.get("stdout", "") for line in lines), "holds the output", lines)
+    run.check(lines[-1].get("exit_code") == 3, "and ends with the exit code", lines[-1:])
+
+    shell = kinds["pty"][0]
+    cast = sbx.recording(shell).decode().splitlines()
+    header = json.loads(cast[0])
+    events = [json.loads(line) for line in cast[1:]]
+    run.check(header.get("version") == 2, "a shell is recorded as asciicast v2", header)
+    run.check(any(event[1] == "o" and "from-the-shell" in event[2] for event in events), "with its output", events[:5])
+    run.check(not any(event[1] == "i" for event in events), "but not its input unless asked for", events[:5])
+    sbx.set_recording(True, pty_input=True)
+    with_input = sbx.pty()
+    try:
+        with_input.write("echo typed-in; exit\n")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if isinstance(with_input.read(timeout=10), PtyExit):
+                break
+    finally:
+        with_input.close()
+
+    def input_recorded() -> bool:
+        newest = sbx.recordings(kind="pty")[0]
+        return any(json.loads(line)[1] == "i" for line in sbx.recording(newest).decode().splitlines()[1:])
+
+    run.check(wait_for(input_recorded, 10), "with pty_input on, the shell's input is recorded too")
+
+    write = next((item for item in kinds["file"] if "/root/recorded.txt" in item.summary), None)
+    run.need(write is not None, "the file write is recorded with its path", kinds["file"])
+    assert write is not None
+    document = json.loads(sbx.recording(write))
+    run.check(document.get("operation") == "write" and document.get("bytes") == 5, "with its size", document)
+    run.check("hello" not in json.dumps(document), "but not the file's content", document)
+
+    # A VM's environment reaches its shells, but never a recording: not the
+    # cast's header, not its summary, with PTY input recording off.
+    value = f"synthetic-{uuid.uuid4().hex}"
+    secretive = run.sandbox(record=True, env={"E2E_SENSITIVE": value})
+    session = secretive.pty()
+    try:
+        session.write('printf "len=%s\\n" "${#E2E_SENSITIVE}"; exit\n')
+        printed = ""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            chunk = session.read(timeout=10)
+            if isinstance(chunk, PtyExit):
+                break
+            if isinstance(chunk, PtyData):
+                printed += chunk.data.decode(errors="replace")
+    finally:
+        session.close()
+    run.check(f"len={len(value)}" in printed, "a recorded shell has the VM's environment", printed[-200:])
+    run.check(wait_for(lambda: bool(secretive.recordings(kind="pty")), 10), "and is recorded")
+    recorded = secretive.recordings(kind="pty")[0]
+    cast = secretive.recording(recorded).decode()
+    run.check(value not in cast, "the recording holds none of the environment's values", cast[:400])
+    run.check(value not in recorded.summary, "nor does its summary", recorded.summary)
+    secretive.delete()
+    run.sandboxes.remove(secretive)
+
+    sbx.set_recording(False)
+    before = len(sbx.recordings())
+    sbx.run("echo not-recorded")
+    run.check(len(sbx.recordings()) == before, "nothing is recorded once it is off")
+
+
+def stage_volumes(run: Run) -> None:
+    http = run.client.raw.get_httpx_client()
+    tag = uuid.uuid4().hex[:8]
+    size = 64 * 1024 * 1024
+
+    def create_volume(name: str, source: str | None = None, volume_id: str | None = None) -> Any:
+        body: dict[str, Any] = {"name": name, "size_bytes": size}
+        if source is not None:
+            body["source_volume_id"] = source
+        if volume_id is not None:
+            body["id"] = volume_id
+        return http.post("/v1/volumes", json=body, timeout=190.0)
+
+    response = create_volume(f"e2e-{tag}")
+    run.need(response.status_code == 201, "a volume is created", response.text)
+    volume = response.json()["id"]
+    run.volumes.append(volume)
+    run.check(response.json()["capabilities"]["clones"] is True, "local volumes can be cloned", response.json())
+
+    mount = {"volume_id": volume, "mode": "read_write", "mount_path": "/workspace", "format": "ext4"}
+    sbx = run.sandbox(options={"volumes": [mount]})
+    fstype = sbx.run("findmnt -n -o FSTYPE /workspace").stdout.strip()
+    run.check(fstype == "ext4", "a new volume is formatted and mounted at its mount_path", fstype)
+    run.check(sbx.run("echo kept > /workspace/note && sync").ok, "and is writable")
+    attached = create_volume(f"e2e-{tag}-early", volume)
+    run.check(attached.status_code == 409, "a volume that a VM has attached is not copied", attached.text)
+
+    sbx.delete()
+    run.sandboxes.remove(sbx)
+    # Retries of one copy, sent together, as a client that timed out would.
+    copy = str(uuid.uuid4())
+    run.volumes.append(copy)
+    answers: list[Any] = []
+    workers = [
+        threading.Thread(target=lambda: answers.append(create_volume(f"e2e-{tag}-copy", volume, copy)))
+        for _ in range(4)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    codes = sorted(answer.status_code for answer in answers)
+    run.check(
+        any(code in (200, 201) for code in codes) and all(code in (200, 201, 409) for code in codes),
+        "concurrent retries of one copy succeed or are told to retry",
+        codes,
+    )
+    response = create_volume(f"e2e-{tag}-copy", volume, copy)
+    run.need(response.status_code in (200, 201), "once detached it is copied", response.text)
+    state = http.get(f"/v1/volumes/{volume}").json()["status"]
+    run.check(state == "available", "and the source is available again", state)
+    reader = run.sandbox(options={"volumes": [{"volume_id": copy, "mode": "read_only", "mount_path": "/data"}]})
+    shown = reader.run("cat /data/note").stdout.strip()
+    run.check(shown == "kept", "the copy holds what was written, already formatted", shown)
+    run.check(not reader.run("touch /data/new").ok, "a read-only attachment is mounted read-only")
+
+    before = run.vm_count()
+    run.refused(
+        400,
+        "a relative mount_path",
+        lambda: Sandbox.create(
+            options={"volumes": [{"volume_id": copy, "mode": "read_only", "mount_path": "data"}]},
+            client=run.client,
+        ),
+    )
+    run.check(run.vm_count() == before, "leaves no sandbox behind")
+
+
+def guest_fetch(sandbox: Sandbox, url: str) -> Any:
+    return sandbox.run(f"curl -sS --max-time 20 -H 'X-Tarit-E2e: from-guest' {url}", timeout=40)
+
+
+def stage_rotation(run: Run) -> None:
+    """Rotate a bound secret while the guest uses it, while the VM forks and while it hibernates.
+
+    The proxy redacts only a secret's current value in what comes back. A
+    request sent with an older value and answered after a rotation would show
+    that value to the guest in clear, so every value is looked for in what
+    the guest received.
+    """
+    url = run.args.echo_url
+    host = urlsplit(url).hostname or ""
+    secrets = Secrets(client=run.client)
+    name = f"e2e-rot-{uuid.uuid4().hex[:8]}"
+    prefix = f"tarit-rot-{uuid.uuid4().hex[:6]}-"
+    values: list[str] = []
+    lock = threading.Lock()
+
+    def rotate(number: int) -> None:
+        value = f"{prefix}{number:03d}"
+        with lock:
+            values.append(value)
+        secrets.put(name, value, hosts=[host], header="X-Tarit-E2e", format="tok {value}")
+
+    def rotate_many(first: int, count: int) -> None:
+        for number in range(first, first + count):
+            rotate(number)
+            time.sleep(0.2)
+
+    run.secrets.append(name)
+    rotate(0)
+    sbx = run.sandbox(secrets=[name], egress=[f"{host}:443"])
+    run.need(
+        wait_for(lambda: f"tok {REDACTED}" in guest_fetch(sbx, url).stdout, 20),
+        "the guest uses the secret through the proxy",
+    )
+    loop = (
+        "setsid sh -c 'while [ ! -e /tmp/rot.stop ]; do "
+        f"curl -sS --max-time 10 -H \"X-Tarit-E2e: from-guest\" {url}; echo; echo ===; done' "
+        "> /tmp/rot.log 2>&1 < /dev/null &"
+    )
+    run.need(sbx.run(loop).ok, "the guest calls the host in a loop")
+
+    rotate_many(1, 15)
+    rotations = threading.Thread(target=rotate_many, args=(100, 10))
+    rotations.start()
+    child = sbx.fork()
+    rotations.join()
+    run.adopt(child)
+    rotations = threading.Thread(target=rotate_many, args=(200, 10))
+    rotations.start()
+    sbx.hibernate()
+    rotations.join()
+    rotate(300)
+    run.check(sbx.run("true").ok, "the source wakes after rotating while it hibernated")
+    time.sleep(5)
+
+    for sandbox, label in ((sbx, "source"), (child, "fork")):
+        sandbox.run("touch /tmp/rot.stop")
+        time.sleep(1)
+        log = sandbox.run("cat /tmp/rot.log").stdout
+        asks = log.count("===")
+        leaked = sorted(value for value in values if value in log)
+        run.check(asks >= 10, f"the {label} kept calling the host through the rotations", asks)
+        run.check(not leaked, f"the {label} never saw a value of the secret, old or new", leaked[:3])
+        run.check(f"tok {REDACTED}" in log, f"and its requests carried the secret", log[:300])
+        run.check(
+            wait_for(lambda: f"tok {REDACTED}" in guest_fetch(sandbox, url).stdout, 20),
+            f"the {label} sends the last value once the rotations stop",
+        )
+    run.check(child.secrets() == [name], "the fork kept the binding through the rotations", child.secrets())
+
+
+def stage_tenants(run: Run) -> None:
+    """Two tenants allow the same host and bind secrets of the same name for it.
+
+    Each tenant's secret has its own header format, so a request carrying the
+    other tenant's secret shows the other prefix even though the value itself
+    is redacted.
+    """
+    keys = [key for key in os.environ.get("SANDBOX_E2E_TENANT_KEYS", "").split(",") if key]
+    run.need(len(keys) == 2, "two tenant keys are configured in SANDBOX_E2E_TENANT_KEYS", len(keys))
+    url = run.args.echo_url
+    host = urlsplit(url).hostname or ""
+    name = f"e2e-shared-{uuid.uuid4().hex[:8]}"
+    prefixes = ("a-tok", "b-tok")
+    clients = [TaritClient(run.args.url, key) for key in keys]
+    vaults = [Secrets(client=client) for client in clients]
+    sandboxes: list[Sandbox] = []
+    try:
+        for vault, prefix in zip(vaults, prefixes):
+            vault.put(name, f"tarit-{prefix}-{uuid.uuid4().hex}", hosts=[host], header="X-Tarit-E2e",
+                      format=prefix + " {value}")
+        for client in clients:
+            options: dict[str, Any] = {"secrets": [name], "egress": [f"{host}:443"]}
+            if run.args.image is not None:
+                options["image"] = run.args.image
+            sandboxes.append(Sandbox.create(client=client, **options))
+        for sandbox, own, other in ((sandboxes[0], *prefixes), (sandboxes[1], *reversed(prefixes))):
+            body = guest_fetch(sandbox, url).stdout
+            run.check(f"{own} {REDACTED}" in body, f"a {own[0]} sandbox sends its own tenant's secret", body[:300])
+            run.check(other not in body, "and never the other tenant's", body[:300])
+            run.check("tarit-" not in body.replace(REDACTED, ""), "and sees no value", body[:300])
+
+        first, second = sandboxes
+        foreign = clients[1].raw.get_httpx_client()
+        run.check(foreign.get(f"/v1/vms/{first.id}").status_code in (403, 404),
+                  "a tenant cannot read the other's sandbox")
+        run.check(foreign.post(f"/v1/vms/{first.id}/exec", json={"command": "true"}).status_code in (403, 404),
+                  "nor run a command in it")
+        run.check(foreign.get(f"/v1/vms/{first.id}/secrets").status_code in (403, 404),
+                  "nor read its secret binding")
+
+        first.set_egress([])
+        status = first.run(f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 {url}").stdout.strip()
+        run.check(status in ("403", "000"), "one tenant closing the host shuts out only its sandbox", status)
+        run.check(f"b-tok {REDACTED}" in guest_fetch(second, url).stdout,
+                  "while the other tenant's sandbox still reaches it with its secret")
+        vaults[0].delete(name)
+        run.check(
+            wait_for(lambda: f"b-tok {REDACTED}" in guest_fetch(second, url).stdout, 15),
+            "and deleting one tenant's secret leaves the other's of the same name in use",
+        )
+    finally:
+        for sandbox in sandboxes:
+            try:
+                sandbox.delete()
+            except Exception as error:  # noqa: BLE001 - report and keep cleaning
+                print(f"  warning: could not delete sandbox {sandbox.id}: {error}", flush=True)
+        for client in clients:
+            client.raw.get_httpx_client().delete(f"/v1/secrets/{name}")
+            client.close()
+
+
+def snat_rules() -> str:
+    return subprocess.run(
+        ["nft", "list", "chain", "ip", "taritd_nat", "post"], capture_output=True, text=True, check=False
+    ).stdout
+
+
+def guest_address(sandbox: Sandbox) -> str:
+    return sandbox.run("ip -4 -o addr show dev eth0 | awk '{split($4, a, \"/\"); print a[1]}'").stdout.strip()
+
+
+def stage_races(run: Run) -> None:
+    """A fork of sixteen on a named exit, and wakes racing deletes."""
+    http = run.client.raw.get_httpx_client()
+    exits = http.get("/v1/egress-exits").json()["exits"]
+    run.need(bool(exits), "the node lists its egress exits", exits)
+    name, address = exits[-1]["name"], exits[-1]["address"]
+    host = run.args.egress_host
+    source = run.sandbox(egress=[f"{host}:443"], egress_exit=name)
+    children = source.fork_many(16)
+    run.adopt(*children)
+    run.check(len(children) == 16, "a fork of sixteen starts sixteen children", len(children))
+    run.check(all(child.egress_exit() == name for child in children), "every child is on the source's exit")
+    can_read_nft = os.geteuid() == 0 and shutil.which("nft") is not None
+    addresses = {child.id: guest_address(child) for child in children}
+    run.check(len(set(addresses.values())) == 16, "each child has its own address", sorted(addresses.values()))
+    if can_read_nft:
+        rules = snat_rules()
+        missing = [ip for ip in addresses.values() if not any(
+            f"saddr {ip} " in line and f"snat to {address}" in line for line in rules.splitlines())]
+        run.check(not missing, f"each child's traffic is SNATed to {address}", missing[:4])
+    uplink = os.environ.get("SANDBOX_E2E_UPLINK", "")
+    resolved = next(iter(source.egress().rules[0].addresses), "")
+    if uplink and resolved and shutil.which("tcpdump"):
+        def connect_all() -> None:
+            for child in children:
+                child.run(f"timeout 3 bash -c 'exec 3<>/dev/tcp/{resolved}/443' || true", timeout=15)
+        sources = {syn[0] for syn in outgoing_syns(uplink, connect_all) if syn[1] == resolved}
+        run.check(sources == {address}, f"and every child's packets leave from {address}", sorted(sources))
+    for child in children:
+        child.delete()
+        run.sandboxes.remove(child)
+    if can_read_nft:
+        rules = snat_rules()
+        left = [ip for ip in addresses.values() if f"saddr {ip} " in rules]
+        run.check(not left, "deleting the children removes every one of their rules", left[:4])
+        run.check(f"saddr {guest_address(source)} " in rules, "and keeps the source's")
+
+    before = run.vm_count()
+    for attempt in range(6):
+        sbx = run.sandbox()
+        sbx.hibernate()
+        outcome: dict[str, object] = {}
+
+        def wake() -> None:
+            try:
+                outcome["exec"] = sbx.run("echo up").stdout
+            except TaritApiError as error:
+                outcome["exec"] = error.status_code
+                outcome["exec_error"] = str(error)
+
+        def remove() -> None:
+            time.sleep(0.05 * attempt)
+            try:
+                sbx.delete()
+                outcome["delete"] = 204
+            except TaritApiError as error:
+                outcome["delete"] = error.status_code
+
+        threads = [threading.Thread(target=wake), threading.Thread(target=remove)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=200)
+        run.check(outcome.get("delete") == 204, f"race {attempt}: the delete succeeds", outcome)
+        # Woken before the delete, or told the sandbox is gone: never a
+        # retry hint for a sandbox that no longer exists.
+        run.check(outcome.get("exec") in ("up\n", 404), f"race {attempt}: the wake ends cleanly", outcome)
+        run.sandboxes.remove(sbx)
+        gone = http.get(f"/v1/vms/{sbx.id}").status_code
+        run.check(gone == 404, f"race {attempt}: the sandbox is gone", gone)
+        leftover = subprocess.run(["pgrep", "-f", str(sbx.id)], capture_output=True, text=True).stdout.split()
+        run.check(not leftover, f"race {attempt}: no VMM process of it is left", leftover)
+    run.check(run.vm_count() == before, "the races leave no sandbox behind", run.vm_count())
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
+    "processes": stage_processes,
     "files": stage_files,
     "checkpoints": stage_checkpoints,
     "fork": stage_fork,
     "hibernate": stage_hibernate,
     "idle": stage_idle,
+    "events": stage_events,
+    "env": stage_env,
+    "labels": stage_labels,
+    "usage": stage_usage,
+    "recordings": stage_recordings,
+    "volumes": stage_volumes,
     "egress": stage_egress,
+    "secrets": stage_secrets,
+    "exits": stage_exits,
+    "rotation": stage_rotation,
+    "tenants": stage_tenants,
+    "races": stage_races,
 }
+NET_STAGES = ("egress", "secrets", "exits", "rotation", "tenants", "races")
 
 
 def cleanup(run: Run) -> None:
@@ -501,10 +1461,18 @@ def cleanup(run: Run) -> None:
         except Exception as error:  # noqa: BLE001 - report and keep cleaning
             print(f"  warning: could not delete sandbox {sandbox.id}: {error}", flush=True)
     http = run.client.raw.get_httpx_client()
+    for volume in reversed(run.volumes):
+        response = http.delete(f"/v1/volumes/{volume}", timeout=190.0)
+        if response.status_code not in (204, 404):
+            print(f"  warning: could not delete volume {volume}: HTTP {response.status_code}", flush=True)
     for checkpoint in reversed(run.checkpoints):
         response = http.delete(f"/v1/snapshots/{checkpoint.id}", timeout=190.0)
         if response.status_code not in (204, 404):
             print(f"  warning: could not delete checkpoint {checkpoint.id}: HTTP {response.status_code}", flush=True)
+    for name in run.secrets:
+        response = http.delete(f"/v1/secrets/{name}")
+        if response.status_code not in (204, 404):
+            print(f"  warning: could not delete secret {name}: HTTP {response.status_code}", flush=True)
 
 
 def main() -> int:
@@ -512,17 +1480,27 @@ def main() -> int:
     parser.add_argument("--url", default=os.environ.get("TARIT_URL"), help="server address (TARIT_URL)")
     parser.add_argument("--api-key", default=os.environ.get("TARIT_API_KEY"), help="tenant API key (TARIT_API_KEY)")
     parser.add_argument("--only", help="comma-separated stages: " + ",".join(STAGES))
-    parser.add_argument("--net", action="store_true", help="also run the egress stage")
+    parser.add_argument("--net", action="store_true", help="also run the egress, secrets and exits stages")
     parser.add_argument("--keep", action="store_true", help="do not delete what the run created")
     parser.add_argument("--memory-mib", type=int, help="memory of the sandboxes; the server default when omitted")
     parser.add_argument("--image", help="image of the sandboxes; the server default when omitted")
     parser.add_argument("--egress-host", default="example.com", help="a public HTTPS host for the egress stage")
     parser.add_argument("--blocked-address", default="1.1.1.1", help="a public address serving 443, not --egress-host")
+    parser.add_argument(
+        "--echo-url",
+        default="https://httpbin.org/headers",
+        help="an HTTPS URL that answers with the request's headers, for the secrets stage",
+    )
+    parser.add_argument(
+        "--gzip-url",
+        default="https://httpbin.org/gzip",
+        help="an HTTPS URL on the --echo-url host that always answers gzip-encoded; empty to skip",
+    )
     args = parser.parse_args()
     if not args.url or not args.api_key:
         parser.error("set TARIT_URL and TARIT_API_KEY, or pass --url and --api-key")
 
-    selected = args.only.split(",") if args.only else [name for name in STAGES if name != "egress" or args.net]
+    selected = args.only.split(",") if args.only else [name for name in STAGES if name not in NET_STAGES or args.net]
     unknown = [name for name in selected if name not in STAGES]
     if unknown:
         parser.error(f"unknown stage {unknown[0]!r}; choose from {', '.join(STAGES)}")

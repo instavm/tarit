@@ -406,7 +406,7 @@ class TaritClient:
                         body = bytearray()
                         for chunk in response.iter_bytes():
                             _remaining(deadline, operation)
-                            body.extend(chunk[:1024 - len(body)])
+                            body.extend(chunk[: 1024 - len(body)])
                             if len(body) == 1024:
                                 break
                         raise TaritApiError("delete PTY session", response.status_code, _error_message(bytes(body)))

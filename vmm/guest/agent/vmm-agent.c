@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -23,6 +24,7 @@
 #ifdef __linux__
 #include <net/if.h>
 #include <net/route.h>
+#include <linux/falloc.h>
 #include <linux/random.h>
 #include <linux/vm_sockets.h>
 #include <ftw.h>
@@ -80,6 +82,7 @@
 #define SESSION_FRAME_EXIT 19
 #define SESSION_FRAME_OK 20
 #define SESSION_FRAME_ERROR 21
+#define SESSION_FRAME_RECORD 22
 #define SESSION_OP_EXEC 1
 #define SESSION_OP_WRITE_FILE 2
 #define SESSION_OP_READ_FILE 3
@@ -88,6 +91,11 @@
 #define SESSION_OP_MKDIR 6
 #define SESSION_OP_REMOVE 7
 #define SESSION_OP_RENAME 8
+#define SESSION_OP_EXEC_START 9
+#define SESSION_OP_EXEC_INFO 10
+#define SESSION_OP_EXEC_READ 11
+#define SESSION_OP_EXEC_SIGNAL 12
+#define SESSION_OP_EXEC_REMOVE 13
 #define SESSION_FIELD_COMMAND 1
 #define SESSION_FIELD_ARG 2
 #define SESSION_FIELD_ENV 3
@@ -100,6 +108,22 @@
 #define SESSION_FIELD_LENGTH 10
 #define SESSION_FIELD_UID 11
 #define SESSION_FIELD_GID 12
+#define SESSION_FIELD_EXEC_ID 13
+#define SESSION_FIELD_WAIT_MS 14
+#define SESSION_FIELD_SIGNAL 15
+#define SESSION_FIELD_ERR_OFFSET 16
+#define SESSION_RECORD_ID 1
+#define SESSION_RECORD_PID 2
+#define SESSION_RECORD_STATE 3
+#define SESSION_RECORD_EXIT_CODE 4
+#define SESSION_RECORD_STARTED_MS 5
+#define SESSION_RECORD_ENDED_MS 6
+#define SESSION_RECORD_STDOUT_START 7
+#define SESSION_RECORD_STDOUT_END 8
+#define SESSION_RECORD_STDERR_START 9
+#define SESSION_RECORD_STDERR_END 10
+#define SESSION_RECORD_COMMAND 11
+#define SESSION_RECORD_ARG 12
 #define SESSION_FLAG_STDIN (1U << 0)
 #define SESSION_FLAG_DETACH (1U << 1)
 #define SESSION_FLAG_PARENTS (1U << 2)
@@ -2226,11 +2250,16 @@ struct session_request {
     uint32_t mode;
     bool has_mode;
     uint64_t offset;
+    uint64_t err_offset;
     uint64_t length;
     uint32_t uid;
     bool has_uid;
     uint32_t gid;
     bool has_gid;
+    char *exec_id;
+    uint32_t wait_ms;
+    uint32_t signal;
+    bool has_signal;
 };
 
 static int read_session_frame(int fd, uint8_t *type, unsigned char **payload, uint32_t *len) {
@@ -2375,6 +2404,7 @@ static int parse_session_open(const unsigned char *payload, uint32_t len, struct
         case SESSION_FIELD_CWD: text = &req->cwd; break;
         case SESSION_FIELD_PATH: text = &req->path; break;
         case SESSION_FIELD_PATH2: text = &req->path2; break;
+        case SESSION_FIELD_EXEC_ID: text = &req->exec_id; break;
         case SESSION_FIELD_ARG:
             if (session_append(&req->argv, &req->argc, session_text_field(value, field_len)) < 0) {
                 return -1;
@@ -2400,7 +2430,10 @@ static int parse_session_open(const unsigned char *payload, uint32_t len, struct
         case SESSION_FIELD_MODE: word = &req->mode; seen = &req->has_mode; break;
         case SESSION_FIELD_UID: word = &req->uid; seen = &req->has_uid; break;
         case SESSION_FIELD_GID: word = &req->gid; seen = &req->has_gid; break;
+        case SESSION_FIELD_WAIT_MS: word = &req->wait_ms; break;
+        case SESSION_FIELD_SIGNAL: word = &req->signal; seen = &req->has_signal; break;
         case SESSION_FIELD_OFFSET:
+        case SESSION_FIELD_ERR_OFFSET:
         case SESSION_FIELD_LENGTH:
             if (field_len != 8U) {
                 errno = EINVAL;
@@ -2408,6 +2441,8 @@ static int parse_session_open(const unsigned char *payload, uint32_t len, struct
             }
             if (tag == SESSION_FIELD_OFFSET) {
                 req->offset = read_be64(value);
+            } else if (tag == SESSION_FIELD_ERR_OFFSET) {
+                req->err_offset = read_be64(value);
             } else {
                 req->length = read_be64(value);
             }
@@ -3121,6 +3156,823 @@ static void session_remove(int fd, const struct session_request *req) {
     send_session_ok(fd, 0);
 }
 
+/* ---- Tracked background commands ------------------------------------------
+ *
+ * A tracked command is a background command the host can come back to. Its
+ * exit status and output are kept in a record directory, so any later
+ * session can read them, including after a hibernation and wake or in a fork
+ * of the VM. A monitor process owns each record: it runs the command, copies
+ * its output into the record and writes the exit status once it ends.
+ *
+ * Records live in /run, a tmpfs when the agent is PID 1, so a reboot clears
+ * them together with the processes they describe. Each output stream keeps
+ * its newest EXEC_OUTPUT_KEEP bytes. Older bytes are punched out of the file,
+ * which frees their memory but keeps every byte at the same offset, so a
+ * reader's offsets stay valid. A record directory holds:
+ *
+ *   meta    "<pid> <monitor pid> <started, unix ms>", written once running
+ *   cmd     'c' + the command line, or 'a' + NUL-separated arguments
+ *   stdout, stderr
+ *   status  "<exit code> <ended, unix ms>", written when the command ended */
+
+#define EXEC_RECORDS_DIR "/run/tarit/exec"
+#define EXEC_ID_MAX 64U
+#define EXEC_OUTPUT_KEEP (1024U * 1024U)
+#define EXEC_READ_MAX (4U * 1024U * 1024U)
+#define EXEC_RECORDS_KEEP_FINISHED 64U
+#define EXEC_RECORDS_MAX 256U
+#define EXEC_WAIT_POLL_MS 20
+#define EXEC_WAIT_MAX_MS 300000U
+#define EXEC_REMOVE_WAIT_MS 3000U
+#define EXEC_TEXT_MAX 4096U
+
+enum exec_state { EXEC_RUNNING = 0, EXEC_EXITED = 1, EXEC_LOST = 2 };
+
+/* A variable so the session tests can point it at a scratch directory. */
+static const char *exec_records_dir = EXEC_RECORDS_DIR;
+
+struct exec_record {
+    char id[EXEC_ID_MAX + 1U];
+    uint32_t pid;
+    uint32_t monitor;
+    enum exec_state state;
+    int32_t exit_code;
+    uint64_t started_ms;
+    uint64_t ended_ms;
+    uint64_t out_start;
+    uint64_t out_end;
+    uint64_t err_start;
+    uint64_t err_end;
+};
+
+/* Ids come from the host and name a directory, so they are plain words. */
+static bool exec_id_valid(const char *id) {
+    size_t len = id == NULL ? 0U : strlen(id);
+    if (len == 0U || len > EXEC_ID_MAX) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = id[i];
+        bool word = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    c == '-' || c == '_';
+        if (!word) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int exec_record_path(char out[PATH_MAX], const char *id, const char *name) {
+    int n = name == NULL ? snprintf(out, PATH_MAX, "%s/%s", exec_records_dir, id)
+                         : snprintf(out, PATH_MAX, "%s/%s/%s", exec_records_dir, id, name);
+    if (n < 0 || n >= PATH_MAX) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+/* The record's lock orders a signal against the monitor reaping the
+ * command. The monitor holds it from writing the status until the child is
+ * reaped; a handler holds it while it reads the state and signals. So a
+ * handler that sees the command running signals a process group whose
+ * leader is not yet reaped, whose id cannot have been reused. Returns the
+ * descriptor to close to unlock, or -1. */
+static int lock_exec_record(const char *id) {
+    char path[PATH_MAX];
+    if (exec_record_path(path, id, NULL) < 0) {
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    while (flock(fd, LOCK_EX) < 0) {
+        if (errno != EINTR) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static uint64_t realtime_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) < 0) {
+        return 0;
+    }
+    return (uint64_t)now.tv_sec * 1000U + (uint64_t)now.tv_nsec / 1000000U;
+}
+
+/* Replace a small record file whole, so a reader sees all of it or none. */
+static int write_record_file(const char *id, const char *name, const void *data, size_t len) {
+    char path[PATH_MAX];
+    char tmp[PATH_MAX];
+    if (exec_record_path(path, id, name) < 0) {
+        return -1;
+    }
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    int rc = write_all(fd, data, len);
+    int error = errno;
+    close(fd);
+    if (rc == 0 && rename(tmp, path) == 0) {
+        return 0;
+    }
+    if (rc == 0) {
+        error = errno;
+    }
+    (void)unlink(tmp);
+    errno = error;
+    return -1;
+}
+
+/* Read up to cap - 1 bytes of a record file and terminate them. Returns the
+ * length, or -1. */
+static ssize_t read_record_file(const char *id, const char *name, char *out, size_t cap) {
+    char path[PATH_MAX];
+    if (exec_record_path(path, id, name) < 0) {
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    size_t len = 0;
+    while (len + 1U < cap) {
+        ssize_t n = read(fd, out + len, cap - 1U - len);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        len += (size_t)n;
+    }
+    close(fd);
+    out[len] = '\0';
+    return (ssize_t)len;
+}
+
+/* Where a stream's kept bytes start and where it ends. */
+static void exec_stream_extent(const char *id, const char *name, uint64_t *start, uint64_t *end) {
+    *start = 0;
+    *end = 0;
+    char path[PATH_MAX];
+    if (exec_record_path(path, id, name) < 0) {
+        return;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+        *end = (uint64_t)st.st_size;
+        off_t data = lseek(fd, 0, SEEK_DATA);
+        if (data >= 0) {
+            *start = (uint64_t)data < *end ? (uint64_t)data : *end;
+        } else if (errno == ENXIO) {
+            /* Everything there is has been punched out. */
+            *start = *end;
+        }
+    }
+    close(fd);
+}
+
+static bool exec_status(const char *id, struct exec_record *rec) {
+    char text[128];
+    int code = 0;
+    unsigned long long ended = 0;
+    if (read_record_file(id, "status", text, sizeof(text)) < 0 ||
+        sscanf(text, "%d %llu", &code, &ended) != 2) {
+        return false;
+    }
+    rec->state = EXEC_EXITED;
+    rec->exit_code = code;
+    rec->ended_ms = ended;
+    return true;
+}
+
+/* Load a record. Fails with ENOENT when there is none, or while it is still
+ * being created. */
+static int load_exec_record(const char *id, struct exec_record *rec) {
+    memset(rec, 0, sizeof(*rec));
+    char text[128];
+    unsigned long pid = 0;
+    unsigned long monitor = 0;
+    unsigned long long started = 0;
+    if (!exec_id_valid(id) || read_record_file(id, "meta", text, sizeof(text)) < 0 ||
+        sscanf(text, "%lu %lu %llu", &pid, &monitor, &started) != 3 || pid == 0 ||
+        monitor == 0 || pid > INT32_MAX || monitor > INT32_MAX) {
+        errno = ENOENT;
+        return -1;
+    }
+    snprintf(rec->id, sizeof(rec->id), "%s", id);
+    rec->pid = (uint32_t)pid;
+    rec->monitor = (uint32_t)monitor;
+    rec->started_ms = started;
+    if (!exec_status(id, rec)) {
+        if (kill((pid_t)monitor, 0) == 0 || errno == EPERM) {
+            rec->state = EXEC_RUNNING;
+        } else if (!exec_status(id, rec)) {
+            /* The monitor wrote the status and exited after the first look,
+             * or it died without writing one (killed by the OOM killer). */
+            rec->state = EXEC_LOST;
+        }
+    }
+    exec_stream_extent(id, "stdout", &rec->out_start, &rec->out_end);
+    exec_stream_extent(id, "stderr", &rec->err_start, &rec->err_end);
+    return 0;
+}
+
+static size_t put_record_field(unsigned char *out, size_t at, uint8_t tag, const void *value,
+                               uint32_t len) {
+    out[at] = tag;
+    out[at + 1U] = (unsigned char)((len >> 24) & 0xffU);
+    out[at + 2U] = (unsigned char)((len >> 16) & 0xffU);
+    out[at + 3U] = (unsigned char)((len >> 8) & 0xffU);
+    out[at + 4U] = (unsigned char)(len & 0xffU);
+    if (len > 0U) {
+        memcpy(out + at + 5U, value, len);
+    }
+    return at + 5U + len;
+}
+
+static size_t put_record_u32(unsigned char *out, size_t at, uint8_t tag, uint32_t value) {
+    unsigned char raw[4] = { (unsigned char)(value >> 24), (unsigned char)(value >> 16),
+                             (unsigned char)(value >> 8), (unsigned char)value };
+    return put_record_field(out, at, tag, raw, sizeof(raw));
+}
+
+static size_t put_record_u64(unsigned char *out, size_t at, uint8_t tag, uint64_t value) {
+    unsigned char raw[8];
+    write_be64(raw, value);
+    return put_record_field(out, at, tag, raw, sizeof(raw));
+}
+
+/* Send a record as one RECORD frame of [tag][u32 BE length][value] fields.
+ * The command is cut to EXEC_TEXT_MAX bytes: a listing describes it, the
+ * caller already has it whole. */
+static int send_exec_record(int fd, const struct exec_record *rec) {
+    char cmd[EXEC_TEXT_MAX + 2U];
+    ssize_t cmd_len = read_record_file(rec->id, "cmd", cmd, sizeof(cmd));
+    unsigned char out[EXEC_TEXT_MAX * 2U + 512U];
+    size_t at = 0;
+    at = put_record_field(out, at, SESSION_RECORD_ID, rec->id, (uint32_t)strlen(rec->id));
+    at = put_record_u32(out, at, SESSION_RECORD_PID, rec->pid);
+    at = put_record_u32(out, at, SESSION_RECORD_STATE, (uint32_t)rec->state);
+    if (rec->state == EXEC_EXITED) {
+        at = put_record_u32(out, at, SESSION_RECORD_EXIT_CODE, (uint32_t)rec->exit_code);
+        at = put_record_u64(out, at, SESSION_RECORD_ENDED_MS, rec->ended_ms);
+    }
+    at = put_record_u64(out, at, SESSION_RECORD_STARTED_MS, rec->started_ms);
+    at = put_record_u64(out, at, SESSION_RECORD_STDOUT_START, rec->out_start);
+    at = put_record_u64(out, at, SESSION_RECORD_STDOUT_END, rec->out_end);
+    at = put_record_u64(out, at, SESSION_RECORD_STDERR_START, rec->err_start);
+    at = put_record_u64(out, at, SESSION_RECORD_STDERR_END, rec->err_end);
+    if (cmd_len > 1 && cmd[0] == 'c') {
+        at = put_record_field(out, at, SESSION_RECORD_COMMAND, cmd + 1, (uint32_t)(cmd_len - 1));
+    } else if (cmd_len > 1 && cmd[0] == 'a') {
+        /* Arguments up to the cut; a cut one is dropped, not shortened. */
+        const char *arg = cmd + 1;
+        const char *end = cmd + cmd_len;
+        while (arg < end) {
+            const char *nul = memchr(arg, '\0', (size_t)(end - arg));
+            if (nul == NULL || at + 5U + (size_t)(nul - arg) > sizeof(out)) {
+                break;
+            }
+            at = put_record_field(out, at, SESSION_RECORD_ARG, arg, (uint32_t)(nul - arg));
+            arg = nul + 1;
+        }
+    }
+    return send_session_frame(fd, SESSION_FRAME_RECORD, out, (uint32_t)at);
+}
+
+static int remove_exec_record_dir(const char *id) {
+    char dir[PATH_MAX];
+    if (exec_record_path(dir, id, NULL) < 0) {
+        return -1;
+    }
+    return nftw(dir, remove_tree_entry, 16, FTW_DEPTH | FTW_PHYS | FTW_MOUNT);
+}
+
+struct finished_exec {
+    char id[EXEC_ID_MAX + 1U];
+    uint64_t ended_ms;
+};
+
+static int compare_finished(const void *a, const void *b) {
+    uint64_t x = ((const struct finished_exec *)a)->ended_ms;
+    uint64_t y = ((const struct finished_exec *)b)->ended_ms;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* Remove all but the newest EXEC_RECORDS_KEEP_FINISHED finished records.
+ * Returns how many records remain, or -1. */
+static long prune_exec_records(void) {
+    DIR *dir = opendir(exec_records_dir);
+    if (dir == NULL) {
+        return -1;
+    }
+    struct finished_exec *finished = NULL;
+    size_t finished_count = 0;
+    size_t finished_cap = 0;
+    long total = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (!exec_id_valid(entry->d_name)) {
+            continue;
+        }
+        total++;
+        struct exec_record rec;
+        if (load_exec_record(entry->d_name, &rec) < 0 || rec.state == EXEC_RUNNING) {
+            continue;
+        }
+        if (finished_count == finished_cap) {
+            size_t cap = finished_cap == 0 ? 64U : finished_cap * 2U;
+            struct finished_exec *grown =
+                (struct finished_exec *)realloc(finished, cap * sizeof(*finished));
+            if (grown == NULL) {
+                break;
+            }
+            finished = grown;
+            finished_cap = cap;
+        }
+        snprintf(finished[finished_count].id, sizeof(finished[finished_count].id), "%s", rec.id);
+        finished[finished_count].ended_ms = rec.ended_ms;
+        finished_count++;
+    }
+    closedir(dir);
+    if (finished_count > EXEC_RECORDS_KEEP_FINISHED) {
+        qsort(finished, finished_count, sizeof(*finished), compare_finished);
+        for (size_t i = 0; i < finished_count - EXEC_RECORDS_KEEP_FINISHED; i++) {
+            if (remove_exec_record_dir(finished[i].id) == 0) {
+                total--;
+            }
+        }
+    }
+    free(finished);
+    return total;
+}
+
+/* Append output to a stream file and punch out what is older than the bytes
+ * it keeps. A stream whose filesystem cannot punch holes keeps everything. */
+static void keep_exec_output(int fd, const char *buf, size_t len, uint64_t *punched) {
+    (void)write_all(fd, buf, len);
+    off_t end = lseek(fd, 0, SEEK_CUR);
+    if (end < 0 || (uint64_t)end <= EXEC_OUTPUT_KEEP + SESSION_CHUNK_BYTES) {
+        return;
+    }
+    uint64_t to = ((uint64_t)end - EXEC_OUTPUT_KEEP) & ~(uint64_t)4095U;
+    if (to > *punched &&
+        fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)*punched,
+                  (off_t)(to - *punched)) == 0) {
+        *punched = to;
+    }
+}
+
+/* Runs in the monitor process, which the session handler forked and which
+ * outlives it. Reports {-1, pid} once the command runs, or {stage, errno},
+ * on report_fd. Never returns. */
+static void exec_monitor(int report_fd, const struct session_request *req, const char *id) {
+    (void)setsid();
+    int files[2] = { -1, -1 };
+    int pipes[2][2] = { { -1, -1 }, { -1, -1 } };
+    int status_pipe[2] = { -1, -1 };
+    int log_fd = -1;
+    int report[2] = { 0, 0 };
+    static const char *const names[2] = { "stdout", "stderr" };
+    char path[PATH_MAX];
+    for (size_t i = 0; i < 2U; i++) {
+        if (exec_record_path(path, id, names[i]) < 0 ||
+            (files[i] = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)) < 0 ||
+            open_command_pipe(pipes[i]) < 0) {
+            report[1] = errno;
+            goto failed;
+        }
+    }
+    if (req->path != NULL && req->path[0] != '\0') {
+        log_fd = open(req->path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (log_fd < 0) {
+            report[0] = 3;
+            report[1] = errno;
+            goto failed;
+        }
+    }
+    if (open_command_pipe(status_pipe) < 0) {
+        report[1] = errno;
+        goto failed;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        report[1] = errno;
+        goto failed;
+    }
+    if (pid == 0) {
+        session_exec_child(req, false, false, -1, pipes[0][1], pipes[1][1], status_pipe[1]);
+    }
+    close_if_open(&status_pipe[1]);
+    close_if_open(&pipes[0][1]);
+    close_if_open(&pipes[1][1]);
+    if (read_exact_fd(status_pipe[0], report, sizeof(report)) == 0) {
+        (void)wait_for_child(pid);
+        goto failed;
+    }
+    close_if_open(&status_pipe[0]);
+
+    char meta[96];
+    int meta_len = snprintf(meta, sizeof(meta), "%ld %ld %llu\n", (long)pid, (long)getpid(),
+                            (unsigned long long)realtime_ms());
+    if (meta_len < 0 || write_record_file(id, "meta", meta, (size_t)meta_len) < 0) {
+        report[0] = 0;
+        report[1] = errno;
+        (void)kill(-pid, SIGKILL);
+        (void)wait_for_child(pid);
+        goto failed;
+    }
+    report[0] = -1;
+    report[1] = (int)pid;
+    (void)write_all(report_fd, report, sizeof(report));
+    close(report_fd);
+
+    int fds[2] = { pipes[0][0], pipes[1][0] };
+    uint64_t punched[2] = { 0, 0 };
+    int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+    char *buf = (char *)malloc(SESSION_CHUNK_BYTES);
+    if (buf == NULL) {
+        /* Nowhere to copy output to: let the command write into closed
+         * pipes rather than spin on them. Its exit is still recorded. */
+        close_if_open(&fds[0]);
+        close_if_open(&fds[1]);
+    }
+    bool exited = false;
+    int exit_code = 0;
+    uint64_t exited_at_ms = 0;
+    for (;;) {
+        if (!exited) {
+            /* Look without reaping: until the status is written, the
+             * command's pid, and so its process group id, stay taken, so a
+             * signal sent to the group cannot reach an unrelated process. */
+            siginfo_t info;
+            memset(&info, 0, sizeof(info));
+            int rc = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+            if (rc == 0 && info.si_pid == pid) {
+                exited = true;
+                exit_code = info.si_code == CLD_EXITED ? info.si_status : 128 + info.si_status;
+            } else if (rc < 0 && errno != EINTR) {
+                exited = true;
+                exit_code = 127;
+            }
+            if (exited) {
+                exited_at_ms = session_now_ms();
+            }
+        }
+        if (exited && ((fds[0] < 0 && fds[1] < 0) ||
+                       session_now_ms() - exited_at_ms >= SESSION_EXIT_DRAIN_MAX_MS)) {
+            break;
+        }
+        struct pollfd pfds[3];
+        pfds[0].fd = fds[0];
+        pfds[0].events = POLLIN;
+        pfds[1].fd = fds[1];
+        pfds[1].events = POLLIN;
+        pfds[2].fd = exited ? -1 : pidfd;
+        pfds[2].events = POLLIN;
+        for (size_t i = 0; i < 3U; i++) {
+            pfds[i].revents = 0;
+        }
+        /* As for an attached command, stop collecting once output has been
+         * quiet for a moment after the exit, so a process the command left
+         * behind cannot hold the record open. */
+        int timeout = exited ? SESSION_EXIT_DRAIN_MS : (pidfd >= 0 ? -1 : 20);
+        int prc = poll(pfds, 3, timeout);
+        if (prc < 0 && errno != EINTR) {
+            break;
+        }
+        if (prc == 0 && exited) {
+            break;
+        }
+        for (size_t i = 0; i < 2U && prc > 0 && buf != NULL; i++) {
+            if (pfds[i].fd < 0 || (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                continue;
+            }
+            ssize_t n = read(pfds[i].fd, buf, SESSION_CHUNK_BYTES);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+                continue;
+            }
+            if (n <= 0) {
+                close_if_open(&fds[i]);
+                continue;
+            }
+            keep_exec_output(files[i], buf, (size_t)n, &punched[i]);
+            if (log_fd >= 0) {
+                (void)write_all(log_fd, buf, (size_t)n);
+            }
+        }
+    }
+    if (!exited) {
+        /* The loop failed: do not leave a command nobody can account for. */
+        (void)kill(-pid, SIGKILL);
+        exit_code = wait_for_child(pid);
+    }
+    /* Held until _exit: no handler signals between the status and the reap. */
+    (void)lock_exec_record(id);
+    char status[64];
+    int status_len = snprintf(status, sizeof(status), "%d %llu\n", exit_code,
+                              (unsigned long long)realtime_ms());
+    if (status_len > 0) {
+        (void)write_record_file(id, "status", status, (size_t)status_len);
+    }
+    (void)wait_for_child(pid);
+    _exit(0);
+
+failed:
+    (void)write_all(report_fd, report, sizeof(report));
+    _exit(0);
+}
+
+static void session_exec_start(int fd, const struct session_request *req) {
+    if (!exec_id_valid(req->exec_id)) {
+        send_session_error(fd, EINVAL, "exec id must be 1 to 64 letters, digits, '-' or '_'");
+        return;
+    }
+    bool has_command = req->command != NULL && req->command[0] != '\0';
+    if (has_command == (req->argc > 0)) {
+        send_session_error(fd, 0, "exec needs exactly one of a command line and an argument vector");
+        return;
+    }
+    if (make_directories(exec_records_dir, 0700) < 0) {
+        send_session_error(fd, errno, "create the command records directory");
+        return;
+    }
+    if (prune_exec_records() >= (long)EXEC_RECORDS_MAX) {
+        send_session_error(fd, EAGAIN, "too many tracked commands; remove finished ones");
+        return;
+    }
+    char dir[PATH_MAX];
+    if (exec_record_path(dir, req->exec_id, NULL) < 0 || mkdir(dir, 0700) < 0) {
+        send_session_error(fd, errno, "create the command record");
+        return;
+    }
+    /* The command as given, for listings. */
+    size_t cmd_len = 1U;
+    if (has_command) {
+        cmd_len += strlen(req->command);
+    } else {
+        for (size_t i = 0; i < req->argc; i++) {
+            cmd_len += strlen(req->argv[i]) + 1U;
+        }
+    }
+    char *cmd = (char *)malloc(cmd_len);
+    int pipe_fds[2] = { -1, -1 };
+    int report[2] = { 0, EIO };
+    if (cmd == NULL) {
+        report[1] = errno;
+        goto failed;
+    }
+    cmd[0] = has_command ? 'c' : 'a';
+    if (has_command) {
+        memcpy(cmd + 1, req->command, cmd_len - 1U);
+    } else {
+        size_t at = 1U;
+        for (size_t i = 0; i < req->argc; i++) {
+            size_t len = strlen(req->argv[i]) + 1U;
+            memcpy(cmd + at, req->argv[i], len);
+            at += len;
+        }
+    }
+    int rc = write_record_file(req->exec_id, "cmd", cmd, cmd_len);
+    free(cmd);
+    if (rc < 0 || open_command_pipe(pipe_fds) < 0) {
+        report[1] = errno;
+        goto failed;
+    }
+    pid_t monitor = fork();
+    if (monitor < 0) {
+        report[1] = errno;
+        goto failed;
+    }
+    if (monitor == 0) {
+        close(fd);
+        close(pipe_fds[0]);
+        exec_monitor(pipe_fds[1], req, req->exec_id);
+    }
+    close_if_open(&pipe_fds[1]);
+    if (read_exact_fd(pipe_fds[0], report, sizeof(report)) != 0) {
+        report[0] = 0;
+        report[1] = EIO;
+        goto failed;
+    }
+    close_if_open(&pipe_fds[0]);
+    if (report[0] != -1) {
+        goto failed;
+    }
+    send_session_u32(fd, SESSION_FRAME_STARTED, (uint32_t)report[1]);
+    send_session_ok(fd, 0);
+    return;
+
+failed:
+    close_if_open(&pipe_fds[0]);
+    close_if_open(&pipe_fds[1]);
+    (void)remove_exec_record_dir(req->exec_id);
+    {
+        static const char *const stages[] = { "start command", "chdir", "set user", "open log" };
+        const char *stage = (report[0] >= 0 && report[0] <= 3) ? stages[report[0]] : stages[0];
+        send_session_error(fd, report[1], stage);
+    }
+}
+
+/* Sleep for one poll interval. False once the host has closed the session,
+ * so a wait never outlives the request that asked for it. */
+static bool exec_wait_tick(int fd) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLRDHUP;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, EXEC_WAIT_POLL_MS);
+    return !(rc > 0 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0);
+}
+
+static uint64_t exec_wait_deadline(const struct session_request *req) {
+    uint32_t wait = req->wait_ms < EXEC_WAIT_MAX_MS ? req->wait_ms : EXEC_WAIT_MAX_MS;
+    return session_now_ms() + wait;
+}
+
+/* One record, waiting up to wait_ms for it to finish; or every record. */
+static void session_exec_info(int fd, const struct session_request *req) {
+    if (req->exec_id != NULL) {
+        uint64_t deadline = exec_wait_deadline(req);
+        struct exec_record rec;
+        for (;;) {
+            if (load_exec_record(req->exec_id, &rec) < 0) {
+                send_session_error(fd, ENOENT, "no such command");
+                return;
+            }
+            if (rec.state != EXEC_RUNNING || session_now_ms() >= deadline || !exec_wait_tick(fd)) {
+                break;
+            }
+        }
+        if (send_exec_record(fd, &rec) == 0) {
+            send_session_ok(fd, 1);
+        }
+        return;
+    }
+    DIR *dir = opendir(exec_records_dir);
+    if (dir == NULL) {
+        if (errno == ENOENT) {
+            send_session_ok(fd, 0);
+        } else {
+            send_session_error(fd, errno, "list commands");
+        }
+        return;
+    }
+    uint64_t count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        struct exec_record rec;
+        if (load_exec_record(entry->d_name, &rec) < 0) {
+            continue;
+        }
+        if (send_exec_record(fd, &rec) < 0) {
+            closedir(dir);
+            return;
+        }
+        count++;
+    }
+    closedir(dir);
+    send_session_ok(fd, count);
+}
+
+static int send_exec_stream(int fd, const struct exec_record *rec, const char *name,
+                            uint8_t frame, uint64_t from, uint64_t start, uint64_t end,
+                            uint64_t limit) {
+    if (from < start) {
+        from = start;
+    }
+    if (from >= end) {
+        return 0;
+    }
+    uint64_t to = end - from > limit ? from + limit : end;
+    char path[PATH_MAX];
+    if (exec_record_path(path, rec->id, name) < 0) {
+        return -1;
+    }
+    int file = open(path, O_RDONLY | O_CLOEXEC);
+    if (file < 0) {
+        return -1;
+    }
+    char *buf = (char *)malloc(SESSION_CHUNK_BYTES);
+    int rc = buf == NULL ? -1 : 0;
+    while (rc == 0 && from < to) {
+        size_t want = to - from < SESSION_CHUNK_BYTES ? (size_t)(to - from) : SESSION_CHUNK_BYTES;
+        ssize_t n = pread(file, buf, want, (off_t)from);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            /* The record is gone or shrank under us: what was sent stands. */
+            break;
+        }
+        rc = send_session_frame(fd, frame, buf, (uint32_t)n);
+        from += (uint64_t)n;
+    }
+    free(buf);
+    close(file);
+    return rc;
+}
+
+/* The record, then each stream's bytes from the requested offsets, at most
+ * `length` of each. Waits up to wait_ms for something new: output past the
+ * offsets, or the end of the command. The record is taken before the bytes
+ * are read, so when it says the command has ended, the bytes are final. */
+static void session_exec_read(int fd, const struct session_request *req) {
+    uint64_t limit = req->length == 0 || req->length > EXEC_READ_MAX ? EXEC_READ_MAX : req->length;
+    uint64_t deadline = exec_wait_deadline(req);
+    struct exec_record rec;
+    for (;;) {
+        if (load_exec_record(req->exec_id, &rec) < 0) {
+            send_session_error(fd, ENOENT, "no such command");
+            return;
+        }
+        bool news = rec.state != EXEC_RUNNING || rec.out_end > req->offset ||
+                    rec.err_end > req->err_offset;
+        if (news || session_now_ms() >= deadline || !exec_wait_tick(fd)) {
+            break;
+        }
+    }
+    if (send_exec_record(fd, &rec) < 0 ||
+        send_exec_stream(fd, &rec, "stdout", SESSION_FRAME_OUT, req->offset, rec.out_start,
+                         rec.out_end, limit) < 0 ||
+        send_exec_stream(fd, &rec, "stderr", SESSION_FRAME_ERR, req->err_offset, rec.err_start,
+                         rec.err_end, limit) < 0) {
+        return;
+    }
+    send_session_ok(fd, 0);
+}
+
+static void session_exec_signal(int fd, const struct session_request *req) {
+    int signo = req->has_signal ? (int)req->signal : SIGKILL;
+    if (signo < 1 || signo > 64) {
+        send_session_error(fd, EINVAL, "signal");
+        return;
+    }
+    int lock = lock_exec_record(req->exec_id);
+    struct exec_record rec;
+    if (lock < 0 || load_exec_record(req->exec_id, &rec) < 0) {
+        close_if_open(&lock);
+        send_session_error(fd, ENOENT, "no such command");
+        return;
+    }
+    bool running = rec.state == EXEC_RUNNING;
+    int err = running && kill(-(pid_t)rec.pid, signo) < 0 ? errno : 0;
+    close_if_open(&lock);
+    if (!running) {
+        send_session_error(fd, ESRCH, "the command has already ended");
+    } else if (err != 0) {
+        send_session_error(fd, err, "signal the command");
+    } else {
+        send_session_ok(fd, 0);
+    }
+}
+
+/* Kill a running command's process group, wait briefly for its monitor to
+ * finish the record, and remove the record. */
+static void session_exec_remove(int fd, const struct session_request *req) {
+    int lock = lock_exec_record(req->exec_id);
+    struct exec_record rec;
+    if (lock < 0 || load_exec_record(req->exec_id, &rec) < 0) {
+        close_if_open(&lock);
+        send_session_error(fd, ENOENT, "no such command");
+        return;
+    }
+    if (rec.state == EXEC_RUNNING) {
+        (void)kill(-(pid_t)rec.pid, SIGKILL);
+    }
+    /* The monitor needs the lock to finish the record. */
+    close_if_open(&lock);
+    if (rec.state == EXEC_RUNNING) {
+        uint64_t deadline = session_now_ms() + EXEC_REMOVE_WAIT_MS;
+        while (load_exec_record(req->exec_id, &rec) == 0 && rec.state == EXEC_RUNNING &&
+               session_now_ms() < deadline && exec_wait_tick(fd)) {
+        }
+    }
+    if (remove_exec_record_dir(req->exec_id) < 0) {
+        send_session_error(fd, errno, "remove the command record");
+        return;
+    }
+    send_session_ok(fd, 0);
+}
+
 static void handle_session_client(int fd) {
     uint8_t type = 0;
     uint32_t len = 0;
@@ -3181,6 +4033,25 @@ static void handle_session_client(int fd) {
             send_session_error(fd, errno, "rename");
         } else {
             send_session_ok(fd, 0);
+        }
+        break;
+    case SESSION_OP_EXEC_START:
+        session_exec_start(fd, &req);
+        break;
+    case SESSION_OP_EXEC_INFO:
+        session_exec_info(fd, &req);
+        break;
+    case SESSION_OP_EXEC_READ:
+    case SESSION_OP_EXEC_SIGNAL:
+    case SESSION_OP_EXEC_REMOVE:
+        if (!exec_id_valid(req.exec_id)) {
+            send_session_error(fd, EINVAL, "exec id");
+        } else if (req.op == SESSION_OP_EXEC_READ) {
+            session_exec_read(fd, &req);
+        } else if (req.op == SESSION_OP_EXEC_SIGNAL) {
+            session_exec_signal(fd, &req);
+        } else {
+            session_exec_remove(fd, &req);
         }
         break;
     default:

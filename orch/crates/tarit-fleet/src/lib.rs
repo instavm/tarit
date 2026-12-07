@@ -11,7 +11,7 @@ use tarit_types::{
     ArtifactKind, ArtifactRecord, ArtifactReplicaRecord, ArtifactReplicaStatus,
     ArtifactReplicationState, ArtifactStatus, AuditEvent, BranchRecord, EgressPolicyRecord,
     ExecutionRecord, ExecutionStatus, ForkOperationRecord, ForkOperationStatus, ShareRecord,
-    ShareVisibility, UsageEvent, UsageSummary, VmRecord, VmStartupPath, VmStatus,
+    ShareVisibility, UsageEvent, UsageFilter, UsageSummary, VmRecord, VmStartupPath, VmStatus,
     VmVolumeAttachmentRecord, VolumeAttachmentMode, VolumeCapabilities, VolumeRecord, VolumeStatus,
     VolumeStorageClass,
 };
@@ -213,6 +213,13 @@ impl PostgresFleet {
              ALTER TABLE fleet_vms ADD COLUMN IF NOT EXISTS rootfs_read_only BOOLEAN NOT NULL DEFAULT FALSE;
              ALTER TABLE fleet_vms ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 1;
              ALTER TABLE fleet_vm_fork_operations ADD COLUMN IF NOT EXISTS target_boot_session_id UUID;
+             ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS memory_mib BIGINT;
+             ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS vcpus INTEGER;
+             -- A volume being copied is 'copying'; databases made before that
+             -- state existed refuse it.
+             ALTER TABLE fleet_volumes DROP CONSTRAINT IF EXISTS fleet_volumes_status_check;
+             ALTER TABLE fleet_volumes ADD CONSTRAINT fleet_volumes_status_check
+               CHECK (status IN ('creating','available','copying','deleting','error'));
              CREATE INDEX IF NOT EXISTS fleet_vms_owner_status ON fleet_vms (owner_key, status);
              CREATE TABLE IF NOT EXISTS fleet_schema_migrations (
                version BIGINT PRIMARY KEY,
@@ -472,6 +479,192 @@ impl PostgresFleet {
             )
             .await?;
         rows.iter().map(row_to_vm).collect()
+    }
+
+    /// Replace a VM's environment variables for the whole fleet. An empty
+    /// map is kept as a row, so it overrides an older copy on some node.
+    pub async fn set_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), FleetError> {
+        self.write_vm_env(owner_key, vm_id, env, true).await
+    }
+
+    /// Publish a node's variables for a VM the fleet has none for. Used once
+    /// at startup for VMs given variables before they were kept in the fleet.
+    pub async fn seed_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), FleetError> {
+        self.write_vm_env(owner_key, vm_id, env, false).await
+    }
+
+    async fn write_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        env: &std::collections::BTreeMap<String, String>,
+        replace: bool,
+    ) -> Result<(), FleetError> {
+        let client = self.pool.get().await?;
+        let json = serde_json::to_string(env)
+            .map_err(|error| FleetError::Config(format!("encode VM env: {error}")))?;
+        // Only for a VM the fleet still has for this tenant: a write that
+        // lost a race with deletion must not leave a row for a reused id.
+        client
+            .execute(
+                "INSERT INTO fleet_vm_env (vm_id, owner_key, env_json, updated_at)
+                 SELECT $1, $2, $3, now() WHERE EXISTS (
+                   SELECT 1 FROM fleet_vms
+                    WHERE id = $1 AND owner_key = $2 AND status <> 'stopped')
+                 ON CONFLICT (vm_id) DO UPDATE SET env_json = EXCLUDED.env_json,
+                                                   updated_at = now()
+                 WHERE $4 AND fleet_vm_env.owner_key = EXCLUDED.owner_key",
+                &[&vm_id, &owner_key, &json, &replace],
+            )
+            .await?;
+        let Some(row) = client
+            .query_opt(
+                "SELECT owner_key FROM fleet_vm_env WHERE vm_id = $1",
+                &[&vm_id],
+            )
+            .await?
+        else {
+            return Err(FleetError::NotFound);
+        };
+        if row.get::<_, String>(0) != owner_key {
+            return Err(FleetError::Conflict(
+                "VM environment belongs to another tenant".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A VM's environment variables as the fleet has them, or `None` when the
+    /// fleet has no record of them.
+    pub async fn get_vm_env(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, FleetError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT env_json FROM fleet_vm_env WHERE vm_id = $1 AND owner_key = $2",
+                &[&vm_id, &owner_key],
+            )
+            .await?;
+        row.map(|row| {
+            serde_json::from_str(&row.get::<_, String>(0))
+                .map_err(|error| FleetError::Config(format!("decode VM env: {error}")))
+        })
+        .transpose()
+    }
+
+    /// Replace a VM's labels for the whole fleet. An empty map is kept as a
+    /// row, so it overrides an older copy on some node.
+    pub async fn set_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), FleetError> {
+        self.write_vm_labels(owner_key, vm_id, labels, true).await
+    }
+
+    /// Publish a node's labels for a VM the fleet has none for. Used once at
+    /// startup for VMs labelled before labels were kept in the fleet.
+    pub async fn seed_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), FleetError> {
+        self.write_vm_labels(owner_key, vm_id, labels, false).await
+    }
+
+    async fn write_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+        labels: &std::collections::BTreeMap<String, String>,
+        replace: bool,
+    ) -> Result<(), FleetError> {
+        let client = self.pool.get().await?;
+        let json = serde_json::to_string(labels)
+            .map_err(|error| FleetError::Config(format!("encode VM labels: {error}")))?;
+        client
+            .execute(
+                "INSERT INTO fleet_vm_labels (vm_id, owner_key, labels_json, updated_at)
+                 VALUES ($1, $2, $3, now())
+                 ON CONFLICT (vm_id) DO UPDATE SET labels_json = EXCLUDED.labels_json,
+                                                   updated_at = now()
+                 WHERE $4 AND fleet_vm_labels.owner_key = EXCLUDED.owner_key",
+                &[&vm_id, &owner_key, &json, &replace],
+            )
+            .await?;
+        let row = client
+            .query_one(
+                "SELECT owner_key FROM fleet_vm_labels WHERE vm_id = $1",
+                &[&vm_id],
+            )
+            .await?;
+        if row.get::<_, String>(0) != owner_key {
+            return Err(FleetError::Conflict(
+                "VM labels belong to another tenant".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A VM's labels as the fleet has them, or `None` when the fleet has no
+    /// record of them.
+    pub async fn get_vm_labels(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, FleetError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT labels_json FROM fleet_vm_labels WHERE vm_id = $1 AND owner_key = $2",
+                &[&vm_id, &owner_key],
+            )
+            .await?;
+        row.map(|row| {
+            serde_json::from_str(&row.get::<_, String>(0))
+                .map_err(|error| FleetError::Config(format!("decode VM labels: {error}")))
+        })
+        .transpose()
+    }
+
+    /// Labels of every labelled VM of one tenant, or of all tenants.
+    pub async fn list_vm_labels(
+        &self,
+        owner_key: Option<&str>,
+    ) -> Result<
+        std::collections::HashMap<Uuid, std::collections::BTreeMap<String, String>>,
+        FleetError,
+    > {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT vm_id, labels_json FROM fleet_vm_labels
+                  WHERE ($1::TEXT IS NULL OR owner_key = $1)",
+                &[&owner_key],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let labels = serde_json::from_str(&row.get::<_, String>(1))
+                    .map_err(|error| FleetError::Config(format!("decode VM labels: {error}")))?;
+                Ok((row.get::<_, Uuid>(0), labels))
+            })
+            .collect()
     }
 
     pub async fn get_vm(&self, id: Uuid) -> Result<VmRecord, FleetError> {
@@ -1974,6 +2167,10 @@ impl PostgresFleet {
                 &[&vm.id, &Timestamp::now().to_rfc3339()],
             )
             .await?;
+            tx.execute("DELETE FROM fleet_vm_env WHERE vm_id = $1", &[&vm.id])
+                .await?;
+            tx.execute("DELETE FROM fleet_vm_labels WHERE vm_id = $1", &[&vm.id])
+                .await?;
         }
         tx.execute(
             "DELETE FROM fleet_vms WHERE id = $1 AND created_at = $2",
@@ -2083,6 +2280,19 @@ impl PostgresFleet {
             .iter()
             .map(row_to_volume)
             .collect()
+    }
+
+    /// See `Store::release_copying_volumes`: copies left unfinished by a
+    /// stopped taritd on `host_id`.
+    pub async fn release_copying_volumes(&self, host_id: &str) -> Result<u64, FleetError> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .execute(
+                "UPDATE fleet_volumes SET status = 'available', revision = revision + 1, updated_at = now()
+                  WHERE status = 'copying' AND host_id = $1",
+                &[&host_id],
+            )
+            .await?)
     }
 
     pub async fn transition_volume(
@@ -3139,8 +3349,8 @@ impl PostgresFleet {
             client
                 .execute(
                     "INSERT INTO usage_events
-                       (id, api_key_id, owner_key, host_id, vm_id, kind, seconds, duration_ms, window_start, window_end, created_at)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                       (id, api_key_id, owner_key, host_id, vm_id, kind, seconds, duration_ms, window_start, window_end, created_at, memory_mib, vcpus)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
                      ON CONFLICT (vm_id, kind, window_end) DO NOTHING",
                     &[
                         &e.id,
@@ -3154,6 +3364,8 @@ impl PostgresFleet {
                         &e.window_start,
                         &e.window_end,
                         &e.created_at,
+                        &e.memory_mib.map(u64_to_sql_i64).transpose()?,
+                        &e.vcpus.map(i32::from),
                     ],
                 )
                 .await?;
@@ -3195,23 +3407,28 @@ impl PostgresFleet {
     /// scope to one key, or `None` for every key.
     pub async fn usage_summary(
         &self,
-        api_key_id: Option<&str>,
+        filter: UsageFilter<'_>,
         from: Timestamp,
         to: Timestamp,
     ) -> Result<Vec<UsageSummary>, FleetError> {
         let client = self.pool.get().await?;
+        // Without per_vm every VM shares the NULL group.
         let rows = client
             .query(
-                "SELECT api_key_id, owner_key,
+                "SELECT api_key_id, owner_key, CASE WHEN $5 THEN vm_id END AS vm,
                    COALESCE(SUM(seconds) FILTER (WHERE kind='vm_runtime'), 0)::double precision AS vm_runtime_seconds,
                    COUNT(*) FILTER (WHERE kind='exec') AS exec_count,
-                   COALESCE(SUM(duration_ms) FILTER (WHERE kind='exec'), 0)::bigint AS exec_duration_ms
+                   COALESCE(SUM(duration_ms) FILTER (WHERE kind='exec'), 0)::bigint AS exec_duration_ms,
+                   COALESCE(SUM(seconds * vcpus) FILTER (WHERE kind='vm_runtime'), 0)::double precision,
+                   COALESCE(SUM(seconds * memory_mib) FILTER (WHERE kind='vm_runtime'), 0)::double precision,
+                   COALESCE(SUM(seconds) FILTER (WHERE kind='vm_runtime' AND (vcpus IS NULL OR memory_mib IS NULL)), 0)::double precision
                  FROM usage_events
                  WHERE window_end >= $2 AND window_end < $3
                    AND ($1::text IS NULL OR api_key_id = $1)
-                 GROUP BY api_key_id, owner_key
-                 ORDER BY api_key_id",
-                &[&api_key_id, &from, &to],
+                   AND ($4::uuid IS NULL OR vm_id = $4)
+                 GROUP BY api_key_id, owner_key, vm
+                 ORDER BY api_key_id, vm",
+                &[&filter.api_key_id, &from, &to, &filter.vm_id, &filter.per_vm],
             )
             .await?;
         Ok(rows
@@ -3219,9 +3436,13 @@ impl PostgresFleet {
             .map(|r| UsageSummary {
                 api_key_id: r.get(0),
                 owner_key: r.get(1),
-                vm_runtime_seconds: r.get(2),
-                exec_count: r.get(3),
-                exec_duration_ms: r.get(4),
+                vm_id: r.get(2),
+                vm_runtime_seconds: r.get(3),
+                exec_count: r.get(4),
+                exec_duration_ms: r.get(5),
+                vcpu_seconds: r.get(6),
+                memory_mib_seconds: r.get(7),
+                unshaped_runtime_seconds: r.get(8),
             })
             .collect())
     }
@@ -3264,6 +3485,19 @@ impl PostgresFleet {
 }
 
 const FLEET_SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS fleet_vm_env (
+  vm_id UUID PRIMARY KEY,
+  owner_key TEXT NOT NULL,
+  env_json TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS fleet_vm_labels (
+  vm_id UUID PRIMARY KEY,
+  owner_key TEXT NOT NULL,
+  labels_json TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS fleet_vm_labels_owner ON fleet_vm_labels (owner_key);
 CREATE TABLE IF NOT EXISTS fleet_hosts (
   host_id TEXT PRIMARY KEY,
   boot_session_id UUID,
@@ -3432,7 +3666,7 @@ CREATE TABLE IF NOT EXISTS fleet_volumes (
   provider TEXT NOT NULL,
   storage_class TEXT NOT NULL CHECK (storage_class IN ('block','filesystem','object')),
   size_bytes BIGINT NOT NULL CHECK (size_bytes > 0),
-  status TEXT NOT NULL CHECK (status IN ('creating','available','deleting','error')),
+  status TEXT NOT NULL CHECK (status IN ('creating','available','copying','deleting','error')),
   read_only_many BOOLEAN NOT NULL,
   read_write_once BOOLEAN NOT NULL,
   read_write_many BOOLEAN NOT NULL,
@@ -4673,6 +4907,222 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vm_env_is_shared_by_the_fleet_and_owned_by_one_tenant() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL env test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let owner = format!("env-{}", Uuid::new_v4());
+        let host = format!("env-host-{}", Uuid::new_v4());
+        let vm = Uuid::new_v4();
+        let env = std::collections::BTreeMap::from([("MODE".to_owned(), "test".to_owned())]);
+        // No fleet VM, no row.
+        assert!(matches!(
+            fleet.set_vm_env(&owner, vm, &env).await,
+            Err(FleetError::NotFound)
+        ));
+        fleet.upsert_vm(&test_vm(vm, &host, &owner)).await?;
+        assert_eq!(fleet.get_vm_env(&owner, vm).await?, None);
+        fleet.set_vm_env(&owner, vm, &env).await?;
+        assert_eq!(fleet.get_vm_env(&owner, vm).await?, Some(env.clone()));
+        assert_eq!(fleet.get_vm_env("someone-else", vm).await?, None);
+        assert!(fleet.set_vm_env("someone-else", vm, &env).await.is_err());
+        // Clearing keeps a row, and a startup seed does not bring old values back.
+        fleet.set_vm_env(&owner, vm, &Default::default()).await?;
+        fleet.seed_vm_env(&owner, vm, &env).await?;
+        assert_eq!(
+            fleet.get_vm_env(&owner, vm).await?,
+            Some(Default::default())
+        );
+        let fresh = Uuid::new_v4();
+        fleet.upsert_vm(&test_vm(fresh, &host, &owner)).await?;
+        fleet.seed_vm_env(&owner, fresh, &env).await?;
+        assert_eq!(fleet.get_vm_env(&owner, fresh).await?, Some(env));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vm_labels_are_shared_by_the_fleet_and_owned_by_one_tenant() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL labels test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let owner = format!("labels-{}", Uuid::new_v4());
+        let vm = Uuid::new_v4();
+        let labels = std::collections::BTreeMap::from([("user".to_owned(), "u-1".to_owned())]);
+        assert_eq!(fleet.get_vm_labels(&owner, vm).await?, None);
+        fleet.set_vm_labels(&owner, vm, &labels).await?;
+        assert_eq!(fleet.get_vm_labels(&owner, vm).await?, Some(labels.clone()));
+        assert_eq!(fleet.get_vm_labels("someone-else", vm).await?, None);
+        assert!(fleet
+            .set_vm_labels("someone-else", vm, &labels)
+            .await
+            .is_err());
+        let listed = fleet.list_vm_labels(Some(&owner)).await?;
+        assert_eq!(listed.get(&vm), Some(&labels));
+        // Clearing keeps a row, and a startup seed does not bring old labels back.
+        fleet.set_vm_labels(&owner, vm, &Default::default()).await?;
+        fleet.seed_vm_labels(&owner, vm, &labels).await?;
+        assert_eq!(
+            fleet.get_vm_labels(&owner, vm).await?,
+            Some(Default::default())
+        );
+        let fresh = Uuid::new_v4();
+        fleet.seed_vm_labels(&owner, fresh, &labels).await?;
+        assert_eq!(fleet.get_vm_labels(&owner, fresh).await?, Some(labels));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn usage_sums_per_key_or_per_vm() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL usage test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let key = format!("usage-key-{}", Uuid::new_v4());
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let now = Timestamp::now();
+        let event = |vm_id, kind, seconds, duration_ms, offset_ms| UsageEvent {
+            id: Uuid::new_v4(),
+            api_key_id: key.clone(),
+            owner_key: "usage-owner".into(),
+            host_id: "usage-host".into(),
+            vm_id,
+            kind,
+            seconds,
+            duration_ms,
+            window_start: now,
+            window_end: now + time::SignedDuration::milliseconds(offset_ms),
+            created_at: now,
+            memory_mib: None,
+            vcpus: None,
+        };
+        fleet
+            .insert_usage_events(&[
+                UsageEvent {
+                    memory_mib: Some(1024),
+                    vcpus: Some(2),
+                    ..event(
+                        first,
+                        tarit_types::UsageKind::VmRuntime,
+                        Some(10.0),
+                        None,
+                        1,
+                    )
+                },
+                event(first, tarit_types::UsageKind::Exec, None, Some(7), 2),
+                event(
+                    second,
+                    tarit_types::UsageKind::VmRuntime,
+                    Some(4.0),
+                    None,
+                    3,
+                ),
+            ])
+            .await?;
+        let from = now - time::SignedDuration::seconds(1);
+        let to = now + time::SignedDuration::seconds(1);
+        let by_key = fleet
+            .usage_summary(
+                UsageFilter {
+                    api_key_id: Some(&key),
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .await?;
+        assert_eq!(by_key.len(), 1);
+        assert_eq!(
+            (
+                by_key[0].vm_id,
+                by_key[0].vm_runtime_seconds,
+                by_key[0].exec_count
+            ),
+            (None, 14.0, 1)
+        );
+        assert_eq!(
+            (
+                by_key[0].vcpu_seconds,
+                by_key[0].memory_mib_seconds,
+                by_key[0].unshaped_runtime_seconds
+            ),
+            (20.0, 10240.0, 4.0)
+        );
+        let mut per_vm = fleet
+            .usage_summary(
+                UsageFilter {
+                    api_key_id: Some(&key),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .await?
+            .into_iter()
+            .map(|row| {
+                (
+                    row.vm_id.unwrap(),
+                    row.vm_runtime_seconds,
+                    row.exec_duration_ms,
+                )
+            })
+            .collect::<Vec<_>>();
+        per_vm.sort_by_key(|(vm, _, _)| *vm);
+        let mut wanted = vec![(first, 10.0, 7), (second, 4.0, 0)];
+        wanted.sort_by_key(|(vm, _, _)| *vm);
+        assert_eq!(per_vm, wanted);
+        let one = fleet
+            .usage_summary(
+                UsageFilter {
+                    vm_id: Some(second),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .await?;
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].vm_id, Some(second));
+        // Usage belongs to the key that caused it: a VM that another key ran
+        // a command in has a row for each key, and together they are the VM's.
+        let other_key = format!("usage-other-{}", Uuid::new_v4());
+        fleet
+            .insert_usage_events(&[UsageEvent {
+                api_key_id: other_key.clone(),
+                ..event(second, tarit_types::UsageKind::Exec, None, Some(5), 4)
+            }])
+            .await?;
+        let mut split = fleet
+            .usage_summary(
+                UsageFilter {
+                    vm_id: Some(second),
+                    per_vm: true,
+                    ..UsageFilter::default()
+                },
+                from,
+                to,
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.api_key_id, row.vm_runtime_seconds, row.exec_count))
+            .collect::<Vec<_>>();
+        split.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut wanted = vec![(key.clone(), 4.0, 0), (other_key, 0.0, 1)];
+        wanted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(split, wanted);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cordon_survives_heartbeats_and_counts_only_live_vms() -> Result<(), FleetError> {
         let Some(database_url) = postgres_test_database_url() else {
             eprintln!("skipping PostgreSQL cordon test: TARIT_TEST_DATABASE_URL is absent");
@@ -4755,6 +5205,61 @@ mod tests {
             .execute("DELETE FROM fleet_hosts WHERE host_id = $1", &[&host])
             .await?;
         result
+    }
+
+    #[tokio::test]
+    async fn a_volume_copy_source_is_copying_until_released() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL volume copy test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let suffix = Uuid::new_v4();
+        let owner = format!("copy-owner-{suffix}");
+        let host = format!("copy-host-{suffix}");
+        let mut volume = test_volume(&owner, &host, suffix);
+        volume.status = VolumeStatus::Available;
+        fleet.insert_volume(&volume).await?;
+        let copying = fleet
+            .transition_volume(
+                &owner,
+                volume.id,
+                VolumeTransition {
+                    expected_status: VolumeStatus::Available,
+                    expected_revision: volume.revision,
+                    status: VolumeStatus::Copying,
+                    last_error: None,
+                    updated_at: Timestamp::now(),
+                },
+            )
+            .await?;
+        assert_eq!(copying.status, VolumeStatus::Copying);
+        assert_eq!(
+            fleet.get_volume(&owner, volume.id).await?.status,
+            VolumeStatus::Copying
+        );
+        // A second reservation of the same revision loses.
+        assert!(fleet
+            .transition_volume(
+                &owner,
+                volume.id,
+                VolumeTransition {
+                    expected_status: VolumeStatus::Available,
+                    expected_revision: volume.revision,
+                    status: VolumeStatus::Copying,
+                    last_error: None,
+                    updated_at: Timestamp::now(),
+                },
+            )
+            .await
+            .is_err());
+        // A taritd that stopped mid-copy releases it at startup.
+        assert_eq!(fleet.release_copying_volumes(&host).await?, 1);
+        let released = fleet.get_volume(&owner, volume.id).await?;
+        assert_eq!(released.status, VolumeStatus::Available);
+        assert!(released.revision > copying.revision);
+        Ok(())
     }
 
     #[tokio::test]

@@ -6,6 +6,8 @@ from typing import Any, TypeVar, cast
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..types import UNSET, Unset
+
 T = TypeVar("T", bound="ExecResult")
 
 
@@ -25,6 +27,9 @@ class ExecResult:
         pid (int | None): Process id of the command in the guest. It leads its own process group.
         timed_out (bool): The command ran past `timeout_ms` and was killed. Output it produced before that is still
             returned.
+        exec_id (None | str | Unset): Id of a background command, for `/v1/vms/{id}/exec/{exec_id}`. `null` for a
+            command that ran to completion, and for a background command in a VM whose guest agent predates tracked
+            commands.
     """
 
     exit_code: int | None
@@ -35,6 +40,7 @@ class ExecResult:
     duration_ms: int
     pid: int | None
     timed_out: bool
+    exec_id: None | str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -56,6 +62,12 @@ class ExecResult:
 
         timed_out = self.timed_out
 
+        exec_id: None | str | Unset
+        if isinstance(self.exec_id, Unset):
+            exec_id = UNSET
+        else:
+            exec_id = self.exec_id
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -70,6 +82,8 @@ class ExecResult:
                 "timed_out": timed_out,
             }
         )
+        if exec_id is not UNSET:
+            field_dict["exec_id"] = exec_id
 
         return field_dict
 
@@ -103,6 +117,15 @@ class ExecResult:
 
         timed_out = d.pop("timed_out")
 
+        def _parse_exec_id(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        exec_id = _parse_exec_id(d.pop("exec_id", UNSET))
+
         exec_result = cls(
             exit_code=exit_code,
             stdout=stdout,
@@ -112,6 +135,7 @@ class ExecResult:
             duration_ms=duration_ms,
             pid=pid,
             timed_out=timed_out,
+            exec_id=exec_id,
         )
 
         exec_result.additional_properties = d

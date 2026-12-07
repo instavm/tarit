@@ -88,20 +88,29 @@ try {
 
 | Python | TypeScript | Does |
 |---|---|---|
-| `Sandbox.create(...)` | `Sandbox.create({...})` | Start a VM. `idle_timeout` / `idleTimeoutSecs` hibernates it when unused; `egress` is what it may reach. |
+| `Sandbox.create(...)` | `Sandbox.create({...})` | Start a VM. `idle_timeout` / `idleTimeoutSecs` hibernates it when unused; `egress` is what it may reach; `secrets` are added to its HTTPS requests. |
 | `Sandbox.connect(id)` | `Sandbox.connect(id)` | Attach to an existing VM. |
 | `Sandbox.restore(checkpoint)` | `Sandbox.restore(checkpoint)` | Start a new VM from a checkpoint. |
 | `run(cmd, env=, cwd=, stdin=, timeout=, check=)` | `run(cmd, {env, cwd, stdin, timeoutMs, check})` | Run and wait. A string runs under `sh -c`; a list is an exact argument vector. |
 | `stream(cmd, ...)` | `stream(cmd, {...})` | Run and iterate over output as it is produced. Leaving the loop kills the command. |
-| `spawn(cmd, log_path=)` | `spawn(cmd, {logPath})` | Start a long-lived process, return its pid. |
+| `start(cmd, log_path=)` | `start(cmd, {logPath})` | Start a command in the background and return a `Process`: `wait()`, `logs()`, `output()`, `kill(signal)`, `remove()`. The guest keeps its exit code and the newest 1 MiB of each output stream, through hibernation and into forks. |
+| `processes()`, `process(id)` | same | Background commands the guest keeps records of, and a handle to one by id. |
+| `spawn(cmd, log_path=)` | `spawn(cmd, {logPath})` | Start a long-lived process, return its pid. Its output goes only to `log_path`. |
 | `files.read / read_text / write / list / stat / exists / mkdir / remove / move` | `files.read / readText / write / list / stat / exists / mkdir / remove / move` | Guest files by absolute path. Python also has `upload` and `download` for local files; TypeScript has `readStream`. |
 | `checkpoint(name)`, `checkpoints()`, `head()`, `rollback(cp)`, `delete_checkpoint(cp)` | same, `deleteCheckpoint(cp)` | Snapshot tree of this VM, and in-place rollback. Checkpoints are kept until deleted. |
 | `fork()`, `fork_many(n, keep_checkpoint=)` | `fork()`, `forkMany(n, {keepCheckpoint})` | Copies of the running VM from one capture. |
 | `hibernate()`, `resume()`, `pause()`, `info()` | same | Lifecycle. |
 | `idle()`, `set_idle_timeout(secs)` | `idle()`, `setIdleTimeout(secs)` | Idle hibernation policy. |
 | `egress()`, `set_egress([...])` | `egress()`, `setEgress([...])` | Egress policy, with what each host name resolves to. |
+| `secrets()`, `set_secrets([...])` | `secrets()`, `setSecrets([...])` | Secrets the egress proxy adds to the VM's HTTPS requests; the VM is never given them. |
+| `Secrets().put / get / list / delete` | `new Secrets().put / get / list / delete` | The tenant's secrets: a value, the hosts it may go to, and the header that carries it. Values are write-only. |
+| `egress_exit()`, `set_egress_exit(name)` | `egressExit()`, `setEgressExit(name)` | The node's named exit (a source address) its traffic leaves from. |
+| `events(after=)`, `follow_events(after=, vm_id=)` | `events({after})`, `followEvents({after, vmId})` | Statuses as sandboxes take them, in order, resumable from a cursor. |
+| `env()`, `set_env({...})` | `env()`, `setEnv({...})` | Variables for every command and shell; a command's own `env` wins. |
+| `set_recording(on)`, `recordings(kind=)`, `recording(r)` | `setRecording(on)`, `recordings({kind})`, `recording(r)` | Recordings of commands, shells and file operations, when on (`record=True` at create). |
 | `pty(...)` | `pty({...})` | Interactive terminal. |
-| `delete()` | `delete()` | Stop and remove the VM. |
+| `labels()`, `set_labels({...})`, `Sandbox.find(labels)` | `labels()`, `setLabels({...})`, `Sandbox.find(labels)` | Labels to find sandboxes by; forks inherit them. |
+| `delete(checkpoint=)` | `delete({checkpoint})` | Stop and remove the VM; with `checkpoint`, keep a checkpoint and return it. |
 
 Behaviour worth knowing:
 
@@ -112,7 +121,7 @@ Behaviour worth knowing:
 - `run` waits for the command's `timeout` (30 seconds by default) plus 30
   seconds for wake-up and transfer. The server refuses a buffered `run` longer
   than its request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, 180 seconds by
-  default); use `stream` or `spawn` for longer commands.
+  default); use `stream` or `start` for longer commands.
 - Python: leaving a `with` block deletes a sandbox that `create`, `restore` or
   a fork made, and leaves one from `connect` running. Outside `with`, call
   `delete()`. A sandbox made without `client=` opens its own HTTP connection,

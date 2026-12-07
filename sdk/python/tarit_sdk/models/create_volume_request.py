@@ -21,12 +21,21 @@ class CreateVolumeRequest:
             (1 TiB by default).
         id (UUID | Unset): Optional client-selected identity for idempotent replay.
         provider (CreateVolumeRequestProvider | Unset):  Default: 'local_block'.
+        source_volume_id (UUID | Unset): Start as a copy of this volume of the same tenant and provider, for a provider
+            whose
+            `clones` capability is true. `size_bytes` must be the source's size. The source must be
+            `available` with no VM attached; for the whole copy it is `copying`, which no VM can attach
+            and no request can delete, so the copy is of one instant. Refused with `409` while it is
+            attached or being copied. A `local_block` source is copied by the host that holds it;
+            another host answers `409`. Retrying with the same `id` is safe: concurrent copies into one
+            volume publish one complete copy.
     """
 
     name: str
     size_bytes: int
     id: UUID | Unset = UNSET
     provider: CreateVolumeRequestProvider | Unset = "local_block"
+    source_volume_id: UUID | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         name = self.name
@@ -41,6 +50,10 @@ class CreateVolumeRequest:
         if not isinstance(self.provider, Unset):
             provider = self.provider
 
+        source_volume_id: str | Unset = UNSET
+        if not isinstance(self.source_volume_id, Unset):
+            source_volume_id = str(self.source_volume_id)
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -53,6 +66,8 @@ class CreateVolumeRequest:
             field_dict["id"] = id
         if provider is not UNSET:
             field_dict["provider"] = provider
+        if source_volume_id is not UNSET:
+            field_dict["source_volume_id"] = source_volume_id
 
         return field_dict
 
@@ -77,11 +92,19 @@ class CreateVolumeRequest:
         else:
             provider = check_create_volume_request_provider(_provider)
 
+        _source_volume_id = d.pop("source_volume_id", UNSET)
+        source_volume_id: UUID | Unset
+        if isinstance(_source_volume_id, Unset):
+            source_volume_id = UNSET
+        else:
+            source_volume_id = UUID(_source_volume_id)
+
         create_volume_request = cls(
             name=name,
             size_bytes=size_bytes,
             id=id,
             provider=provider,
+            source_volume_id=source_volume_id,
         )
 
         return create_volume_request

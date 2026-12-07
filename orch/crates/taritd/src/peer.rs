@@ -59,6 +59,7 @@ const IDENTITY_SIGNATURE_VERSION: &str = "tarit-peer-identity-v1";
 // v2 binds the forwarded identity envelope into the request signature.
 const REQUEST_SIGNATURE_VERSION: &str = "tarit-peer-request-v2";
 pub(crate) const RESTORE_REQUIRE_HOOK_PATH: &str = "/internal/v1/restore-require-hook";
+pub(crate) const CREATE_WITH_EGRESS_PATH: &str = "/internal/v1/create-configured-egress";
 const STREAMING_PAYLOAD: &str = "STREAMING-UNSIGNED-PAYLOAD";
 
 struct RequestSignature<'a> {
@@ -864,7 +865,17 @@ impl PeerClient {
         req: &CreateVmRequest,
         identity: &ApiIdentity,
     ) -> Result<VmRecord, OrchError> {
-        self.post_json(target, "/internal/v1/vms", req, Some(identity), "create")
+        // An older peer accepts the legacy request but only the ingress used
+        // to apply its egress policy after creation. A distinct signed route
+        // makes durable policy an explicit requirement before any VM exists.
+        let path = if req.egress.is_some() {
+            CREATE_WITH_EGRESS_PATH
+        } else {
+            "/internal/v1/vms"
+        };
+        // Preserve the peer's error (including an application-level 404).
+        // Never retry on the legacy route, which could ignore the policy.
+        self.post_json(target, path, req, Some(identity), "create")
     }
 
     /// Restore a snapshot on the peer that holds its file (node-local restore).
@@ -1375,6 +1386,76 @@ fn hex_value(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::config::ApiRole;
+
+    #[test]
+    fn configured_create_does_not_fall_back_to_the_legacy_peer_route() {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for path in [CREATE_WITH_EGRESS_PATH, "/internal/v1/vms"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("POST {path} ")), "{line}");
+                let mut length = 0;
+                let mut signed = false;
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    signed |= lower.starts_with("x-tarit-peer-signature:");
+                }
+                assert!(signed);
+                let mut body = vec![0; length];
+                request.read_exact(&mut body).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    body.get("egress").is_some(),
+                    path == CREATE_WITH_EGRESS_PATH
+                );
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+        });
+        let client = PeerClient::new("peer-test-key".into());
+        let target = PeerTarget {
+            host_id: "node-b".into(),
+            boot_session_id: Uuid::new_v4(),
+            rpc_addr: format!("http://{address}"),
+        };
+        let identity = ApiIdentity {
+            api_key_id: "test-key-id".into(),
+            tenant: "tenant-a".into(),
+            role: ApiRole::User,
+            max_vms: None,
+        };
+        let configured: CreateVmRequest = serde_json::from_value(
+            serde_json::json!({"egress": {"allowlist": ["192.0.2.10:443"]}}),
+        )
+        .unwrap();
+        let rejected = client.create_remote(&target, &configured, &identity);
+        let plain: CreateVmRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        let legacy = client.create_remote(&target, &plain, &identity);
+        server.join().unwrap();
+        assert!(
+            matches!(rejected, Err(OrchError::NotFound(_))),
+            "{rejected:?}"
+        );
+        assert!(matches!(legacy, Err(OrchError::NotFound(_))), "{legacy:?}");
+    }
 
     #[test]
     fn artifact_download_is_bounded_streamed_and_hashed() {

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Mapping
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import UUID
 
 from attrs import define as _attrs_define
@@ -11,6 +11,10 @@ from attrs import field as _attrs_field
 from ..models.vm_record_startup_path import VmRecordStartupPath, check_vm_record_startup_path
 from ..models.vm_record_status import VmRecordStatus, check_vm_record_status
 from ..types import UNSET, Unset
+
+if TYPE_CHECKING:
+    from ..models.vm_record_labels import VmRecordLabels
+
 
 T = TypeVar("T", bound="VmRecord")
 
@@ -30,6 +34,7 @@ class VmRecord:
             updated_at (datetime.datetime):
             startup_path (VmRecordStartupPath | Unset): Definitive lifecycle branch used to start this VM. Absent only on
                 legacy records.
+            labels (VmRecordLabels | Unset): The VM's labels. Absent when it has none.
     """
 
     id: UUID
@@ -40,6 +45,7 @@ class VmRecord:
     created_at: datetime.datetime
     updated_at: datetime.datetime
     startup_path: VmRecordStartupPath | Unset = UNSET
+    labels: VmRecordLabels | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -61,6 +67,10 @@ class VmRecord:
         if not isinstance(self.startup_path, Unset):
             startup_path = self.startup_path
 
+        labels: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.labels, Unset):
+            labels = self.labels.to_dict()
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -76,11 +86,15 @@ class VmRecord:
         )
         if startup_path is not UNSET:
             field_dict["startup_path"] = startup_path
+        if labels is not UNSET:
+            field_dict["labels"] = labels
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.vm_record_labels import VmRecordLabels  # noqa: PLC0415
+
         d = dict(src_dict)
         id = UUID(d.pop("id"))
 
@@ -103,6 +117,13 @@ class VmRecord:
         else:
             startup_path = check_vm_record_startup_path(_startup_path)
 
+        _labels = d.pop("labels", UNSET)
+        labels: VmRecordLabels | Unset
+        if isinstance(_labels, Unset):
+            labels = UNSET
+        else:
+            labels = VmRecordLabels.from_dict(_labels)
+
         vm_record = cls(
             id=id,
             status=status,
@@ -112,6 +133,7 @@ class VmRecord:
             created_at=created_at,
             updated_at=updated_at,
             startup_path=startup_path,
+            labels=labels,
         )
 
         vm_record.additional_properties = d

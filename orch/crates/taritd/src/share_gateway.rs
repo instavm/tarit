@@ -2434,6 +2434,7 @@ mod tests {
                 std::iter::empty(),
                 &[],
                 Arc::clone(&scheduler),
+                &std::collections::HashMap::new(),
             )
             .unwrap(),
         );
@@ -4847,6 +4848,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -4903,6 +4905,9 @@ mod tests {
             activity: Default::default(),
             agent_limits: Default::default(),
             egress_names: Default::default(),
+            vault: Default::default(),
+            egress_proxy: Default::default(),
+            events: Default::default(),
             supervisor: Arc::new(VmmSupervisor::new(config.clone())),
             scheduler: Arc::new(Scheduler::new(config)),
             peer: Arc::new(peer),

@@ -103,6 +103,10 @@ pub(crate) struct ExecResponse {
     /// Process id of the command inside the guest.
     pid: Option<u32>,
     timed_out: bool,
+    /// Id of a background command, for `/v1/vms/{id}/exec/{exec_id}`.
+    /// `null` for a command that ran to completion, or when the VM's guest
+    /// agent cannot track commands.
+    exec_id: Option<String>,
 }
 
 fn bad_request(message: impl Into<String>) -> OrchError {
@@ -212,6 +216,7 @@ impl ExecRequest {
                 gid: self.gid,
                 background: self.background,
                 log_path: self.log_path,
+                exec_id: self.background.then(|| Uuid::new_v4().simple().to_string()),
             },
             Duration::from_millis(self.timeout_ms),
             self.stream,
@@ -286,7 +291,7 @@ pub(crate) async fn exec_vm(
     headers: HeaderMap,
     Json(request): Json<ExecRequest>,
 ) -> Result<Response, ApiError> {
-    let (spec, timeout, stream) = request.into_spec()?;
+    let (mut spec, timeout, stream) = request.into_spec()?;
     let stream = stream || wants_event_stream(&headers);
     if stream && spec.background {
         return Err(bad_request("a background command cannot be streamed").into());
@@ -306,24 +311,37 @@ pub(crate) async fn exec_vm(
         .into());
     }
     let vm = running_local_vm(&state, vm_id, &identity).await?;
+    spec.env = crate::vm_env::merge(crate::vm_env::of_vm(&state, &vm).await?, &spec.env);
 
-    let session = match AgentSession::open(&state, &vm, spec.to_open()).await {
-        Ok(session) => session,
-        Err(error) => {
-            audit_exec(&state, &identity, vm_id, Err(&error));
-            return Err(error.into());
+    let started = Instant::now();
+    let (events, first) = loop {
+        let session = match AgentSession::open(&state, &vm, spec.to_open()).await {
+            Ok(session) => session,
+            Err(error) => {
+                audit_exec(&state, &identity, vm_id, Err(&error));
+                return Err(error.into());
+            }
+        };
+        let mut events = spawn_exec(session, &spec, timeout);
+        match events.recv().await {
+            // An agent from before tracked commands refused the request
+            // without starting anything: start it the way that agent can,
+            // untracked.
+            Some(ExecEvent::TrackingUnsupported) if spec.exec_id.is_some() => {
+                spec.exec_id = None;
+            }
+            first => break (events, first),
         }
     };
     let meter = ExecMeter {
         state: state.clone(),
         identity: identity.clone(),
         vm_id,
-        started: Instant::now(),
+        started,
     };
-    let mut events = spawn_exec(session, &spec, timeout);
+    let (mut events, first) = crate::recordings::tee_exec(&state, &vm, &spec, first, events);
     // Report a command that could not start as an HTTP error, in both modes,
     // instead of a 200 that carries the failure.
-    let first = events.recv().await;
     match &first {
         Some(ExecEvent::Failed(error)) => audit_exec(&state, &identity, vm_id, Err(error)),
         _ => audit_exec(&state, &identity, vm_id, Ok(())),
@@ -331,6 +349,7 @@ pub(crate) async fn exec_vm(
     state.metrics.inc_exec_total();
     let first = match first {
         Some(ExecEvent::Failed(error)) => return Err(error.into()),
+        Some(ExecEvent::TrackingUnsupported) => return Err(no_reply().into()),
         Some(event) => event,
         None => return Err(no_reply().into()),
     };
@@ -338,7 +357,6 @@ pub(crate) async fn exec_vm(
     if stream {
         return Ok(exec_event_stream(first, events, meter).into_response());
     }
-    let started = meter.started;
     let mut response = ExecResponse {
         exit_code: None,
         stdout: String::new(),
@@ -348,13 +366,17 @@ pub(crate) async fn exec_vm(
         duration_ms: 0,
         pid: None,
         timed_out: false,
+        exec_id: None,
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut next = Some(first);
     while let Some(event) = next {
         match event {
-            ExecEvent::Started { pid } => response.pid = Some(pid),
+            ExecEvent::Started { pid } => {
+                response.pid = Some(pid);
+                response.exec_id.clone_from(&spec.exec_id);
+            }
             ExecEvent::Stdout(bytes) => {
                 response.stdout_truncated |= append_bounded(&mut stdout, &bytes);
             }
@@ -364,6 +386,7 @@ pub(crate) async fn exec_vm(
             ExecEvent::Exited { exit_code, .. } => response.exit_code = Some(exit_code),
             ExecEvent::TimedOut { .. } => response.timed_out = true,
             ExecEvent::Failed(error) => return Err(error.into()),
+            ExecEvent::TrackingUnsupported => return Err(no_reply().into()),
         }
         next = events.recv().await;
     }
@@ -466,6 +489,7 @@ impl ExecStreamState {
                     "duration_ms": duration_ms,
                 }),
             )),
+            ExecEvent::TrackingUnsupported => self.accept(ExecEvent::Failed(no_reply())),
             ExecEvent::Failed(error) => {
                 tracing::warn!(%error, "streamed exec failed");
                 self.finish(sse(
@@ -717,6 +741,14 @@ pub(crate) async fn write_file(
     let mode = query.mode.as_deref().map(parse_mode).transpose()?;
     let vm = running_local_vm(&state, vm_id, &identity).await?;
     let result = write_file_body(&state, &vm, &query, mode, body).await;
+    if let Ok(bytes) = &result {
+        crate::recordings::file_operation(
+            &state,
+            &vm,
+            "write",
+            serde_json::json!({ "path": query.path, "bytes": bytes, "mode": query.mode }),
+        );
+    }
     audit_file(
         &state,
         &identity,
@@ -810,6 +842,14 @@ pub(crate) async fn remove_file(
         open = open.u32(FIELD_FLAGS, FLAG_RECURSIVE);
     }
     let result = simple_op(&state, &vm, open).await;
+    if result.is_ok() {
+        crate::recordings::file_operation(
+            &state,
+            &vm,
+            "remove",
+            serde_json::json!({ "path": query.path, "recursive": query.recursive }),
+        );
+    }
     audit_file(
         &state,
         &identity,
@@ -895,6 +935,14 @@ pub(crate) async fn make_dir(
         open = open.u32(FIELD_MODE, mode);
     }
     let result = simple_op(&state, &vm, open).await;
+    if result.is_ok() {
+        crate::recordings::file_operation(
+            &state,
+            &vm,
+            "mkdir",
+            serde_json::json!({ "path": request.path, "mode": request.mode }),
+        );
+    }
     audit_file(
         &state,
         &identity,
@@ -921,6 +969,14 @@ pub(crate) async fn move_file(
         .text(FIELD_PATH, &request.from)
         .text(FIELD_PATH2, &request.to);
     let result = simple_op(&state, &vm, open).await;
+    if result.is_ok() {
+        crate::recordings::file_operation(
+            &state,
+            &vm,
+            "move",
+            serde_json::json!({ "path": request.to, "from": request.from }),
+        );
+    }
     audit_file(
         &state,
         &identity,
@@ -946,12 +1002,44 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use tarit_proto::agent::{
-        read_session_frame, write_session_frame, SessionError, FIELD_COMMAND, FRAME_DATA,
-        FRAME_ERR, FRAME_EXIT, FRAME_OPEN, FRAME_STARTED,
+        read_session_frame, write_session_frame, SessionError, FIELD_COMMAND, FIELD_ERR_OFFSET,
+        FIELD_EXEC_ID, FIELD_SIGNAL, FRAME_DATA, FRAME_ERR, FRAME_EXIT, FRAME_OPEN, FRAME_RECORD,
+        FRAME_STARTED, RECORD_COMMAND, RECORD_ENDED_MS, RECORD_EXIT_CODE, RECORD_ID, RECORD_PID,
+        RECORD_STARTED_MS, RECORD_STATE, RECORD_STDERR_END, RECORD_STDOUT_END,
     };
     use tower::ServiceExt;
 
     const ENOENT: u32 = 2;
+    const ESRCH: u32 = 3;
+    const ENOSYS: u32 = 38;
+
+    fn u64_field(fields: &HashMap<u8, Vec<Vec<u8>>>, tag: u8) -> Option<u64> {
+        fields
+            .get(&tag)
+            .map(|values| u64::from_be_bytes(values[0].as_slice().try_into().unwrap()))
+    }
+
+    /// A `RECORD` payload the way the agent encodes one.
+    fn exec_record(id: &str, started_ms: u64, exit_code: Option<i32>, out: &[u8]) -> Vec<u8> {
+        let mut record = Vec::new();
+        let mut field = |tag: u8, value: &[u8]| {
+            record.push(tag);
+            record.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            record.extend_from_slice(value);
+        };
+        field(RECORD_ID, id.as_bytes());
+        field(RECORD_PID, &7u32.to_be_bytes());
+        field(RECORD_STATE, &u32::from(exit_code.is_some()).to_be_bytes());
+        if let Some(code) = exit_code {
+            field(RECORD_EXIT_CODE, &code.to_be_bytes());
+            field(RECORD_ENDED_MS, &(started_ms + 1).to_be_bytes());
+        }
+        field(RECORD_STARTED_MS, &started_ms.to_be_bytes());
+        field(RECORD_STDOUT_END, &(out.len() as u64).to_be_bytes());
+        field(RECORD_STDERR_END, &4u64.to_be_bytes());
+        field(RECORD_COMMAND, b"make");
+        record
+    }
 
     /// The fields of an `OPEN` payload, by tag.
     fn open_fields(payload: &[u8]) -> (u8, HashMap<u8, Vec<Vec<u8>>>) {
@@ -1007,7 +1095,7 @@ mod tests {
                 return;
             }
             send(FRAME_STARTED, &7u32.to_be_bytes());
-            if command == "daemon" {
+            if command == "daemon" || command == "old-agent" {
                 // A background command: the agent reports the pid and ends
                 // the session.
                 return;
@@ -1048,6 +1136,66 @@ mod tests {
                     FRAME_ERROR,
                     &SessionError::encode(ENOENT, "open: No such file or directory"),
                 ),
+            }
+        } else if op == SessionOp::ExecStart as u8 {
+            if text_field(&fields, FIELD_COMMAND) == "old-agent" {
+                // An agent from before tracked commands.
+                send(
+                    FRAME_ERROR,
+                    &SessionError::encode(ENOSYS, "unknown session operation"),
+                );
+                return;
+            }
+            assert_eq!(text_field(&fields, FIELD_EXEC_ID).len(), 32);
+            send(FRAME_STARTED, &7u32.to_be_bytes());
+            send(FRAME_OK, &0u64.to_be_bytes());
+        } else if op == SessionOp::ExecInfo as u8 {
+            match text_field(&fields, FIELD_EXEC_ID).as_str() {
+                "" => {
+                    send(FRAME_RECORD, &exec_record("b", 2_000, None, b""));
+                    send(FRAME_RECORD, &exec_record("a", 1_000, Some(0), b""));
+                    send(FRAME_OK, &2u64.to_be_bytes());
+                }
+                "missing" => send(
+                    FRAME_ERROR,
+                    &SessionError::encode(ENOENT, "no such command"),
+                ),
+                id => {
+                    send(
+                        FRAME_RECORD,
+                        &exec_record(id, 1_000, Some(3), b"hello world"),
+                    );
+                    send(FRAME_OK, &1u64.to_be_bytes());
+                }
+            }
+        } else if op == SessionOp::ExecRead as u8 {
+            let out = b"hello world";
+            let id = text_field(&fields, FIELD_EXEC_ID);
+            send(FRAME_RECORD, &exec_record(&id, 1_000, Some(3), out));
+            let from = u64_field(&fields, FIELD_OFFSET).unwrap() as usize;
+            let err_from = u64_field(&fields, FIELD_ERR_OFFSET).unwrap() as usize;
+            if from < out.len() {
+                send(FRAME_OUT, &out[from..]);
+            }
+            if err_from < 4 {
+                send(FRAME_ERR, &b"warn"[err_from..]);
+            }
+            send(FRAME_OK, &0u64.to_be_bytes());
+        } else if op == SessionOp::ExecSignal as u8 {
+            let signal = fields.get(&FIELD_SIGNAL).unwrap()[0].clone();
+            match text_field(&fields, FIELD_EXEC_ID).as_str() {
+                "done" => send(
+                    FRAME_ERROR,
+                    &SessionError::encode(ESRCH, "the command has already ended"),
+                ),
+                "term" => {
+                    assert_eq!(signal, 15u32.to_be_bytes());
+                    send(FRAME_OK, &0u64.to_be_bytes());
+                }
+                _ => {
+                    assert_eq!(signal, 9u32.to_be_bytes());
+                    send(FRAME_OK, &0u64.to_be_bytes());
+                }
             }
         } else if op == SessionOp::ListDir as u8 {
             let mut records = dir_record(b'f', 0o100644, 3, "b.txt");
@@ -1306,7 +1454,128 @@ mod tests {
             assert_eq!(body["pid"], 7);
             assert_eq!(body["exit_code"], serde_json::Value::Null);
             assert_eq!(body["timed_out"], false);
+            assert_eq!(body["exec_id"].as_str().unwrap().len(), 32);
             assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn a_background_command_runs_untracked_on_an_agent_without_tracking() {
+        with_vm(|app, id, served| async move {
+            let response = request_json(
+                app.clone(),
+                "POST",
+                &format!("/v1/vms/{id}/exec"),
+                "tenant-a-key",
+                serde_json::json!({ "command": "old-agent", "background": true }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response_json(response).await;
+            assert_eq!(body["pid"], 7);
+            assert_eq!(body["exec_id"], serde_json::Value::Null);
+            // The refused tracked start, then the plain one.
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn tracked_commands_report_status_and_output_and_take_signals() {
+        with_vm(|app, id, _served| async move {
+            let base = format!("/v1/vms/{id}/exec");
+            let call = |method: &'static str, uri: String, body: serde_json::Value| {
+                let app = app.clone();
+                async move { request_json(app, method, &uri, "tenant-a-key", body).await }
+            };
+            let none = serde_json::json!({});
+
+            let list = call("GET", base.clone(), none.clone()).await;
+            assert_eq!(list.status(), StatusCode::OK);
+            let list = response_json(list).await;
+            // Oldest first, whatever order the guest listed them in.
+            assert_eq!(list["commands"][0]["exec_id"], "a");
+            assert_eq!(list["commands"][1]["exec_id"], "b");
+            assert_eq!(list["commands"][1]["status"], "running");
+            assert_eq!(list["commands"][1]["exit_code"], serde_json::Value::Null);
+
+            let one = call("GET", format!("{base}/abc?wait_ms=10"), none.clone()).await;
+            assert_eq!(one.status(), StatusCode::OK);
+            let one = response_json(one).await;
+            assert_eq!(one["status"], "exited");
+            assert_eq!(one["exit_code"], 3);
+            assert_eq!(one["command"], "make");
+            assert_eq!(one["argv"], serde_json::Value::Null);
+            assert_eq!(one["stdout_bytes"], 11);
+
+            for (uri, status) in [
+                (format!("{base}/missing"), StatusCode::NOT_FOUND),
+                (format!("{base}/bad%20id"), StatusCode::NOT_FOUND),
+                (format!("{base}/abc?wait_ms=60001"), StatusCode::BAD_REQUEST),
+                (
+                    format!("{base}/abc/output?max_bytes=0"),
+                    StatusCode::BAD_REQUEST,
+                ),
+            ] {
+                assert_eq!(
+                    call("GET", uri.clone(), none.clone()).await.status(),
+                    status,
+                    "{uri}"
+                );
+            }
+
+            let output = call(
+                "GET",
+                format!("{base}/abc/output?stdout_offset=6&stderr_offset=0"),
+                none.clone(),
+            )
+            .await;
+            assert_eq!(output.status(), StatusCode::OK);
+            let output = response_json(output).await;
+            assert_eq!(output["stdout"], "world");
+            assert_eq!(output["stdout_offset"], 6);
+            assert_eq!(output["stdout_next_offset"], 11);
+            assert_eq!(output["stderr"], "warn");
+            assert_eq!(output["stderr_next_offset"], 4);
+            assert_eq!(output["complete"], true);
+            assert_eq!(output["exec"]["exit_code"], 3);
+
+            let term = call(
+                "POST",
+                format!("{base}/term/kill"),
+                serde_json::json!({ "signal": "TERM" }),
+            )
+            .await;
+            assert_eq!(term.status(), StatusCode::NO_CONTENT);
+            // No body sends KILL.
+            let kill = send_raw(
+                app.clone(),
+                "POST",
+                &format!("{base}/plain/kill"),
+                "tenant-a-key",
+                None,
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(kill.status(), StatusCode::NO_CONTENT);
+            let ended = call("POST", format!("{base}/done/kill"), none.clone()).await;
+            assert_eq!(ended.status(), StatusCode::CONFLICT);
+            let unknown = call(
+                "POST",
+                format!("{base}/abc/kill"),
+                serde_json::json!({ "signal": "SEGV" }),
+            )
+            .await;
+            assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+
+            let removed = call("DELETE", format!("{base}/abc"), none.clone()).await;
+            assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+
+            // Another tenant sees none of it.
+            let other = request_json(app.clone(), "GET", &base, "tenant-b-key", none).await;
+            assert!(matches!(
+                other.status(),
+                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+            ));
         });
     }
 
