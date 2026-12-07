@@ -1,0 +1,24 @@
+name: Disposable KVM verification
+on:
+  push:
+    branches: [codex/kvm-smoke-255-256-dec07]
+permissions:
+  contents: read
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Confirm x86_64 KVM can create a VM
+        run: |
+          uname -a
+          test -c /dev/kvm
+          sudo python3 - <<'PY'
+          import fcntl, os, platform
+          assert platform.machine() == "x86_64"
+          with open("/dev/kvm", "rb+") as kvm:
+              assert fcntl.ioctl(kvm, 0xAE00, 0) == 12
+              vm = fcntl.ioctl(kvm, 0xAE01, 0)
+              os.close(vm)
+          print("KVM_CREATE_VM passed (no guest run)")
+          PY
