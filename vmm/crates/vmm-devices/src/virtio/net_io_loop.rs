@@ -29,6 +29,10 @@ pub struct NetIoLoop {
     stop: Arc<AtomicBool>,
     pause_req: Arc<AtomicBool>,
     pause_ack: Arc<AtomicBool>,
+    /// Set while a worker started held may not touch its queue, disk or
+    /// TAP. A live migration's destination holds them until its vCPUs run:
+    /// before that the VM may still go back to the source.
+    hold: Arc<AtomicBool>,
     wake_evt: EventFd,
     handle: Option<JoinHandle<()>>,
     startup: Option<super::worker_startup::PendingStartup>,
@@ -51,10 +55,16 @@ struct WorkerControl {
     stop: Arc<AtomicBool>,
     pause_req: Arc<AtomicBool>,
     pause_ack: Arc<AtomicBool>,
+    hold: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::SyncSender<io::Result<()>>,
 }
 
 impl NetIoLoop {
+    /// Let a worker from [`start_net_io_loop_held`] move packets.
+    pub fn release_hold(&self) {
+        self.hold.store(false, Ordering::SeqCst);
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         // Unblock a paused or epoll-waiting loop so it observes stop promptly.
@@ -178,7 +188,30 @@ pub fn start_net_io_loop(
     tap_fd: RawFd,
     tx_kick_fd: RawFd,
 ) -> io::Result<NetIoLoop> {
+    start(device, tap_fd, tx_kick_fd, false)
+}
+
+/// [`start_net_io_loop`] for a worker that installs its sandbox and reports
+/// ready, then neither reads the TAP nor sends queued frames until
+/// [`NetIoLoop::release_hold`]: frames waiting in a shared TAP stay there for
+/// whichever side ends up running the VM.
+pub fn start_net_io_loop_held(
+    device: Arc<VirtioNetMmio>,
+    tap_fd: RawFd,
+    tx_kick_fd: RawFd,
+) -> io::Result<NetIoLoop> {
+    start(device, tap_fd, tx_kick_fd, true)
+}
+
+fn start(
+    device: Arc<VirtioNetMmio>,
+    tap_fd: RawFd,
+    tx_kick_fd: RawFd,
+    held: bool,
+) -> io::Result<NetIoLoop> {
     let stop = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(held));
+    let hold_t = hold.clone();
     let pause_req = Arc::new(AtomicBool::new(false));
     let pause_ack = Arc::new(AtomicBool::new(false));
     let wake_evt = EventFd::new(libc::EFD_NONBLOCK)?;
@@ -200,6 +233,7 @@ pub fn start_net_io_loop(
                         stop: stop_t,
                         pause_req: pause_req_t,
                         pause_ack: pause_ack_t,
+                        hold: hold_t,
                         ready_tx,
                     },
                     device_t,
@@ -222,6 +256,7 @@ pub fn start_net_io_loop(
         stop,
         pause_req,
         pause_ack,
+        hold,
         wake_evt,
         handle: Some(handle),
         startup: Some(super::worker_startup::PendingStartup::new(
@@ -243,6 +278,7 @@ fn run(
         stop,
         pause_req,
         pause_ack,
+        hold,
         ready_tx,
     } = control;
     // SAFETY: epoll_create1 has no pointer arguments; flags are a valid libc
@@ -318,6 +354,9 @@ fn run(
         // creator disappeared before accepting startup readiness.
         unsafe { libc::close(ep) };
         return;
+    }
+    while hold.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(PAUSE_POLL);
     }
 
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
@@ -837,6 +876,68 @@ mod tests {
                 // SAFETY: both socketpair descriptors are owned by this test.
                 unsafe { libc::close(fd) };
             }
+        }
+    }
+
+    /// A migration destination's worker must leave a frame waiting in the
+    /// shared TAP until the VM is known to run there.
+    #[test]
+    fn a_held_worker_leaves_tap_frames_unread_until_released() {
+        let (device, mem, tap, peer) = rx_device(false);
+        post_rx_buffer(&mem, 0);
+        let frame = [0x5A; 300];
+        // SAFETY: frame is valid and peer is owned by this test.
+        assert_eq!(
+            unsafe { libc::write(peer, frame.as_ptr().cast(), frame.len()) },
+            300
+        );
+        let kick = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut worker = start_net_io_loop_held(device.clone(), tap, kick.as_raw_fd()).unwrap();
+        worker.wait_ready().unwrap();
+        kick.write(1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(device.rx_packets.load(Ordering::Relaxed), 0);
+        let mut peek = [0u8; 400];
+        // SAFETY: peek is a valid buffer; MSG_PEEK leaves the frame queued.
+        let queued = unsafe {
+            libc::recv(
+                tap,
+                peek.as_mut_ptr().cast(),
+                peek.len(),
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        assert_eq!(queued, 300, "a held worker must not take the frame");
+
+        worker.release_hold();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while device.rx_packets.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "released worker never delivered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        worker.stop();
+        for fd in [tap, peer] {
+            // SAFETY: both descriptors are owned by this test.
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    /// A held worker still stops.
+    #[test]
+    fn a_held_worker_stops_without_being_released() {
+        let (device, _mem, tap, peer) = rx_device(false);
+        let kick = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut worker = start_net_io_loop_held(device, tap, kick.as_raw_fd()).unwrap();
+        worker.wait_ready().unwrap();
+        let started = std::time::Instant::now();
+        worker.stop();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        for fd in [tap, peer] {
+            // SAFETY: both descriptors are owned by this test.
+            unsafe { libc::close(fd) };
         }
     }
 

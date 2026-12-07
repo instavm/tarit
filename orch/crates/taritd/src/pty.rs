@@ -821,6 +821,28 @@ impl From<&PtySession> for PtySessionResponse {
 
 /// Attach to the live runtime of the VM record that was authorised, never to
 /// whatever VM holds its id when the queued attach runs.
+/// The shell line a PTY runs, with the VM's environment ahead of the shell
+/// (see `crate::vm_env`), and the shell as the caller asked for it, which is
+/// all a recording may show: the line carries the variables' values.
+fn pty_shell(
+    env: &crate::vm_env::Env,
+    requested: Option<String>,
+) -> Result<(Option<String>, Option<String>), OrchError> {
+    let run = match crate::vm_env::shell_line(env, requested.as_deref()) {
+        Some(line) => {
+            validate_shell(Some(&line)).map_err(|_| {
+                OrchError::BadRequest(
+                    "the shell and the VM's environment variables together exceed 4096 bytes"
+                        .into(),
+                )
+            })?;
+            Some(line)
+        }
+        None => requested.clone(),
+    };
+    Ok((run, requested))
+}
+
 pub(crate) async fn attach_bound_pty(
     state: &AppState,
     authorised: VmRecord,
@@ -828,15 +850,18 @@ pub(crate) async fn attach_bound_pty(
     rows: u16,
     shell: Option<String>,
 ) -> Result<std::os::unix::net::UnixStream, OrchError> {
+    let (shell, shown) = pty_shell(&crate::vm_env::of_vm(state, &authorised).await?, shell)?;
     let supervisor = Arc::clone(&state.supervisor);
-    let state = state.clone();
-    tokio::task::spawn_blocking(move || {
+    let check_state = state.clone();
+    let vm = authorised.clone();
+    let stream = tokio::task::spawn_blocking(move || {
         supervisor.attach_pty(authorised.id, cols, rows, shell, || {
-            ops::ensure_authorised_incarnation(&state, &authorised)
+            ops::ensure_authorised_incarnation(&check_state, &authorised)
         })
     })
     .await
-    .map_err(|e| OrchError::Internal(format!("attach PTY join: {e}")))?
+    .map_err(|e| OrchError::Internal(format!("attach PTY join: {e}")))??;
+    crate::recordings::tap_pty(state, &vm, stream, cols, rows, shown.as_deref())
 }
 
 /// Give the authorised VM's id a live runtime under another owner or
@@ -1003,7 +1028,7 @@ fn truncate_close_reason(reason: &str) -> String {
     reason.chars().take(120).collect()
 }
 
-async fn read_vmm_stream_frame<R>(reader: &mut R) -> Result<PtyStreamFrame, BridgeError>
+pub(crate) async fn read_vmm_stream_frame<R>(reader: &mut R) -> Result<PtyStreamFrame, BridgeError>
 where
     R: AsyncRead + Unpin,
 {
@@ -1022,7 +1047,7 @@ where
     })
 }
 
-async fn write_vmm_stream_frame<W>(
+pub(crate) async fn write_vmm_stream_frame<W>(
     writer: &mut W,
     frame: &PtyStreamFrame,
 ) -> Result<(), BridgeError>
@@ -1062,7 +1087,7 @@ struct ExitPayload {
     exit_code: i32,
 }
 
-fn decode_exit_code(payload: &[u8]) -> Result<i32, BridgeError> {
+pub(crate) fn decode_exit_code(payload: &[u8]) -> Result<i32, BridgeError> {
     serde_json::from_slice::<ExitPayload>(payload)
         .map(|exit| exit.exit_code)
         .map_err(|e| BridgeError::Protocol(format!("invalid exit frame: {e}")))
@@ -1074,7 +1099,7 @@ fn decode_error_message(payload: Vec<u8>) -> Result<String, BridgeError> {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum BridgeError {
+pub(crate) enum BridgeError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 
@@ -1088,6 +1113,40 @@ enum BridgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_shows_the_requested_shell_never_the_environment() {
+        let env = crate::vm_env::Env::from([
+            (
+                "API_TOKEN".to_owned(),
+                "synthetic-sensitive-value".to_owned(),
+            ),
+            ("MODE".to_owned(), "ci".to_owned()),
+        ]);
+        for requested in [
+            None,
+            Some("/bin/bash".to_owned()),
+            Some("tmux new -A -s main".to_owned()),
+        ] {
+            let (run, shown) = pty_shell(&env, requested.clone()).unwrap();
+            // The guest gets the variables.
+            assert!(run
+                .as_deref()
+                .unwrap()
+                .contains("synthetic-sensitive-value"));
+            // The recording gets what was asked for, and nothing of them.
+            assert_eq!(shown, requested);
+            assert!(!shown
+                .unwrap_or_default()
+                .contains("synthetic-sensitive-value"));
+        }
+        // Without variables the line run is the one asked for.
+        let (run, shown) = pty_shell(&crate::vm_env::Env::new(), Some("/bin/sh".into())).unwrap();
+        assert_eq!(
+            (run.as_deref(), shown.as_deref()),
+            (Some("/bin/sh"), Some("/bin/sh"))
+        );
+    }
 
     #[test]
     fn pty_activation_preserves_admin_access_and_rechecks_owner_after_waiting() {

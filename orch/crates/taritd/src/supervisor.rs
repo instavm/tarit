@@ -3852,7 +3852,7 @@ impl VmmSupervisor {
     #[cfg(test)]
     pub fn new(config: Config) -> Self {
         let scheduler = Arc::new(Scheduler::new(config.clone()));
-        Self::new_with_live_vms(config, std::iter::empty(), &[], scheduler)
+        Self::new_with_live_vms(config, std::iter::empty(), &[], scheduler, &HashMap::new())
             .expect("test supervisor networking setup must succeed")
     }
 
@@ -3861,6 +3861,7 @@ impl VmmSupervisor {
         live_vm_ids: impl IntoIterator<Item = Uuid>,
         preflight_taps: &[String],
         scheduler: Arc<Scheduler>,
+        stored_exits: &HashMap<Uuid, String>,
     ) -> Result<Self, OrchError> {
         std::fs::create_dir_all(&config.socket_dir)
             .map_err(|error| OrchError::Internal(format!("create runtime directory: {error}")))?;
@@ -3913,6 +3914,8 @@ impl VmmSupervisor {
                 config.vm_net_quota.clone(),
                 tap_owners,
                 &config.deny_egress_cidrs,
+                &config.egress_exits,
+                stored_exits,
             )?;
             tracing::info!(uplink = provisioner.uplink(), "per-VM networking enabled");
             Some(provisioner)
@@ -5109,8 +5112,17 @@ impl VmmSupervisor {
         self.admission.is_closed()
     }
 
+    /// Why a boot, restore or warm claim stopped before it published. While
+    /// taritd shuts down that is the shutdown, and the request can be sent
+    /// again (429). Otherwise its own lifecycle was cancelled by a delete or a
+    /// stop of the VM, and asking again cannot succeed: the VM is gone. A wake
+    /// racing a delete used to be told taritd was shutting down.
     fn shutdown_error(&self) -> OrchError {
-        shutdown_error()
+        if self.is_shutting_down() {
+            shutdown_error()
+        } else {
+            OrchError::NotFound("the VM was deleted while it was starting".into())
+        }
     }
 
     fn configure_refill_cgroup(&self, id: Uuid, pid: u32) -> Result<(), OrchError> {
@@ -9178,6 +9190,135 @@ impl VmmSupervisor {
 
     /// The address rules currently installed for a running VM, as the
     /// network layer recorded them. `None` without provisioned networking.
+    /// The provisioned network of a running VM, if it has one.
+    pub(crate) fn net_alloc(&self, id: Uuid) -> Option<crate::net::NetAlloc> {
+        self.running.lock().ok()?.get(&id)?.net.clone()
+    }
+
+    /// Whether the TAP of this allocation accepts egress-proxy connections.
+    /// A TAP provisioned by an older taritd does not.
+    pub(crate) fn has_egress_proxy_rule(
+        &self,
+        alloc: &crate::net::NetAlloc,
+    ) -> Result<bool, OrchError> {
+        match self.net.as_ref() {
+            Some(provisioner) => provisioner.has_egress_proxy_rule(alloc),
+            None => Ok(false),
+        }
+    }
+
+    /// Record the exit a VM that does not run here yet will have when its
+    /// network is set up: an address, or `None` for an exit this node lacks,
+    /// which leaves it no network. Refused for a running VM, whose network
+    /// only [`Self::set_exit`] changes.
+    pub(crate) fn prepare_exit(
+        &self,
+        id: Uuid,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), OrchError> {
+        if self
+            .running
+            .lock()
+            .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))?
+            .contains_key(&id)
+        {
+            return Err(OrchError::Conflict(format!("VM {id} already runs here")));
+        }
+        let Some(provisioner) = self.net.as_ref() else {
+            return Ok(());
+        };
+        match exit {
+            Some(address) => {
+                provisioner.set_desired_exit(id, Some(address));
+            }
+            None => provisioner.block_exit(id),
+        }
+        Ok(())
+    }
+
+    /// A supervisor whose network layer only keeps the exit cache.
+    #[cfg(test)]
+    pub(crate) fn with_exit_cache_for_tests(config: Config) -> Self {
+        let mut supervisor = Self::new(config);
+        supervisor.net = Some(NetProvisioner::for_exit_tests());
+        supervisor
+    }
+
+    /// The cached exit entry for a VM, for tests.
+    #[cfg(test)]
+    pub(crate) fn desired_exit_entry(&self, id: Uuid) -> Option<Option<std::net::Ipv4Addr>> {
+        self.net.as_ref()?.desired_exit_entry(id)
+    }
+
+    /// A running VM's exit could not be put back after a failed change: take
+    /// its network down, so its traffic does not leave from an address the
+    /// store does not name. Returns what happened, for the caller's error.
+    pub(crate) fn contain_network(&self, id: Uuid, cause: OrchError) -> OrchError {
+        let alloc = self
+            .running
+            .lock()
+            .ok()
+            .and_then(|running| running.get(&id).and_then(|vm| vm.net.clone()));
+        match (self.net.as_ref(), alloc) {
+            (Some(provisioner), Some(alloc)) => provisioner.contain(&alloc, cause),
+            _ => cause,
+        }
+    }
+
+    /// Forget a VM's exit for good: it stopped, and its id may be reused.
+    pub(crate) fn forget_exit(&self, id: Uuid) {
+        if let Some(provisioner) = self.net.as_ref() {
+            provisioner.set_desired_exit(id, None);
+        }
+    }
+
+    /// The VM names an exit this node does not have: it gets no network.
+    pub(crate) fn block_exit(&self, id: Uuid) {
+        if let Some(provisioner) = self.net.as_ref() {
+            provisioner.block_exit(id);
+        }
+    }
+
+    /// The exit address a running VM's traffic leaves from, if not the
+    /// node's default.
+    pub(crate) fn applied_exit(&self, id: Uuid) -> Option<std::net::Ipv4Addr> {
+        let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
+        self.net.as_ref()?.applied_exit(&alloc)
+    }
+
+    /// Record the exit a VM uses, and move a running VM's traffic to it.
+    pub(crate) fn set_exit(
+        &self,
+        id: Uuid,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), OrchError> {
+        let Some(provisioner) = self.net.as_ref() else {
+            return match exit {
+                Some(_) => Err(OrchError::BadRequest(
+                    "egress exits need orchestrator networking (TARIT_ENABLE_NET=1)".into(),
+                )),
+                None => Ok(()),
+            };
+        };
+        let previous = provisioner.set_desired_exit(id, exit);
+        let alloc = match self.running.lock() {
+            Ok(running) => running.get(&id).and_then(|vm| vm.net.clone()),
+            Err(_) => {
+                provisioner.restore_desired_exit(id, previous);
+                return Err(OrchError::Internal("supervisor lock poisoned".into()));
+            }
+        };
+        let applied = match alloc {
+            Some(alloc) => provisioner.apply_exit(&alloc, exit),
+            None => Ok(()),
+        };
+        // A change that did not apply must not reach the VM's next network.
+        if applied.is_err() {
+            provisioner.restore_desired_exit(id, previous);
+        }
+        applied
+    }
+
     pub(crate) fn applied_egress(&self, id: Uuid) -> Option<Vec<String>> {
         let alloc = self.running.lock().ok()?.get(&id)?.net.clone()?;
         self.net.as_ref()?.applied_egress(&alloc)
@@ -11434,6 +11575,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -11987,6 +12129,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -12146,6 +12289,8 @@ mod tests {
                 nets: 0,
                 kernel: "kernel".into(),
                 vcpu_alive: true,
+                migration_outcome_unknown: false,
+                migration_id: None,
             });
             let encoded = serde_json::to_vec(&response).unwrap();
             stream
@@ -12285,6 +12430,8 @@ mod tests {
                 nets: 0,
                 kernel: "kernel".into(),
                 vcpu_alive: true,
+                migration_outcome_unknown: false,
+                migration_id: None,
             });
             let encoded = serde_json::to_vec(&response).unwrap();
             stream
@@ -12399,6 +12546,21 @@ mod tests {
             "259:0"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A boot stopped by its own cancellation, not by shutdown, reports the
+    /// VM as gone rather than telling the caller to retry a shutdown.
+    #[test]
+    fn a_cancelled_boot_reports_shutdown_only_while_shutting_down() {
+        let supervisor = test_supervisor();
+        let cancelled = supervisor.shutdown_error();
+        assert!(matches!(cancelled, OrchError::NotFound(_)), "{cancelled:?}");
+        supervisor.begin_shutdown();
+        let shutdown = supervisor.shutdown_error();
+        assert!(
+            matches!(&shutdown, OrchError::Overloaded { message, .. } if message == "taritd is shutting down"),
+            "{shutdown:?}"
+        );
     }
 
     #[test]

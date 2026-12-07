@@ -347,6 +347,27 @@ impl ExecOutputs {
     }
 }
 
+/// A control socket bound and owned, not yet served. Binding creates a file,
+/// which can take milliseconds on a busy filesystem; a migration destination
+/// binds before the guest's blackout. Dropped unserved, it removes the socket.
+pub struct BoundControlSocket {
+    listener: UnixListener,
+    owned: OwnedControlSocket,
+}
+
+impl BoundControlSocket {
+    pub fn bind(path: &Path) -> std::io::Result<Self> {
+        let listener = UnixListener::bind(path)?;
+        let owned = OwnedControlSocket::claim(path)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self { listener, owned })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.owned.path
+    }
+}
+
 impl VsockExecChannel {
     pub fn bind(control_socket: &Path) -> std::io::Result<Arc<Self>> {
         Self::bind_with_pump_wake(control_socket, None)
@@ -356,9 +377,18 @@ impl VsockExecChannel {
         control_socket: &Path,
         pump_wake: Option<EventFd>,
     ) -> std::io::Result<Arc<Self>> {
-        let listener = UnixListener::bind(control_socket)?;
-        let control_socket = OwnedControlSocket::claim(control_socket)?;
-        listener.set_nonblocking(true)?;
+        Self::serve(BoundControlSocket::bind(control_socket)?, pump_wake)
+    }
+
+    /// Serve the guest agent on a control socket bound earlier.
+    pub fn serve(
+        bound: BoundControlSocket,
+        pump_wake: Option<EventFd>,
+    ) -> std::io::Result<Arc<Self>> {
+        let BoundControlSocket {
+            listener,
+            owned: control_socket,
+        } = bound;
 
         let stream = Arc::new(Mutex::new(None));
         let connected = Arc::new(Condvar::new());

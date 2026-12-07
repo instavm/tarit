@@ -31,11 +31,11 @@ const BANDWIDTH_SAMPLE_MIN_BYTES: u64 = 1 << 20;
 const CLONE_RUN_BYTES: usize = 32 << 20;
 
 /// Fallback bandwidth estimate when no round has produced a usable sample.
-const DEFAULT_COPY_BANDWIDTH_BPS: u64 = 500_000_000;
+pub(crate) const DEFAULT_COPY_BANDWIDTH_BPS: u64 = 500_000_000;
 
 /// Pause between pre-copy rounds, so a guest that is dirtying very little
 /// does not turn the loop into a `KVM_GET_DIRTY_LOG` spin.
-const ROUND_IDLE_SLEEP: Duration = Duration::from_millis(10);
+pub(crate) const ROUND_IDLE_SLEEP: Duration = Duration::from_millis(10);
 
 #[cfg(feature = "test-failpoints")]
 fn inject_live_snapshot_failure(phase: &str) -> Result<()> {
@@ -54,13 +54,13 @@ fn inject_live_snapshot_failure(_phase: &str) -> Result<()> {
     Ok(())
 }
 
-struct VcpuPauseGuard<'a> {
+pub(crate) struct VcpuPauseGuard<'a> {
     vcpu_threads: Vec<&'a VcpuThread>,
     armed: bool,
 }
 
 impl<'a> VcpuPauseGuard<'a> {
-    fn pause_all(vcpu_threads: &[&'a VcpuThread]) -> Result<Self> {
+    pub(crate) fn pause_all(vcpu_threads: &[&'a VcpuThread]) -> Result<Self> {
         if vcpu_threads.is_empty() {
             return Err(VmmError::Snapshot(
                 "live snapshot has no vCPU threads".into(),
@@ -85,7 +85,7 @@ impl<'a> VcpuPauseGuard<'a> {
         Ok(guard)
     }
 
-    fn resume(mut self) -> Result<()> {
+    pub(crate) fn resume(mut self) -> Result<()> {
         if self.armed {
             for vcpu_thread in &self.vcpu_threads {
                 vcpu_thread.resume();
@@ -104,7 +104,7 @@ impl<'a> VcpuPauseGuard<'a> {
     /// Disarm automatic resume while intentionally leaving every vCPU at the
     /// snapshot pause boundary. Used when device workers could not prove that
     /// they left quiescence; running the guest in that state would be unsafe.
-    fn keep_paused(mut self) {
+    pub(crate) fn keep_paused(mut self) {
         self.armed = false;
     }
 }
@@ -123,7 +123,7 @@ impl Drop for VcpuPauseGuard<'_> {
 /// descriptors, engaging it drains and parks every VMM thread that writes
 /// guest memory (net/vsock pumps). Disengaging, or dropping on an error path,
 /// releases them.
-struct IoQuiesceGuard<'a> {
+pub(crate) struct IoQuiesceGuard<'a> {
     quiesce: &'a dyn Fn(bool) -> Result<()>,
     armed: bool,
 }
@@ -131,14 +131,14 @@ struct IoQuiesceGuard<'a> {
 /// KVM_GET_DIRTY_LOG clears the bits it returns. If any later snapshot step
 /// fails, replay all consumed pages into the host tracker so a subsequent diff
 /// cannot silently omit writes observed by this attempt.
-struct DirtyReplayGuard<'a> {
+pub(crate) struct DirtyReplayGuard<'a> {
     mem: &'a GuestMemory,
     dirty: DirtyBitmap,
     armed: bool,
 }
 
 impl<'a> DirtyReplayGuard<'a> {
-    fn new(mem: &'a GuestMemory) -> Self {
+    pub(crate) fn new(mem: &'a GuestMemory) -> Self {
         Self {
             mem,
             dirty: DirtyBitmap::new(),
@@ -146,11 +146,11 @@ impl<'a> DirtyReplayGuard<'a> {
         }
     }
 
-    fn merge(&mut self, dirty: &DirtyBitmap) {
+    pub(crate) fn merge(&mut self, dirty: &DirtyBitmap) {
         self.dirty.merge(dirty);
     }
 
-    fn disarm(mut self) -> DirtyBitmap {
+    pub(crate) fn disarm(mut self) -> DirtyBitmap {
         self.armed = false;
         std::mem::replace(&mut self.dirty, DirtyBitmap::new())
     }
@@ -169,7 +169,7 @@ impl Drop for DirtyReplayGuard<'_> {
 }
 
 impl<'a> IoQuiesceGuard<'a> {
-    fn engage(quiesce: &'a dyn Fn(bool) -> Result<()>) -> Result<Self> {
+    pub(crate) fn engage(quiesce: &'a dyn Fn(bool) -> Result<()>) -> Result<Self> {
         quiesce(true)?;
         Ok(Self {
             quiesce,
@@ -177,12 +177,17 @@ impl<'a> IoQuiesceGuard<'a> {
         })
     }
 
-    fn disengage(mut self) -> Result<()> {
+    pub(crate) fn disengage(mut self) -> Result<()> {
         if self.armed {
             self.armed = false;
             (self.quiesce)(false)?;
         }
         Ok(())
+    }
+    /// Leave every device worker parked for good: the VM has moved, and
+    /// nothing here may write its guest memory or its disk again.
+    pub(crate) fn keep_engaged(mut self) {
+        self.armed = false;
     }
 }
 
@@ -194,7 +199,7 @@ impl Drop for IoQuiesceGuard<'_> {
     }
 }
 
-trait FinalIoRelease {
+pub(crate) trait FinalIoRelease {
     fn release(self) -> Result<()>;
 }
 
@@ -204,7 +209,7 @@ impl FinalIoRelease for IoQuiesceGuard<'_> {
     }
 }
 
-trait FinalVcpuRelease {
+pub(crate) trait FinalVcpuRelease {
     fn resume(self) -> Result<()>;
     fn keep_paused(self);
 }
@@ -221,7 +226,10 @@ impl FinalVcpuRelease for VcpuPauseGuard<'_> {
 
 /// A failed all-vCPU pause must not report a recoverable source until every
 /// armed thread has acknowledged the compensating resume.
-fn finish_failed_vcpu_pause<V: FinalVcpuRelease>(primary: VmmError, vcpus: V) -> VmmError {
+pub(crate) fn finish_failed_vcpu_pause<V: FinalVcpuRelease>(
+    primary: VmmError,
+    vcpus: V,
+) -> VmmError {
     match vcpus.resume() {
         Ok(()) => primary,
         Err(resume_error) => VmmError::Snapshot(format!(
@@ -233,7 +241,7 @@ fn finish_failed_vcpu_pause<V: FinalVcpuRelease>(primary: VmmError, vcpus: V) ->
 /// Leave the final-stop boundary in a fail-closed order. Device workers must
 /// prove they are running before vCPUs can leave their pause. Capture failures
 /// still restore the source when that ordering succeeds.
-fn finish_final_stop<T, I, V>(capture: Result<T>, io: I, vcpus: V) -> Result<T>
+pub(crate) fn finish_final_stop<T, I, V>(capture: Result<T>, io: I, vcpus: V) -> Result<T>
 where
     I: FinalIoRelease,
     V: FinalVcpuRelease,
@@ -570,7 +578,7 @@ fn drop_staged_cache(file: &File, len: u64) {
 
 /// Bytes/sec implied by copying `bytes` in `elapsed`, or `None` when the
 /// sample is too small or too short to be meaningful.
-fn bandwidth_sample(bytes: u64, elapsed: Duration) -> Option<u64> {
+pub(crate) fn bandwidth_sample(bytes: u64, elapsed: Duration) -> Option<u64> {
     if bytes < BANDWIDTH_SAMPLE_MIN_BYTES {
         return None;
     }
@@ -584,7 +592,7 @@ fn bandwidth_sample(bytes: u64, elapsed: Duration) -> Option<u64> {
 
 /// Bytes/sec at which the guest dirtied `bytes` over `elapsed`. Never zero:
 /// [`decide`] compares this against the copy bandwidth.
-fn dirty_rate_sample(bytes: u64, elapsed: Duration) -> u64 {
+pub(crate) fn dirty_rate_sample(bytes: u64, elapsed: Duration) -> u64 {
     let secs = elapsed.as_secs_f64();
     if secs <= 0.0 {
         return u64::MAX;

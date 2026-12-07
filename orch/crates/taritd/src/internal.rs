@@ -144,6 +144,7 @@ pub fn internal_router(state: AppState) -> Router {
     }
     router
         .route("/internal/v1/vms", post(internal_create))
+        .route(crate::peer::CREATE_WITH_EGRESS_PATH, post(internal_create))
         .route("/internal/v1/snapshots", get(internal_list_snapshots))
         .route(
             "/internal/v1/snapshots/{id}",
@@ -998,6 +999,8 @@ async fn internal_restore(
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
     let (owner_key, api_key_id) =
         peer_restore_attribution(identity, req.owner_key, req.api_key_id)?;
+    // Exits are node-local and a restore here starts on this node's default.
+    crate::egress_exits::start_on_default(&state, req.id)?;
     let rec = ops::restore_local_with_target(
         &state,
         &req.snapshot_path,
@@ -1069,7 +1072,7 @@ async fn internal_get(
     Path(id): Path<Uuid>,
 ) -> Result<Json<InternalVmRecord>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
-    let vm = ops::get_local(&state, id)?;
+    let vm = ops::get_local_view(&state, id)?;
     ensure_vm_access(identity, &vm)?;
     Ok(Json(vm.into()))
 }
@@ -1149,6 +1152,11 @@ async fn internal_snapshot(
         )
         .into());
     }
+    // This snapshot is for a child on another node, which cannot have this
+    // VM's exit or secret bindings yet: refused here, before anything is
+    // captured or booted.
+    crate::egress_exits::refuse_fork_elsewhere(&state, id)?;
+    crate::vault::refuse_fork_elsewhere(&state, id)?;
     let fork = ops::snapshot_local_for_fork(&state, id, &identity.tenant, child_id).await?;
     let snapshot = state
         .store
@@ -1204,7 +1212,7 @@ async fn internal_get_egress_policy(
     Path(id): Path<Uuid>,
 ) -> Result<Json<EgressPolicyRecord>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
-    let vm = ops::get_local(&state, id)?;
+    let vm = ops::get_local_view(&state, id)?;
     ensure_vm_access(identity, &vm)?;
     let owner = vm.owner_key.ok_or_else(|| {
         tarit_types::OrchError::BadRequest("admin-owned VM has no durable tenant policy".into())
@@ -1550,6 +1558,45 @@ mod tests {
             .header("X-Tarit-Identity-Signature", identity_signature)
             .body(Body::from(body))
             .unwrap()
+    }
+
+    #[test]
+    fn configured_egress_peer_route_authenticates_and_validates_before_creating() {
+        use tower::ServiceExt;
+        let state = crate::api::tests::test_state();
+        let id = Uuid::new_v4();
+        let body = serde_json::json!({"id": id, "egress": {"allowlist": ["*"]}}).to_string();
+        let app = internal_router(state.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = crate::peer::CREATE_WITH_EGRESS_PATH;
+            for (tamper, expected) in [
+                (true, StatusCode::UNAUTHORIZED),
+                (false, StatusCode::BAD_REQUEST),
+            ] {
+                let request = signed_router_request(
+                    &state,
+                    "POST",
+                    path,
+                    "admin",
+                    body.clone(),
+                    "unused",
+                    tamper,
+                );
+                assert_eq!(
+                    app.clone().oneshot(request).await.unwrap().status(),
+                    expected
+                );
+            }
+            let store = state.store.lock().unwrap();
+            assert!(matches!(
+                store.get_vm(id),
+                Err(tarit_store::StoreError::NotFound)
+            ));
+        });
     }
 
     #[test]
