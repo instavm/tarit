@@ -2474,26 +2474,25 @@ impl VmmController {
             .as_ref()
             .map(|overlay| overlay.path().to_string_lossy().into_owned());
 
-        let live_path = unique_scratch_snapshot_path("vmm-live").inspect_err(|_| {
+        // Pre-copy has already staged guest RAM. Roll it back even when
+        // allocation/preparation of the final output fails before the writer.
+        let (live_path, mut owned_live_path) = (|| {
+            let live_path = unique_scratch_snapshot_path("vmm-live")?;
+            inject_live_snapshot_controller_failure("output_allocate")?;
+            let owned_live_path = staged_owned_output(&live_path)?;
+            inject_live_snapshot_controller_failure("output_prepare")
+                .and_then(|()| prepare_live_snapshot_stage(owned_live_path.file()))
+                .inspect_err(|_| remove_owned_scratch_file(&owned_live_path))?;
+            Ok::<_, VmmError>((live_path, owned_live_path))
+        })()
+        .inspect_err(|_| {
             replay_live_snapshot_dirty(self, generation, &output.consumed_dirty);
+            remove_owned_scratch_file(&memory_stage);
             if let Some(overlay) = live_overlay.as_ref() {
                 remove_owned_scratch_file(overlay);
             }
         })?;
         let live_path_s = live_path.to_string_lossy().into_owned();
-        let mut owned_live_path = staged_owned_output(&live_path).inspect_err(|_| {
-            replay_live_snapshot_dirty(self, generation, &output.consumed_dirty);
-            if let Some(overlay) = live_overlay.as_ref() {
-                remove_owned_scratch_file(overlay);
-            }
-        })?;
-        prepare_live_snapshot_stage(owned_live_path.file()).inspect_err(|_| {
-            replay_live_snapshot_dirty(self, generation, &output.consumed_dirty);
-            remove_owned_scratch_file(&owned_live_path);
-            if let Some(overlay) = live_overlay.as_ref() {
-                remove_owned_scratch_file(overlay);
-            }
-        })?;
         let write = write_scratch_snapshot_file_from_memory_file(
             &owned_live_path,
             &output.state_blob,
@@ -12146,7 +12145,15 @@ mod tests {
         mem[5 * 4096..7 * 4096].fill(0x5a);
         mem[300 * 4096 + 17] = 1;
         let snapshot = tempfile::NamedTempFile::new().unwrap();
-        write_full_snapshot_for_test(snapshot.path(), b"verify-state", &mem);
+        // snapshot-verify enforces the same state/CPU compatibility boundary
+        // as restore. Do not use arbitrary CRC-valid bytes as a state blob.
+        let blob = StateBlob {
+            mem_size: mem.len() as u64,
+            vcpus: 1,
+            ..Default::default()
+        };
+        let state = encode_state_blob(&blob, None).unwrap();
+        write_full_snapshot_for_test(snapshot.path(), &state, &mem);
         let path = std::ffi::CString::new(snapshot.path().to_str().unwrap()).unwrap();
         // SAFETY: NUL-terminated path and name.
         unsafe { libc::removexattr(path.as_ptr(), RAM_VERIFIED_XATTR.as_ptr()) };
@@ -12203,6 +12210,33 @@ mod tests {
         // snapshot-verify always scans.
         let error = verify_full_snapshot(snapshot.path(), false).unwrap_err();
         assert!(error.to_string().contains("memory CRC mismatch"), "{error}");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    #[test]
+    fn snapshot_verify_rejects_current_file_without_a_compatibility_manifest() {
+        let snapshot = tempfile::NamedTempFile::new().unwrap();
+        // Postcard alone is valid state but omits the required trailer that
+        // encode_state_blob normally appends. All container CRCs are valid.
+        let mem = vec![0; 2 << 20];
+        let state = postcard::to_allocvec(&StateBlob {
+            mem_size: mem.len() as u64,
+            vcpus: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        write_full_snapshot_for_test(snapshot.path(), &state, &mem);
+        let path = std::ffi::CString::new(snapshot.path().to_str().unwrap()).unwrap();
+        // SAFETY: NUL-terminated path and name; discard the writer's record.
+        unsafe { libc::removexattr(path.as_ptr(), RAM_VERIFIED_XATTR.as_ptr()) };
+        let error = verify_full_snapshot(snapshot.path(), true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("compatibility manifest is missing"),
+            "{error}"
+        );
+        assert_eq!(ram_verified_xattr(snapshot.path()), None);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
