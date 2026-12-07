@@ -67,9 +67,86 @@ const PUBLICATION_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 const STORE_QUEUE_CAPACITY: usize = 8_192;
+/// Most queued writes the store writer commits in one transaction.
+const STORE_WRITE_BATCH: usize = 256;
 /// Heartbeat ticks (5 s each) between sweeps that drop the snapshot locators
 /// of retired nodes, about once a minute.
 const RETIRED_HOST_SNAPSHOT_PURGE_TICKS: u32 = 12;
+
+/// Write a batch of queued store writes in one SQLite transaction, in queue
+/// order. A durable VM write is acknowledged only after the commit, with its
+/// own statement's result; if the transaction is lost, every write in it
+/// fails.
+fn write_store_batch(
+    store: &std::sync::Mutex<tarit_store::Store>,
+    metrics: &metrics::Metrics,
+    batch: Vec<api::StoreWrite>,
+) {
+    type Completion = tokio::sync::oneshot::Sender<Result<(), tarit_types::OrchError>>;
+    let Ok(s) = store.lock() else {
+        metrics.inc_store_write_failure();
+        tracing::error!("store lock poisoned in persistence worker");
+        for op in batch {
+            if let api::StoreWrite::VmDurable(_, completion) = op {
+                let _ = completion.send(Err(tarit_types::OrchError::Internal(
+                    "store lock poisoned during shutdown persistence".into(),
+                )));
+            }
+        }
+        return;
+    };
+    // Counted up front: if the transaction never starts, the writes below
+    // never run and the batch is dropped unwritten.
+    let outbox = batch
+        .iter()
+        .filter(|op| !matches!(op, api::StoreWrite::VmDurable(..)))
+        .count();
+    let mut pending: Vec<(Uuid, Completion, Result<(), tarit_types::OrchError>)> = Vec::new();
+    let committed = s.write_batch(|s| {
+        for op in batch {
+            match op {
+                api::StoreWrite::VmDurable(rec, completion) => {
+                    let result = s.insert_vm(&rec).map_err(api::store_err);
+                    pending.push((rec.id, completion, result));
+                }
+                api::StoreWrite::Usage(ev) => {
+                    if let Err(error) = s.enqueue_usage(&ev) {
+                        metrics.inc_store_write_failure();
+                        tracing::error!(event = %ev.id, %error, "persist usage outbox event");
+                    }
+                }
+                api::StoreWrite::Audit(ev) => {
+                    if let Err(error) = s.enqueue_audit(&ev) {
+                        metrics.inc_store_write_failure();
+                        tracing::error!(event = %ev.id, %error, "persist audit outbox event");
+                    }
+                }
+            }
+        }
+    });
+    drop(s);
+    if let Err(error) = committed {
+        let error = api::store_err(error);
+        for _ in 0..outbox {
+            metrics.inc_store_write_failure();
+        }
+        if outbox > 0 {
+            tracing::error!(%error, events = outbox, "persist outbox events");
+        }
+        for (_, _, result) in &mut pending {
+            if result.is_ok() {
+                *result = Err(tarit_types::OrchError::Internal(error.to_string()));
+            }
+        }
+    }
+    for (id, completion, result) in pending {
+        if let Err(error) = &result {
+            metrics.inc_store_write_failure();
+            tracing::error!(vm = %id, %error, "persist durable VM record");
+        }
+        let _ = completion.send(result);
+    }
+}
 
 #[derive(Clone)]
 struct ShutdownCoordinator {
@@ -679,6 +756,20 @@ async fn run_server(
         store.upsert_host(&host).ok();
     }
 
+    // Checkpoints and WAL resets fsync. Keep them off this connection, which
+    // every request shares behind one mutex (see tarit_store::WalKeeper).
+    let wal_keeper = match tarit_store::WalKeeper::open(&config.db_path) {
+        Ok(keeper) => {
+            store
+                .set_wal_autocheckpoint(0)
+                .context("hand store checkpoints to the WAL keeper")?;
+            Some(keeper)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "WAL keeper unavailable; store commits checkpoint themselves");
+            None
+        }
+    };
     let store = Arc::new(Mutex::new(store));
 
     // Write-behind store: an in-memory VM cache is the read source of truth, and a
@@ -923,38 +1014,28 @@ async fn run_server(
                 let Some(op) = op else {
                     break;
                 };
-                match store.lock() {
-                    Ok(s) => match op {
-                        api::StoreWrite::VmDurable(rec, completion) => {
-                            let result = s.insert_vm(&rec).map_err(api::store_err);
-                            if let Err(error) = &result {
-                                metrics.inc_store_write_failure();
-                                tracing::error!(vm = %rec.id, %error, "persist durable VM record");
-                            }
-                            let _ = completion.send(result);
-                        }
-                        api::StoreWrite::Usage(ev) => {
-                            if let Err(error) = s.enqueue_usage(&ev) {
-                                metrics.inc_store_write_failure();
-                                tracing::error!(event = %ev.id, %error, "persist usage outbox event");
-                            }
-                        }
-                        api::StoreWrite::Audit(ev) => {
-                            if let Err(error) = s.enqueue_audit(&ev) {
-                                metrics.inc_store_write_failure();
-                                tracing::error!(event = %ev.id, %error, "persist audit outbox event");
-                            }
-                        }
-                    },
-                    Err(_) => {
-                        metrics.inc_store_write_failure();
-                        tracing::error!("store lock poisoned in persistence worker");
-                        if let api::StoreWrite::VmDurable(_, completion) = op {
-                            let _ = completion.send(Err(tarit_types::OrchError::Internal(
-                                "store lock poisoned during shutdown persistence".into(),
-                            )));
-                        }
+                // Take whatever else is already queued and write it in one
+                // transaction: under a burst every create, exec and delete
+                // queues here, and one commit per write made each caller wait
+                // for every commit ahead of it.
+                let mut batch = vec![op];
+                while batch.len() < STORE_WRITE_BATCH {
+                    match store_rx.try_recv() {
+                        Ok(op) => batch.push(op),
+                        Err(_) => break,
                     }
+                }
+                // SQLite calls block. On a runtime worker they stall every
+                // other task scheduled there, request handlers included.
+                let store = Arc::clone(&store);
+                let metrics = Arc::clone(&metrics);
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || write_store_batch(&store, &metrics, batch))
+                        .await
+                {
+                    // The batch's completion senders were dropped with the
+                    // task; durable callers fall back to a direct write.
+                    tracing::error!(%error, "store write batch task failed");
                 }
             }
         })
@@ -1020,6 +1101,7 @@ async fn run_server(
     api::release_unfinished_copies(&state).await;
     prewarm_file_digests(&state);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
+    let wal_keeper = spawn_wal_keeper(wal_keeper, Arc::clone(&state.store), shutdown_rx.clone());
 
     let shutdown_signal_task = spawn_shutdown_signal(shutdown.clone(), shutdown_rx.clone());
     let worker_tasks = BackgroundTasks::new(
@@ -1037,6 +1119,7 @@ async fn run_server(
             Some(event_watcher),
             Some(recording_sweeper),
             Some(artifact_repair),
+            Some(wal_keeper),
             Some(shutdown_signal_task),
         ],
         warm_pool,
@@ -1280,6 +1363,59 @@ fn spawn_artifact_gc(
                 Ok(_) => {}
                 Err(error) => tracing::error!(%error, "periodic owned-artifact sweep failed"),
             }
+        }
+    })
+}
+
+/// How often the WAL keeper looks for new frames to checkpoint.
+const WAL_KEEPER_TICK: Duration = Duration::from_secs(1);
+/// How long the WAL must stop growing before the keeper starts it over.
+const WAL_KEEPER_QUIET: Duration = Duration::from_secs(5);
+/// The keeper leaves a shorter WAL alone; it is reused rather than reset.
+const WAL_RESET_AFTER_BYTES: u64 = 16 << 20;
+
+/// Checkpoint the store's WAL in the background. If the keeper fails, hand
+/// checkpoints back to the store connection so the WAL cannot grow unbounded.
+fn spawn_wal_keeper(
+    keeper: Option<tarit_store::WalKeeper>,
+    store: Arc<Mutex<Store>>,
+    shutdown_rx: watch::Receiver<Option<&'static str>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(mut keeper) = keeper else {
+            return;
+        };
+        let mut interval = tokio::time::interval(WAL_KEEPER_TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let failure = loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown_rx.clone()) => return,
+                _ = interval.tick() => {}
+            }
+            let ticked = tokio::task::spawn_blocking(move || {
+                let result = keeper.tick(WAL_KEEPER_QUIET, WAL_RESET_AFTER_BYTES);
+                (keeper, result)
+            })
+            .await;
+            match ticked {
+                Ok((returned, Ok(_))) => keeper = returned,
+                Ok((_, Err(error))) => break error.to_string(),
+                Err(error) => break error.to_string(),
+            }
+        };
+        tracing::error!(error = %failure, "WAL keeper failed; store commits checkpoint themselves again");
+        // SQLite's default.
+        let restored = store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())
+            .and_then(|store| {
+                store
+                    .set_wal_autocheckpoint(1000)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = restored {
+            tracing::error!(%error, "could not hand checkpoints back to the store connection");
         }
     })
 }
@@ -2268,6 +2404,60 @@ mod tests {
         assert!(references
             .runtime_paths
             .contains(Path::new("/old-layout/control.sock")));
+    }
+
+    #[tokio::test]
+    async fn store_write_batch_acknowledges_each_durable_write_with_its_own_result() {
+        let store = std::sync::Mutex::new(tarit_store::Store::open(":memory:").unwrap());
+        let metrics = metrics::Metrics::default();
+        let record = |host: &str, revision: u64| {
+            let now = tarit_types::Timestamp::now();
+            tarit_types::VmRecord {
+                id: Uuid::new_v4(),
+                host_id: host.into(),
+                owner_key: Some("tenant-a".into()),
+                api_key_id: Some("test-key".into()),
+                status: VmStatus::Running,
+                revision,
+                startup_path: None,
+                memory_mib: 128,
+                vcpus: 1,
+                kernel_path: "/kernel".into(),
+                rootfs_path: None,
+                rootfs_read_only: true,
+                cmdline: String::new(),
+                runtime_layout: None,
+                socket_path: None,
+                pid: None,
+                created_at: now,
+                updated_at: now,
+            }
+        };
+        let first = record("host-a", 1);
+        let second = record("host-a", 1);
+        let mut moved = first.clone();
+        moved.host_id = "host-b".into();
+        moved.revision = 2;
+        let mut receivers = Vec::new();
+        let batch = [first.clone(), moved, second.clone()]
+            .into_iter()
+            .map(|rec| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                receivers.push(rx);
+                api::StoreWrite::VmDurable(rec, tx)
+            })
+            .collect();
+        write_store_batch(&store, &metrics, batch);
+        let mut results = Vec::new();
+        for rx in receivers {
+            results.push(rx.await.unwrap());
+        }
+        assert!(results[0].is_ok());
+        assert!(results[1].is_err());
+        assert!(results[2].is_ok());
+        let store = store.lock().unwrap();
+        assert_eq!(store.get_vm(first.id).unwrap().host_id, "host-a");
+        assert_eq!(store.get_vm(second.id).unwrap().revision, 1);
     }
 
     fn legacy_active_record(
