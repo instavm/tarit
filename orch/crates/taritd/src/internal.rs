@@ -144,6 +144,7 @@ pub fn internal_router(state: AppState) -> Router {
     }
     router
         .route("/internal/v1/vms", post(internal_create))
+        .route(crate::peer::CREATE_WITH_EGRESS_PATH, post(internal_create))
         .route("/internal/v1/snapshots", get(internal_list_snapshots))
         .route(
             "/internal/v1/snapshots/{id}",
@@ -1557,6 +1558,45 @@ mod tests {
             .header("X-Tarit-Identity-Signature", identity_signature)
             .body(Body::from(body))
             .unwrap()
+    }
+
+    #[test]
+    fn configured_egress_peer_route_authenticates_and_validates_before_creating() {
+        use tower::ServiceExt;
+        let state = crate::api::tests::test_state();
+        let id = Uuid::new_v4();
+        let body = serde_json::json!({"id": id, "egress": {"allowlist": ["*"]}}).to_string();
+        let app = internal_router(state.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = crate::peer::CREATE_WITH_EGRESS_PATH;
+            for (tamper, expected) in [
+                (true, StatusCode::UNAUTHORIZED),
+                (false, StatusCode::BAD_REQUEST),
+            ] {
+                let request = signed_router_request(
+                    &state,
+                    "POST",
+                    path,
+                    "admin",
+                    body.clone(),
+                    "unused",
+                    tamper,
+                );
+                assert_eq!(
+                    app.clone().oneshot(request).await.unwrap().status(),
+                    expected
+                );
+            }
+            let store = state.store.lock().unwrap();
+            assert!(matches!(
+                store.get_vm(id),
+                Err(tarit_store::StoreError::NotFound)
+            ));
+        });
     }
 
     #[test]

@@ -383,6 +383,18 @@ done
 echo "== a warm create with only an egress policy is rolled back on restart"
 start_taritd "TARIT_WARM_POOL=1" "TARIT_WARM_POOL_TARGET=1" "TARIT_ROOTFS_READONLY=1" \
   "TARIT_TEST_CREATE_PAUSE_AFTER_BOOT_MS=90000" || fail "taritd did not start"
+# /health does not wait for the warm pool's first restore. The only
+# configured class in this fixture is the default API size (1 vCPU/256 MiB).
+warm_ready=no
+for _ in $(seq 1 300); do
+  if curl -fsS --max-time 2 -H "X-API-Key: $KEY" "$BASE/metrics" |
+    awk '/^taritd_warm_pool_depth\{class="1vcpu_256mib_/ && $2 >= 1 {ready=1} END {exit !ready}'; then
+    warm_ready=yes
+    break
+  fi
+  sleep 0.2
+done
+[ "$warm_ready" = yes ] || fail "the default warm class did not fill"
 before=$(listed_vms)
 log_from=$(($(wc -l <"$DIR/taritd.log") + 1))
 ( api POST /v1/vms '{"egress":{"allowlist":["192.0.2.10:443"]}}' >"$DIR/warm-create.out" 2>&1 || true ) &
