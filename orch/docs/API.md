@@ -310,6 +310,11 @@ Defaults from `tarit-types` and `Config`:
 | `cmdline` | default virtio block kernel cmdline when rootfs exists, otherwise `console=ttyS0 panic=1` |
 | `idle_timeout_secs` | unset: never hibernated for being idle. See [Idle timeout](#idle-timeout-v1vmsididle-policy). |
 | `volumes` | none. Up to 15 persistent volumes, each at most once. See [Volumes](#volumes-v1volumes). |
+| `secrets` | none. Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests; see [Secrets](#secrets-v1secrets-and-v1vmsidsecrets). If they cannot be bound the new VM is removed and the create fails. |
+| `egress_exit` | unset: the node's default address. A named egress exit the VM's traffic leaves from; see [Egress exits](#egress-exits-v1egress-exits-and-v1vmsidegress-exit). |
+| `env` | none. Environment variables for every command and shell in the VM; see [Environment](#environment-v1vmsidenv). |
+| `labels` | none. Labels to find the VM by; see [Labels](#labels-v1vmsidlabels). |
+| `record` | `false`. Record the VM's commands, shells and file operations; see [Recordings](#recordings-v1vmsidrecordings). |
 | `egress` | unset. With `TARIT_ENABLE_NET=1` a VM can reach nothing until it has an egress policy; set one here (same form as `PATCH /v1/egress/vm/{id}`) to create the VM with it. An invalid policy is rejected with `400` before anything is created, and if it cannot be applied the new VM is removed and the create fails. |
 
 A fork inherits its source's egress policy. Networked guests get the resolvers
@@ -474,6 +479,13 @@ Response `204`: no body.
 Status codes: `204`, `401`, `403`, `404`, `409`, `500`.
 
 Note: the local SQLite VM row is not deleted. On the owner, a later local `GET` can still find the stopped record. Other nodes generally cannot find it after `fleet_vms` is cleared.
+
+`DELETE /v1/vms/{id}?checkpoint=true` checkpoints the VM first, as
+`POST /v1/vms/{id}/snapshot` would with the name `before delete`, then stops
+it, and answers `200` with `{"checkpoint": {"snapshot_id": "...", "name":
+"before delete", "parent_snapshot_id": "..."}}`. `POST /v1/restore` starts a
+new VM from it. If the checkpoint fails the VM is not deleted. Only the VM's
+own tenant may ask for it, on the node that runs the VM (`409` otherwise).
 
 ### `POST /v1/vms/{id}/pause`
 
@@ -1008,7 +1020,7 @@ Response `201` (or `200` for an identical replay with the same `id`):
     "read_write_once": true,
     "read_write_many": false,
     "snapshots": false,
-    "clones": false
+    "clones": true
   },
   "region": null,
   "zone": null,
@@ -1019,7 +1031,7 @@ Response `201` (or `200` for an identical replay with the same `id`):
 }
 ```
 
-`status` is `creating`, `available`, `deleting` or `error`. `capabilities` is
+`status` is `creating`, `available`, `copying` (being copied into another volume), `deleting` or `error`. `capabilities` is
 what the provider allows; the values above are an example. Host identity,
 device paths and provider locators are never returned.
 
@@ -1031,9 +1043,45 @@ Attach volumes when creating the VM:
 
 `mode` is `read_only` or `read_write`. The guest sees each volume as a virtio
 block device after the root disk, in the order given: `/dev/vdb` for the
-first on the default image. A new volume is raw; make a filesystem on it from
-inside the guest. There is no attach or detach for a running VM. Deleting the
-VM releases its attachments and leaves the volumes.
+first on the default image. A new volume is raw. Give `mount_path` to have it
+mounted there once the VM runs, and `"format": "ext4"` to have a filesystem
+made first when the volume has none (a volume that has one is mounted as it
+is):
+
+```json
+{ "volumes": [{ "volume_id": "uuid", "mode": "read_write", "mount_path": "/workspace", "format": "ext4" }] }
+```
+
+taritd mounts through the guest agent (`blkid`, `mkfs.ext4` and `mount` in
+the guest), read-only for a `read_only` attachment. A VM is stopped without
+unmounting its volumes, so an ext4 volume it wrote may still need its journal
+replayed; a read-only mount of such a volume reads it as of the last journal
+commit, which can miss writes made just before the VM stopped. If a mount fails the VM is
+removed and the create fails. The mount lives in the guest, so a hibernated VM
+has it again when it wakes.
+
+There is no attach or detach for a running VM: the VMM has no device hotplug.
+Deleting the VM releases its attachments and leaves the volumes.
+
+A volume can be copied into a new one with `source_volume_id`, while no VM has
+it attached, so the copy is of one instant. Use it to keep a checkpoint of a
+workspace between sessions:
+
+```json
+{ "name": "workspace-before-upgrade", "size_bytes": 10737418240, "source_volume_id": "uuid" }
+```
+
+The copy has the source's provider and size. While it runs the source is
+`copying`: no VM can attach it and it cannot be deleted, so no write lands
+during the copy, and a second copy of it is refused with `409` until the first
+ends. A source attached to a VM is refused with `409` too. Retrying a create
+with the same `id` is safe: each copy writes its own staging file and only
+one complete copy is ever published. A source left `copying` by a taritd that
+stopped mid-copy is released when taritd starts again. `local_block` copies
+share extents where the filesystem supports reflinks and otherwise copy only
+the written regions. In a fleet, send the copy of a `local_block` volume to
+the host that holds it: another host answers `409` naming it, and records
+nothing.
 
 What a VM with volumes can and cannot do:
 
@@ -1124,7 +1172,7 @@ Status codes: `200`, `401`, `403`, `404`, `500`.
 
 Run a command in a VM and return its output, or stream it. This is the endpoint to use for new integrations; `POST /v1/execute` remains for callers that depend on execution records.
 
-Differences from `/v1/execute`: the command takes an environment, a working directory, a user and standard input; standard output and error are separate; output can be streamed; a command can be started in the background; any number of commands run in one VM at once (up to `TARIT_AGENT_SESSIONS_PER_VM`, default 32); and a running command does not block a snapshot, fork or hibernate of the VM. A hibernated VM is woken first. No execution record is stored.
+Differences from `/v1/execute`: the command takes an environment, a working directory, a user and standard input; standard output and error are separate; output can be streamed; a command can be started in the background; any number of commands run in one VM at once (up to `TARIT_AGENT_SESSIONS_PER_VM`, default 32); and a running command does not block a snapshot, fork or hibernate of the VM. A hibernated VM is woken first. taritd stores no execution record; the guest keeps one for a background command.
 
 Request. Every field is optional except that exactly one of `command` and `argv` is given:
 
@@ -1149,7 +1197,7 @@ Request. Every field is optional except that exactly one of `command` and `argv`
 - `timeout_ms` defaults to `30000`, at most `3600000`. A buffered request must also fit the API request deadline (`TARIT_API_REQUEST_TIMEOUT_MS`, default `180000`); a streamed or background one need not.
 - The command leads its own process group. The whole group is killed on timeout, or when a streaming client disconnects.
 - After the command exits, output from processes it left running is collected until they are quiet for 250 ms, at most 2 s. `server &` therefore returns, but the server is killed with the group when the request ends. To leave a process running, set `background`.
-- `background: true` returns as soon as the command has started, with `pid` set and `exit_code: null`. Its output is appended to `log_path`, or discarded. It takes no standard input, is not subject to `timeout_ms`, and is not counted against the per-VM limit once started.
+- `background: true` returns as soon as the command has started, with `pid` and `exec_id` set and `exit_code: null`. It takes no standard input, is not subject to `timeout_ms`, and is not counted against the per-VM limit once started. The guest keeps its exit code and the newest 1 MiB of each output stream; read them with [background commands](#background-commands-v1vmsidexecexec_id). `log_path` also appends its output to that file. With a guest agent that predates tracked commands, the command runs untracked and `exec_id` is `null`.
 
 Response `200`, buffered:
 
@@ -1196,9 +1244,51 @@ Status codes:
 | `404` | VM not found, or `cwd` does not exist. |
 | `409` | VM is not running and could not be woken, or it runs on another node. |
 | `422` | The image's guest agent predates this endpoint. |
-| `429` | The VM already runs its limit of concurrent commands and file transfers. |
+| `429` | The VM already runs its limit of concurrent commands and file transfers, or a background command would exceed the 256 records the guest keeps. |
 
 Exec and file requests are served by the node that runs the VM and are not forwarded between fleet nodes; a request to another node returns `409`.
+
+### Background commands: `/v1/vms/{id}/exec/{exec_id}`
+
+A command started with `background: true` is tracked by the guest agent under its `exec_id`. The record lives in the guest's `/run` (tmpfs), not in taritd, so it survives a taritd restart and a hibernation and wake, and a fork of the VM gets its own copy of the record and of the running command. A reboot of the guest clears it. The guest keeps every running command and the 64 most recently finished ones.
+
+| Request | Does |
+| --- | --- |
+| `GET /v1/vms/{id}/exec` | `{"commands": [ExecInfo, ...]}`, oldest first. |
+| `GET /v1/vms/{id}/exec/{exec_id}?wait_ms=` | `ExecInfo`. With `wait_ms` (at most `60000`), answers once the command ends or the wait is over. |
+| `GET /v1/vms/{id}/exec/{exec_id}/output?stdout_offset=&stderr_offset=&max_bytes=&wait_ms=` | Output from byte offsets, at most `max_bytes` (default 1 MiB, at most 4 MiB) of each stream. With `wait_ms`, waits for output past the offsets or for the end. |
+| `POST /v1/vms/{id}/exec/{exec_id}/kill` | Signal the command's process group: `{"signal": "TERM"}` or a number; `KILL` when the body is empty. `204`; `409` once the command has ended. |
+| `DELETE /v1/vms/{id}/exec/{exec_id}` | Kill the group if the command runs, then remove the record. `204`. |
+
+`ExecInfo`:
+
+```json
+{
+  "exec_id": "4f0c…",
+  "pid": 1287,
+  "status": "exited",
+  "exit_code": 0,
+  "started_at": "2026-12-04T10:00:00.120Z",
+  "ended_at": "2026-12-04T10:03:12.004Z",
+  "command": "npm test",
+  "argv": null,
+  "stdout_bytes": 48211,
+  "stderr_bytes": 0
+}
+```
+
+`status` is `running`, `exited`, or `lost` when the guest process that watched the command died without recording its end (for example, killed by the guest's OOM killer). Times are by the guest's clock.
+
+The output response carries `exec` (an `ExecInfo`), `stdout` and `stderr`, and for each stream `*_offset` (where the returned text starts) and `*_next_offset` (the offset to ask for next). `complete` is true once the command has ended and the response reaches the end of both streams. Each stream keeps its newest 1 MiB; older bytes are dropped but offsets do not move, so a read from a dropped offset starts at the oldest kept byte and says so in `*_offset`. While the command runs, a UTF-8 character cut at the end is left for the next read.
+
+To follow a command, call the output endpoint with `wait_ms` and the previous `*_next_offset` values until `complete` is true:
+
+```sh
+curl -H "X-API-Key: $KEY" \
+  "http://127.0.0.1:8080/v1/vms/$VM/exec/$EXEC/output?stdout_offset=0&stderr_offset=0&wait_ms=30000"
+```
+
+A wait holds an API request slot and ends 5 s before the API request deadline. These requests wake a hibernated VM, count as use of the VM for the idle timeout while they run, are served only by the node that runs the VM (`409` elsewhere), and need a guest agent with tracked commands (`422` otherwise). A command running in the guest does not by itself count as use: a VM whose only activity is a background command can still hibernate when idle, and the command resumes on wake.
 
 ### Files: `/v1/vms/{id}/files`
 
@@ -1343,6 +1433,275 @@ a name; addresses from earlier lookups stay listed until they expire.
 Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
 this request is not forwarded between nodes).
 
+### Secrets: `/v1/secrets` and `/v1/vms/{id}/secrets`
+
+A secret is a value the egress proxy adds to a VM's HTTPS requests to the
+secret's own hosts, so the guest uses it without ever holding it. Secrets
+belong to the caller's tenant and need `TARIT_SECRETS_KEY_FILE` on the node
+(`422` otherwise) and `TARIT_ENABLE_NET=1`.
+
+| Request | Effect |
+| --- | --- |
+| `PUT /v1/secrets/{name}` | Store or replace a secret. `200` with its metadata. |
+| `GET /v1/secrets` | The tenant's secrets, by name, without values. |
+| `GET /v1/secrets/{name}` | One secret, without its value. `404` if there is none. |
+| `DELETE /v1/secrets/{name}` | `204`. Bound VMs keep the name and stop receiving the secret. |
+| `PUT /v1/vms/{id}/secrets` | Replace the VM's bound secrets; `[]` removes them. |
+| `GET /v1/vms/{id}/secrets` | The VM's bound secrets. |
+
+```json
+PUT /v1/secrets/openai
+{ "value": "sk-...", "hosts": ["api.openai.com"] }
+
+PUT /v1/secrets/github
+{ "value": "ghp_...", "hosts": ["api.github.com"], "format": "token {value}" }
+
+PUT /v1/secrets/anthropic
+{ "value": "sk-ant-...", "hosts": ["api.anthropic.com"], "header": "x-api-key" }
+
+PUT /v1/vms/{id}/secrets
+{ "secrets": ["openai", "github"] }
+```
+
+`header` is `Authorization` when absent. `format` places the value in the
+header with exactly one `{value}`; when absent it is `Bearer {value}` for
+`Authorization` and `{value}` for any other header. Names are 1-64 letters,
+digits, `_`, `-` or `.`. A secret has 1-8 hosts, which are DNS names without
+scheme, port or wildcard; its value is printable ASCII of at most 8 KiB. A VM
+can be bound to at most 16 secrets, of its own tenant, and no two of them may
+share a host. A fork inherits its source's bindings. Responses carry a
+`version` that starts at 1 and goes up with every replacement; no response
+contains a value, and audit events name secrets without their values.
+
+How it works, for a running VM bound to secrets:
+
+- taritd listens on the VM's TAP host address, port 443. The socket is bound to
+  the TAP and marked, and the TAP's input chain accepts guest connections on
+  that port only to a socket with that mark, so no other host service becomes
+  reachable from the guest.
+- taritd writes the guest's `/etc/hosts` so the secrets' hosts resolve to that
+  address, and adds the node's egress CA to `/etc/tarit/egress-ca.pem`, to the
+  CA bundles under `/etc/ssl` and `/etc/pki`, and to
+  `/usr/local/share/ca-certificates`. Clients with their own CA list need it
+  pointed out, for example `NODE_EXTRA_CA_CERTS=/etc/tarit/egress-ca.pem` for
+  Node.js, or `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` for Python's
+  `httpx` and `requests`. `PUT /v1/vms/{id}/secrets` returns once this is done;
+  a hibernated VM gets it when it next runs, and a restored or forked one
+  within a second of running.
+- The proxy terminates TLS only for a bound host, with a certificate the egress
+  CA issues for it. It refuses a request that names another host (`421`) and
+  protocol upgrades such as WebSocket (`501`). It removes any header of the
+  secret's name the guest sent, adds the secret, and sends the request over
+  HTTP/1.1 to the real host, verified against public roots, at a public IPv4
+  address outside `TARIT_DENY_EGRESS_CIDRS`. Redirects are returned to the
+  guest, not followed.
+- The proxy sends `Accept-Encoding: identity` upstream and refuses (`502`) a
+  response with any other `Content-Encoding`, which it could not search. The
+  secret's exact value is replaced with `[redacted by tarit]` in response
+  headers and bodies. Only the exact value is: a host that returns it in
+  another form, such as base64 or URL-encoded, passes it to the guest. Bind a
+  secret only to hosts trusted not to echo it.
+- Upstream addresses are checked against the same denies as the VM's TAP,
+  built-in ones included, and a host name the URL parser would read as an
+  IPv4 address is refused.
+- A bound host must also be in the VM's egress policy for HTTPS (`host`,
+  `host:443` or `host:443/tcp`); the egress policy stays the one place that
+  says what a VM may reach. On every request the proxy checks the stored
+  secret still lists the host, the VM is still bound to it, and the policy
+  still allows it, so a rotation, unbinding or policy change applies to the
+  next request (`403` otherwise). A guest that ignores `/etc/hosts` reaches a
+  host directly, without the secret, as its egress policy allows.
+
+Values are encrypted with AES-256-GCM under a key derived from the key file,
+which holds 32 bytes (raw, hex or base64) and must not be readable by group or
+others. A copy of the database does not reveal a value without the key file;
+anyone in control of the taritd process or host can read every secret. The CA
+key is sealed the same way, so every taritd on the node issues certificates
+the node's guests already trust.
+
+Limits: secrets and bindings live on the node that stores them, and requests
+for a VM on another node get `409`. A create with `secrets` runs on the node
+that received it, the one whose secrets were named: it is never placed on a
+peer, so it waits for room there and then gets `429`, and one whose volumes
+are on another host gets `409`. A binding change that cannot be applied to a
+running VM leaves its previous bindings in place. Two secrets bound to one VM
+never share a host: a binding that names two such secrets gets `400`, and a
+secret change that would give a bound secret another bound secret's host gets
+`409`. A VM whose network was set up by a taritd
+from before the egress proxy gets `409` until it is hibernated and resumed.
+
+### Egress exits: `/v1/egress-exits` and `/v1/vms/{id}/egress-exit`
+
+An operator can give a node extra IPv4 addresses on its uplink and name them:
+
+```sh
+TARIT_EGRESS_EXITS="static-a=203.0.113.7,static-b=203.0.113.8"
+```
+
+A VM on an exit sends its traffic from that address, so a customer can give a
+third party one stable address to allowlist.
+
+```sh
+api "$TARIT_URL/v1/egress-exits"        # {"exits":[{"name":"static-a","address":"203.0.113.7"}, ...]}
+api -X PUT -d '{"exit":"static-a"}' "$TARIT_URL/v1/vms/$VM/egress-exit"
+api -X PUT -d '{"exit":null}' "$TARIT_URL/v1/vms/$VM/egress-exit"   # back to the default
+```
+
+- Choose one at create with `egress_exit`, or later with `PUT`. A VM created
+  with an exit, and a fork of a VM on one, has it before it boots, so its
+  first packet leaves from it; such a create is never served from the warm
+  pool. A running VM's new connections leave from a new exit once the request
+  returns; connections already open keep the address they started with. A
+  hibernated VM uses it when it wakes.
+- The VM's NAT rule becomes `snat to <address>` instead of `masquerade`.
+  Routing, the uplink and the egress policy are unchanged: an exit decides
+  where traffic comes from, not what it may reach.
+- The egress proxy opens a VM's credentialed connections from the same exit
+  address, so a vendor sees one address for both kinds of call.
+- taritd refuses to start if an exit's address is not on the uplink, and
+  checks it while the networks of VMs that survived the restart are still
+  contained, so none of them forwards meanwhile. A VM that names an exit the
+  node no longer has gets no network, rather than the default address, until
+  it is given an exit the node has. taritd also refuses to start while a VM
+  that survived the restart still leaves from an exit removed from the
+  configuration, and names it: its network and every other stays contained
+  and nothing is stopped. Configure the exit again, move the VM to another
+  exit or the default (or hibernate it), then remove the exit.
+  `orch/tests/e2e_exit_recovery.sh` checks this on KVM.
+- Names are 1-32 lower-case letters, digits and `-`. Exits are per node, and
+  requests for a VM on another node get `409`.
+
+### Events: `GET /v1/events`
+
+Every status a tenant's VM takes on this node, in order, each exactly once:
+the store records an event in the same write that changes the status. Use it
+to learn that a VM finished starting, hibernated on its idle timeout, woke on
+a request, or stopped, without polling each VM.
+
+```sh
+api "$TARIT_URL/v1/events?after=0"                          # from the oldest kept
+api "$TARIT_URL/v1/events?after=41&wait_secs=25"            # wait for the next one
+api -H 'Accept: text/event-stream' "$TARIT_URL/v1/events"   # a stream, from now
+```
+
+```json
+{
+  "events": [
+    { "cursor": 42, "type": "vm.status", "vm_id": "uuid", "status": "creating", "at": "..." },
+    { "cursor": 43, "type": "vm.status", "vm_id": "uuid", "status": "running",
+      "previous_status": "creating", "at": "..." }
+  ],
+  "cursor": 43,
+  "truncated": false,
+  "node": "worker-1"
+}
+```
+
+- Read on with `after=<cursor>`. Without `after` the feed starts now;
+  `after=0` starts at the oldest event kept. `vm_id` keeps one VM's events;
+  `limit` is 1-1000 (100).
+- `wait_secs` (at most 30, and 5 s under the request deadline) holds a JSON
+  request until an event arrives.
+- With `Accept: text/event-stream` the response stays open. Each event is an
+  SSE event of type `vm.status` with the cursor as its `id`, so a client that
+  reconnects with `Last-Event-ID` misses nothing. A stream that starts after
+  dropped events first sends one `truncated` event.
+- `previous_status` is absent for the first status the tenant sees. A warm VM
+  appears when the tenant gets it, already `running`.
+- `type` is `vm.status` for now; skip types you do not know.
+- Events are kept for 7 days and at most 1,000,000 per node, and `truncated`
+  says when a cursor is older than that; the SDKs raise `EventsTruncated`
+  rather than carry on past the gap.
+- Each page names its `node`. Cursors belong to that node's feed: pass `node`
+  back with the cursor and another node answers `409` rather than read a
+  different feed. An admin key reads every tenant's
+  VMs. Each node has its own feed, so a VM that moves to another node
+  continues in that node's feed.
+
+### Environment: `/v1/vms/{id}/env`
+
+Variables given to every command started with `POST /v1/vms/{id}/exec` and to
+every PTY and SSH shell. A command's own `env` wins over the VM's.
+
+```json
+PUT /v1/vms/{id}/env
+{ "env": { "CI": "1", "PIP_INDEX_URL": "https://pypi.internal/simple" } }
+```
+
+- `GET` returns them, `PUT` replaces them, `{}` removes them. Set them at
+  create with `env`. A fork gets its source's variables.
+- Commands and shells started afterwards get the new values; running ones keep
+  theirs. Setting them does not wake a hibernated VM.
+- Names are letters, digits and `_`, not starting with a digit. At most 64,
+  and the `export` statements they make, quoting included, total at most
+  3 KiB.
+- taritd keeps them and adds them to each request; nothing is written into
+  the guest. A shell gets them as `export` statements run ahead of it, so a
+  PTY's `shell` and the variables together must fit in 4096 bytes. The older
+  `POST /v1/execute` does not apply them.
+- They are not secret: the guest sees them and the API returns them.
+
+Status codes: `200`, `400`, `401`, `403`, `404`, `409` (the VM runs on another
+node; this request is not forwarded between nodes).
+
+### Labels: `/v1/vms/{id}/labels`
+
+Key/value pairs a caller puts on a VM to find it again, for example the user
+or session it serves.
+
+```sh
+api -X PUT -d '{"labels":{"user":"u-123","session":"s-9"}}' "$TARIT_URL/v1/vms/$VM/labels"
+api "$TARIT_URL/v1/vms?label=user=u-123"                    # VMs with that value
+api "$TARIT_URL/v1/vms?label=user=u-123&label=session"      # all selectors must match
+```
+
+- `GET` returns them, `PUT` replaces them, `{}` removes them; set them at
+  create with `labels`. `GET /v1/vms` and `GET /v1/vms/{id}` include them.
+- A fork gets its source's labels. A deleted VM keeps them in its record until
+  the record is pruned.
+- At most 16. Keys are 1-63 lower-case letters, digits, `.`, `_`, `/` or `-`,
+  starting with a letter or digit; values at most 255 bytes without control
+  characters.
+- They are kept by the node that runs the VM. In a fleet, listings do not
+  include them and a `label` filter is refused with `400`.
+
+### Recordings: `/v1/vms/{id}/recordings`
+
+A record of what was done in a VM through taritd, for audit and replay.
+Off by default; turn it on with `PUT /v1/vms/{id}/recording`
+`{"enabled": true}` or `record: true` at create. A fork inherits the
+setting.
+
+While it is on, each of these becomes one recording:
+
+| `kind` | What | Content |
+| --- | --- | --- |
+| `exec` | A command started with `POST /v1/vms/{id}/exec` | NDJSON: a header with the command, argv, cwd and the names (not values) of its environment variables; `{"t": secs, "stdout": text}` and `"stderr"` lines as output arrives; then `{"t": ..., "exit_code": n}` |
+| `pty` | A PTY or SSH session | asciicast v2: output (`"o"`), resizes (`"r"`), the exit code as a marker (`"m"`), and input (`"i"`) only with `pty_input` |
+| `file` | A write, move, removal or mkdir through `/v1/vms/{id}/files` | One JSON document: operation, path and size. Not the content. |
+
+```sh
+api -X PUT -d '{"enabled":true}' "$TARIT_URL/v1/vms/$VM/recording"
+api "$TARIT_URL/v1/vms/$VM/recordings?kind=pty"            # newest first
+api "$TARIT_URL/v1/vms/$VM/recordings/$REC" > session.cast  # asciinema play session.cast
+```
+
+- Input typed into a shell is recorded only with `{"enabled": true,
+  "pty_input": true}`: it includes what is typed while the terminal does not
+  echo, such as passwords.
+- A background command's recording ends when it starts; its output goes to
+  the guest.
+- What the guest does on its own, outside taritd's API, is not recorded.
+- Each recording is cut at 16 MiB (`truncated`). Recordings are kept for 7
+  days and at most 1,000 per VM, and stay readable after the VM is deleted
+  until they expire. `DELETE /v1/vms/{id}/recordings/{rid}` removes one; if
+  its file cannot be removed the recording stays listed and the request fails
+  with `500`.
+- Recording is best effort: a recording that cannot be written is logged and
+  the operation goes on.
+- Recordings are kept by the node that runs the VM, next to its database.
+  They are text transcripts of what passed through taritd, not screen video.
+
 ### `GET /v1/cluster`
 
 Admin-only. Return cluster capacity and health. In cluster mode, data comes from PostgreSQL `fleet_hosts`. In single-host mode, data comes from the local SQLite host roster.
@@ -1377,11 +1736,22 @@ Status codes: `200`, `401`, `403`, `500`.
 
 ### `GET /v1/usage`
 
-Aggregated per-key usage stats from the primary store, or from the node's local outbox when no fleet database is configured. Admins see every key; a non-admin key sees only its own. Query parameters: `from`, `to` (RFC3339; default last 30 days), and `api_key_id` (admin only).
+Aggregated per-key usage stats from the primary store, or from the node's local outbox when no fleet database is configured. Admins see every key; a non-admin key sees only its own. Query parameters: `from`, `to` (RFC3339; default last 30 days), `api_key_id` (admin only), `group_by` (`key`, the default, or `vm`) and `vm_id` (one VM; implies `group_by=vm`).
+
+Usage belongs to the key that caused it: a VM's runtime to the key that created it, a command to the key that ran it. With `group_by=vm` there is one row per key and VM, each with `vm_id`, so usage can be charged per sandbox. A VM that two keys used, such as one an admin ran a command in, has a row for each key, and the VM's usage is their sum. Every runtime window records the VM's vCPU count and configured memory when it is written, and each row sums them: `vcpu_seconds` and `memory_mib_seconds`, which stay correct after the VM is deleted or its shape changed. Runtime written before shapes were recorded is in `unshaped_runtime_seconds` and not in those sums. Usage is written as each metering window closes, so a running VM's current window is not counted yet.
 
 ```json
 [
   { "api_key_id": "a9842b8c...c385aa", "owner_key": "default", "vm_runtime_seconds": 11.05, "exec_count": 1, "exec_duration_ms": 1 }
+]
+```
+
+`GET /v1/usage?group_by=vm`:
+
+```json
+[
+  { "api_key_id": "a9842b8c...c385aa", "owner_key": "default", "vm_id": "uuid", "vm_runtime_seconds": 8.0, "exec_count": 1, "exec_duration_ms": 1 },
+  { "api_key_id": "a9842b8c...c385aa", "owner_key": "default", "vm_id": "uuid", "vm_runtime_seconds": 3.05, "exec_count": 0, "exec_duration_ms": 0 }
 ]
 ```
 

@@ -100,6 +100,9 @@ struct outcome {
     bool ok;
     uint64_t ok_value;
     bool failed;
+    size_t records;
+    unsigned char record[16384];
+    uint32_t record_len;
     uint32_t error;
     char message[512];
 };
@@ -130,6 +133,13 @@ static void collect(struct session *s, struct outcome *o) {
         case SESSION_FRAME_OK:
             o->ok = true;
             o->ok_value = read_be64(r.payload);
+            break;
+        case SESSION_FRAME_RECORD:
+            /* Keeps the last one; listings are checked by count. */
+            assert(r.len <= sizeof(o->record));
+            memcpy(o->record, r.payload, r.len);
+            o->record_len = r.len;
+            o->records++;
             break;
         case SESSION_FRAME_ERROR:
             o->failed = true;
@@ -327,6 +337,194 @@ static void test_exec_detached(const char *dir) {
     }
     assert(strcmp(text, "finished\n") == 0);
     assert(unlink(log) == 0);
+}
+
+/* The value of the first field with `tag` in the last record, or NULL. */
+static const unsigned char *record_field(const struct outcome *o, uint8_t tag, uint32_t *len) {
+    uint32_t at = 0;
+    while (at + 5U <= o->record_len) {
+        uint32_t field_len = read_be32(o->record + at + 1U);
+        assert(at + 5U + field_len <= o->record_len);
+        if (o->record[at] == tag) {
+            *len = field_len;
+            return o->record + at + 5U;
+        }
+        at += 5U + field_len;
+    }
+    return NULL;
+}
+
+static uint64_t record_u64(const struct outcome *o, uint8_t tag) {
+    uint32_t len = 0;
+    const unsigned char *value = record_field(o, tag, &len);
+    assert(value != NULL);
+    return len == 8U ? read_be64(value) : (uint64_t)read_be32(value);
+}
+
+static void tracked_begin(struct builder *b, uint8_t op, const char *id) {
+    open_begin(b, op);
+    open_text(b, SESSION_FIELD_EXEC_ID, id);
+}
+
+static struct outcome *tracked_start(const char *id, const char *command) {
+    struct builder b;
+    tracked_begin(&b, SESSION_OP_EXEC_START, id);
+    open_text(&b, SESSION_FIELD_COMMAND, command);
+    return run(&b);
+}
+
+static struct outcome *tracked_info(const char *id, uint32_t wait_ms) {
+    struct builder b;
+    tracked_begin(&b, SESSION_OP_EXEC_INFO, id);
+    open_u32(&b, SESSION_FIELD_WAIT_MS, wait_ms);
+    return run(&b);
+}
+
+static struct outcome *tracked_read(const char *id, uint64_t out_offset, uint64_t err_offset,
+                                    uint64_t length, uint32_t wait_ms) {
+    struct builder b;
+    tracked_begin(&b, SESSION_OP_EXEC_READ, id);
+    open_u64(&b, SESSION_FIELD_OFFSET, out_offset);
+    open_u64(&b, SESSION_FIELD_ERR_OFFSET, err_offset);
+    if (length != 0) {
+        open_u64(&b, SESSION_FIELD_LENGTH, length);
+    }
+    open_u32(&b, SESSION_FIELD_WAIT_MS, wait_ms);
+    return run(&b);
+}
+
+static void test_tracked_exec(const char *dir) {
+    char records[PATH_MAX];
+    snprintf(records, sizeof(records), "%s/exec", dir);
+    exec_records_dir = records;
+
+    /* Exit code and both streams are kept after the command ends. */
+    struct outcome *o = tracked_start("one", "echo out; echo err >&2; exit 3");
+    assert(o->started && o->ok && !o->failed && o->pid > 0);
+    o = tracked_info("one", 5000);
+    assert(o->ok && o->records == 1);
+    assert(record_u64(o, SESSION_RECORD_STATE) == EXEC_EXITED);
+    assert(record_u64(o, SESSION_RECORD_EXIT_CODE) == 3);
+    assert(record_u64(o, SESSION_RECORD_STDOUT_END) == 4);
+    assert(record_u64(o, SESSION_RECORD_STDERR_END) == 4);
+    uint32_t len = 0;
+    const unsigned char *command = record_field(o, SESSION_RECORD_COMMAND, &len);
+    assert(command != NULL && len == 30 && memcmp(command, "echo out; echo err >&2; exit 3", 30) == 0);
+    o = tracked_read("one", 0, 0, 0, 0);
+    assert(o->ok && strcmp(o->out, "out\n") == 0 && strcmp(o->err, "err\n") == 0);
+    o = tracked_read("one", 2, 4, 0, 0);
+    assert(o->ok && strcmp(o->out, "t\n") == 0 && o->err_len == 0);
+
+    /* A read waits for output that is not there yet. */
+    uint64_t started = now_ms();
+    o = tracked_start("late", "sleep 0.3; echo late");
+    assert(o->ok);
+    o = tracked_read("late", 0, 0, 0, 5000);
+    assert(o->ok && strcmp(o->out, "late\n") == 0);
+    assert(now_ms() - started >= 250);
+
+    /* A signal reaches the command's process group; a second finds it gone. */
+    o = tracked_start("sleeper", "sleep 30 & sleep 30; wait");
+    assert(o->ok);
+    o = tracked_info("sleeper", 0);
+    assert(record_u64(o, SESSION_RECORD_STATE) == EXEC_RUNNING);
+    struct builder b;
+    tracked_begin(&b, SESSION_OP_EXEC_SIGNAL, "sleeper");
+    open_u32(&b, SESSION_FIELD_SIGNAL, SIGTERM);
+    o = run(&b);
+    assert(o->ok);
+    o = tracked_info("sleeper", 5000);
+    assert(record_u64(o, SESSION_RECORD_STATE) == EXEC_EXITED);
+    assert(record_u64(o, SESSION_RECORD_EXIT_CODE) == 128 + SIGTERM);
+    o = run(&b);
+    assert(o->failed && o->error == (uint32_t)ESRCH);
+
+    /* While a handler holds the record, the monitor neither publishes the
+     * exit nor reaps the command, so its process group id stays taken. */
+    o = tracked_start("held", "sleep 0.3");
+    assert(o->ok);
+    pid_t held_pid = (pid_t)o->pid;
+    int held = lock_exec_record("held");
+    assert(held >= 0);
+    sleep_us(900000);
+    o = tracked_info("held", 0);
+    assert(record_u64(o, SESSION_RECORD_STATE) == EXEC_RUNNING);
+    assert(kill(held_pid, 0) == 0);
+    close(held);
+    o = tracked_info("held", 5000);
+    assert(record_u64(o, SESSION_RECORD_STATE) == EXEC_EXITED);
+    for (int i = 0; i < 100 && kill(held_pid, 0) == 0; i++) {
+        sleep_us(10000);
+    }
+    assert(kill(held_pid, 0) < 0 && errno == ESRCH);
+
+    /* Removing a running command kills its group and drops its record. */
+    o = tracked_start("doomed", "sleep 30");
+    assert(o->ok);
+    pid_t doomed = (pid_t)o->pid;
+    tracked_begin(&b, SESSION_OP_EXEC_REMOVE, "doomed");
+    o = run(&b);
+    assert(o->ok);
+    /* The monitor reaps the killed command just after recording it. */
+    for (int i = 0; i < 100 && kill(-doomed, 0) == 0; i++) {
+        sleep_us(10000);
+    }
+    assert(kill(-doomed, 0) < 0 && errno == ESRCH);
+    o = tracked_info("doomed", 0);
+    assert(o->failed && o->error == (uint32_t)ENOENT);
+
+    /* Output past what a stream keeps is dropped from the front; offsets
+     * stay where they were. */
+    o = tracked_start("big", "head -c 3000000 /dev/zero | tr '\\000' x");
+    assert(o->ok);
+    o = tracked_info("big", 10000);
+    assert(record_u64(o, SESSION_RECORD_STDOUT_END) == 3000000);
+    uint64_t kept_from = record_u64(o, SESSION_RECORD_STDOUT_START);
+    assert(kept_from > 0 && 3000000 - kept_from <= EXEC_OUTPUT_KEEP + SESSION_CHUNK_BYTES);
+    o = tracked_read("big", 0, 0, 100, 0);
+    assert(o->ok && o->out_len == 100 && o->out[0] == 'x');
+
+    /* An argument vector is listed as its arguments. */
+    struct builder argv;
+    tracked_begin(&argv, SESSION_OP_EXEC_START, "argv");
+    open_text(&argv, SESSION_FIELD_ARG, "sh");
+    open_text(&argv, SESSION_FIELD_ARG, "-c");
+    open_text(&argv, SESSION_FIELD_ARG, "true");
+    o = run(&argv);
+    assert(o->ok);
+    o = tracked_info("argv", 5000);
+    const unsigned char *arg = record_field(o, SESSION_RECORD_ARG, &len);
+    assert(arg != NULL && len == 2 && memcmp(arg, "sh", 2) == 0);
+
+    /* Every record is listed. */
+    open_begin(&b, SESSION_OP_EXEC_INFO);
+    o = run(&b);
+    assert(o->ok && o->ok_value == 6 && o->records == 6);
+
+    /* Refusals: a bad or reused id, and a command that cannot start, which
+     * leaves no record behind. */
+    o = tracked_start("../escape", "true");
+    assert(o->failed && o->error == (uint32_t)EINVAL);
+    o = tracked_start("one", "true");
+    assert(o->failed && o->error == (uint32_t)EEXIST);
+    struct builder bad_cwd;
+    tracked_begin(&bad_cwd, SESSION_OP_EXEC_START, "nowhere");
+    open_text(&bad_cwd, SESSION_FIELD_COMMAND, "true");
+    open_text(&bad_cwd, SESSION_FIELD_CWD, "/definitely/not/here");
+    o = run(&bad_cwd);
+    assert(o->failed && o->error == (uint32_t)ENOENT && strstr(o->message, "chdir") != NULL);
+    o = tracked_info("nowhere", 0);
+    assert(o->failed && o->error == (uint32_t)ENOENT);
+
+    /* Clean up. */
+    const char *ids[] = { "one", "late", "sleeper", "held", "big", "argv" };
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        tracked_begin(&b, SESSION_OP_EXEC_REMOVE, ids[i]);
+        o = run(&b);
+        assert(o->ok);
+    }
+    assert(rmdir(records) == 0);
+    exec_records_dir = EXEC_RECORDS_DIR;
 }
 
 static struct outcome *write_file(const char *path, const char *data, uint32_t flags, int mode) {
@@ -589,6 +787,7 @@ int main(void) {
     test_exec_large_output();
     test_exec_detached(dir);
     test_files(dir);
+    test_tracked_exec(dir);
     test_bad_requests();
     assert(rmdir(dir) == 0);
     puts("SESSION_TESTS_OK");

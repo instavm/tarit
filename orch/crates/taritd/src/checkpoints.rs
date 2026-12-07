@@ -17,8 +17,8 @@ use tarit_types::{
 use uuid::Uuid;
 
 use crate::api::{
-    delete_owned_vm, ensure_vm_access, ensure_vm_ancestry_owner, inherit_source_egress,
-    release_vm_quota, reserve_vm_quota, ApiError, AppState, PublicSnapshot,
+    delete_owned_vm, ensure_vm_access, ensure_vm_ancestry_owner, release_vm_quota,
+    reserve_vm_quota, ApiError, AppState, PublicSnapshot,
 };
 use crate::audit;
 use crate::cluster::{self, Owner};
@@ -46,9 +46,19 @@ async fn local_vm(
     identity: &ApiIdentity,
     what: &str,
 ) -> Result<VmRecord, OrchError> {
+    local_vm_with(ops::get_local, state, id, identity, what).await
+}
+
+async fn local_vm_with(
+    lookup: fn(&AppState, Uuid) -> Result<VmRecord, OrchError>,
+    state: &AppState,
+    id: Uuid,
+    identity: &ApiIdentity,
+    what: &str,
+) -> Result<VmRecord, OrchError> {
     match cluster::resolve_owner(state, id).await? {
         Owner::Local => {
-            let vm = ops::get_local(state, id)?;
+            let vm = lookup(state, id)?;
             ensure_vm_access(identity, &vm)?;
             ensure_vm_ancestry_owner(&identity.tenant, &vm)?;
             Ok(vm)
@@ -66,7 +76,14 @@ pub(crate) async fn list_vm_snapshots(
     Extension(identity): Extension<ApiIdentity>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<VmSnapshots>, ApiError> {
-    let vm = local_vm(&state, id, &identity, "its snapshot list").await?;
+    let vm = local_vm_with(
+        ops::get_local_view,
+        &state,
+        id,
+        &identity,
+        "its snapshot list",
+    )
+    .await?;
     let (head_snapshot_id, snapshots) = ops::vm_snapshots_local(&state, &vm)?;
     Ok(Json(VmSnapshots {
         vm_id: id,
@@ -122,6 +139,24 @@ pub(crate) async fn fork_many(
     count: u32,
     keep_snapshot: bool,
 ) -> Result<(StatusCode, Json<ForkVmResponse>), ApiError> {
+    // Dropping the HTTP request must not drop inheritance or rollback.
+    // The durable journal covers crashes even if this task dies with taritd.
+    let state = state.clone();
+    let identity = identity.clone();
+    tokio::spawn(async move {
+        fork_many_owned(&state, &identity, source_id, count, keep_snapshot).await
+    })
+    .await
+    .map_err(|error| OrchError::Internal(format!("batch fork worker: {error}")))?
+}
+
+async fn fork_many_owned(
+    state: &AppState,
+    identity: &ApiIdentity,
+    source_id: Uuid,
+    count: u32,
+    keep_snapshot: bool,
+) -> Result<(StatusCode, Json<ForkVmResponse>), ApiError> {
     let source = local_vm(state, source_id, identity, "a fork of several children").await?;
     if source.status != VmStatus::Running {
         return Err(OrchError::Conflict(format!(
@@ -145,10 +180,24 @@ pub(crate) async fn fork_many(
             }
         }
     }
+    // The children have the source's exit before they restore; prepared
+    // once admitted, and undone for any child the fork did not make.
+    let result = match result {
+        Ok(()) => match source.owner_key.as_deref() {
+            Some(owner) => {
+                crate::egress_exits::prepare_children(state, source.id, owner, &children)
+            }
+            None => Ok(()),
+        },
+        Err(error) => Err(error),
+    };
     let result = match result {
         Ok(()) => fork_many_reserved(state, identity, &source, &children, keep_snapshot).await,
         Err(error) => Err(error),
     };
+    if result.is_err() {
+        crate::egress_exits::forget_children(state, &children);
+    }
     for child in reserved {
         if let Err(error) = release_vm_quota(state, identity, child).await {
             tracing::warn!(vm = %child, tenant = %identity.tenant, %error,
@@ -198,9 +247,37 @@ async fn fork_many_reserved(
     // A user snapshot rather than a fork's private capture: it can back any
     // number of restores, each of which copies the disk and maps the memory
     // image privately.
-    let snapshot = ops::snapshot_local_named(state, source.id, &identity.tenant, None)
-        .await?
-        .snapshot;
+    let capture_id = Uuid::new_v4();
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .begin_batch_fork(
+            children,
+            tarit_types::Timestamp::now(),
+            capture_id,
+            &identity.tenant,
+        )
+        .map_err(crate::api::store_err)?;
+    let snapshot = match ops::snapshot_local_named_with_id(
+        state,
+        source.id,
+        &identity.tenant,
+        None,
+        Some(capture_id),
+    )
+    .await
+    {
+        Ok(node) => node.snapshot,
+        Err(error) => {
+            // Capture may have failed after writing metadata. Retain its
+            // journal if we cannot confirm removal.
+            if discard_fork_snapshot(state, &identity.tenant, capture_id).await {
+                let _ = clear_batch_fork(state, children, capture_id);
+            }
+            return Err(error);
+        }
+    };
     let restored = futures_util::future::join_all(children.iter().map(|&child| {
         ops::restore_local(
             state,
@@ -220,54 +297,86 @@ async fn fork_many_reserved(
         }
     }
     if failure.is_none() {
-        // A fork can reach exactly what its source could.
+        batch_fork_restored_failpoint(&vms).await;
+        // A child is its source's copy in everything the source has, or the
+        // fork fails and no child is left: the same rule as a single fork.
         for vm in &vms {
-            if let Err(error) = inherit_source_egress(state, identity, source.id, vm.id).await {
+            if let Err(error) =
+                crate::api::inherit_fork_bindings(state, identity, source, true, vm.id).await
+            {
                 failure = Some(error);
                 break;
             }
         }
     }
+    // Delete a temporary capture before committing the fork. As before, if
+    // it cannot be removed, a successful fork returns its snapshot id.
+    let kept = keep_snapshot
+        || failure.is_some()
+        || !discard_fork_snapshot(state, &identity.tenant, snapshot.snapshot_id).await;
+    if failure.is_none() {
+        failure = clear_batch_fork(state, children, snapshot.snapshot_id).err();
+    }
     if let Some(error) = failure {
-        for vm in &vms {
-            if let Err(cleanup) = delete_owned_vm(state, identity, vm.id).await {
-                tracing::error!(vm = %vm.id, source = %source.id, %cleanup,
-                    "failed to remove a child of a fork that did not complete");
+        let mut cleanup_complete = true;
+        for &child in children {
+            if crate::egress_exits::is_live_here(state, child) {
+                if let Err(cleanup) = delete_owned_vm(state, identity, child).await {
+                    tracing::error!(vm = %child, source = %source.id, %cleanup,
+                        "failed to remove a child of a fork that did not complete");
+                    cleanup_complete = false;
+                    continue;
+                }
             }
+            ops::log_clear_pending_setup(state, child);
         }
-        discard_fork_snapshot(state, &snapshot).await;
+        if cleanup_complete
+            && discard_fork_snapshot(state, &identity.tenant, snapshot.snapshot_id).await
+        {
+            let _ = clear_batch_fork(state, children, snapshot.snapshot_id);
+        }
         return Err(error);
     }
-    if let Some(source_owner) = source.owner_key.as_deref() {
-        for vm in &vms {
-            if let Err(error) = crate::idle::inherit_idle_timeout(
-                state,
-                source.id,
-                source_owner,
-                vm.id,
-                &identity.tenant,
-            ) {
-                tracing::warn!(vm = %vm.id, %error,
-                    "fork child did not inherit its source's idle timeout");
-            }
-        }
-    }
-    // Each child holds what it needs of the snapshot open, so the snapshot
-    // can go once they run. Deleting it moves the children, and the source,
-    // back to the snapshot the source descended from.
-    let kept = keep_snapshot || !discard_fork_snapshot(state, &snapshot).await;
     Ok((vms, kept.then_some(snapshot.snapshot_id)))
 }
 
-/// Whether the snapshot was deleted.
-async fn discard_fork_snapshot(state: &AppState, snapshot: &tarit_store::SnapshotRecord) -> bool {
-    match ops::delete_snapshot_local(state, snapshot.owner_key.as_deref(), snapshot.snapshot_id)
-        .await
+fn clear_batch_fork(
+    state: &AppState,
+    children: &[Uuid],
+    snapshot_id: Uuid,
+) -> Result<(), OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .finish_batch_fork(children, snapshot_id)
+        .map_err(crate::api::store_err)
+}
+
+#[cfg(feature = "test-failpoints")]
+async fn batch_fork_restored_failpoint(vms: &[VmRecord]) {
+    if let Some(ms) = std::env::var("TARIT_TEST_BATCH_FORK_PAUSE_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|ms| *ms != 0)
     {
-        Ok(()) => true,
+        tracing::info!(
+            children = vms.len(),
+            "test batch fork paused before inheritance"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
+#[cfg(not(feature = "test-failpoints"))]
+async fn batch_fork_restored_failpoint(_vms: &[VmRecord]) {}
+
+/// Whether the snapshot was deleted.
+async fn discard_fork_snapshot(state: &AppState, owner: &str, id: Uuid) -> bool {
+    match ops::delete_snapshot_local(state, Some(owner), id).await {
+        Ok(()) | Err(OrchError::NotFound(_)) => true,
         Err(error) => {
-            tracing::warn!(snapshot_id = %snapshot.snapshot_id, %error,
-                "fork snapshot was not deleted; it remains listed");
+            tracing::warn!(snapshot = %id, %error, "fork snapshot was not deleted; it remains listed");
             false
         }
     }

@@ -15,7 +15,7 @@ const children = await sbx.forkMany(4);
 await sbx.delete();
 ```
 
-`Sandbox` is one object per VM: commands (`run`, `stream`, `spawn`), `files`,
+`Sandbox` is one object per VM: commands (`run`, `stream`, `start`, `spawn`), `files`,
 checkpoints and rollback, forks, hibernation and egress. The lower-level client
 remains available:
 

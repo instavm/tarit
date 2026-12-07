@@ -221,7 +221,7 @@ pub(crate) fn domain_rules(declared: &[String]) -> Vec<DomainRule> {
 /// link-local or otherwise special address, whatever its DNS zone answers:
 /// whoever controls the zone must not be able to point a sandbox at the
 /// host's own networks. Those are allowed by CIDR, deliberately.
-fn is_public(address: Ipv4Addr) -> bool {
+pub(crate) fn is_public(address: Ipv4Addr) -> bool {
     let [a, b, c, _] = address.octets();
     !(address.is_private()
         || address.is_loopback()
@@ -633,7 +633,7 @@ pub(crate) async fn get_resolved_egress(
     use crate::cluster::Owner;
     let vm =
         match crate::cluster::resolve_owner(&state, id).await? {
-            Owner::Local => crate::ops::get_local(&state, id)?,
+            Owner::Local => crate::ops::get_local_view(&state, id)?,
             Owner::Remote(_) => return Err(OrchError::Conflict(
                 "this VM runs on another node, and its resolved egress policy is not forwarded \
                  between nodes yet; send the request to the node that owns it"
