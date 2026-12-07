@@ -565,6 +565,62 @@ enum Cmd {
     #[command(alias = "info")]
     Status,
 
+    /// Move the running VM to another VMM process on this host, which waits
+    /// with `migrate-in` at the same socket path (via the API).
+    MigrateOut {
+        /// Socket the destination listens on.
+        #[arg(long, value_name = "PATH")]
+        to: String,
+        /// Stop pre-copy once the rest fits this blackout estimate.
+        #[arg(long, value_name = "MICROS")]
+        target_downtime_us: Option<u64>,
+        #[arg(long)]
+        max_rounds: Option<u32>,
+        /// Pre-copy budget before the final stop is forced.
+        #[arg(long, value_name = "SECS")]
+        timeout_secs: Option<u64>,
+        /// Refuse a move when the estimated pause exceeds this (default 50 ms).
+        #[arg(long, value_name = "MICROS")]
+        max_downtime_us: Option<u64>,
+    },
+
+    /// Settle a VM whose migration ended with an unknown outcome, once you
+    /// know whether the destination runs it (via the API).
+    ResolveMigration {
+        /// The destination does not run the VM: resume it here.
+        #[arg(
+            long,
+            conflicts_with = "stop_here",
+            required_unless_present = "stop_here"
+        )]
+        keep_here: bool,
+        /// The destination runs the VM: stop it here.
+        #[arg(long)]
+        stop_here: bool,
+        /// What `fence-migration` on the destination printed; required with
+        /// --keep-here.
+        #[arg(long, requires = "keep_here")]
+        proof: Option<String>,
+    },
+
+    /// On a migration destination: make sure a migration never starts here
+    /// and print the proof its source needs to resume in place (via the API).
+    FenceMigration {
+        #[arg(long)]
+        id: u64,
+    },
+
+    /// Wait for a VM migrating from another VMM process on this host and run
+    /// it in this one, which must have no VM (via the API).
+    MigrateIn {
+        /// Socket to listen on; it must not exist.
+        #[arg(long, value_name = "PATH")]
+        at: String,
+        /// How long to wait for the source.
+        #[arg(long, value_name = "MS")]
+        accept_timeout_ms: Option<u64>,
+    },
+
     /// Get or update the virtio-balloon target (via the API).
     Balloon {
         /// New balloon target in MiB. Omit to query current target/actual size.
@@ -773,6 +829,42 @@ fn main() -> Result<()> {
         Cmd::Suspend => api_request(&cli.socket, &vmm_api::types::ApiRequest::Suspend),
         Cmd::Resume => api_request(&cli.socket, &vmm_api::types::ApiRequest::Resume),
         Cmd::Status => api_request(&cli.socket, &vmm_api::types::ApiRequest::Status),
+        Cmd::MigrateOut {
+            to,
+            target_downtime_us,
+            max_rounds,
+            timeout_secs,
+            max_downtime_us,
+        } => api_request(
+            &cli.socket,
+            &vmm_api::types::ApiRequest::MigrateOut {
+                socket: to,
+                target_downtime_us,
+                max_rounds,
+                timeout_secs,
+                max_downtime_us,
+            },
+        ),
+        Cmd::ResolveMigration {
+            keep_here, proof, ..
+        } => api_request(
+            &cli.socket,
+            &vmm_api::types::ApiRequest::ResolveMigration { keep_here, proof },
+        ),
+        Cmd::FenceMigration { id } => api_request(
+            &cli.socket,
+            &vmm_api::types::ApiRequest::FenceMigration { migration_id: id },
+        ),
+        Cmd::MigrateIn {
+            at,
+            accept_timeout_ms,
+        } => api_request(
+            &cli.socket,
+            &vmm_api::types::ApiRequest::MigrateIn {
+                socket: at,
+                accept_timeout_ms,
+            },
+        ),
         Cmd::Balloon { target } => api_request(
             &cli.socket,
             &target.map_or(vmm_api::types::ApiRequest::Balloon, |target_mib| {

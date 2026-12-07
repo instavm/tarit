@@ -1137,6 +1137,16 @@ pub struct VcpuFullState {
     pub msrs: Vec<(u32, u64)>,
 }
 
+/// `msrs` with the TSC moved forward by `cycles`.
+fn advance_tsc(msrs: &[(u32, u64)], cycles: u64) -> Vec<(u32, u64)> {
+    msrs.iter()
+        .map(|&(index, value)| match index {
+            MSR_IA32_TSC => (index, value.wrapping_add(cycles)),
+            _ => (index, value),
+        })
+        .collect()
+}
+
 /// Architectural MSRs required for the Linux configuration Tarit exposes.
 ///
 /// Architectural MSRs come from this fixed baseline. KVM paravirtual MSRs are
@@ -1298,6 +1308,17 @@ pub fn capture_vcpu_full_state(vcpu: &VcpuFd) -> Result<VcpuFullState> {
 
 /// Re-apply a captured vCPU state. Call after KVM_SET_CPUID2 on a fresh vCPU.
 pub fn restore_vcpu_full_state(vcpu: &VcpuFd, s: &VcpuFullState) -> Result<()> {
+    restore_vcpu_full_state_advanced(vcpu, s, 0)
+}
+
+/// [`restore_vcpu_full_state`] with the TSC moved forward by `tsc_cycles`:
+/// the time a live migration held the guest stopped. Every vCPU of a VM must
+/// get the same `tsc_cycles`, so their TSCs stay in step.
+pub fn restore_vcpu_full_state_advanced(
+    vcpu: &VcpuFd,
+    s: &VcpuFullState,
+    tsc_cycles: u64,
+) -> Result<()> {
     // A guest captured in x2APIC mode cannot run where x2APIC is masked.
     if s.sregs.apic_base & APIC_BASE_X2APIC_ENABLE != 0 && !x2apic_offered() {
         return Err(VmmError::Snapshot(
@@ -1324,7 +1345,7 @@ pub fn restore_vcpu_full_state(vcpu: &VcpuFd, s: &VcpuFullState) -> Result<()> {
         .map_err(|e| VmmError::Kvm(format!("KVM_SET_XCRS: {e}")))?;
     vcpu.set_lapic(&s.lapic)
         .map_err(|e| VmmError::Kvm(format!("KVM_SET_LAPIC: {e}")))?;
-    restore_msrs(vcpu, &s.msrs)?;
+    restore_msrs(vcpu, &advance_tsc(&s.msrs, tsc_cycles))?;
     vcpu.set_vcpu_events(&s.vcpu_events)
         .map_err(|e| VmmError::Kvm(format!("KVM_SET_VCPU_EVENTS: {e}")))?;
     Ok(())
@@ -1333,6 +1354,28 @@ pub fn restore_vcpu_full_state(vcpu: &VcpuFd, s: &VcpuFullState) -> Result<()> {
 #[cfg(test)]
 mod snapshot_msr_tests {
     use super::*;
+
+    #[test]
+    fn a_migration_moves_only_the_tsc_forward_and_wraps() {
+        let msrs = [
+            (MSR_IA32_TSC, 1_000),
+            (MSR_IA32_TSC_DEADLINE, 5_000),
+            (0x0000_0174, 7),
+        ];
+        assert_eq!(
+            advance_tsc(&msrs, 250),
+            vec![
+                (MSR_IA32_TSC, 1_250),
+                (MSR_IA32_TSC_DEADLINE, 5_000),
+                (0x0000_0174, 7)
+            ]
+        );
+        assert_eq!(advance_tsc(&msrs, 0), msrs.to_vec());
+        assert_eq!(
+            advance_tsc(&[(MSR_IA32_TSC, u64::MAX)], 2),
+            vec![(MSR_IA32_TSC, 1)]
+        );
+    }
 
     #[test]
     fn selection_includes_supported_full_kvm_custom_range() {
