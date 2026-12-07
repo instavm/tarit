@@ -35,6 +35,13 @@ jobs:
               assert fcntl.ioctl(kvm, 0xAE00, 0) == 12
               os.close(fcntl.ioctl(kvm, 0xAE01, 0))
           PY
+      - name: Install the crash-test runner's networking tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends conntrack nftables
+          command -v conntrack
+          sudo conntrack -L >/dev/null
+          sudo nft list tables >/dev/null
       - name: Build release VMM
         working-directory: vmm
         run: cargo build --release --locked -p vmm --features boot
