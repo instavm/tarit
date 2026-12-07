@@ -145,6 +145,137 @@ components:
         error:
           type: string
           description: Why the last lookup of the host name failed. Addresses from earlier lookups stay allowed until they expire.
+    PutSecretRequest:
+      type: object
+      additionalProperties: false
+      required: [value, hosts]
+      properties:
+        value:
+          type: string
+          minLength: 1
+          maxLength: 8192
+          writeOnly: true
+          description: The secret, printable ASCII. No response ever contains it.
+        hosts:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            type: string
+          description: |
+            The only host names the secret is sent to, over HTTPS on port 443: DNS names without
+            scheme, port or wildcard.
+          example: [api.openai.com]
+        header:
+          type: string
+          description: |
+            The request header that carries the secret; `Authorization` when absent. Hop-by-hop and
+            framing headers are refused.
+          example: x-api-key
+        format:
+          type: string
+          maxLength: 256
+          description: |
+            The header value, with exactly one `{value}` where the secret goes. When absent,
+            `Bearer {value}` for `Authorization` and `{value}` for any other header.
+          example: "token {value}"
+    SecretInfo:
+      type: object
+      required: [name, version, hosts, header, format, created_at, updated_at]
+      description: A stored secret, without its value.
+      properties:
+        name:
+          type: string
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Starts at 1 and goes up with every replacement.
+        hosts:
+          type: array
+          items:
+            type: string
+        header:
+          type: string
+          description: Lower-cased.
+        format:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SecretList:
+      type: object
+      required: [secrets]
+      properties:
+        secrets:
+          type: array
+          items:
+            $ref: "#/components/schemas/SecretInfo"
+    VmSecrets:
+      type: object
+      additionalProperties: false
+      required: [secrets]
+      properties:
+        secrets:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+          description: Names of the tenant's secrets the egress proxy adds to this VM's HTTPS requests.
+    VmEvent:
+      type: object
+      required: [cursor, type, vm_id, status, at]
+      properties:
+        cursor:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Position in this node's feed. Pass it as `after` to read on from here.
+        type:
+          type: string
+          description: "`vm.status`. Other types may be added; skip the ones you do not know."
+          example: vm.status
+        vm_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [creating, running, paused, suspended, hibernated, stopped, error]
+        previous_status:
+          type: string
+          enum: [creating, running, paused, suspended, hibernated, stopped, error]
+          description: The status before. Absent for the first status the tenant sees.
+        at:
+          type: string
+          format: date-time
+    VmEventPage:
+      type: object
+      required: [events, cursor, truncated, node]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/VmEvent"
+        cursor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Where to read on from: the last event's cursor, or, past dropped events with none after
+            them, the cursor before the oldest kept, or else the one given.
+        truncated:
+          type: boolean
+          description: |
+            Events after the given cursor were dropped by retention before they were read; the page
+            starts at the oldest event kept. A reader that keeps state from the feed must rebuild it.
+        node:
+          type: string
+          description: |
+            The node whose feed this is. Cursors belong to one node's feed; pass this back as `node`
+            and any other node refuses the request with `409` instead of reading the wrong feed.
     ResolvedEgressPolicy:
       type: object
       additionalProperties: false
@@ -205,6 +336,26 @@ components:
         updated_at:
           type: string
           format: date-time
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+          description: The VM's labels. Absent when it has none.
+    VmLabels:
+      type: object
+      additionalProperties: false
+      required: [labels]
+      properties:
+        labels:
+          type: object
+          maxProperties: 16
+          additionalProperties:
+            type: string
+            maxLength: 255
+          description: |
+            Keys are 1-63 lower-case letters, digits, `.`, `_`, `/` or `-`, starting with a letter or
+            digit. Values are at most 255 bytes without control characters.
+          example: { "user": "u-123", "session": "s-9" }
     BalloonTargetRequest:
       type: object
       additionalProperties: false
@@ -283,6 +434,122 @@ components:
           minimum: 5
           maximum: 2592000
           description: Hibernate the VM once nothing has used it for this many seconds; it wakes on the next request. Never, when absent. See `PUT /v1/vms/{id}/idle-policy`.
+        secrets:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+          description: |
+            Names of the tenant's secrets the egress proxy adds to the VM's HTTPS requests, as with
+            `PUT /v1/vms/{id}/secrets`. The create fails, and leaves no VM, if they cannot be bound.
+            Secrets are kept per node, so a create with secrets is never placed on another node:
+            it gets `429` when this one is full and `409` when its volumes are on another host.
+        egress_exit:
+          type: string
+          description: The named egress exit the VM's traffic leaves from, as with `PUT /v1/vms/{id}/egress-exit`.
+        env:
+          type: object
+          additionalProperties:
+            type: string
+          description: Environment variables for every command and shell in the VM, as with `PUT /v1/vms/{id}/env`.
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+          description: Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`.
+        record:
+          type: boolean
+          default: false
+          description: Record the VM's commands, shells and file operations, as with `PUT /v1/vms/{id}/recording`.
+    VmEgressExit:
+      type: object
+      additionalProperties: false
+      required: [exit]
+      properties:
+        exit:
+          type: [string, "null"]
+          description: A name from `GET /v1/egress-exits`, or `null` for the node's default address.
+    EgressExit:
+      type: object
+      required: [name, address]
+      properties:
+        name:
+          type: string
+        address:
+          type: string
+          format: ipv4
+          description: The source address traffic through this exit has.
+    EgressExitList:
+      type: object
+      required: [exits]
+      properties:
+        exits:
+          type: array
+          items:
+            $ref: "#/components/schemas/EgressExit"
+    VmEnv:
+      type: object
+      additionalProperties: false
+      required: [env]
+      properties:
+        env:
+          type: object
+          maxProperties: 64
+          additionalProperties:
+            type: string
+          description: |
+            Names are letters, digits and `_`, not starting with a digit. The `export` statements they
+            make, quoting included, total at most 3 KiB.
+          example: { "CI": "1", "NODE_EXTRA_CA_CERTS": "/etc/tarit/egress-ca.pem" }
+    RecordingPolicy:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+        pty_input:
+          type: boolean
+          default: false
+          description: |
+            Record what is typed into PTY and SSH sessions too. Off unless asked for: input includes
+            what is typed while the terminal does not echo, such as passwords. Needs `enabled`.
+    RecordingInfo:
+      type: object
+      required: [id, kind, summary, started_at, bytes, truncated]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum: [exec, pty, file]
+        summary:
+          type: string
+          description: The command, shell or file operation, cut to 256 characters.
+        started_at:
+          type: string
+          format: date-time
+        ended_at:
+          type: string
+          format: date-time
+          description: Absent while the recording is still being written.
+        bytes:
+          type: integer
+          format: int64
+        truncated:
+          type: boolean
+          description: |
+            The recording stops early: content past the 16 MiB limit was dropped, or the node could
+            not write it in full (then `bytes` is what reached its disk).
+    RecordingList:
+      type: object
+      required: [recordings]
+      properties:
+        recordings:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecordingInfo"
     VmVolumeAttachmentRequest:
       type: object
       additionalProperties: false
@@ -294,6 +561,18 @@ components:
         mode:
           type: string
           enum: [read_only, read_write]
+        mount_path:
+          type: string
+          description: |
+            Mount the volume at this absolute path in the guest once the VM runs (read-only for a
+            `read_only` attachment). The create fails, and leaves no VM, if the mount fails.
+          example: /workspace
+        format:
+          type: string
+          enum: [ext4]
+          description: |
+            With `mount_path`, make this filesystem first when `blkid` finds none on the volume, as on
+            a new volume. A volume that has one is mounted as it is. Needs `read_write`.
     VolumeCapabilities:
       type: object
       additionalProperties: false
@@ -335,7 +614,7 @@ components:
           minimum: 1048576
         status:
           type: string
-          enum: [creating, available, deleting, error]
+          enum: [creating, available, copying, deleting, error]
         capabilities:
           $ref: "#/components/schemas/VolumeCapabilities"
         region:
@@ -435,6 +714,17 @@ components:
           type: string
           enum: [local_block, nfs_v4_1_block]
           default: local_block
+        source_volume_id:
+          type: string
+          format: uuid
+          description: |
+            Start as a copy of this volume of the same tenant and provider, for a provider whose
+            `clones` capability is true. `size_bytes` must be the source's size. The source must be
+            `available` with no VM attached; for the whole copy it is `copying`, which no VM can attach
+            and no request can delete, so the copy is of one instant. Refused with `409` while it is
+            attached or being copied. A `local_block` source is copied by the host that holds it;
+            another host answers `409`. Retrying with the same `id` is safe: concurrent copies into one
+            volume publish one complete copy.
     RestoreRequest:
       type: object
       required: [snapshot_id]
@@ -678,10 +968,13 @@ components:
         background:
           type: boolean
           default: false
-          description: Start the command and return once it is running, without waiting for it. It keeps running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be streamed.
+          description: |
+            Start the command and return once it is running, without waiting for it. It keeps running after the request ends and is not subject to `timeout_ms`. Takes no standard input and cannot be streamed.
+
+            The response carries an `exec_id`. Use it with `/v1/vms/{id}/exec/{exec_id}` to wait for the command, read its exit code and output, signal it or remove it. The guest keeps that record, so it is still there after the VM hibernates and wakes, and a fork of the VM gets a copy.
         log_path:
           type: string
-          description: Absolute path a background command's output is appended to. Discarded when absent. Only with `background`.
+          description: Absolute path a background command's output is also appended to. Only with `background`.
         stream:
           type: boolean
           default: false
@@ -711,6 +1004,95 @@ components:
         timed_out:
           type: boolean
           description: The command ran past `timeout_ms` and was killed. Output it produced before that is still returned.
+        exec_id:
+          type: [string, "null"]
+          description: Id of a background command, for `/v1/vms/{id}/exec/{exec_id}`. `null` for a command that ran to completion, and for a background command in a VM whose guest agent predates tracked commands.
+    ExecInfo:
+      type: object
+      required: [exec_id, pid, status, exit_code, started_at, ended_at, command, argv, stdout_bytes, stderr_bytes]
+      properties:
+        exec_id:
+          type: string
+        pid:
+          type: integer
+          description: Process id in the guest. The command leads its own process group, which has the same id.
+        status:
+          type: string
+          enum: [running, exited, lost]
+          description: "`lost` means the guest process that watched the command died without recording how it ended, for example at the hands of the guest's OOM killer."
+        exit_code:
+          type: [integer, "null"]
+          description: Exit status, or 128 plus the signal number if a signal ended it. `null` until the command has exited.
+        started_at:
+          type: string
+          format: date-time
+          description: Start time by the guest's clock.
+        ended_at:
+          type: [string, "null"]
+          format: date-time
+        command:
+          type: [string, "null"]
+          description: The command line, cut to 4096 bytes. `null` when the command was given as `argv`.
+        argv:
+          type: [array, "null"]
+          items:
+            type: string
+          description: The argument vector, as far as its first 4096 bytes go. `null` when the command was given as `command`.
+        stdout_bytes:
+          type: integer
+          format: int64
+          description: Bytes written to standard output so far, including bytes no longer kept.
+        stderr_bytes:
+          type: integer
+          format: int64
+    ExecList:
+      type: object
+      required: [commands]
+      properties:
+        commands:
+          type: array
+          description: Oldest first.
+          items:
+            $ref: "#/components/schemas/ExecInfo"
+    ExecOutput:
+      type: object
+      required: [exec, stdout, stderr, stdout_offset, stdout_next_offset, stderr_offset, stderr_next_offset, complete]
+      properties:
+        exec:
+          $ref: "#/components/schemas/ExecInfo"
+        stdout:
+          type: string
+          description: Standard output from `stdout_offset`, with bytes that are not UTF-8 replaced by U+FFFD. While the command runs, a character cut at the end is left for the next read.
+        stderr:
+          type: string
+        stdout_offset:
+          type: integer
+          format: int64
+          description: Byte offset where `stdout` starts. Later than the offset asked for when those bytes were already dropped; each stream keeps its newest 1 MiB.
+        stdout_next_offset:
+          type: integer
+          format: int64
+          description: The `stdout_offset` to ask for next.
+        stderr_offset:
+          type: integer
+          format: int64
+        stderr_next_offset:
+          type: integer
+          format: int64
+        complete:
+          type: boolean
+          description: The command has ended and this response reaches the end of both streams.
+    ExecKillRequest:
+      type: object
+      properties:
+        signal:
+          description: Signal to send to the command's process group, as a number or a name such as `TERM`. Defaults to `KILL`.
+          oneOf:
+            - type: integer
+              minimum: 1
+              maximum: 64
+            - type: string
+              enum: [HUP, INT, QUIT, KILL, USR1, USR2, TERM, CONT, STOP]
     FileEntry:
       type: object
       required: [name, type, size, mode, uid, gid]
@@ -814,14 +1196,27 @@ components:
           format: date-time
     UsageSummary:
       type: object
-      required: [api_key_id, owner_key, vm_runtime_seconds, exec_count, exec_duration_ms]
+      required: [api_key_id, owner_key, vm_runtime_seconds, vcpu_seconds, memory_mib_seconds, unshaped_runtime_seconds, exec_count, exec_duration_ms]
       properties:
         api_key_id:
           type: string
         owner_key:
           type: string
+        vm_id:
+          type: string
+          format: uuid
+          description: The VM, when usage is grouped per VM.
         vm_runtime_seconds:
           type: number
+        vcpu_seconds:
+          type: number
+          description: Runtime seconds times the VM's vCPU count, from the shape each runtime window recorded.
+        memory_mib_seconds:
+          type: number
+          description: Runtime seconds times the VM's configured memory in MiB, likewise.
+        unshaped_runtime_seconds:
+          type: number
+          description: Runtime from windows written before shapes were recorded; not in the two sums above.
         exec_count:
           type: integer
         exec_duration_ms:
@@ -844,7 +1239,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, signal_exec, remove_exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon, put_secret, delete_secret, set_vm_secrets, set_egress_exit, set_vm_env, set_vm_labels, set_vm_recording, delete_recording]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -1139,7 +1534,20 @@ paths:
     get:
       operationId: listVms
       summary: List sandboxes
-      description: User keys list their tenant's live or recoverable VMs; admin keys list all such records. Successfully deleted VMs are not returned.
+      description: |
+        User keys list their tenant's live or recoverable VMs; admin keys list all such records.
+        Successfully deleted VMs are not returned. `label` keeps the VMs that carry a label; given more
+        than once, all must match. In a fleet, every node lists and filters by the same labels.
+      parameters:
+        - name: label
+          in: query
+          description: "`key=value` for that value, or `key` for any value."
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
       responses:
         "200":
           description: VM list
@@ -1216,7 +1624,13 @@ paths:
     delete:
       operationId: deleteVm
       summary: Stop and remove sandbox
-      description: User keys can delete only their tenant's VMs; admin keys can delete any VM.
+      description: |
+        User keys can delete only their tenant's VMs; admin keys can delete any VM.
+
+        With `checkpoint=true` the VM is checkpointed first, as with `POST /v1/vms/{id}/snapshot`
+        and the name `before delete`, and the response carries the checkpoint, from which
+        `POST /v1/restore` starts a new VM. If the checkpoint fails the VM is not deleted. Only the
+        VM's own tenant may ask for one, and only on the node that runs the VM.
       parameters:
         - name: id
           in: path
@@ -1224,7 +1638,32 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: checkpoint
+          in: query
+          schema:
+            type: boolean
+            default: false
       responses:
+        "200":
+          description: Checkpointed, then stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [checkpoint]
+                properties:
+                  checkpoint:
+                    type: object
+                    required: [snapshot_id]
+                    properties:
+                      snapshot_id:
+                        type: string
+                        format: uuid
+                      parent_snapshot_id:
+                        type: string
+                        format: uuid
+                      name:
+                        type: string
         "204":
           description: Stopped
         "401":
@@ -1233,6 +1672,8 @@ paths:
           description: VM belongs to a different tenant
         "404":
           description: VM not found
+        "409":
+          description: A checkpoint was asked for a VM that runs on another node, or the VM cannot be checkpointed now
   /v1/vms/{id}/status:
     get:
       operationId: getVmStatus
@@ -1471,7 +1912,215 @@ paths:
         "422":
           description: The image's guest agent predates this API
         "429":
-          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32)
+          description: The VM already serves its limit of concurrent commands and file transfers (`TARIT_AGENT_SESSIONS_PER_VM`, default 32), or a background command would exceed the 256 records the guest keeps
+    get:
+      operationId: listVmExecs
+      summary: List background commands
+      description: Every background command the guest still keeps a record of, oldest first. The guest keeps every running command and the 64 most recently finished ones. A hibernated VM is woken first.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The commands
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecList"
+        "404":
+          description: VM not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
+  /v1/vms/{id}/exec/{exec_id}:
+    get:
+      operationId: getVmExec
+      summary: Get a background command
+      description: The command's status and exit code. With `wait_ms`, the answer comes once the command ends or the wait is over, whichever is first.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: exec_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: wait_ms
+          in: query
+          description: Wait up to this long for the command to end. The wait also stops 5 seconds before the server's API request deadline.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 60000
+            default: 0
+      responses:
+        "200":
+          description: The command
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecInfo"
+        "400":
+          description: "`wait_ms` is out of range"
+        "404":
+          description: VM or command not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
+    delete:
+      operationId: deleteVmExec
+      summary: Remove a background command
+      description: Kills the command's process group if it still runs, then removes its record and output.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: exec_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Removed
+        "404":
+          description: VM or command not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
+  /v1/vms/{id}/exec/{exec_id}/output:
+    get:
+      operationId: getVmExecOutput
+      summary: Read a background command's output
+      description: |
+        Standard output and standard error from the given byte offsets, with the command's status. Pass the returned `*_next_offset` values to the next call to read on from where this one ended; with `wait_ms`, a call waits for output past the offsets or for the command to end. Stop when `complete` is true.
+
+        Each stream keeps its newest 1 MiB. When the bytes at an offset have been dropped, the response starts at the oldest byte still kept and says so in `*_offset`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: exec_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: stdout_offset
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: stderr_offset
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: max_bytes
+          in: query
+          description: Most bytes of each stream to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 4194304
+            default: 1048576
+        - name: wait_ms
+          in: query
+          description: Wait up to this long for output past the offsets, or for the command to end. The wait also stops 5 seconds before the server's API request deadline.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 60000
+            default: 0
+      responses:
+        "200":
+          description: The output
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecOutput"
+        "400":
+          description: "`max_bytes` or `wait_ms` is out of range"
+        "404":
+          description: VM or command not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
+  /v1/vms/{id}/exec/{exec_id}/kill:
+    post:
+      operationId: killVmExec
+      summary: Signal a background command
+      description: Sends a signal, `KILL` unless the body names another, to the command's process group. The body may be left out.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: exec_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecKillRequest"
+      responses:
+        "204":
+          description: The signal was sent
+        "400":
+          description: Unknown signal
+        "404":
+          description: VM or command not found
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
+        "409":
+          description: The command has already ended, the VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+        "422":
+          description: The image's guest agent predates tracked commands
   /v1/vms/{id}/files:
     get:
       operationId: readVmFile
@@ -2667,6 +3316,635 @@ paths:
           description: VM not found
         "409":
           description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/egress-exits:
+    get:
+      operationId: listEgressExits
+      summary: List the node's named egress exits
+      description: |
+        The source addresses the operator gave this node (`TARIT_EGRESS_EXITS`). A VM on an exit sends
+        its traffic from that address, so a third party can allowlist it. Empty when none are set.
+      responses:
+        "200":
+          description: The node's exits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EgressExitList"
+        "401":
+          description: Missing or invalid API key
+  /v1/vms/{id}/egress-exit:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmEgressExit
+      summary: Show which exit a VM's traffic leaves from
+      responses:
+        "200":
+          description: The VM's exit; `null` for the node's default address
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEgressExit"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmEgressExit
+      summary: Choose the exit a VM's traffic leaves from
+      description: |
+        A running VM's new connections leave from the exit's address as soon as this returns;
+        connections already open keep the address they started with. A hibernated VM uses it when it
+        wakes. A VM created with `egress_exit`, and a fork of a VM on an exit, has it before it boots.
+        The egress proxy opens the VM's credentialed connections from the same address. A VM whose exit
+        the node no longer has gets no network until it is given one, and taritd will not start while
+        a running VM uses an exit removed from its configuration. The VM's egress policy still
+        decides what it may reach. Needs orchestrator networking.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VmEgressExit"
+      responses:
+        "200":
+          description: The VM's exit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEgressExit"
+        "400":
+          description: No such exit on this node, or no orchestrator networking
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node, or is stopped
+  /v1/secrets:
+    get:
+      operationId: listSecrets
+      summary: List the tenant's secrets
+      description: Names, hosts and versions. Values are never returned.
+      responses:
+        "200":
+          description: The tenant's secrets, by name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecretList"
+        "401":
+          description: Missing or invalid API key
+  /v1/secrets/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    put:
+      operationId: putSecret
+      summary: Store a secret for the egress proxy
+      description: |
+        Stores or replaces a tenant secret and says where it may be sent. A VM bound to the secret
+        (`PUT /v1/vms/{id}/secrets`, or `secrets` at create) sends HTTPS requests to the secret's hosts through the
+        node's egress proxy, which adds the secret as the given header; the guest is never given it.
+        The proxy asks the host for unencoded responses, refuses an encoded one (`502`), and
+        replaces the secret's exact value in what it returns. A host that sends the value back in
+        another form, such as base64, passes it to the guest: bind a secret only to hosts you trust
+        not to echo it. A replacement takes effect on the next request.
+
+        The value is encrypted with a key held outside the database (`TARIT_SECRETS_KEY_FILE`) and
+        is never returned. Without that key this returns 422.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutSecretRequest"
+      responses:
+        "200":
+          description: The stored secret, without its value
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecretInfo"
+        "400":
+          description: Bad name, value, host, header or format
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
+        "422":
+          description: Secrets are not enabled on this node
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+    get:
+      operationId: getSecret
+      summary: Show a secret, without its value
+      responses:
+        "200":
+          description: The secret
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecretInfo"
+        "401":
+          description: Missing or invalid API key
+        "404":
+          description: No such secret
+    delete:
+      operationId: deleteSecret
+      summary: Delete a secret
+      description: VMs bound to it keep the name and stop receiving the secret.
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          description: Missing or invalid API key
+        "404":
+          description: No such secret
+  /v1/vms/{id}/secrets:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmSecrets
+      summary: List the secrets bound to a VM
+      responses:
+        "200":
+          description: The VM's bound secrets, by name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmSecrets"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmSecrets
+      summary: Bind secrets to a VM
+      description: |
+        Replaces the secrets the egress proxy adds to this VM's HTTPS requests. An empty list
+        removes them. Needs orchestrator networking. The secrets must belong to the VM's tenant, and
+        no two may share a host. A fork inherits its source's bindings.
+
+        For a running VM this returns once the binding works: taritd listens on the VM's TAP host
+        address, port 443, and writes the guest's `/etc/hosts` so the secrets' hosts resolve to it.
+        It also adds the node's egress CA to the guest's CA bundles and to
+        `/etc/tarit/egress-ca.pem`. Clients with their own CA list need it too, for example
+        `NODE_EXTRA_CA_CERTS=/etc/tarit/egress-ca.pem` for Node.js or
+        `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` for Python's `httpx`. A hibernated VM gets
+        the same when it next runs.
+
+        The proxy serves only the bound hosts, and only those the VM's egress policy names for HTTPS
+        (`host`, `host:443` or `host:443/tcp`). On every request it checks the stored secret still lists
+        the host, the VM is still bound to it, and the policy still allows it, so a rotation, unbinding
+        or policy change applies to the next request (`403` otherwise). It checks that each request
+        names the TLS connection's host, replaces any header of the secret's name with the secret, and
+        sends the
+        request to the real host, verified against public roots, at a public address outside the
+        operator's denied ranges. It does not follow redirects and does not proxy protocol upgrades
+        such as WebSocket. The secret's value is replaced in response headers and in uncompressed
+        response bodies. A guest that ignores `/etc/hosts` reaches the host directly, without the
+        secret, and only if its egress policy allows it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VmSecrets"
+      responses:
+        "200":
+          description: The VM's bound secrets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmSecrets"
+        "400":
+          description: Unknown secret, two secrets for one host, or no network
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: |
+            The VM runs on another node, or its network was set up by an older taritd; hibernate and
+            resume the VM to set it up again
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "422":
+          description: Secrets are not enabled, or the guest could not be set up
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /v1/events:
+    get:
+      operationId: listEvents
+      summary: Follow the statuses of the tenant's VMs
+      description: |
+        Every status a VM of the tenant takes on this node, in order, each once: created, running,
+        hibernated, woken, stopped and so on. Read on from the `cursor` of the last event seen. Without
+        `after` the feed starts now; `after=0` starts at the oldest event kept. Events are kept for
+        7 days and at most 1,000,000 per node. A warm VM appears when the tenant gets it. An admin key
+        reads every tenant's VMs.
+
+        As JSON, `wait_secs` holds the request until an event arrives or the wait ends. With
+        `Accept: text/event-stream` the response is a stream that stays open: each event is an SSE
+        event of type `vm.status` whose `id` is its cursor and whose data is the event as JSON, so a
+        client that reconnects with `Last-Event-ID` misses nothing. Whenever a stream finds that
+        events past its position were dropped, at the start or after falling behind, it sends one
+        `truncated` event before the events after the gap. A cursor above 2^63-1 is refused with
+        `400`.
+
+        Each node has its own feed; a VM that moves to another node continues in that node's feed.
+      parameters:
+        - name: after
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: vm_id
+          in: query
+          description: Only this VM's events.
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          description: Most events in one JSON page.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: wait_secs
+          in: query
+          description: For JSON, how long to wait for an event when there is none yet. Capped below the request deadline.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 30
+            default: 0
+        - name: node
+          in: query
+          description: The `node` of the page the cursor came from. Another node answers `409`.
+          schema:
+            type: string
+        - name: Last-Event-ID
+          in: header
+          description: For a stream, the cursor to resume after. Takes precedence over `after`.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: A page of events, or with `Accept text/event-stream` a stream of them
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEventPage"
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          description: Bad cursor or limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
+        "409":
+          description: "`node` names another node: the cursor belongs to that node's feed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /v1/vms/{id}/env:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmEnv
+      summary: Show a VM's environment variables
+      responses:
+        "200":
+          description: The VM's variables; empty when it has none
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEnv"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmEnv
+      summary: Set a VM's environment variables
+      description: |
+        Replaces the variables given to every command started with `POST /v1/vms/{id}/exec` and to
+        every PTY and SSH shell opened afterwards. A command's own `env` wins over the VM's. Running
+        commands and shells keep what they had. An empty object removes them. Works on a hibernated VM
+        without waking it. A fork gets its source's variables.
+
+        taritd keeps the variables and adds them to each request; nothing is written into the guest.
+        They are not secret: the guest sees them and this API returns them.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VmEnv"
+      responses:
+        "200":
+          description: The VM's variables
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmEnv"
+        "400":
+          description: Bad name or value, or too many or too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/vms/{id}/labels:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmLabels
+      summary: Show a VM's labels
+      responses:
+        "200":
+          description: The VM's labels; empty when it has none
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmLabels"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmLabels
+      summary: Set a VM's labels
+      description: |
+        Replaces the labels `GET /v1/vms?label=key=value` finds the VM by. An empty object removes
+        them. A fork gets its source's labels. A deleted VM keeps them in its record until the record
+        is pruned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VmLabels"
+      responses:
+        "200":
+          description: The VM's labels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmLabels"
+        "400":
+          description: Bad key or value, or too many labels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/vms/{id}/recording:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getVmRecording
+      summary: Show whether a VM is recorded
+      responses:
+        "200":
+          description: The VM's recording setting
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecordingPolicy"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    put:
+      operationId: putVmRecording
+      summary: Turn a VM's recording on or off
+      description: |
+        While on, every command started with `POST /v1/vms/{id}/exec`, every PTY and SSH session, and
+        every file write, move, removal and directory creation through `/v1/vms/{id}/files` becomes a
+        recording. Commands are newline-delimited JSON (a header with the command, cwd and the names of
+        its environment variables, then timestamped output, then the exit code); shells are asciicast
+        v2 with output, and with input only when `pty_input` is set; file operations are one JSON
+        document with the path and size, not the content. What the guest does on its own is not recorded. A fork inherits the setting.
+
+        Recordings are capped at 16 MiB each, kept for 7 days and at most 1,000 per VM, and stay
+        readable after the VM is deleted until they expire. Recording is best effort: one that cannot
+        be written is logged and the operation goes on.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecordingPolicy"
+      responses:
+        "200":
+          description: The VM's recording setting
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecordingPolicy"
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/vms/{id}/recordings:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: listVmRecordings
+      summary: List a VM's recordings, newest first
+      parameters:
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [exec, pty, file]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+      responses:
+        "200":
+          description: The VM's recordings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecordingList"
+        "400":
+          description: Bad kind or limit
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: VM not found
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+  /v1/vms/{id}/recordings/{recording_id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: recording_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: downloadVmRecording
+      summary: Download a recording
+      description: |
+        The recording as stored: newline-delimited JSON for a command, asciicast v2 for a PTY or
+        SSH session, one JSON object for a file operation. Several JSON documents in one body, so
+        clients should read it as bytes.
+      responses:
+        "200":
+          description: The recording
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+                format: binary
+            application/x-asciicast:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                type: string
+                format: binary
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: No such VM or recording
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
+    delete:
+      operationId: deleteVmRecording
+      summary: Delete a recording
+      description: A recording whose file cannot be removed is kept, still listed, and the request fails with `500`.
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: VM belongs to a different tenant
+        "404":
+          description: No such VM or recording
+        "409":
+          description: The VM runs on another node (this request is not forwarded between nodes)
   /v1/branches:
     get:
       operationId: listBranches
@@ -3279,8 +4557,19 @@ paths:
   /v1/usage:
     get:
       operationId: getUsage
-      summary: Aggregated usage stats per API key
-      description: Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+      summary: Aggregated usage stats per API key or per VM
+      description: |
+        Raw metering (VM runtime seconds, exec counts and durations) from the primary store, or from
+        the node's local outbox when no fleet database (TARIT_DATABASE_URL) is configured. Admins see
+        every key, optionally filtered by api_key_id; a non-admin key sees only its own.
+
+        Usage belongs to the key that caused it: a VM's runtime to the key that created it, a command
+        to the key that ran it. `group_by=vm` gives one row per key and VM, with `vm_id`, so usage can
+        be charged per sandbox; a VM that two keys used has a row for each, and its usage is their sum.
+        Each runtime window records the VM's vCPU count and configured memory when it is written, so
+        `vcpu_seconds` and `memory_mib_seconds` stay right after the VM is gone or its shape changed.
+        Usage is written when each metering window closes, so the current window of a running VM is not
+        included yet.
       parameters:
         - name: from
           in: query
@@ -3302,6 +4591,21 @@ paths:
           schema:
             type: string
           description: Admin only; filter to one API key id.
+        - name: group_by
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [key, vm]
+            default: key
+          description: One row per API key, or one per VM.
+        - name: vm_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: One VM's usage. Implies `group_by=vm`.
       responses:
         "200":
           description: Usage summaries
@@ -3311,6 +4615,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/UsageSummary"
+        "400":
+          description: "`group_by` is neither `key` nor `vm`"
         "401":
           description: Missing or invalid API key
         "500":

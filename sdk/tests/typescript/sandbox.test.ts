@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CommandFailed, Sandbox, TaritApiError, type ExecEvent } from "../../typescript/src/index.js";
+import { CommandFailed, EventsTruncated, Sandbox, Secrets, followEvents, TaritApiError, type ExecEvent } from "../../typescript/src/index.js";
 
 const vmId = "11111111-1111-4111-8111-111111111111";
 const childA = "22222222-2222-4222-8222-222222222222";
@@ -221,6 +221,99 @@ test("spawn returns the process id", async () => {
   ]);
 });
 
+function processInfo(fields: Record<string, unknown> = {}) {
+  return {
+    exec_id: "e1",
+    pid: 99,
+    status: "running",
+    exit_code: null,
+    started_at: now,
+    ended_at: null,
+    command: "make",
+    argv: null,
+    stdout_bytes: 0,
+    stderr_bytes: 0,
+    ...fields,
+  };
+}
+
+function processOutput(stdout: string, start: number, complete: boolean, info: Record<string, unknown> = {}) {
+  return {
+    exec: processInfo(info),
+    stdout,
+    stderr: "",
+    stdout_offset: start,
+    stdout_next_offset: start + new TextEncoder().encode(stdout).length,
+    stderr_offset: 0,
+    stderr_next_offset: 0,
+    complete,
+  };
+}
+
+test("start returns a handle that waits, reads and kills", async () => {
+  const polls = [processInfo(), processInfo({ status: "exited", exit_code: 2, ended_at: now })];
+  const chunks = [processOutput("bui", 0, false), processOutput("lt\n", 3, true, { status: "exited", exit_code: 2 })];
+  const { sandbox, requests, bodies } = await connected({
+    [`POST ${vmPath}/exec`]: () => json(200, execResult({ exit_code: null, pid: 99, exec_id: "e1" })),
+    [`GET ${vmPath}/exec/e1`]: () => json(200, polls.shift()),
+    [`GET ${vmPath}/exec/e1/output`]: () => json(200, chunks.shift()),
+    [`POST ${vmPath}/exec/e1/kill`]: () => new Response(null, { status: 204 }),
+    [`DELETE ${vmPath}/exec/e1`]: () => new Response(null, { status: 204 }),
+    [`GET ${vmPath}/exec`]: () => json(200, { commands: [processInfo({ command: null, argv: ["make"] })] }),
+  });
+  const process = await sandbox.start("make", { logPath: "/tmp/build.log" });
+  assert.equal(process.id, "e1");
+  assert.equal(process.pid, 99);
+  const done = await process.wait();
+  assert.equal(done.status, "exited");
+  assert.equal(done.exitCode, 2);
+  const seen = [];
+  for await (const chunk of process.logs()) seen.push(chunk);
+  assert.deepEqual(seen, [
+    { type: "stdout", data: "bui" },
+    { type: "stdout", data: "lt\n" },
+  ]);
+  await process.kill("TERM");
+  await process.remove();
+  const listed = await sandbox.processes();
+  assert.deepEqual(listed[0]?.argv, ["make"]);
+  assert.equal(listed[0]?.command, null);
+  assert.deepEqual(bodies("POST", `${vmPath}/exec`), [{ command: "make", background: true, log_path: "/tmp/build.log" }]);
+  assert.deepEqual(bodies("POST", `${vmPath}/exec/e1/kill`), [{ signal: "TERM" }]);
+  assert.deepEqual(
+    requests.filter((seen) => seen.path.endsWith("/output")).map((seen) => seen.query.stdout_offset),
+    ["0", "3"],
+  );
+});
+
+test("a process id that could leave its path is refused", async () => {
+  const { sandbox, requests } = await connected({});
+  for (const bad of [`../../${vmId}`, "", "a/b", "x".repeat(65), "e1?x=1"]) {
+    assert.throws(() => sandbox.process(bad), TypeError, bad);
+  }
+  assert.equal(sandbox.process("e1-A_9").id, "e1-A_9");
+  assert.deepEqual(requests, []);
+});
+
+test("start reports an agent that cannot track commands", async () => {
+  const { sandbox } = await connected({
+    [`POST ${vmPath}/exec`]: () => json(200, execResult({ exit_code: null, pid: 5, exec_id: null })),
+  });
+  await assert.rejects(sandbox.start("sleep 9"), /pid 5/);
+});
+
+test("an empty label map overrides labels in options", async () => {
+  const fake = server({ "POST /v1/vms": () => json(201, vm()) });
+  await Sandbox.create({ ...fake.options, labels: {}, options: { labels: { user: "old" } } });
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ labels: {} }]);
+});
+
+test("an empty env overrides env in options", async () => {
+  const fake = server({ "POST /v1/vms": () => json(201, vm()) });
+  await Sandbox.create({ ...fake.options, env: {}, options: { env: { OLD: "1" } } });
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ env: {} }]);
+});
+
 test("files round trip", async () => {
   const entry = { name: "a.txt", type: "file", size: 5, mode: "0644", uid: 0, gid: 0, modified_at: now };
   const stored = new Map<string, Uint8Array<ArrayBuffer>>();
@@ -403,4 +496,146 @@ test("setEgress reports a refused policy without retrying", async () => {
   });
   await assert.rejects(sandbox.setEgress(["*.example.com"]), /wildcards/);
   assert.equal(bodies("PUT", `${vmPath}/egress-policy`).length, 1);
+});
+
+test("an empty secrets list overrides options, names are checked, and a put never follows a redirect", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    "PUT /v1/secrets/openai": () => json(200, { name: "openai", version: 1, hosts: ["a.example"], header: "authorization", format: "{value}" }),
+  });
+  const redirects: (RequestRedirect | undefined)[] = [];
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    redirects.push(init?.redirect);
+    return fake.options.fetch(input, init);
+  };
+  const options = { ...fake.options, fetch };
+  await Sandbox.create({ ...options, secrets: [], options: { secrets: ["inherited"] } });
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ secrets: [] }]);
+  const secrets = new Secrets(options);
+  for (const bad of ["", "../vms", "a/b", ".hidden", "x".repeat(65)]) {
+    await assert.rejects(secrets.delete(bad), TypeError, bad);
+  }
+  await secrets.put("openai", "sk-1", { hosts: ["a.example"] });
+  assert.equal(redirects.at(-1), "error");
+  assert.equal(fake.requests.length, 2);
+});
+
+test("secrets send only what was given and sandboxes take them at create", async () => {
+  const secret = {
+    name: "openai",
+    version: 1,
+    hosts: ["api.openai.com"],
+    header: "authorization",
+    format: "Bearer {value}",
+    created_at: "2026-08-31T00:00:00Z",
+    updated_at: "2026-08-31T00:00:00Z",
+  };
+  const fake = server({
+    "PUT /v1/secrets/openai": () => json(200, secret),
+    "GET /v1/secrets": () => json(200, { secrets: [secret] }),
+    "DELETE /v1/secrets/gone": () => json(404, { error: "secret not found" }),
+    "POST /v1/vms": () => json(201, vm()),
+    [`PUT ${vmPath}/secrets`]: () => json(200, { secrets: [] }),
+  });
+  const secrets = new Secrets(fake.options);
+  const stored = await secrets.put("openai", "sk-1", { hosts: ["api.openai.com"] });
+  assert.equal(stored.format, "Bearer {value}");
+  assert.deepEqual((await secrets.list()).map((item) => item.name), ["openai"]);
+  await secrets.delete("gone");
+  const sandbox = await Sandbox.create({ ...fake.options, secrets: ["openai"] });
+  assert.deepEqual(await sandbox.setSecrets([]), []);
+  assert.deepEqual(fake.bodies("PUT", "/v1/secrets/openai"), [{ value: "sk-1", hosts: ["api.openai.com"] }]);
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ secrets: ["openai"] }]);
+  assert.deepEqual(fake.bodies("PUT", `${vmPath}/secrets`), [{ secrets: [] }]);
+});
+
+test("an egress exit is chosen at create and can be changed", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    [`GET ${vmPath}/egress-exit`]: () => json(200, { exit: "static-a" }),
+    [`PUT ${vmPath}/egress-exit`]: () => json(200, { exit: null }),
+  });
+  const sandbox = await Sandbox.create({ ...fake.options, egressExit: "static-a" });
+  assert.equal(await sandbox.egressExit(), "static-a");
+  await sandbox.setEgressExit(null);
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ egress_exit: "static-a" }]);
+  assert.deepEqual(fake.bodies("PUT", `${vmPath}/egress-exit`), [{ exit: null }]);
+});
+
+test("followEvents reads on from each page's cursor", async () => {
+  const event = (cursor: number, status: string) => ({ cursor, type: "vm.status", vm_id: vmId, status, at: "2026-08-31T00:00:00Z" });
+  const pages = [
+    { events: [event(4, "creating"), event(5, "running")], cursor: 5, truncated: false },
+    { events: [], cursor: 5, truncated: false },
+    { events: [event(9, "hibernated")], cursor: 9, truncated: false },
+  ];
+  const fake = server({ "GET /v1/events": () => json(200, pages.shift()) });
+  const seen = [];
+  for await (const item of followEvents({ ...fake.options, after: 3, vmId })) {
+    seen.push(`${item.cursor}:${item.status}`);
+    if (seen.length === 3) break;
+  }
+  assert.deepEqual(seen, ["4:creating", "5:running", "9:hibernated"]);
+  assert.deepEqual(fake.requests.map((seen) => seen.query.after), ["3", "5", "5"]);
+  assert.ok(fake.requests.every((seen) => seen.query.vm_id === vmId && seen.query.wait_secs === "25"));
+});
+
+test("a gap in the event feed throws with where to resume", async () => {
+  const fake = server({
+    "GET /v1/events": () =>
+      json(200, { events: [{ cursor: 40, type: "vm.status", vm_id: vmId, status: "running", at: "2026-08-31T00:00:00Z" }], cursor: 40, truncated: true, node: "n1" }),
+  });
+  await assert.rejects(
+    async () => {
+      for await (const item of followEvents({ ...fake.options, after: 3 })) void item;
+    },
+    (error: unknown) => error instanceof EventsTruncated && error.after === 39,
+  );
+});
+
+test("env is sent at create and can be replaced", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    [`PUT ${vmPath}/env`]: () => json(200, { env: {} }),
+    [`GET ${vmPath}/env`]: () => json(200, { env: { CI: "1" } }),
+  });
+  const sandbox = await Sandbox.create({ ...fake.options, env: { CI: "1" } });
+  assert.deepEqual(await sandbox.env(), { CI: "1" });
+  assert.deepEqual(await sandbox.setEnv({}), {});
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ env: { CI: "1" } }]);
+  assert.deepEqual(fake.bodies("PUT", `${vmPath}/env`), [{ env: {} }]);
+});
+
+test("labels find sandboxes and delete can keep a checkpoint", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    "GET /v1/vms": () => json(200, [{ ...vm(), labels: { user: "u-1" } }]),
+    [`DELETE ${vmPath}`]: () => json(200, { checkpoint: { snapshot_id: "44444444-4444-4444-8444-444444444444", name: "before delete" } }),
+  });
+  const sandbox = await Sandbox.create({ ...fake.options, labels: { user: "u-1" } });
+  const found = await Sandbox.find({ user: "u-1", tier: "free" }, fake.options);
+  assert.deepEqual(found.map((item) => item.labels), [{ user: "u-1" }]);
+  const listing = fake.requests.find((seen) => seen.method === "GET");
+  assert.equal(listing?.path, "/v1/vms");
+  const checkpoint = await sandbox.delete({ checkpoint: true });
+  assert.equal(checkpoint?.name, "before delete");
+  assert.equal(fake.requests.at(-1)?.query.checkpoint, "true");
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ labels: { user: "u-1" } }]);
+});
+
+test("recording is asked for at create and recordings are read", async () => {
+  const id = "44444444-4444-4444-8444-444444444444";
+  const fake = server({
+    "POST /v1/vms": () => json(201, vm()),
+    [`GET ${vmPath}/recordings`]: () =>
+      json(200, { recordings: [{ id, kind: "pty", summary: "bash", started_at: "2026-08-31T00:00:00Z", bytes: 9, truncated: false }] }),
+    [`GET ${vmPath}/recordings/${id}`]: () => new Response("[0.1,\"o\",\"$\"]\n", { status: 200 }),
+  });
+  const sandbox = await Sandbox.create({ ...fake.options, record: true });
+  const items = await sandbox.recordings({ kind: "pty" });
+  assert.equal(items[0]?.summary, "bash");
+  const content = new TextDecoder().decode(await sandbox.recording(items[0]!));
+  assert.ok(content.includes('"o"'));
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ record: true }]);
+  assert.equal(fake.requests.find((seen) => seen.path === `${vmPath}/recordings`)?.query.kind, "pty");
 });

@@ -1,0 +1,14 @@
+diff --git a/sdk/python/tarit_sdk/api/default/download_vm_recording.py b/sdk/python/tarit_sdk/api/default/download_vm_recording.py
+index df9916e..48eab7c 100644
+--- a/sdk/python/tarit_sdk/api/default/download_vm_recording.py
++++ b/sdk/python/tarit_sdk/api/default/download_vm_recording.py
+@@ -29,7 +29,8 @@ def _get_kwargs(
+ 
+ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Response) -> Any | File | None:
+     if response.status_code == 200:
+-        response_200 = File(payload=BytesIO(response.json()))
++        # Commands and PTY sessions are several JSON documents: read bytes.
++        response_200 = File(payload=BytesIO(response.content))
+ 
+         return response_200
+ 

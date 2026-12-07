@@ -2,9 +2,9 @@
 # Real-KVM check of the sandbox API: starts a throwaway single-node taritd and
 # runs tests/sandbox_e2e.py against it through the Python SDK.
 #
-# Stages: exec, files, checkpoints (snapshot tree and rollback), fork (one and
-# several), hibernate, idle (hibernate when unused), and with networking, egress
-# by host name.
+# Stages: exec, processes (background commands), files, checkpoints (snapshot tree and rollback), fork (one and
+# several), hibernate, idle (hibernate when unused), events, env, labels, usage, recordings,
+# volumes, and with networking, egress by host name, secrets added by the egress proxy, and a named egress exit.
 #
 # Build first, as your own user (never under sudo):
 #   make build && sudo make guest
@@ -23,6 +23,9 @@
 #   TARIT_TEST_ENABLE_NET=1      per-VM networking and the egress stage. Needs
 #                                ip, nft, outbound access and TARIT_TEST_UPLINK
 #                                (default: the interface of the default route).
+#   TARIT_TEST_EXIT_ADDRESS      a second IPv4 address already on the uplink; the
+#                                exits stage then checks on the wire that direct
+#                                and credentialed calls leave from it.
 #   TARIT_TEST_SOCKET_ROOT       where the run directory is made (default /tmp).
 #                                Snapshots are written there: allow a few GiB.
 #   TARIT_TEST_KEEP_DIR=1        keep the run directory, taritd log included.
@@ -41,6 +44,9 @@ SOCKET_ROOT="${TARIT_TEST_SOCKET_ROOT:-/tmp}"
 ENABLE_NET="${TARIT_TEST_ENABLE_NET:-0}"
 PORT="${SANDBOX_E2E_PORT:-}"
 KEY="sandbox-e2e-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+# Two ordinary tenants besides the admin key, for the cross-tenant stage.
+TENANT_A_KEY="sandbox-e2e-a-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+TENANT_B_KEY="sandbox-e2e-b-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -137,6 +143,7 @@ chmod 0444 "$STAGED_ROOTFS"
 echo "== start taritd on $BASE_URL (net=$ENABLE_NET${UPLINK:+ uplink=$UPLINK})"
 SERVER_ENV=(
   "TARIT_API_KEY=$KEY"
+  "TARIT_API_KEYS=$TENANT_A_KEY:e2e-tenant-a:user,$TENANT_B_KEY:e2e-tenant-b:user"
   "TARIT_LISTEN=127.0.0.1:$PORT"
   "TARIT_VMM_BIN=$VMM"
   "TARIT_KERNEL=$KERNEL"
@@ -148,13 +155,30 @@ SERVER_ENV=(
   "TARIT_IMAGES_DIR=$DIR/images"
   "TARIT_CONFIG=$DIR/none.toml"
   "TARIT_WARM_POOL=0"
-  "TARIT_MAX_VMS=16"
+  # A fork of sixteen and its source.
+  "TARIT_MAX_VMS=20"
   "TARIT_REAP_ON_SHUTDOWN=true"
   "TARIT_PRODUCTION=0"
+  "TARIT_USAGE_METER_INTERVAL_SECS=2"
   "RUST_LOG=${RUST_LOG:-taritd=info,vmm_core=info}"
   "TMPDIR=$DIR/runtime"
 )
 [ -z "$UPLINK" ] || SERVER_ENV+=("TARIT_UPLINK=$UPLINK")
+if [ "$ENABLE_NET" = 1 ]; then
+  # A throwaway vault key for the secrets stage, readable by root only.
+  (umask 077 && head -c 32 /dev/urandom >"$DIR/secrets.key")
+  SERVER_ENV+=("TARIT_SECRETS_KEY_FILE=$DIR/secrets.key")
+  # The uplink's own address as a named exit: SNAT to it behaves like the
+  # default masquerade, so the exits stage needs no address of its own.
+  EXIT_ADDRESS=$(ip -4 -o addr show dev "$UPLINK" | awk '{split($4, a, "/"); print a[1]; exit}')
+  EXITS="uplink=$EXIT_ADDRESS"
+  # A second address on the uplink (TARIT_TEST_EXIT_ADDRESS, already
+  # assigned) lets the exits stage see on the wire that traffic leaves from
+  # an exit and not from the host's default address.
+  [ -z "${TARIT_TEST_EXIT_ADDRESS:-}" ] || EXITS="$EXITS,second=$TARIT_TEST_EXIT_ADDRESS"
+  [ -z "$EXIT_ADDRESS" ] || SERVER_ENV+=("TARIT_EGRESS_EXITS=$EXITS")
+  export SANDBOX_E2E_UPLINK="$UPLINK" SANDBOX_E2E_DEFAULT_ADDRESS="$EXIT_ADDRESS"
+fi
 setsid env "${SERVER_ENV[@]}" "$TARITD" serve >>"$DIR/taritd.log" 2>&1 &
 TARITD_PID=$!
 
@@ -169,7 +193,7 @@ echo "== run sandbox_e2e.py"
 ARGS=()
 [ "$ENABLE_NET" != 1 ] || ARGS+=(--net)
 ARGS+=("$@")
-export TARIT_URL="$BASE_URL" TARIT_API_KEY="$KEY"
+export TARIT_URL="$BASE_URL" TARIT_API_KEY="$KEY" SANDBOX_E2E_TENANT_KEYS="$TENANT_A_KEY,$TENANT_B_KEY"
 # Root-owned bytecode in the checkout would get in the way of later builds.
 export PYTHONDONTWRITEBYTECODE=1
 SCRIPT="$ROOT/orch/tests/sandbox_e2e.py"

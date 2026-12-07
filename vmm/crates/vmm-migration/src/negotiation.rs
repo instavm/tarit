@@ -33,7 +33,27 @@ pub struct NegotiationRequest {
     pub device_model_hash: [u8; 32],
     #[serde(deserialize_with = "deserialize_volume_ids")]
     pub volume_ids: Vec<String>,
+    /// Exact guest memory size in bytes: the destination allocates this
+    /// before any page arrives. Zero means `ram_mib` MiB.
+    #[serde(default)]
+    pub memory_bytes: u64,
+    /// Boot RAM of a hotplug-capable layout, whose memory beyond it is the
+    /// virtio-mem region. `None` for a plain layout.
+    #[serde(default)]
+    pub hotplug_boot_bytes: Option<u64>,
+    /// Names this migration. A caller settling an unknown outcome asks the
+    /// destination about it by this id.
+    #[serde(default)]
+    pub migration_id: u64,
+    /// 32 hex digits only the two VMMs know. The destination gives it out
+    /// only when it fences a migration that never started there, so the
+    /// source can resume in place only on that proof.
+    #[serde(default)]
+    pub resume_secret: String,
 }
+
+/// Length of [`NegotiationRequest::resume_secret`] in hex digits.
+pub const RESUME_SECRET_HEX: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum NegotiationResponse {
@@ -52,6 +72,28 @@ impl NegotiationRequest {
         validate_string_len("cpu_template", &self.cpu_template, MAX_CPU_TEMPLATE_BYTES)?;
         if !(MIN_RAM_MIB..=MAX_RAM_MIB).contains(&self.ram_mib) {
             return Err(NegotiationError::InvalidRamMiB(self.ram_mib));
+        }
+        if self.memory_bytes != 0
+            && (!self.memory_bytes.is_multiple_of(1 << 20)
+                || self.memory_bytes / (1 << 20) != self.ram_mib)
+        {
+            return Err(NegotiationError::InvalidRamMiB(self.ram_mib));
+        }
+        if self
+            .hotplug_boot_bytes
+            .is_some_and(|boot| boot == 0 || boot > self.ram_mib.saturating_mul(1 << 20))
+        {
+            return Err(NegotiationError::InvalidRamMiB(self.ram_mib));
+        }
+        if !self.resume_secret.is_empty()
+            && (self.resume_secret.len() != RESUME_SECRET_HEX
+                || !self.resume_secret.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(NegotiationError::StringTooLong {
+                field: "resume_secret",
+                len: self.resume_secret.len(),
+                max: RESUME_SECRET_HEX,
+            });
         }
         if !(MIN_VCPU_COUNT..=MAX_VCPU_COUNT).contains(&self.vcpu_count) {
             return Err(NegotiationError::InvalidVcpuCount(self.vcpu_count));
@@ -241,6 +283,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_resume_secret_is_empty_or_exactly_32_hex_digits() {
+        let request = |secret: &str| NegotiationRequest {
+            protocol_version: 1,
+            vmm_version: "0.1.0".into(),
+            cpu_template: "bare".into(),
+            ram_mib: 256,
+            vcpu_count: 1,
+            device_model_hash: [0; 32],
+            volume_ids: vec![],
+            memory_bytes: 0,
+            hotplug_boot_bytes: None,
+            migration_id: 7,
+            resume_secret: secret.into(),
+        };
+        request("").validate().unwrap();
+        request("0123456789abcdef0123456789ABCDEF")
+            .validate()
+            .unwrap();
+        assert!(request("0123456789abcdef").validate().is_err());
+        assert!(request("0123456789abcdef0123456789abcdeg")
+            .validate()
+            .is_err());
+        assert!(request(&"a".repeat(64)).validate().is_err());
+    }
+
+    #[test]
     fn request_round_trips_json() {
         let r = NegotiationRequest {
             protocol_version: 1,
@@ -250,6 +318,10 @@ mod tests {
             vcpu_count: 1,
             device_model_hash: [0xAB; 32],
             volume_ids: vec!["vol-1".into(), "vol-2".into()],
+            memory_bytes: 0,
+            hotplug_boot_bytes: None,
+            migration_id: 0,
+            resume_secret: String::new(),
         };
         let s = serde_json::to_string(&r).unwrap();
         let back: NegotiationRequest = serde_json::from_str(&s).unwrap();
@@ -299,6 +371,10 @@ mod tests {
             vcpu_count: 1,
             device_model_hash: [0; 32],
             volume_ids: vec![],
+            memory_bytes: 0,
+            hotplug_boot_bytes: None,
+            migration_id: 0,
+            resume_secret: String::new(),
         };
         assert!(matches!(
             bad_ram.validate(),
@@ -316,6 +392,10 @@ mod tests {
             vcpu_count: 1,
             device_model_hash: [0; 32],
             volume_ids: vec!["vol".into(); MAX_VOLUME_IDS + 1],
+            memory_bytes: 0,
+            hotplug_boot_bytes: None,
+            migration_id: 0,
+            resume_secret: String::new(),
         };
         assert!(matches!(
             r.validate(),

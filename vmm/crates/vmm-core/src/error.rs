@@ -29,6 +29,16 @@ pub enum VmmError {
     ReflinkRequired(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// A VM is migrating into this VMM; none of its vCPUs has run here.
+    #[error("migration: {0}")]
+    MigrationInProgress(String),
+    /// A migrated VM's vCPUs were released here: it ran here, even if it no
+    /// longer does, and may have written its shared disk.
+    #[error("migration: {0}")]
+    MigrationRanHere(String),
+    /// This VM's state went to a destination that did not answer.
+    #[error("migration: {0}")]
+    MigrationOutcomeUnknown(String),
 }
 
 pub type Result<T> = std::result::Result<T, VmmError>;

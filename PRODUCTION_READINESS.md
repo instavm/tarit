@@ -4,17 +4,16 @@
 production use still has open security and durability gates. Setting
 `TARIT_PRODUCTION=1` enforces startup and admission checks. [Configuration](orch/docs/CONFIGURATION.md#cluster-and-durability)
 
-## Release evidence as of 2026-12-06
+## Release evidence as of 2026-12-07
 
-This review uses GitHub's `main` at
-`d5eb1d0f4aae5603f9a09c38b348238ba781336c`. Both December 3 merges are ancestors
-of that commit. #197 corrected the NFS volume contract in the API and SDKs and the fleet
-polling guidance. #226 fixed share WebSocket close handling and the persisted timestamp
-returned on hibernation handoff. [#197 · `5a6056e`](https://github.com/instavm/tarit/pull/197) · [#226 · `b384b75`](https://github.com/instavm/tarit/pull/226)
+The pre-qualification baseline is protected `main` at
+`0ffe470beac87a72f3db1218ce8390ac642cc690`, after #255 and #256.
+The candidate still needs a fresh protected-main run and release rehearsal.
 
 | Tested revision | Result |
 | --- | --- |
-| Current main `d5eb1d0` | CI and Security passed. KVM passed the suspend, snapshot-disk and checkpoint/wake steps, then failed `snapshot_verify_records_the_key_restores_honour` and `snapshot_verify_rejects_damage_and_records_nothing` in the integration suite. The in-process latency, cold/warm create-to-exec and startup performance steps were skipped. [CI](https://github.com/instavm/tarit/actions/runs/47254962808) · [Security](https://github.com/instavm/tarit/actions/runs/47254962762) · [KVM job](https://github.com/instavm/tarit/actions/runs/47254962788/job/144779801040) |
+| Pre-qualification main `0ffe470` | CI, Security and guest-kernel build passed. All 16 migration checks passed in KVM, but two snapshot-verifier fixtures failed and the performance stages did not run. This PR corrects the fixtures, not the production compatibility policy. [CI](https://github.com/instavm/tarit/actions/runs/47840058028) · [Security](https://github.com/instavm/tarit/actions/runs/47840058065) · [KVM](https://github.com/instavm/tarit/actions/runs/47840058030/job/146701040326) |
+| Earlier main `d5eb1d0` | CI and Security passed. KVM passed the suspend, snapshot-disk and checkpoint/wake steps, then failed `snapshot_verify_records_the_key_restores_honour` and `snapshot_verify_rejects_damage_and_records_nothing` in the integration suite. The in-process latency, cold/warm create-to-exec and startup performance steps were skipped. [CI](https://github.com/instavm/tarit/actions/runs/47254962808) · [Security](https://github.com/instavm/tarit/actions/runs/47254962762) · [KVM job](https://github.com/instavm/tarit/actions/runs/47254962788/job/144779801040) |
 | Earlier main `614a27b` | KVM passed on attempt 2 after attempt 1 exceeded the resume-to-exec ceiling. CI and Security failed on that SHA. Separate AMD bare-metal measurements cover 100 iterations per benchmark. [KVM](https://github.com/instavm/tarit/actions/runs/46949231187/attempts/2) · [CI](https://github.com/instavm/tarit/actions/runs/46949231027) · [Security](https://github.com/instavm/tarit/actions/runs/46949231024) · [AMD results](site/bench/amd-614a27b/README.md) |
 | Rehearsal `7b1ec28` | The build-only run passed the musl binary and SDK package jobs. Publication was skipped. [Candidate build](https://github.com/instavm/tarit/actions/runs/45039199864) |
 
@@ -23,10 +22,10 @@ command after resume and guest-repair timeouts on wake and live fork. Focused te
 passed, but the sustained rotation remains open. **The AMD lifecycle soak was skipped
 at the owner's direction.** [Failure audit](docs/LIVE_FORK_KNOWN_FAILURE_AUDIT.md) · [Soak procedure](orch/docs/OPERATIONS.md#continuous-lifecycle-qualification)
 
-### Open PRs outside this release evidence
+### Scope of the merged work
 
-- **#255, `23f5f3a`.** The integration PR for #245–#254 remains open. Its author reports three passing KVM runs on one Linux 6.8 host, including two taritd workers sharing PostgreSQL. Independent-host failover remains unqualified. Cross-node forks with an exit or secret binding are refused, and rollback remains single-node. [PR](https://github.com/instavm/tarit/pull/255) · [Results at this head](https://github.com/instavm/tarit/pull/255#issuecomment-7458378935)
-- **#256, `0f76b4a`.** The open PR covers same-host migration between unjailed VMM processes. Its author reports two quiet-host moves at 4.53 and 3.52 ms. A dirty 1 GiB guest under load exceeded the 50 ms goal at 80.3 and 82.8 ms with the default budget. Production qualification still needs a handoff between jailed VMMs and a taritd-driven run proving ownership, recovery and cleanup. Cross-host live migration is milestone 2. [PR](https://github.com/instavm/tarit/pull/256) · [Results at this head](https://github.com/instavm/tarit/pull/256#issuecomment-7458572838)
+- [#255](https://github.com/instavm/tarit/pull/255) integrates #245–#254. The [focused KVM run](https://github.com/instavm/tarit/actions/runs/47822752187) passed its 25 fork/restore and cleanup checks. This does not prove independent-host failover.
+- [#256](https://github.com/instavm/tarit/pull/256) supports same-host migration between VMMs. The [combined-tree KVM smoke](https://github.com/instavm/tarit/actions/runs/47836752630) measured a 4.874 ms jailed handoff with RAM and disk continuity. This is a single measured case, not a downtime guarantee. Live cross-host migration and a restart-safe migration trigger in taritd are not implemented.
 
 ## Release evidence checklist
 
@@ -39,8 +38,6 @@ alongside reruns. [Failure audit and evidence requirements](docs/LIVE_FORK_KNOWN
 - [ ] **CPU compatibility and latency.** Restore across VMM builds with paravirtual MSRs enabled and disabled. Retain 100-sample fork, snapshot and restore distributions on representative, non-overcommitted reflink storage, with separate local and cross-node fork results.
 - [ ] **Durable storage.** Local guest-sync and NFS restart checks passed. For host-crash durability, match acknowledged guest writes after recovery to provider flush evidence. Exercise independent NFS server loss and stale handles with `krb5p`, managed-block node loss and stale-generation fencing, and remote object conditional writes, checksum verification and outage recovery. Verify recovered data and exactly one writable attachment where applicable. [Provider acceptance gates](orch/docs/SANDBOX-MIGRATION-AND-VOLUMES.md#acceptance-gates)
 - [ ] **Release from main.** Require successful CI, Security and protected-main KVM on the exact release SHA, including every performance step on the dedicated KVM runner with a fresh job disk. Cold and warm create-to-exec each require 100/100 successes with p99 at most 5,000 ms and 1,000 ms respectively. Rebuild the Linux binaries and coordinated SDK packages at that SHA, verify their checksums and attestations, and pass installed wheel, sdist and npm consumer tests. [KVM thresholds](.github/workflows/kvm.yml) · [Release workflow](.github/workflows/release.yml)
-
-For this refresh, `git diff --check` passed and all 19 local Markdown links resolved, including eight heading fragments.
 
 ## Implemented and testable
 

@@ -675,6 +675,69 @@ impl BlkBackend {
         })
     }
 
+    /// Duplicates of the open files behind this disk, for a live migration on
+    /// one host: the raw file, or the read-only base and then the upper. The
+    /// upper's bitmap is written through on every guest write, so a backend
+    /// rebuilt from these with [`Self::from_handoff`] once this one has stopped
+    /// serving sees every completed write.
+    pub fn handoff_files(&self) -> io::Result<Vec<File>> {
+        match &self.storage {
+            BackendStorage::Raw(file) => Ok(vec![file.try_clone()?]),
+            BackendStorage::Cow(cow) => Ok(vec![cow.base.try_clone()?, cow.overlay.try_clone()?]),
+        }
+    }
+
+    /// Rebuild a backend from [`Self::handoff_files`] of another process.
+    /// `read_only` applies to a raw disk. A copy-on-write disk's flag names
+    /// its base, as for [`Self::open_cow`]: the base is only read and the upper
+    /// takes the writes.
+    pub fn from_handoff(
+        mut files: Vec<File>,
+        read_only: bool,
+        diagnostic_label: &str,
+    ) -> Result<Self, BlkBackendError> {
+        match files.len() {
+            1 => Self::from_file(files.remove(0), read_only, diagnostic_label),
+            2 => {
+                let overlay = files.pop().expect("two files");
+                let base = files.pop().expect("two files");
+                validate_file_access(&base, true)?;
+                validate_file_access(&overlay, false)?;
+                let upper = overlay.metadata()?;
+                // The source served this upper, so it has a header. An empty
+                // one would be formatted afresh, hiding every written block.
+                if !upper.file_type().is_file() || upper.len() == 0 {
+                    return Err(BlkBackendError::Validation(
+                        "handed-over upper is not an initialized regular file".into(),
+                    ));
+                }
+                let bytes = backing_size_bytes(&base)?;
+                if bytes == 0 || bytes % SECTOR_SIZE != 0 {
+                    return Err(BlkBackendError::Validation(format!(
+                        "CoW base size {bytes} is not a positive multiple of {SECTOR_SIZE}"
+                    )));
+                }
+                let sectors = bytes / SECTOR_SIZE;
+                // Opening an upper that already has a header reads its bitmap
+                // and checks it against the base's size.
+                let cow = CowOverlay::open(base, overlay, sectors)?;
+                log::info!("blk backend cow: {diagnostic_label} handed over ({sectors} sectors)");
+                Ok(Self {
+                    storage: BackendStorage::Cow(cow),
+                    read_only: false,
+                    sectors,
+                    #[cfg(feature = "test-failpoints")]
+                    service_delay: std::time::Duration::ZERO,
+                    #[cfg(feature = "test-failpoints")]
+                    delayed_services: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                })
+            }
+            count => Err(BlkBackendError::Validation(format!(
+                "a disk is handed over as one or two files, not {count}"
+            ))),
+        }
+    }
+
     #[cfg(feature = "test-failpoints")]
     pub fn set_test_service_delay(&mut self, delay: std::time::Duration) {
         self.service_delay = delay;
@@ -1564,6 +1627,113 @@ mod tests {
             service_read(&mut reopened, 1, SECTOR_SIZE_USIZE),
             [0xDD; 512]
         );
+    }
+
+    /// Live migration on one host: the destination rebuilds the disk from the
+    /// source's open files. No flush first, and the source's paths are gone
+    /// (a source-private upper is removed when the source exits).
+    #[test]
+    fn cow_handoff_sees_unflushed_writes_after_the_source_and_its_paths_are_gone() {
+        let dir = private_tempdir();
+        let base = dir.path().join("base.img");
+        let overlay = dir.path().join("vm.overlay");
+        write_block_pattern(&base, &[0x10, 0x20, 0x30]);
+        let mut source = BlkBackend::open_cow(&base, &overlay).unwrap();
+        service_write(&mut source, 1, &[0xDD; SECTOR_SIZE_USIZE]);
+        let files = source.handoff_files().unwrap();
+        assert_eq!(files.len(), 2);
+        // A write after the files were taken, before the source stops, is
+        // still seen: they are the same open files, not copies.
+        service_write(&mut source, 2, &[0xEE; SECTOR_SIZE_USIZE]);
+        drop(source);
+        std::fs::remove_file(&overlay).unwrap();
+        std::fs::remove_file(&base).unwrap();
+
+        let mut dest = BlkBackend::from_handoff(files, false, "vm disk").unwrap();
+        assert_eq!(dest.sectors, 3);
+        assert_eq!(service_read(&mut dest, 0, SECTOR_SIZE_USIZE), [0x10; 512]);
+        assert_eq!(service_read(&mut dest, 1, SECTOR_SIZE_USIZE), [0xDD; 512]);
+        assert_eq!(service_read(&mut dest, 2, SECTOR_SIZE_USIZE), [0xEE; 512]);
+        service_write(&mut dest, 0, &[0xAB; SECTOR_SIZE_USIZE]);
+        assert_eq!(service_read(&mut dest, 0, SECTOR_SIZE_USIZE), [0xAB; 512]);
+        // The base is never written, on either side.
+        let base_bytes = match &dest.storage {
+            BackendStorage::Cow(cow) => {
+                let mut bytes = vec![0u8; 3 * SECTOR_SIZE_USIZE];
+                std::os::unix::fs::FileExt::read_exact_at(&cow.base, &mut bytes, 0).unwrap();
+                bytes
+            }
+            BackendStorage::Raw(_) => unreachable!("handed over as copy-on-write"),
+        };
+        assert!(base_bytes[..512].iter().all(|byte| *byte == 0x10));
+        assert!(base_bytes[512..1024].iter().all(|byte| *byte == 0x20));
+    }
+
+    #[test]
+    fn raw_handoff_keeps_the_read_only_flag_and_the_data() {
+        let dir = private_tempdir();
+        let disk = dir.path().join("disk.img");
+        write_block_pattern(&disk, &[0x01, 0x02]);
+        let mut source = BlkBackend::open(&disk, false).unwrap();
+        service_write(&mut source, 1, &[0x77; SECTOR_SIZE_USIZE]);
+        let files = source.handoff_files().unwrap();
+        assert_eq!(files.len(), 1);
+        drop(source);
+        let mut dest = BlkBackend::from_handoff(files, false, "disk").unwrap();
+        assert_eq!(service_read(&mut dest, 1, SECTOR_SIZE_USIZE), [0x77; 512]);
+
+        let read_only = BlkBackend::open(&disk, true).unwrap();
+        let mut dest =
+            BlkBackend::from_handoff(read_only.handoff_files().unwrap(), true, "disk").unwrap();
+        assert!(dest.read_only);
+        assert_ne!(
+            dest.service(&hdr(req_type::OUT, 0), &mut [0u8; SECTOR_SIZE_USIZE]),
+            status::OK
+        );
+        // A read-only descriptor cannot come back as a writable disk.
+        assert!(
+            BlkBackend::from_handoff(read_only.handoff_files().unwrap(), false, "disk").is_err()
+        );
+    }
+
+    #[test]
+    fn handoff_refuses_a_wrong_count_and_an_empty_or_read_only_upper() {
+        let dir = private_tempdir();
+        let base = dir.path().join("base.img");
+        let overlay = dir.path().join("vm.overlay");
+        write_block_pattern(&base, &[0x10]);
+        let source = BlkBackend::open_cow(&base, &overlay).unwrap();
+        let files = || source.handoff_files().unwrap();
+
+        assert!(BlkBackend::from_handoff(Vec::new(), false, "d").is_err());
+        let mut three = files();
+        three.push(files().remove(0));
+        assert!(BlkBackend::from_handoff(three, false, "d").is_err());
+        // A copy-on-write disk's read-only flag names its base: it still
+        // takes writes, into the upper, as open_cow does.
+        let mut cow = BlkBackend::from_handoff(files(), true, "d").unwrap();
+        assert!(!cow.read_only);
+        service_write(&mut cow, 0, &[0x5A; SECTOR_SIZE_USIZE]);
+        assert_eq!(service_read(&mut cow, 0, SECTOR_SIZE_USIZE), [0x5A; 512]);
+
+        // An empty upper would be formatted afresh and hide written blocks.
+        let empty = dir.path().join("empty.overlay");
+        let empty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(empty)
+            .unwrap();
+        let base_file = File::open(&base).unwrap();
+        let error = BlkBackend::from_handoff(vec![base_file, empty], false, "d")
+            .err()
+            .expect("an empty upper must be refused");
+        assert!(error.to_string().contains("initialized"), "{error}");
+
+        // An upper opened read-only cannot take writes.
+        let read_only_upper = File::open(&overlay).unwrap();
+        let base_file = File::open(&base).unwrap();
+        assert!(BlkBackend::from_handoff(vec![base_file, read_only_upper], false, "d").is_err());
     }
 
     #[test]

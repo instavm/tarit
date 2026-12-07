@@ -1,9 +1,10 @@
 from typing import Literal
 
-VolumeStatus = Literal["available", "creating", "deleting", "error"]
+VolumeStatus = Literal["available", "copying", "creating", "deleting", "error"]
 
 VOLUME_STATUS_VALUES: set[VolumeStatus] = {
     "available",
+    "copying",
     "creating",
     "deleting",
     "error",

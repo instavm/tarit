@@ -32,6 +32,8 @@ tarit-types = { path = "../tarit-types" }
 tarit-volume = { path = "../tarit-volume" }
 tarit-vmm-client = { path = "../tarit-vmm-client" }
 reqwest = { workspace = true }
+rcgen = "0.13"
+ring = "0.17"
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "flate2"] }
@@ -47,9 +49,9 @@ tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
+zeroize = "1"
 
 [dev-dependencies]
-rcgen = "0.13"
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(unix)'.dependencies]

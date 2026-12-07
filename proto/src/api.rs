@@ -156,6 +156,57 @@ pub enum ApiRequest {
     RepairGuestNetwork {
         network: GuestNetworkRepair,
     },
+    /// Move the running VM to another VMM process on this host, which waits
+    /// at `socket` with `MigrateIn`. Answers once the move has ended:
+    /// `MigratedOut` when the VM runs there (this VM is then stopped), an
+    /// error when it stayed here, and an error with code
+    /// `migration_outcome_unknown` when the VM state was sent and no answer
+    /// came. The VM is then paused here; resume it only once the destination
+    /// is known not to run it.
+    MigrateOut {
+        socket: String,
+        /// Pre-copy stops once the rest fits this blackout estimate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_downtime_us: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rounds: Option<u32>,
+        /// Budget for pre-copy before the final stop is forced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+        /// Refuse a move whose estimated blackout exceeds this limit, with
+        /// a final check after pausing even if pre-copy converged. On refusal
+        /// the VM keeps (or resumes) running on the source. 50 ms when absent.
+        /// This is not a hard guarantee on observed downtime.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_downtime_us: Option<u64>,
+    },
+    /// Settle a source whose migration ended with `migration_outcome_unknown`.
+    /// `keep_here` resumes it here and needs `proof`, the answer of
+    /// `fence_migration` on the destination: the destination gives it only
+    /// for a migration that never started there. Otherwise the VM is stopped
+    /// here. A plain `resume` is refused until then.
+    ResolveMigration {
+        keep_here: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<String>,
+    },
+    /// On a migration destination: make sure migration `migration_id` never
+    /// starts here, and answer `migration_fenced` with the proof its source
+    /// needs to resume in place. Refused with `migrated_vm_ran_here` when the
+    /// VM started here, and refused when this VMM has no record of the
+    /// migration. Answered even while the migration is being received.
+    FenceMigration {
+        migration_id: u64,
+    },
+    /// Listen at `socket`, which must not exist, for one VM migrating from
+    /// another VMM process on this host, and run it here. This VMM must have
+    /// no VM. Answers `MigratedIn` once the VM runs here.
+    MigrateIn {
+        socket: String,
+        /// How long to wait for the source to connect.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accept_timeout_ms: Option<u64>,
+    },
     Stop,
     /// Execute a command in the guest.
     Exec {
@@ -239,6 +290,37 @@ pub struct LiveSnapshotStats {
     pub termination: LiveSnapshotTermination,
 }
 
+/// What a completed live migration measured, on the source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationStats {
+    pub rounds: u32,
+    pub termination: LiveSnapshotTermination,
+    pub bytes_sent: u64,
+    pub residual_pages: u64,
+    pub state_bytes: u64,
+    /// The guest's blackout: source pause to destination resume.
+    pub downtime_us: u64,
+    /// Source pause to the destination's answer.
+    pub handover_us: u64,
+    pub elapsed_us: u64,
+    /// The largest share of time the guest's vCPUs were held so pre-copy
+    /// could catch up; 0 when the guest was never slowed.
+    pub throttle_percent: u32,
+}
+
+/// What a completed live migration measured, on the destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationInStats {
+    pub rounds: u32,
+    pub bytes_received: u64,
+    /// From the source connecting to the VM state arriving.
+    pub receive_us: u64,
+    /// From the VM state arriving to the vCPUs running.
+    pub build_us: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ApiResponse {
@@ -261,6 +343,16 @@ pub enum ApiResponse {
         live_stats: Option<LiveSnapshotStats>,
     },
     Restored,
+    MigratedOut {
+        stats: MigrationStats,
+    },
+    MigratedIn {
+        stats: MigrationInStats,
+    },
+    /// The migration never started here and now never will.
+    MigrationFenced {
+        proof: String,
+    },
     CloneRepaired {
         policy: CloneRepairPolicy,
     },
@@ -316,6 +408,14 @@ where
 #[serde(rename_all = "snake_case")]
 pub enum ApiErrorCode {
     ReflinkRequired,
+    /// A live migration sent the VM state and got no answer: the VM is paused
+    /// on the source and may be running on the destination.
+    MigrationOutcomeUnknown,
+    /// A VM is migrating into this VMM and none of its vCPUs has run here.
+    MigrationInProgress,
+    /// A migrated VM's vCPUs were released on this VMM: it ran here even if
+    /// it no longer does.
+    MigratedVmRanHere,
     #[serde(other)]
     Unknown,
 }
@@ -524,6 +624,8 @@ mod tests {
             nets: 1,
             kernel: "/vmlinux".into(),
             vcpu_alive: true,
+            migration_outcome_unknown: false,
+            migration_id: None,
         };
         let r = ApiResponse::Status(st.clone());
         let s = serde_json::to_string(&r).unwrap();
@@ -896,6 +998,90 @@ mod tests {
             let back: ApiResponse = serde_json::from_str(&s).unwrap();
             let _ = back;
         }
+    }
+
+    #[test]
+    fn migration_requests_keep_their_wire_names_and_defaults() {
+        let out: ApiRequest =
+            serde_json::from_str(r#"{"op":"migrate_out","socket":"/run/m.sock"}"#).unwrap();
+        assert!(matches!(
+            out,
+            ApiRequest::MigrateOut {
+                ref socket,
+                target_downtime_us: None,
+                max_rounds: None,
+                timeout_secs: None,
+                max_downtime_us: None,
+            } if socket == "/run/m.sock"
+        ));
+        let back = serde_json::to_string(&out).unwrap();
+        assert_eq!(back, r#"{"op":"migrate_out","socket":"/run/m.sock"}"#);
+
+        let incoming: ApiRequest = serde_json::from_str(
+            r#"{"op":"migrate_in","socket":"/run/m.sock","accept_timeout_ms":5000}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            incoming,
+            ApiRequest::MigrateIn {
+                accept_timeout_ms: Some(5000),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn migration_responses_round_trip_and_old_readers_see_an_unknown_outcome_as_an_error() {
+        let stats = MigrationStats {
+            rounds: 4,
+            termination: LiveSnapshotTermination::Converged,
+            bytes_sent: 300 << 20,
+            residual_pages: 41,
+            state_bytes: 90_000,
+            downtime_us: 18_500,
+            handover_us: 19_000,
+            elapsed_us: 900_000,
+            throttle_percent: 50,
+        };
+        let json = serde_json::to_string(&ApiResponse::MigratedOut {
+            stats: stats.clone(),
+        })
+        .unwrap();
+        assert!(json.contains(r#""status":"migrated_out""#), "{json}");
+        let back: ApiResponse = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ApiResponse::MigratedOut { stats: actual } if actual == stats));
+
+        let incoming = MigrationInStats {
+            rounds: 4,
+            bytes_received: 300 << 20,
+            receive_us: 880_000,
+            build_us: 9_000,
+        };
+        let json = serde_json::to_string(&ApiResponse::MigratedIn {
+            stats: incoming.clone(),
+        })
+        .unwrap();
+        let back: ApiResponse = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ApiResponse::MigratedIn { stats: actual } if actual == incoming));
+
+        let unknown = ApiResponse::Err {
+            msg: "migration outcome unknown".into(),
+            code: Some(ApiErrorCode::MigrationOutcomeUnknown),
+        };
+        let json = serde_json::to_string(&unknown).unwrap();
+        assert!(
+            json.contains(r#""code":"migration_outcome_unknown""#),
+            "{json}"
+        );
+        // A reader that predates the code still gets the error and its text.
+        let older = json.replace("migration_outcome_unknown", "some_future_code");
+        assert!(matches!(
+            serde_json::from_str::<ApiResponse>(&older).unwrap(),
+            ApiResponse::Err {
+                code: Some(ApiErrorCode::Unknown),
+                ..
+            }
+        ));
     }
 
     #[test]

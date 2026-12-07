@@ -13,8 +13,8 @@ use std::sync::Arc;
 use tarit_types::Timestamp;
 use tarit_types::{
     ArtifactBootMetadata, ArtifactKind, ArtifactRecord, ArtifactReplicationState, ArtifactStatus,
-    CreateVmRequest, EgressPolicyRecord, OrchError, VmRecord, VmStartupPath, VmStatus,
-    VmVolumeAttachmentRecord, VolumeAttachmentMode,
+    CreateVmRequest, EgressPolicyRecord, EgressUpdateRequest, OrchError, VmRecord, VmStartupPath,
+    VmStatus, VmVolumeAttachmentRecord, VolumeAttachmentMode,
 };
 use uuid::Uuid;
 
@@ -846,6 +846,10 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                 )?;
             }
             TerminalPhase::Complete => {
+                // Every way a VM ends comes here, under the gates its path
+                // holds: its id may be used again, and the next VM with it
+                // must not start on this one's exit.
+                state.supervisor.forget_exit(id);
                 if let Some(owner_key) = record.owner_key.as_deref() {
                     let store = state
                         .store
@@ -1644,10 +1648,23 @@ where
     Err(cause)
 }
 
-fn lifecycle_cancelled_error() -> OrchError {
-    OrchError::Overloaded {
-        message: "VM lifecycle cancelled by delete or shutdown".into(),
-        retry_after_secs: 1,
+/// A lifecycle step that was cancelled under the request waiting on it.
+/// During shutdown the request can be sent again, to this node once it is
+/// back or to another: 429 with a retry hint. Otherwise the VM was deleted
+/// or stopped under it, and asking again cannot succeed: it answers as every
+/// later request will, that the VM is gone. A wake racing a delete used to
+/// get 429, which told clients to back off and retry a VM that no longer
+/// existed.
+fn lifecycle_cancelled_error(state: &AppState, id: Uuid) -> OrchError {
+    if state.supervisor.is_shutting_down() {
+        OrchError::Overloaded {
+            message: "VM lifecycle cancelled by shutdown".into(),
+            retry_after_secs: 1,
+        }
+    } else {
+        OrchError::NotFound(format!(
+            "vm {id} was deleted while this request was waiting for it"
+        ))
     }
 }
 
@@ -1708,23 +1725,254 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     if let Some(secs) = idle_timeout_secs {
         crate::idle::validate_idle_timeout(secs)?;
     }
-    let record = run_supervised_lifecycle(&state, id, move |task| async move {
-        create_local_owned(&worker_state, &req, id, &task).await
-    })
-    .await?;
-    // The policy lives on the node that runs the VM, which is this one
-    // whether the request arrived here or was placed here by a peer.
-    if let (Some(secs), Some(owner)) = (idle_timeout_secs, record.owner_key.as_deref()) {
-        if let Err(error) = set_idle_timeout_local(&state, record.id, owner, Some(secs)) {
-            // All or nothing, like a create-time egress policy.
-            if let Err(cleanup) = stop_local(&state, record.id).await {
-                tracing::error!(vm = %record.id, %cleanup,
-                    "failed to remove VM whose idle timeout could not be stored");
-            }
-            return Err(error);
-        }
+    let volumes = req.volumes.clone();
+    crate::volume_mounts::validate(&volumes)?;
+    let recorded = req.record;
+    let labels = req.labels.clone();
+    crate::labels::validate(&labels)?;
+    let secrets = req.secrets.clone();
+    let env = req.env.clone();
+    crate::vm_env::validate(&env)?;
+    let egress_exit = req.egress_exit.clone();
+    let exit_address = egress_exit
+        .as_deref()
+        .map(|exit| crate::egress_exits::address(&state, exit))
+        .transpose()?;
+    let egress = req.egress.clone();
+    if let Some(policy) = &egress {
+        crate::egress_names::normalize_declared(&policy.allowlist)?;
     }
-    Ok(record)
+    let settings = CreateSettings {
+        egress,
+        idle_timeout_secs,
+        secrets,
+        egress_exit,
+        env,
+        labels,
+        recorded,
+        volumes,
+    };
+    // Everything a create sets up runs in the supervisor-owned worker, which
+    // a caller that goes away cannot cancel: the VM is returned with all of
+    // it, or removed by the worker. A delete or shutdown during setup
+    // cancels the worker, which then removes the VM itself.
+    run_supervised_lifecycle(&state, id, move |task| async move {
+        // The exit is the network's from its first packet: recorded before
+        // the VM boots, so its TAP is set up with the exit's NAT rule. A
+        // create with an exit is never served from the warm pool, whose VMs
+        // already have a network. A reused id starts on the default,
+        // whatever an earlier VM chose.
+        let prepare_state = worker_state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::egress_exits::prepare_create(&prepare_state, id, exit_address)
+        })
+        .await
+        .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
+        // A crash between boot and the end of setup leaves a VM without what
+        // was asked for. The record of the create, written before boot,
+        // names it, and startup removes it.
+        let durable = settings.any();
+        if durable {
+            if let Err(error) = begin_create_operation(&worker_state, id) {
+                crate::egress_exits::abandon_create(&worker_state, id);
+                return Err(error);
+            }
+        }
+        let record = match create_local_owned(&worker_state, &req, id, durable, &task).await {
+            Ok(record) => record,
+            Err(error) => {
+                crate::egress_exits::abandon_create(&worker_state, id);
+                if durable && !crate::egress_exits::is_live_here(&worker_state, id) {
+                    log_clear_pending_setup(&worker_state, id);
+                }
+                return Err(error);
+            }
+        };
+        // The warm claim registered its real id before becoming visible.
+        if durable && record.id != id {
+            log_clear_pending_setup(&worker_state, id);
+        }
+        create_published_failpoint(record.id).await;
+        let result = match apply_create_settings(&worker_state, &record, settings, &task).await {
+            Ok(()) => Ok(record.clone()),
+            Err(error) => {
+                tracing::warn!(vm = %record.id, %error,
+                    "removing a new VM whose requested settings could not be applied");
+                finish_cancelled_lifecycle(&worker_state, record.id, &task, error).await
+            }
+        };
+        // A VM whose removal did not finish keeps its record, for startup.
+        if durable {
+            if result.is_ok() {
+                if let Err(error) = clear_pending_setups(&worker_state, &[record.id]) {
+                    // A successful response must not leave a restart cleanup
+                    // marker that would destroy the VM we handed to the caller.
+                    return finish_cancelled_lifecycle(&worker_state, record.id, &task, error)
+                        .await;
+                }
+            } else if !crate::egress_exits::is_live_here(&worker_state, record.id) {
+                log_clear_pending_setup(&worker_state, record.id);
+            }
+        }
+        result
+    })
+    .await
+}
+
+fn begin_create_operation(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    journal_pending_setups(state, &[id])
+}
+
+/// Mark the entire group before any of its runtimes can become visible.
+pub(crate) fn journal_pending_setups(state: &AppState, ids: &[Uuid]) -> Result<(), OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .begin_create_operations(ids, Timestamp::now())
+        .map_err(crate::api::store_err)
+}
+
+pub(crate) fn clear_pending_setups(state: &AppState, ids: &[Uuid]) -> Result<(), OrchError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .finish_create_operations(ids)
+        .map_err(crate::api::store_err)
+}
+
+pub(crate) fn log_clear_pending_setup(state: &AppState, id: Uuid) {
+    if let Err(error) = clear_pending_setups(state, &[id]) {
+        tracing::warn!(vm = %id, %error, "could not clear a pending VM setup");
+    }
+}
+
+/// Before serving traffic, remove VMs left behind by a create or a batch fork
+/// which never committed its setup. Failure must not admit traffic to them.
+pub(crate) async fn remove_interrupted_setups(state: &AppState) -> Result<(), OrchError> {
+    let pending = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .list_create_operations()
+        .map_err(crate::api::store_err)?;
+    for id in pending {
+        if crate::egress_exits::is_live_here(state, id) {
+            match stop_local(state, id).await {
+                Ok(()) | Err(OrchError::NotFound(_)) => {
+                    tracing::warn!(vm = %id, "removed a VM whose setup was interrupted")
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        clear_pending_setups(state, &[id])?;
+    }
+
+    // Children are removed first, so they cannot keep using a capture we
+    // are about to discard. If capture failed before publication, it is
+    // already absent; the ordinary orphan sweep handles unindexed files.
+    let captures = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .list_batch_fork_captures()
+        .map_err(crate::api::store_err)?;
+    for (id, owner) in captures {
+        match delete_snapshot_local(state, Some(&owner), id).await {
+            Ok(()) | Err(OrchError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .finish_batch_fork(&[], id)
+            .map_err(crate::api::store_err)?;
+    }
+    Ok(())
+}
+
+impl CreateSettings {
+    /// Whether the create asks for anything beyond the VM itself.
+    fn any(&self) -> bool {
+        self.egress.is_some()
+            || self.idle_timeout_secs.is_some()
+            || !self.secrets.is_empty()
+            || self.egress_exit.is_some()
+            || !self.env.is_empty()
+            || !self.labels.is_empty()
+            || self.recorded
+            || !self.volumes.is_empty()
+    }
+}
+
+/// What a create sets up once its VM runs.
+struct CreateSettings {
+    egress: Option<EgressUpdateRequest>,
+    idle_timeout_secs: Option<u64>,
+    secrets: Vec<String>,
+    egress_exit: Option<String>,
+    env: std::collections::BTreeMap<String, String>,
+    labels: std::collections::BTreeMap<String, String>,
+    recorded: bool,
+    volumes: Vec<tarit_types::VmVolumeAttachmentRequest>,
+}
+
+/// Apply a new VM's settings, in the create's owned worker. The policies
+/// live on the node that runs the VM, which is this one whether the request
+/// arrived here or was placed here by a peer. A failure, or a delete or
+/// shutdown that cancels the worker, returns the error and the caller
+/// removes the VM: all or nothing, like a create-time egress policy.
+async fn apply_create_settings(
+    state: &AppState,
+    record: &VmRecord,
+    settings: CreateSettings,
+    task: &OwnedTaskControl,
+) -> Result<(), OrchError> {
+    let still_wanted = || {
+        if task.is_cancelled() {
+            Err(lifecycle_cancelled_error(state, record.id))
+        } else {
+            Ok(())
+        }
+    };
+    still_wanted()?;
+    if let Some(policy) = settings.egress {
+        egress_local(state, record.id, policy.allowlist, policy.allow_existing).await?;
+    }
+    still_wanted()?;
+    let Some(owner) = record.owner_key.as_deref() else {
+        if !settings.secrets.is_empty() {
+            return Err(OrchError::BadRequest(
+                "an admin-owned VM has no tenant secrets".into(),
+            ));
+        }
+        return crate::volume_mounts::mount_all(state, record, &settings.volumes).await;
+    };
+    if let Some(secs) = settings.idle_timeout_secs {
+        set_idle_timeout_local(state, record.id, owner, Some(secs))?;
+    }
+    if !settings.secrets.is_empty() {
+        still_wanted()?;
+        crate::vault::bind(state, record.id, owner, &settings.secrets).await?;
+    }
+    if let Some(exit) = settings.egress_exit.as_deref() {
+        still_wanted()?;
+        crate::egress_exits::set(state, record.id, owner, Some(exit)).await?;
+    }
+    if !settings.env.is_empty() {
+        crate::vm_env::set(state, record, &settings.env).await?;
+    }
+    if !settings.labels.is_empty() {
+        crate::labels::set(state, record.id, owner, &settings.labels).await?;
+    }
+    if settings.recorded {
+        crate::recordings::set_policy(state, record.id, owner, Some(false))?;
+    }
+    still_wanted()?;
+    crate::volume_mounts::mount_all(state, record, &settings.volumes).await?;
+    still_wanted()
 }
 
 /// The VM's idle timeout in seconds, if it has one.
@@ -1769,7 +2017,11 @@ async fn warm_pool_spawn_config(
     state: &AppState,
     req: &CreateVmRequest,
 ) -> Result<Option<VmSpawnConfig>, OrchError> {
-    if !state.config.warm_pool.enabled || req.id.is_some() || !req.volumes.is_empty() {
+    if !state.config.warm_pool.enabled
+        || req.id.is_some()
+        || !req.volumes.is_empty()
+        || req.egress_exit.is_some()
+    {
         return Ok(None);
     }
     if req.image.is_none() {
@@ -1877,6 +2129,7 @@ async fn create_local_owned(
     state: &AppState,
     req: &CreateVmRequest,
     id: Uuid,
+    durable_setup: bool,
     task: &OwnedTaskControl,
 ) -> Result<VmRecord, OrchError> {
     let now = Timestamp::now();
@@ -1926,7 +2179,20 @@ async fn create_local_owned(
                             *registration_lifecycle_id.lock().map_err(|_| {
                                 OrchError::Internal("warm lifecycle id lock poisoned".into())
                             })? = warm_id;
-                            register_warm_creating_record(&registration_state, record).await
+                            if durable_setup {
+                                // Journal the selected id before its Creating
+                                // row or fleet ownership becomes visible.
+                                begin_create_operation(&registration_state, warm_id)?;
+                            }
+                            let result =
+                                register_warm_creating_record(&registration_state, record).await;
+                            if durable_setup
+                                && result.is_err()
+                                && !crate::egress_exits::is_live_here(&registration_state, warm_id)
+                            {
+                                log_clear_pending_setup(&registration_state, warm_id);
+                            }
+                            result
                         }
                     },
                     move |id, pid, socket_path| {
@@ -1955,7 +2221,7 @@ async fn create_local_owned(
                             state,
                             record.id,
                             task,
-                            lifecycle_cancelled_error(),
+                            lifecycle_cancelled_error(state, record.id),
                         )
                         .await;
                     }
@@ -2034,8 +2300,14 @@ async fn create_local_owned(
     let boot = ticket.identity();
     task.attach_boot(boot.clone());
     if task.is_cancelled() {
-        return cancel_unstarted_lifecycle(state, id, &ticket, task, lifecycle_cancelled_error())
-            .await;
+        return cancel_unstarted_lifecycle(
+            state,
+            id,
+            &ticket,
+            task,
+            lifecycle_cancelled_error(state, id),
+        )
+        .await;
     }
     let resolved_request =
         image::resolve_request_image(&state.store, req, &state.config.image_admission_policy).await;
@@ -2071,8 +2343,14 @@ async fn create_local_owned(
         unreachable!("failed lifecycle helper always returns an error")
     }
     if task.is_cancelled() {
-        return cancel_unstarted_lifecycle(state, id, &ticket, task, lifecycle_cancelled_error())
-            .await;
+        return cancel_unstarted_lifecycle(
+            state,
+            id,
+            &ticket,
+            task,
+            lifecycle_cancelled_error(state, id),
+        )
+        .await;
     }
     let sup = Arc::clone(&state.supervisor);
     let cfg = spawn_cfg.clone();
@@ -2139,7 +2417,8 @@ async fn create_local_owned(
         }
     };
     if task.is_cancelled() {
-        return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error()).await;
+        return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error(state, id))
+            .await;
     }
     mark_running(state, record.clone())?;
     tracing::info!(id = %id, host = %state.config.host_id, "create: cold start");
@@ -2537,7 +2816,7 @@ async fn restore_local_owned(
                 id,
                 &ticket,
                 task,
-                lifecycle_cancelled_error(),
+                lifecycle_cancelled_error(state, id),
             )
             .await;
         }
@@ -2547,7 +2826,7 @@ async fn restore_local_owned(
                 id,
                 &ticket,
                 task,
-                lifecycle_cancelled_error(),
+                lifecycle_cancelled_error(state, id),
             )
             .await;
         }
@@ -2626,7 +2905,13 @@ async fn restore_local_owned(
             }
         };
         if task.is_cancelled() {
-            return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error()).await;
+            return finish_cancelled_lifecycle(
+                state,
+                id,
+                task,
+                lifecycle_cancelled_error(state, id),
+            )
+            .await;
         }
         mark_running(state, record.clone())?;
         tracing::info!(id = %id, host = %state.config.host_id, "restore: from snapshot");
@@ -2723,7 +3008,7 @@ fn ensure_vm_incarnation(expected: &VmRecord, current: &VmRecord) -> Result<(), 
 
 /// Let short operations finish without tying up HTTP admission behind a guest
 /// command. Once acquired, keep the gate through publication and rollback.
-async fn lock_live_operation_gate(
+pub(crate) async fn lock_live_operation_gate(
     state: &AppState,
     vm_id: Uuid,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, OrchError> {
@@ -2770,6 +3055,9 @@ async fn lock_operation_gate(
         .map_err(|_| OrchError::vm_busy(vm_id))
 }
 
+/// Stop and remove a VM. Its exit is forgotten by the terminal transition,
+/// under the VM's gates: forgetting it after they are released could clear
+/// the exit a restore under the same id has just been given.
 pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
     let policy_owner = vm_get(state, id).ok().and_then(|vm| vm.owner_key);
     // Mark and await the supervisor-owned worker before taking the terminal
@@ -3693,6 +3981,9 @@ async fn wake_hibernated_local(
             // Stamp the use while this worker still holds the activation gate,
             // so an idle hibernation cannot slip in before the caller's use.
             worker_state.activity.touch(id);
+            // The egress proxy sets the woken guest up for its bindings, or
+            // removes a setup whose bindings went while it slept.
+            worker_state.egress_proxy.secrets_changed();
         }
         Ok(woken)
     })
@@ -3826,7 +4117,7 @@ async fn restore_hibernated_vm(
         return Err(release_failed_activation_reservation(
             state,
             id,
-            lifecycle_cancelled_error(),
+            lifecycle_cancelled_error(state, id),
         ));
     }
     let path = hibernation.snapshot_path.clone();
@@ -3971,6 +4262,16 @@ pub(crate) async fn snapshot_local_named(
     tenant: &str,
     name: Option<String>,
 ) -> Result<SnapshotNode, OrchError> {
+    snapshot_local_named_with_id(state, id, tenant, name, None).await
+}
+
+pub(crate) async fn snapshot_local_named_with_id(
+    state: &AppState,
+    id: Uuid,
+    tenant: &str,
+    name: Option<String>,
+    snapshot_id: Option<Uuid>,
+) -> Result<SnapshotNode, OrchError> {
     let name = validate_snapshot_name(name)?;
     // Scale-to-zero removes the supervisor gate, but not the VM. Check the
     // durable status before looking up a live-runtime gate so callers receive
@@ -3985,7 +4286,7 @@ pub(crate) async fn snapshot_local_named(
     ensure_no_data_volumes(state, &vm, "snapshot").await?;
     let _operation = lock_live_operation_gate(state, id).await?;
     ensure_vm_incarnation(&vm, &get_local(state, id)?)?;
-    let path = snapshot_local_locked(state, id, None, None, SnapshotMode::ResumeRunning)
+    let path = snapshot_local_locked(state, id, None, snapshot_id, SnapshotMode::ResumeRunning)
         .await?
         .path;
     let store = state
@@ -4143,7 +4444,13 @@ async fn hibernate_onto_snapshot(
         let record = terminal_record(state, id, VmStatus::Hibernated)?;
         if task.is_cancelled() {
             let _terminal_gate = state.terminal_transition_gate.lock().await;
-            return finish_cancelled_lifecycle(state, id, task, lifecycle_cancelled_error()).await;
+            return finish_cancelled_lifecycle(
+                state,
+                id,
+                task,
+                lifecycle_cancelled_error(state, id),
+            )
+            .await;
         }
         let now = Timestamp::now();
         {
@@ -5250,6 +5557,24 @@ pub async fn localize_branch_artifact(
     Ok(final_snapshot.path)
 }
 
+/// Test builds: hold a create after its VM is published and before its
+/// settings are applied, so a test can drop the request there.
+#[cfg(feature = "test-failpoints")]
+async fn create_published_failpoint(id: Uuid) {
+    let Some(milliseconds) = std::env::var("TARIT_TEST_CREATE_PAUSE_AFTER_BOOT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|milliseconds| *milliseconds > 0)
+    else {
+        return;
+    };
+    tracing::warn!(vm = %id, milliseconds, "test create paused after its VM was published");
+    tokio::time::sleep(std::time::Duration::from_millis(milliseconds)).await;
+}
+
+#[cfg(not(feature = "test-failpoints"))]
+async fn create_published_failpoint(_id: Uuid) {}
+
 #[cfg(feature = "test-failpoints")]
 async fn artifact_localization_reservation_failpoint(artifact_id: Uuid) {
     let Ok(value) = std::env::var("TARIT_TEST_LOCALIZE_PAUSE_AFTER_RESERVE_MS") else {
@@ -5580,6 +5905,27 @@ pub fn get_local(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
         )));
     }
     vm_get(state, id)
+}
+
+/// A VM's record for a read, which neither waits for nor joins an operation.
+///
+/// While a hibernation runs, reads answer as the VM list does: with the
+/// committed record until teardown has stopped the VMM, and with the
+/// hibernated record from then on, when the captured state is already durable.
+/// [`get_local`] refuses both, which made a client polling a sandbox that
+/// hibernated itself fail with 503. A transition that could not be observed
+/// still refuses: no record is known to be true.
+pub fn get_local_view(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
+    match lifecycle_state(state, id)? {
+        Some(LifecycleState::Reconciling { .. }) => Err(OrchError::Unavailable(format!(
+            "vm {id} lifecycle reconciliation is pending"
+        ))),
+        Some(LifecycleState::Hibernating {
+            record,
+            stopped_at: Some(_),
+        }) => Ok(record),
+        _ => vm_get(state, id),
+    }
 }
 
 /// Live VMM status for a locally-owned VM (state/uptime/vcpus/mem/vcpu_alive),
@@ -6509,6 +6855,8 @@ mod tests {
                         nets: 0,
                         kernel: "kernel".into(),
                         vcpu_alive: observed == VmState::Running,
+                        migration_outcome_unknown: false,
+                        migration_id: None,
                     });
                     let data = serde_json::to_vec(&response).unwrap();
                     stream
@@ -6654,6 +7002,8 @@ mod tests {
                         nets: 0,
                         kernel: "kernel".into(),
                         vcpu_alive: true,
+                        migration_outcome_unknown: false,
+                        migration_id: None,
                     })
                 }
                 tarit_vmm_client::ApiRequest::Exec { .. } => tarit_vmm_client::ApiResponse::Exec {
@@ -6749,6 +7099,8 @@ mod tests {
                         nets: 0,
                         kernel: "kernel".into(),
                         vcpu_alive: true,
+                        migration_outcome_unknown: false,
+                        migration_id: None,
                     })
                 }
                 _ => tarit_vmm_client::ApiResponse::Ok,
@@ -6837,6 +7189,8 @@ mod tests {
                         nets: 0,
                         kernel: "kernel".into(),
                         vcpu_alive: true,
+                        migration_outcome_unknown: false,
+                        migration_id: None,
                     })
                 }
                 _ => tarit_vmm_client::ApiResponse::Ok,
@@ -7061,6 +7415,8 @@ mod tests {
                             nets: 0,
                             kernel: "kernel".into(),
                             vcpu_alive: false,
+                            migration_outcome_unknown: false,
+                            migration_id: None,
                         })
                     };
                     let bytes = serde_json::to_vec(&response).unwrap();
@@ -7147,6 +7503,8 @@ mod tests {
                                 nets: 0,
                                 kernel: "kernel".into(),
                                 vcpu_alive: observed == tarit_vmm_client::VmState::Paused,
+                                migration_outcome_unknown: false,
+                                migration_id: None,
                             })
                         }
                     }
@@ -7627,6 +7985,8 @@ mod tests {
                         nets: 0,
                         kernel: "kernel".into(),
                         vcpu_alive: true,
+                        migration_outcome_unknown: false,
+                        migration_id: None,
                     })
                 }
                 tarit_vmm_client::ApiRequest::Exec { .. } => tarit_vmm_client::ApiResponse::Exec {
@@ -8034,6 +8394,29 @@ mod tests {
         check_hibernation_capture(None, true, true, HibernateTrigger::Request);
     }
 
+    /// A request waiting on a wake that a delete cancelled hears that the VM
+    /// is gone; one cancelled by shutdown is told to retry.
+    #[test]
+    fn a_lifecycle_cancelled_by_delete_is_gone_and_one_cancelled_by_shutdown_is_retried() {
+        let state = crate::api::tests::test_state();
+        let id = Uuid::new_v4();
+        let deleted = lifecycle_cancelled_error(&state, id);
+        assert!(matches!(deleted, OrchError::NotFound(_)), "{deleted:?}");
+        assert_eq!(deleted.http_status(), 404);
+        state.supervisor.begin_shutdown();
+        let shutdown = lifecycle_cancelled_error(&state, id);
+        assert!(
+            matches!(
+                shutdown,
+                OrchError::Overloaded {
+                    retry_after_secs: 1,
+                    ..
+                }
+            ),
+            "{shutdown:?}"
+        );
+    }
+
     #[test]
     fn shutdown_rejection_is_identified_precisely() {
         assert!(is_shutdown_rejection(&OrchError::Overloaded {
@@ -8047,6 +8430,34 @@ mod tests {
         assert!(!is_shutdown_rejection(&OrchError::Internal(
             "store unavailable".into()
         )));
+    }
+
+    /// Every path to a terminal state forgets the VM's exit, under the gates
+    /// that path holds: an unexpected exit found by the reconciler as well as
+    /// a delete. A VM that later takes the same id must not start on it.
+    #[test]
+    fn a_vm_that_ends_on_any_path_forgets_its_exit() {
+        let (mut state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        state.supervisor = Arc::new(VmmSupervisor::with_exit_cache_for_tests(
+            state.config.clone(),
+        ));
+        for status in [VmStatus::Error, VmStatus::Stopped] {
+            let id = insert_running_vm(&state);
+            state
+                .supervisor
+                .set_exit(id, Some("192.0.2.20".parse().unwrap()))
+                .unwrap();
+            start_terminal_transition(&state, id, status, false).unwrap();
+            test_runtime()
+                .block_on(finish_terminal_transition(&state, id))
+                .unwrap();
+            assert_eq!(
+                state.supervisor.desired_exit_entry(id),
+                None,
+                "a VM that ended {status:?} kept its exit"
+            );
+        }
     }
 
     #[test]
@@ -8313,6 +8724,11 @@ mod tests {
             volumes: Vec::new(),
             egress: None,
             idle_timeout_secs: None,
+            secrets: Vec::new(),
+            egress_exit: None,
+            env: Default::default(),
+            labels: Default::default(),
+            record: false,
         };
 
         let by_image = runtime
@@ -8954,6 +9370,11 @@ mod tests {
                 volumes: Vec::new(),
                 egress: None,
                 idle_timeout_secs: None,
+                secrets: Vec::new(),
+                egress_exit: None,
+                env: Default::default(),
+                labels: Default::default(),
+                record: false,
             },
         );
         let id = Uuid::new_v4();
@@ -8990,6 +9411,11 @@ mod tests {
                         volumes: Vec::new(),
                         egress: None,
                         idle_timeout_secs: None,
+                        secrets: Vec::new(),
+                        egress_exit: None,
+                        env: Default::default(),
+                        labels: Default::default(),
+                        record: false,
                     },
                 )
                 .await
@@ -9268,6 +9694,7 @@ mod tests {
             enable_net: false,
             guest_dns: Vec::new(),
             deny_egress_cidrs: Vec::new(),
+            egress_exits: Default::default(),
             require_post_fork_hook: false,
             rootfs_read_only: false,
             metrics_expose_tenant_labels: false,
@@ -9313,6 +9740,7 @@ mod tests {
                 std::iter::empty(),
                 &[],
                 Arc::clone(&scheduler),
+                &std::collections::HashMap::new(),
             )
             .unwrap(),
         );
@@ -9333,6 +9761,9 @@ mod tests {
                 activity: Default::default(),
                 agent_limits: Default::default(),
                 egress_names: Default::default(),
+                vault: Default::default(),
+                egress_proxy: Default::default(),
+                events: Default::default(),
                 supervisor,
                 scheduler,
                 peer: Arc::new(PeerClient::new("peer-secret".into())),
