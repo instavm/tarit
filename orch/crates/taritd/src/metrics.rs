@@ -341,6 +341,29 @@ pub fn render_metrics(state: &AppState) -> String {
 
     metric_header(
         &mut out,
+        "taritd_node_cordoned",
+        "gauge",
+        "Whether this process currently observes its node as cordoned.",
+    );
+    let _ = writeln!(
+        out,
+        "taritd_node_cordoned {}",
+        u8::from(state.supervisor.is_cordoned())
+    );
+    metric_header(
+        &mut out,
+        "taritd_reap_on_shutdown",
+        "gauge",
+        "Whether this running daemon is configured to stop its VMs on shutdown.",
+    );
+    let _ = writeln!(
+        out,
+        "taritd_reap_on_shutdown {}",
+        u8::from(state.config.reap_on_shutdown)
+    );
+
+    metric_header(
+        &mut out,
         "taritd_vms",
         "gauge",
         "VM records in the local in-memory cache, counted by lifecycle status.",
@@ -893,6 +916,10 @@ mod tests {
         }
 
         assert!(body.contains("taritd_up 1\n"));
+        assert!(body.contains("taritd_reap_on_shutdown 1\n"));
+        assert!(body.contains("taritd_node_cordoned 0\n"));
+        state.supervisor.set_cordoned(true);
+        assert!(render_metrics(&state).contains("taritd_node_cordoned 1\n"));
         assert!(body.contains("taritd_vms{status=\"running\"} 1\n"));
         // Tenant labels are hashed by default so metrics do not expose raw
         // tenant names to any scraper granted metrics access (R-012).
