@@ -253,6 +253,19 @@ jobs:
           --features vmm-memory-backend/kvm
           --features vmm-integration/kvm
 
+      # The snapshot-verify fixtures need the Linux boot ABI, not /dev/kvm.
+      # Run them on hosted PR CI rather than discovering fixture regressions
+      # only after merging to the protected KVM runner.
+      - name: Verify boot-feature snapshot fixtures
+        if: matrix.workspace == 'vmm'
+        working-directory: vmm
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vmm-core --features boot --lib snapshot_verify_ | tee "$RUNNER_TEMP/snapshot-verifiers.log"
+          for case in records_the_key_restores_honour rejects_damage_and_records_nothing rejects_current_file_without_a_compatibility_manifest; do
+            grep -Fq "snapshot_verify_${case} ... ok" "$RUNNER_TEMP/snapshot-verifiers.log"
+          done
+
       - name: Lint KVM/Linux code paths
         if: matrix.workspace == 'vmm'
         working-directory: ${{ matrix.workspace }}
