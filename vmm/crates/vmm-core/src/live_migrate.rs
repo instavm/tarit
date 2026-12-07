@@ -65,20 +65,18 @@ pub const DEFAULT_MAX_DOWNTIME: Duration = Duration::from_millis(50);
 /// work, where its threads wait to be scheduled.
 const FINAL_STOP_ALLOWANCE: Duration = Duration::from_millis(20);
 
-/// The blackout a final stop would cause, if it is over `limit` and pre-copy
-/// did not converge. A converged pre-copy always proceeds: its residual fits
-/// the target by definition.
+/// Project the total blackout from time already spent paused, the remaining
+/// memory transfer and an allowance for capturing state and starting the
+/// destination. This is not a hard bound on destination scheduling time.
 fn blackout_over_limit(
-    termination: LiveSnapshotTermination,
     residual_bytes: u64,
     bandwidth_bps: u64,
+    elapsed: Duration,
     limit: Option<Duration>,
 ) -> Option<Duration> {
     let limit = limit?;
-    if termination == LiveSnapshotTermination::Converged {
-        return None;
-    }
     let projected = Duration::from_secs_f64(residual_bytes as f64 / bandwidth_bps.max(1) as f64)
+        .saturating_add(elapsed)
         .saturating_add(FINAL_STOP_ALLOWANCE);
     (projected > limit).then_some(projected)
 }
@@ -618,12 +616,17 @@ where
     // Do not stop a guest for longer than the caller allows: give up while
     // it still runs here. The last round's dirty set stands for what the
     // guest writes before the stop.
-    if let Some(projected) = blackout_over_limit(
-        termination,
-        last_dirty_bytes + carried.len() as u64 * PAGE_SIZE,
-        bandwidth,
-        options.max_downtime,
-    ) {
+    let projected = if termination == LiveSnapshotTermination::Converged {
+        None
+    } else {
+        blackout_over_limit(
+            last_dirty_bytes + carried.len() as u64 * PAGE_SIZE,
+            bandwidth,
+            Duration::ZERO,
+            options.max_downtime,
+        )
+    };
+    if let Some(projected) = projected {
         return Err(Recovered(VmmError::Snapshot(format!(
             "pre-copy did not converge ({termination:?}, throttle {throttle_percent}%): \
              the guest would stop for about {projected:?}, over the {:?} limit; \
@@ -664,14 +667,17 @@ where
         residual.merge(&carried);
         consumed.merge(&residual);
         // The residual is known exactly now, and none of it has been sent.
-        // Releasing the throttle let the guest write at full speed until
-        // this pause, which the estimate above cannot see.
+        // Even if pre-copy converged, the guest could dirty more pages until
+        // this pause and the residual target can differ from the total limit.
         let residual_bytes = residual.len() as u64 * PAGE_SIZE;
-        if let Some(projected) =
-            blackout_over_limit(termination, residual_bytes, bandwidth, options.max_downtime)
-        {
+        if let Some(projected) = blackout_over_limit(
+            residual_bytes,
+            bandwidth,
+            paused_at.elapsed(),
+            options.max_downtime,
+        ) {
             return Err(VmmError::Snapshot(format!(
-                "pre-copy did not converge ({termination:?}, throttle {throttle_percent}%): \
+                "migration refused ({termination:?}, throttle {throttle_percent}%): \
                  {residual_bytes} bytes left at the final stop would stop the guest for about \
                  {projected:?}, over the {:?} limit; the VM keeps running here",
                 options.max_downtime.unwrap_or_default()
@@ -1029,25 +1035,13 @@ mod tests {
     fn a_residual_too_large_for_the_limit_refuses_the_stop() {
         // 64 MiB at 1 GiB/s is 62.5 ms, plus the allowance.
         let projected = blackout_over_limit(
-            LiveSnapshotTermination::MaxRounds,
             64 << 20,
             GIB_PER_SEC,
+            Duration::ZERO,
             Some(DEFAULT_MAX_DOWNTIME),
         )
         .expect("over the limit");
         assert!(projected >= Duration::from_millis(82), "{projected:?}");
-        for termination in [
-            LiveSnapshotTermination::Timeout,
-            LiveSnapshotTermination::Diverging,
-        ] {
-            assert!(blackout_over_limit(
-                termination,
-                64 << 20,
-                GIB_PER_SEC,
-                Some(DEFAULT_MAX_DOWNTIME)
-            )
-            .is_some());
-        }
     }
 
     #[test]
@@ -1055,41 +1049,35 @@ mod tests {
         // 25 ms of pages alone fits 40 ms, but not with the rest of the stop.
         let bytes = GIB_PER_SEC / 40;
         let limit = Some(Duration::from_millis(40));
-        assert!(
-            blackout_over_limit(LiveSnapshotTermination::Timeout, bytes, GIB_PER_SEC, limit)
-                .is_some()
-        );
+        assert!(blackout_over_limit(bytes, GIB_PER_SEC, Duration::ZERO, limit).is_some());
         assert!(blackout_over_limit(
-            LiveSnapshotTermination::Timeout,
             bytes,
             GIB_PER_SEC,
+            Duration::ZERO,
             Some(Duration::from_millis(50))
         )
         .is_none());
     }
 
     #[test]
-    fn a_converged_or_unlimited_move_always_proceeds() {
-        assert!(blackout_over_limit(
-            LiveSnapshotTermination::Converged,
-            1 << 30,
-            GIB_PER_SEC,
-            Some(Duration::from_micros(1))
-        )
-        .is_none());
-        assert!(
-            blackout_over_limit(LiveSnapshotTermination::MaxRounds, 1 << 30, 1, None).is_none()
+    fn the_final_check_counts_time_already_paused() {
+        let limit = Some(Duration::from_millis(50));
+        assert!(blackout_over_limit(0, GIB_PER_SEC, Duration::from_millis(30), limit).is_none());
+        assert_eq!(
+            blackout_over_limit(0, GIB_PER_SEC, Duration::from_millis(35), limit),
+            Some(Duration::from_millis(55))
         );
     }
 
     #[test]
+    fn no_limit_skips_the_estimate() {
+        assert!(blackout_over_limit(1 << 30, 1, Duration::ZERO, None).is_none());
+    }
+
+    #[test]
     fn no_measured_bandwidth_counts_as_a_long_stop() {
-        assert!(blackout_over_limit(
-            LiveSnapshotTermination::Timeout,
-            1 << 20,
-            0,
-            Some(DEFAULT_MAX_DOWNTIME)
-        )
-        .is_some());
+        assert!(
+            blackout_over_limit(1 << 20, 0, Duration::ZERO, Some(DEFAULT_MAX_DOWNTIME)).is_some()
+        );
     }
 }

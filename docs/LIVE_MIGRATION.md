@@ -47,12 +47,12 @@ round's dirty pages and any it had no time to send, at the measured bandwidth,
 plus 20 ms for capture and the destination's part. A round sends until the
 time budget runs out, so a low bandwidth estimate does not end pre-copy before
 the throttle has had its turn. Over `max_downtime_us`, 50 ms unless the caller
-sets it, the move fails and the VM keeps running on the source. The check is
-made again at the final stop with the exact residual, before any of it is
-sent: releasing the throttle lets the guest write at full speed until the
-pause. A move refused there resumes the guest after a pause of about a
-millisecond. A caller that
-would rather complete the move whatever the pause passes a large value.
+sets it, the move fails and the VM keeps running on the source. At the final
+stop, even if pre-copy converged, the source checks again using the exact
+residual and time already paused, before sending any of the residual: the
+guest can dirty more pages since the last round. A move refused there resumes
+the guest on the source. This is an estimate, not a hard guarantee on
+observed downtime, since destination scheduling and transport time can vary.
 
 The guest's clocks cover the blackout. The source sends, with the state, its
 `CLOCK_REALTIME` at the two instants it read the guest's clocks: when the

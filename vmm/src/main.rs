@@ -579,8 +579,7 @@ enum Cmd {
         /// Pre-copy budget before the final stop is forced.
         #[arg(long, value_name = "SECS")]
         timeout_secs: Option<u64>,
-        /// Fail, leaving the VM running here, rather than stop it longer
-        /// (default 50 ms).
+        /// Refuse a move when the estimated pause exceeds this (default 50 ms).
         #[arg(long, value_name = "MICROS")]
         max_downtime_us: Option<u64>,
     },

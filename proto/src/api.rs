@@ -173,9 +173,10 @@ pub enum ApiRequest {
         /// Budget for pre-copy before the final stop is forced.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
-        /// When pre-copy ends without converging and the guest would stop
-        /// for longer than this, fail instead of stopping it: the VM keeps
-        /// running on the source. 50 ms when absent.
+        /// Refuse a move whose estimated blackout exceeds this limit, with
+        /// a final check after pausing even if pre-copy converged. On refusal
+        /// the VM keeps (or resumes) running on the source. 50 ms when absent.
+        /// This is not a hard guarantee on observed downtime.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_downtime_us: Option<u64>,
     },

@@ -6,11 +6,13 @@ Run as root on an x86_64 KVM host, with a `vmm` built with
 
     live-migration-failure-e2e.py VMM_BINARY KERNEL ROOTFS WORKDIR
 
-Each case boots a fresh VM, breaks one step of a migration in one process
-(`TARIT_TEST_MIGRATION_FAIL`, set only on that process), and checks that the
-VM runs in exactly one place, that its RAM and disk are intact, and what each
-side reports:
+Each case boots a fresh VM and exercises a migration failure or handoff.
+Injected failures use `TARIT_TEST_MIGRATION_FAIL` on one process only. The
+cases check that the VM runs in exactly one place, that its RAM and disk are
+intact, and what each side reports:
 
+- pre-copy converges, but the exact final-stop estimate exceeds the limit:
+  the source resumes and the destination never starts the guest;
 - the source fails while the VM state is still buffered: the destination must
   never start it, even seconds later, and the source keeps running;
 - the destination fails just before its vCPUs would run: frames waiting in the
@@ -31,6 +33,7 @@ side reports:
   destination's stop; one the VMM owned is removed by the last owner only.
 """
 
+import argparse
 import ctypes
 import importlib.util
 import os
@@ -108,7 +111,7 @@ class Case:
                            "dd if=/dev/urandom of=/root/disk bs=1M count=8 status=none && sync'")
         self.before = lm.digests(self.src)
 
-    def migrate(self, wait_for_destination=True):
+    def migrate(self, wait_for_destination=True, **options):
         path = os.path.join(self.workdir, f"{self.label}.sock")
         result = {}
         receiver = threading.Thread(target=lambda: result.update(
@@ -117,7 +120,7 @@ class Case:
         receiver.start()
         self.receiver = receiver
         self.incoming = result
-        out = lm.safe_api(self.src, {"op": "migrate_out", "socket": path})
+        out = lm.safe_api(self.src, {"op": "migrate_out", "socket": path, **options})
         if not wait_for_destination:
             print(f"  {self.label}: migrate_out -> {out}", flush=True)
             return out, {}
@@ -138,6 +141,35 @@ class Case:
 
 def status(sock):
     return lm.api(sock, {"op": "status"})
+
+
+def final_stop_refuses_after_converging(args):
+    case = Case(*args, "final-budget")
+    try:
+        # Make the residual target lenient and the total limit smaller than
+        # even the fixed allowance. Require the converged final-stop path;
+        # rejecting early at the pre-copy estimate is not a pass.
+        out, incoming = case.migrate(target_downtime_us=1_000_000, max_downtime_us=1)
+        error = str(out)
+        check(out.get("status") == "err" and out.get("code") is None
+              and "Converged" in error and "bytes left at the final stop" in error,
+              "final budget: a converged move is refused at the final stop")
+        check(incoming.get("status") == "err", "final budget: the destination did not take the VM")
+        dst = status(case.dst)
+        check(dst.get("status") == "err" and dst.get("code") is None,
+              f"final budget: the destination holds no VM ({dst})")
+        check(status(case.src).get("state") == "running", "final budget: the source resumed")
+        check(lm.ping_ok(), "final budget: the guest answers on the source")
+        check(lm.digests(case.src) == case.before, "final budget: RAM and disk intact")
+        # The aborted receiver must not prevent a later move at a usable limit.
+        retry, received = case.migrate(max_downtime_us=1_000_000)
+        check(retry.get("status") == "migrated_out" and received.get("status") == "migrated_in",
+              "final budget: next migration succeeds")
+        check(status(case.src).get("state") == "stopped" and status(case.dst).get("state") == "running",
+              "final budget: only the destination owns the VM after retry")
+        check(lm.digests(case.dst) == case.before, "final budget: RAM and disk intact after retry")
+    finally:
+        case.close()
 
 
 def failed_final_send(args):
@@ -319,7 +351,16 @@ def upper_cleanup(args):
 
 
 def main():
-    vmm, kernel, rootfs, workdir = sys.argv[1:5]
+    cases = (final_stop_refuses_after_converging, failed_final_send, destination_fails_before_start,
+             destination_ran_and_wrote_then_failed, destination_stalls_before_cutover,
+             lost_answer, upper_cleanup)
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("vmm", "kernel", "rootfs", "workdir"):
+        parser.add_argument(arg)
+    parser.add_argument("--case", choices=[case.__name__ for case in cases],
+                        help="run one case instead of the full failure suite")
+    opts = parser.parse_args()
+    vmm, kernel, rootfs, workdir = opts.vmm, opts.kernel, opts.rootfs, opts.workdir
     os.makedirs(workdir, mode=0o700, exist_ok=True)
     os.chmod(workdir, 0o700)
     subprocess.run(["ip", "link", "del", lm.TAP], stderr=subprocess.DEVNULL)
@@ -328,9 +369,9 @@ def main():
     subprocess.run(["ip", "link", "set", lm.TAP, "up"], check=True)
     args = (vmm, kernel, rootfs, workdir)
     try:
-        for case in (failed_final_send, destination_fails_before_start,
-                     destination_ran_and_wrote_then_failed, destination_stalls_before_cutover,
-                     lost_answer, upper_cleanup):
+        for case in cases:
+            if opts.case and case.__name__ != opts.case:
+                continue
             print(f"== {case.__name__}", flush=True)
             try:
                 case(args)
