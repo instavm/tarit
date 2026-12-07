@@ -6,61 +6,46 @@ on:
 permissions:
   contents: read
 jobs:
-  pr255:
-    name: PR 255 KVM smoke (c723279)
+  migration:
+    name: Combined release and migration tree (bd1d810)
     runs-on: ubuntu-24.04
     timeout-minutes: 22
-    env:
-      EXPECTED_HEAD: 'c723279b15152854ea93c3fa0f2788f1e4b93614'
     steps:
-      - name: Check out exactly the reviewed fix
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: 'c723279b15152854ea93c3fa0f2788f1e4b93614'
+          ref: 'fb6c44d4f87958f9f8b11c93ef3df0736a60b311'
+          fetch-depth: 0
           persist-credentials: false
+      - name: Verify combined tree and KVM
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = 'fb6c44d4f87958f9f8b11c93ef3df0736a60b311'
+          git fetch origin '392990ffccda5d0ef6e0cc9ddb3c2202be70c863'
+          test "$(git merge-tree --write-tree HEAD FETCH_HEAD)" = 'bd1d81010266c983fb130a668d7fa73a8f4e067c'
+          git read-tree --reset -u 'bd1d81010266c983fb130a668d7fa73a8f4e067c'
+          test "$(git write-tree)" = 'bd1d81010266c983fb130a668d7fa73a8f4e067c'
+          lscpu | grep -E 'Vendor ID:|Model name:|Hypervisor vendor:'
+          test -c /dev/kvm
+          test -c /dev/net/tun
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
           toolchain: stable
-      - name: Verify code and KVM prerequisites
-        run: |
-          set -euxo pipefail
-          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(uname -m)" = x86_64
-          test -c /dev/kvm
-          test -c /dev/net/tun
-          sudo -n test -w /dev/kvm
-          sudo -n python3 - <<'PY'
-          import fcntl, os
-          with open("/dev/kvm", "rb+") as kvm:
-              assert fcntl.ioctl(kvm, 0xAE00, 0) == 12
-              os.close(fcntl.ioctl(kvm, 0xAE01, 0))
-          PY
-      - name: Install the crash-test runner's networking tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends conntrack nftables
-          command -v conntrack
-          sudo conntrack -L >/dev/null
-          sudo nft list tables >/dev/null
-      - name: Build release VMM
+      - name: Build combined VMM
         working-directory: vmm
-        run: cargo build --release --locked -p vmm --features boot
-      - name: Build release orchestrator with test failpoints
-        working-directory: orch
-        run: cargo build --release --locked -p taritd --features test-failpoints
+        run: cargo build --release --locked -p vmm --features boot,test-failpoints
       - name: Build pinned guest assets
         id: guest
         run: sudo -E env "PATH=$PATH" OUT_DIR=/tmp/guest-assets VMM="$PWD/vmm/target/release/vmm" bash scripts/setup-guest.sh
-      - name: Crash and restart around batch forks and configured creates
+      - name: Final budget refusal, source continuity and successful retry
         run: |
-          set -euxo pipefail
-          uplink="$(ip route show default | awk '{print $5; exit}')"
-          test -n "$uplink"
-          sudo ip address add 192.0.2.179/32 dev "$uplink"
-          trap 'sudo ip address del 192.0.2.179/32 dev "$uplink"' EXIT
-          sudo -E env "PATH=$PATH" TARITD_BIN="$PWD/orch/target/release/taritd" \
-            TARIT_VMM_BIN="$PWD/vmm/target/release/vmm" TARIT_KERNEL=/tmp/guest-assets/vmlinux \
-            TARIT_TEST_GUEST_AGENT_BIN= TARIT_ROOTFS=/tmp/guest-assets/rootfs.ext4 \
-            TARIT_TEST_UPLINK="$uplink" TARIT_TEST_EXIT_ADDRESS=192.0.2.179 \
-            E2E_ECHO_URL=https://192.0.2.1/headers E2E_FORK_PHASES='' E2E_STAGES=batch-create \
-            bash orch/tests/e2e_crash_points.sh
+          sudo install -d -m 0700 /tmp/mig-budget
+          sudo python3 vmm/ci/live-migration-failure-e2e.py \
+            "$PWD/vmm/target/release/vmm" /tmp/guest-assets/vmlinux /tmp/guest-assets/rootfs.ext4 \
+            /tmp/mig-budget --case final_stop_refuses_after_converging
+      - name: Jailed same-host migration with RAM and disk verification
+        if: ${{ !cancelled() && steps.guest.outcome == 'success' }}
+        run: |
+          sudo install -d -m 0700 /tmp/mig-jail
+          sudo python3 vmm/ci/live-migration-jailed.py \
+            "$PWD/vmm/target/release/vmm" /tmp/guest-assets/vmlinux /tmp/guest-assets/rootfs.ext4 \
+            /tmp/mig-jail --uid 65534 --gid 65534
