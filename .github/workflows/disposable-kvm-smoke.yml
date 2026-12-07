@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   pr256:
-    name: PR 256 KVM smoke (fb6c44d)
+    name: PR 256 paired KVM smoke (fb6c44d)
     runs-on: ubuntu-24.04
     timeout-minutes: 22
     env:
@@ -26,6 +26,7 @@ jobs:
           set -euxo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test "$(uname -m)" = x86_64
+          lscpu | grep -E "Vendor ID:|Model name:|Hypervisor vendor:" || true
           test -c /dev/kvm
           test -c /dev/net/tun
           sudo -n test -w /dev/kvm
@@ -41,16 +42,38 @@ jobs:
       - name: Build pinned guest assets
         id: guest
         run: sudo -E env "PATH=$PATH" OUT_DIR=/tmp/guest-assets VMM="$PWD/vmm/target/release/vmm" bash scripts/setup-guest.sh
-      - name: Final blackout refusal keeps the source usable
+      - name: Preserve patched VMM and build previous PR head on the same host
         run: |
-          sudo install -d -m 0700 /tmp/mig-budget
-          sudo python3 vmm/ci/live-migration-failure-e2e.py \
-            "$PWD/vmm/target/release/vmm" /tmp/guest-assets/vmlinux /tmp/guest-assets/rootfs.ext4 \
-            /tmp/mig-budget --case final_stop_refuses_after_converging
-      - name: Same-host migration under two distinct jails
-        if: ${{ !cancelled() && steps.guest.outcome == 'success' }}
+          set -euxo pipefail
+          cp "$PWD/vmm/target/release/vmm" /tmp/vmm-fixed
+          git fetch --depth=1 origin 786aa0bf4da020445df982717f64787c25a8a6df
+          git worktree add --detach /tmp/tarit-before FETCH_HEAD
+          test "$(git -C /tmp/tarit-before rev-parse HEAD)" = 786aa0bf4da020445df982717f64787c25a8a6df
+          CARGO_TARGET_DIR="$PWD/vmm/target" cargo build --manifest-path /tmp/tarit-before/vmm/Cargo.toml \
+            --release --locked -p vmm --features boot,test-failpoints
+          cp "$PWD/vmm/target/release/vmm" /tmp/vmm-before
+      - name: Previous head under two distinct jails
+        id: before
+        continue-on-error: true
         run: |
-          sudo install -d -m 0700 /tmp/mig-jail
+          sudo install -d -m 0700 /tmp/before
+          sudo python3 /tmp/tarit-before/vmm/ci/live-migration-jailed.py \
+            /tmp/vmm-before /tmp/guest-assets/vmlinux /tmp/guest-assets/rootfs.ext4 \
+            /tmp/before --uid 65534 --gid 65534
+      - name: Fixed head under two distinct jails
+        id: fixed
+        continue-on-error: true
+        run: |
+          sudo install -d -m 0700 /tmp/fixed
           sudo python3 vmm/ci/live-migration-jailed.py \
-            "$PWD/vmm/target/release/vmm" /tmp/guest-assets/vmlinux /tmp/guest-assets/rootfs.ext4 \
-            /tmp/mig-jail --uid 65534 --gid 65534
+            /tmp/vmm-fixed /tmp/guest-assets/vmlinux /tmp/guest-assets/rootfs.ext4 \
+            /tmp/fixed --uid 65534 --gid 65534
+      - name: Report paired outcomes
+        if: always()
+        env:
+          BEFORE: ${{ steps.before.outcome }}
+          FIXED: ${{ steps.fixed.outcome }}
+        run: |
+          echo "previous head jailed outcome: $BEFORE"
+          echo "fixed head jailed outcome: $FIXED"
+          test "$BEFORE" = success && test "$FIXED" = success
