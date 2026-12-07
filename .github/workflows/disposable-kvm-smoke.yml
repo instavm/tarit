@@ -6,17 +6,17 @@ on:
 permissions:
   contents: read
 jobs:
-  pr255:
-    name: PR 255 KVM smoke (50e005c)
+  pr256:
+    name: PR 256 KVM smoke (fb6c44d)
     runs-on: ubuntu-24.04
     timeout-minutes: 22
     env:
-      EXPECTED_HEAD: '50e005c50229bc79b6dc0a255216baf4b8ec57c3'
+      EXPECTED_HEAD: 'fb6c44d4f87958f9f8b11c93ef3df0736a60b311'
     steps:
       - name: Check out exactly the reviewed fix
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: '50e005c50229bc79b6dc0a255216baf4b8ec57c3'
+          ref: 'fb6c44d4f87958f9f8b11c93ef3df0736a60b311'
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
@@ -37,23 +37,20 @@ jobs:
           PY
       - name: Build release VMM
         working-directory: vmm
-        run: cargo build --release --locked -p vmm --features boot
-      - name: Build release orchestrator with test failpoints
-        working-directory: orch
-        run: cargo build --release --locked -p taritd --features test-failpoints
+        run: cargo build --release --locked -p vmm --features boot,test-failpoints
       - name: Build pinned guest assets
         id: guest
         run: sudo -E env "PATH=$PATH" OUT_DIR=/tmp/guest-assets VMM="$PWD/vmm/target/release/vmm" bash scripts/setup-guest.sh
-      - name: Crash and restart around batch forks and configured creates
+      - name: Final blackout refusal keeps the source usable
         run: |
-          set -euxo pipefail
-          uplink="$(ip route show default | awk '{print $5; exit}')"
-          test -n "$uplink"
-          sudo ip address add 192.0.2.179/32 dev "$uplink"
-          trap 'sudo ip address del 192.0.2.179/32 dev "$uplink"' EXIT
-          sudo -E env "PATH=$PATH" TARITD_BIN="$PWD/orch/target/release/taritd" \
-            TARIT_VMM_BIN="$PWD/vmm/target/release/vmm" TARIT_KERNEL=/tmp/guest-assets/vmlinux \
-            TARIT_TEST_GUEST_AGENT_BIN= TARIT_ROOTFS=/tmp/guest-assets/rootfs.ext4 \
-            TARIT_TEST_UPLINK="$uplink" TARIT_TEST_EXIT_ADDRESS=192.0.2.179 \
-            E2E_ECHO_URL=https://192.0.2.1/headers E2E_FORK_PHASES='' E2E_STAGES=batch-create \
-            bash orch/tests/e2e_crash_points.sh
+          sudo install -d -m 0700 /tmp/mig-budget
+          sudo python3 vmm/ci/live-migration-failure-e2e.py \
+            "$PWD/vmm/target/release/vmm" /tmp/guest-assets/vmlinux /tmp/guest-assets/rootfs.ext4 \
+            /tmp/mig-budget --case final_stop_refuses_after_converging
+      - name: Same-host migration under two distinct jails
+        if: ${{ !cancelled() && steps.guest.outcome == 'success' }}
+        run: |
+          sudo install -d -m 0700 /tmp/mig-jail
+          sudo python3 vmm/ci/live-migration-jailed.py \
+            "$PWD/vmm/target/release/vmm" /tmp/guest-assets/vmlinux /tmp/guest-assets/rootfs.ext4 \
+            /tmp/mig-jail --uid 65534 --gid 65534
