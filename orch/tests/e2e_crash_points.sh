@@ -25,7 +25,7 @@
 #   E2E_ECHO_URL   an HTTPS URL answering with the request's headers (https://httpbin.org/headers)
 #   TARIT_TEST_KEEP_DIR=1   keep the run directory, taritd log included
 #   E2E_FORK_PHASES   fork phases to crash at ("" for none)
-#   E2E_STAGES        later stages to run: inherit create restore proxy
+#   E2E_STAGES        later stages to run: inherit create batch-create restore proxy
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -41,8 +41,8 @@ SOCKET_ROOT="${TARIT_TEST_SOCKET_ROOT:-/tmp}"
 KEY="crash-points-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 # after_localize and after_bind are on the cross-node path only.
 PHASES="${E2E_FORK_PHASES-after_claim after_snapshot after_child after_inherit after_commit}"
-# Later stages, by name: inherit create restore proxy (default: all).
-STAGES="${E2E_STAGES:-inherit create restore proxy}"
+# Later stages, by name: inherit create batch-create restore proxy (default: all).
+STAGES="${E2E_STAGES:-inherit create batch-create restore proxy}"
 wants() { [[ " $STAGES " == *" $1 "* ]]; }
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -336,6 +336,79 @@ done
 delete_vms $made
 sleep 2
 consistent "after a crash during a create"
+stop_taritd
+fi
+
+if wants batch-create; then
+wait_setup_pause() {
+  local from=$1 marker=$2
+  for _ in $(seq 1 300); do
+    grep -qF "$marker" < <(tail -n "+$from" "$DIR/taritd.log") && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+echo "== a batch fork interrupted before inheritance removes its entire batch"
+for body in '{"count":2}' '{"keep_snapshot":true}'; do
+  start_taritd "TARIT_TEST_BATCH_FORK_PAUSE_MS=90000" || fail "taritd did not start"
+  before=$(listed_vms)
+  snapshots_before=$(body_of "$(api GET /v1/snapshots)" | json "sorted(v['snapshot_id'] for v in d)")
+  log_from=$(($(wc -l <"$DIR/taritd.log") + 1))
+  ( api POST "/v1/vms/$SOURCE/fork" "$body" >"$DIR/batch.out" 2>&1 || true ) &
+  batch=$!
+  wait_setup_pause "$log_from" "test batch fork paused before inheritance" ||
+    fail "batch did not reach its setup pause"
+  left=$(new_vms "$before")
+  expected=1
+  [ "$body" = '{"count":2}' ] && expected=2
+  [ "$(wc -w <<<"$left")" -eq "$expected" ] ||
+    fail "batch did not publish all of its children before restart"
+  crash_taritd
+  wait "$batch" 2>/dev/null || true
+  start_taritd || fail "taritd did not recover interrupted batch"
+  left=$(new_vms "$before")
+  [ -z "$left" ] && check ok "no child from $body survived interrupted setup" ||
+    check fail "no child from $body survived interrupted setup" "$left"
+  [ "$(vm_status "$SOURCE")" = running ] &&
+    check ok "the source still runs" || check fail "the source still runs"
+  snapshots_after=$(body_of "$(api GET /v1/snapshots)" | json "sorted(v['snapshot_id'] for v in d)")
+  [ "$snapshots_before" = "$snapshots_after" ] &&
+    check ok "no capture from $body survived interrupted setup" ||
+    check fail "no capture from $body survived interrupted setup" "before=$snapshots_before after=$snapshots_after"
+  consistent "after interrupted batch $body"
+  stop_taritd
+done
+
+echo "== a warm create with only an egress policy is rolled back on restart"
+start_taritd "TARIT_WARM_POOL=1" "TARIT_WARM_POOL_TARGET=1" "TARIT_ROOTFS_READONLY=1" \
+  "TARIT_TEST_CREATE_PAUSE_AFTER_BOOT_MS=90000" || fail "taritd did not start"
+before=$(listed_vms)
+log_from=$(($(wc -l <"$DIR/taritd.log") + 1))
+( api POST /v1/vms '{"egress":{"allowlist":["192.0.2.10:443"]}}' >"$DIR/warm-create.out" 2>&1 || true ) &
+creator=$!
+wait_setup_pause "$log_from" "test create paused after its VM was published" ||
+  fail "warm create did not reach its setup pause"
+left=$(new_vms "$before")
+[ "$(wc -w <<<"$left")" -eq 1 ] || fail "warm create did not publish precisely one VM"
+path=$(body_of "$(api GET "/v1/vms/$left")" | json "d.get('startup_path')")
+[ "$path" = warm ] || fail "expected the actual warm path, got $path"
+crash_taritd
+wait "$creator" 2>/dev/null || true
+start_taritd || fail "taritd did not recover interrupted warm create"
+[ "$(vm_status "$left")" = gone ] && check ok "interrupted warm VM was removed" ||
+  check fail "interrupted warm VM was removed" "$(vm_status "$left")"
+consistent "after interrupted warm create"
+
+# The same requested policy must be durable on a completed create.
+created=$(api POST /v1/vms '{"egress":{"allowlist":["192.0.2.10:443"]}}')
+[ "$(status_of "$created")" = 201 ] || fail "egress-only create failed: $created"
+made=$(body_of "$created" | json "d['id']")
+allowlist=$(body_of "$(api GET "/v1/vms/$made/egress-policy")" | json "d.get('allowlist')")
+[ "$allowlist" = "['192.0.2.10:443/tcp']" ] &&
+  check ok "completed create has its egress policy" ||
+  check fail "completed create has its egress policy" "$allowlist"
+delete_vms "$made"
 stop_taritd
 fi
 

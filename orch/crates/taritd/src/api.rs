@@ -2297,10 +2297,8 @@ async fn create_vm_impl(
         Err(OrchError::NotFound(_)) => {}
         Err(e) => return Err(e.into()),
     }
-    // A create-time egress policy is validated before anything is created and
-    // applied once the VM exists, wherever it was placed.
-    let egress = req.egress.take();
-    if let Some(egress) = &egress {
+    // The owning node applies this policy inside the create lifecycle.
+    if let Some(egress) = &req.egress {
         crate::egress_names::normalize_declared(&egress.allowlist)?;
     }
     if let Some(secs) = req.idle_timeout_secs {
@@ -2327,19 +2325,7 @@ async fn create_vm_impl(
     crate::labels::validate(&req.labels)?;
     crate::volume_mounts::validate(&req.volumes)?;
     let reserved = reserve_vm_quota(state, identity, id).await?;
-    let mut result = create_vm_after_quota(state, identity, req).await;
-    if let (Ok((_, created)), Some(egress)) = (&result, egress) {
-        let vm = created.id;
-        if let Err(error) = apply_create_egress(state, identity, vm, egress).await {
-            // All or nothing: never leave a VM running without the policy the
-            // caller asked for.
-            if let Err(cleanup) = delete_owned_vm(state, identity, vm).await {
-                tracing::error!(vm = %vm, %cleanup,
-                    "failed to remove VM whose create-time egress policy could not be applied");
-            }
-            result = Err(error.into());
-        }
-    }
+    let result = create_vm_after_quota(state, identity, req).await;
     if reserved {
         if let Err(error) = release_vm_quota(state, identity, id).await {
             tracing::warn!(vm = %id, tenant = %identity.tenant, %error,
@@ -2349,7 +2335,7 @@ async fn create_vm_impl(
     result
 }
 
-async fn apply_create_egress(
+async fn apply_fork_egress(
     state: &AppState,
     identity: &ApiIdentity,
     id: Uuid,
@@ -2541,7 +2527,7 @@ async fn inherit_source_egress(
     if policy.allowlist.is_empty() && !policy.allow_existing {
         return Ok(());
     }
-    apply_create_egress(
+    apply_fork_egress(
         state,
         identity,
         child_id,

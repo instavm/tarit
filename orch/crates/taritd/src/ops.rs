@@ -13,8 +13,8 @@ use std::sync::Arc;
 use tarit_types::Timestamp;
 use tarit_types::{
     ArtifactBootMetadata, ArtifactKind, ArtifactRecord, ArtifactReplicationState, ArtifactStatus,
-    CreateVmRequest, EgressPolicyRecord, OrchError, VmRecord, VmStartupPath, VmStatus,
-    VmVolumeAttachmentRecord, VolumeAttachmentMode,
+    CreateVmRequest, EgressPolicyRecord, EgressUpdateRequest, OrchError, VmRecord, VmStartupPath,
+    VmStatus, VmVolumeAttachmentRecord, VolumeAttachmentMode,
 };
 use uuid::Uuid;
 
@@ -1738,7 +1738,12 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
         .as_deref()
         .map(|exit| crate::egress_exits::address(&state, exit))
         .transpose()?;
+    let egress = req.egress.clone();
+    if let Some(policy) = &egress {
+        crate::egress_names::normalize_declared(&policy.allowlist)?;
+    }
     let settings = CreateSettings {
+        egress,
         idle_timeout_secs,
         secrets,
         egress_exit,
@@ -1773,23 +1778,19 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
                 return Err(error);
             }
         }
-        let record = match create_local_owned(&worker_state, &req, id, &task).await {
+        let record = match create_local_owned(&worker_state, &req, id, durable, &task).await {
             Ok(record) => record,
             Err(error) => {
                 crate::egress_exits::abandon_create(&worker_state, id);
-                if durable {
-                    finish_create_operation(&worker_state, id);
+                if durable && !crate::egress_exits::is_live_here(&worker_state, id) {
+                    log_clear_pending_setup(&worker_state, id);
                 }
                 return Err(error);
             }
         };
-        // A warm VM keeps its own id.
+        // The warm claim registered its real id before becoming visible.
         if durable && record.id != id {
-            let moved = begin_create_operation(&worker_state, record.id);
-            finish_create_operation(&worker_state, id);
-            if let Err(error) = moved {
-                return finish_cancelled_lifecycle(&worker_state, record.id, &task, error).await;
-            }
+            log_clear_pending_setup(&worker_state, id);
         }
         create_published_failpoint(record.id).await;
         let result = match apply_create_settings(&worker_state, &record, settings, &task).await {
@@ -1801,10 +1802,17 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             }
         };
         // A VM whose removal did not finish keeps its record, for startup.
-        if durable
-            && (result.is_ok() || !crate::egress_exits::is_live_here(&worker_state, record.id))
-        {
-            finish_create_operation(&worker_state, record.id);
+        if durable {
+            if result.is_ok() {
+                if let Err(error) = clear_pending_setups(&worker_state, &[record.id]) {
+                    // A successful response must not leave a restart cleanup
+                    // marker that would destroy the VM we handed to the caller.
+                    return finish_cancelled_lifecycle(&worker_state, record.id, &task, error)
+                        .await;
+                }
+            } else if !crate::egress_exits::is_live_here(&worker_state, record.id) {
+                log_clear_pending_setup(&worker_state, record.id);
+            }
         }
         result
     })
@@ -1812,71 +1820,84 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
 }
 
 fn begin_create_operation(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    journal_pending_setups(state, &[id])
+}
+
+/// Mark the entire group before any of its runtimes can become visible.
+pub(crate) fn journal_pending_setups(state: &AppState, ids: &[Uuid]) -> Result<(), OrchError> {
     state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .begin_create_operation(id, Timestamp::now())
+        .begin_create_operations(ids, Timestamp::now())
         .map_err(crate::api::store_err)
 }
 
-fn finish_create_operation(state: &AppState, id: Uuid) {
-    let finished = state
+pub(crate) fn clear_pending_setups(state: &AppState, ids: &[Uuid]) -> Result<(), OrchError> {
+    state
         .store
         .lock()
-        .map_err(|_| OrchError::Internal("store lock poisoned".into()))
-        .and_then(|store| {
-            store
-                .finish_create_operation(id)
-                .map_err(crate::api::store_err)
-        });
-    if let Err(error) = finished {
-        // Startup then removes a VM that is whole; never the reverse.
-        tracing::warn!(vm = %id, %error, "could not record that a create finished");
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .finish_create_operations(ids)
+        .map_err(crate::api::store_err)
+}
+
+pub(crate) fn log_clear_pending_setup(state: &AppState, id: Uuid) {
+    if let Err(error) = clear_pending_setups(state, &[id]) {
+        tracing::warn!(vm = %id, %error, "could not clear a pending VM setup");
     }
 }
 
-/// After a restart, remove every VM whose create began and never finished
-/// setting it up: the daemon died after the VM booted and before it had
-/// what was asked for, and the caller was never told it exists.
-pub(crate) async fn remove_interrupted_creates(state: &AppState) {
+/// Before serving traffic, remove VMs left behind by a create or a batch fork
+/// which never committed its setup. Failure must not admit traffic to them.
+pub(crate) async fn remove_interrupted_setups(state: &AppState) -> Result<(), OrchError> {
     let pending = state
         .store
         .lock()
-        .map_err(|_| OrchError::Internal("store lock poisoned".into()))
-        .and_then(|store| {
-            store
-                .list_create_operations()
-                .map_err(crate::api::store_err)
-        });
-    let pending = match pending {
-        Ok(pending) => pending,
-        Err(error) => {
-            tracing::error!(%error, "could not list interrupted creates");
-            return;
-        }
-    };
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .list_create_operations()
+        .map_err(crate::api::store_err)?;
     for id in pending {
         if crate::egress_exits::is_live_here(state, id) {
             match stop_local(state, id).await {
                 Ok(()) | Err(OrchError::NotFound(_)) => {
-                    tracing::warn!(vm = %id, "removed a VM whose create was interrupted before its setup finished")
+                    tracing::warn!(vm = %id, "removed a VM whose setup was interrupted")
                 }
-                Err(error) => {
-                    tracing::error!(vm = %id, %error,
-                        "could not remove a VM whose create was interrupted; will try at the next start");
-                    continue;
-                }
+                Err(error) => return Err(error),
             }
         }
-        finish_create_operation(state, id);
+        clear_pending_setups(state, &[id])?;
     }
+
+    // Children are removed first, so they cannot keep using a capture we
+    // are about to discard. If capture failed before publication, it is
+    // already absent; the ordinary orphan sweep handles unindexed files.
+    let captures = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .list_batch_fork_captures()
+        .map_err(crate::api::store_err)?;
+    for (id, owner) in captures {
+        match delete_snapshot_local(state, Some(&owner), id).await {
+            Ok(()) | Err(OrchError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .finish_batch_fork(&[], id)
+            .map_err(crate::api::store_err)?;
+    }
+    Ok(())
 }
 
 impl CreateSettings {
     /// Whether the create asks for anything beyond the VM itself.
     fn any(&self) -> bool {
-        self.idle_timeout_secs.is_some()
+        self.egress.is_some()
+            || self.idle_timeout_secs.is_some()
             || !self.secrets.is_empty()
             || self.egress_exit.is_some()
             || !self.env.is_empty()
@@ -1888,6 +1909,7 @@ impl CreateSettings {
 
 /// What a create sets up once its VM runs.
 struct CreateSettings {
+    egress: Option<EgressUpdateRequest>,
     idle_timeout_secs: Option<u64>,
     secrets: Vec<String>,
     egress_exit: Option<String>,
@@ -1915,6 +1937,10 @@ async fn apply_create_settings(
             Ok(())
         }
     };
+    still_wanted()?;
+    if let Some(policy) = settings.egress {
+        egress_local(state, record.id, policy.allowlist, policy.allow_existing).await?;
+    }
     still_wanted()?;
     let Some(owner) = record.owner_key.as_deref() else {
         if !settings.secrets.is_empty() {
@@ -2103,6 +2129,7 @@ async fn create_local_owned(
     state: &AppState,
     req: &CreateVmRequest,
     id: Uuid,
+    durable_setup: bool,
     task: &OwnedTaskControl,
 ) -> Result<VmRecord, OrchError> {
     let now = Timestamp::now();
@@ -2152,7 +2179,20 @@ async fn create_local_owned(
                             *registration_lifecycle_id.lock().map_err(|_| {
                                 OrchError::Internal("warm lifecycle id lock poisoned".into())
                             })? = warm_id;
-                            register_warm_creating_record(&registration_state, record).await
+                            if durable_setup {
+                                // Journal the selected id before its Creating
+                                // row or fleet ownership becomes visible.
+                                begin_create_operation(&registration_state, warm_id)?;
+                            }
+                            let result =
+                                register_warm_creating_record(&registration_state, record).await;
+                            if durable_setup
+                                && result.is_err()
+                                && !crate::egress_exits::is_live_here(&registration_state, warm_id)
+                            {
+                                log_clear_pending_setup(&registration_state, warm_id);
+                            }
+                            result
                         }
                     },
                     move |id, pid, socket_path| {
@@ -4222,6 +4262,16 @@ pub(crate) async fn snapshot_local_named(
     tenant: &str,
     name: Option<String>,
 ) -> Result<SnapshotNode, OrchError> {
+    snapshot_local_named_with_id(state, id, tenant, name, None).await
+}
+
+pub(crate) async fn snapshot_local_named_with_id(
+    state: &AppState,
+    id: Uuid,
+    tenant: &str,
+    name: Option<String>,
+    snapshot_id: Option<Uuid>,
+) -> Result<SnapshotNode, OrchError> {
     let name = validate_snapshot_name(name)?;
     // Scale-to-zero removes the supervisor gate, but not the VM. Check the
     // durable status before looking up a live-runtime gate so callers receive
@@ -4236,7 +4286,7 @@ pub(crate) async fn snapshot_local_named(
     ensure_no_data_volumes(state, &vm, "snapshot").await?;
     let _operation = lock_live_operation_gate(state, id).await?;
     ensure_vm_incarnation(&vm, &get_local(state, id)?)?;
-    let path = snapshot_local_locked(state, id, None, None, SnapshotMode::ResumeRunning)
+    let path = snapshot_local_locked(state, id, None, snapshot_id, SnapshotMode::ResumeRunning)
         .await?
         .path;
     let store = state

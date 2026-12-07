@@ -1006,10 +1006,9 @@ async fn run_server(
         let state = state.clone();
         tokio::spawn(async move { api::finish_interrupted_forks(&state).await });
     }
-    {
-        let state = state.clone();
-        tokio::spawn(async move { ops::remove_interrupted_creates(&state).await });
-    }
+    ops::remove_interrupted_setups(&state)
+        .await
+        .context("clean up interrupted VM setup before serving requests")?;
     let artifact_gc = spawn_artifact_gc(state.clone(), shutdown_rx.clone());
     let idle_reaper = idle::spawn_idle_reaper(state.clone(), shutdown_rx.clone());
     egress_exits::load(&state).context("load stored egress exits")?;

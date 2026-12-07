@@ -761,6 +761,10 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS create_operations (
                vm_id TEXT PRIMARY KEY NOT NULL,
                started_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS batch_fork_captures (
+               snapshot_id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL
              );",
         )?;
         // Guests given the egress proxy's hosts entries and CA, until they are
@@ -3164,26 +3168,91 @@ impl Store {
         Ok(())
     }
 
-    /// Record that a create is setting up the VM with this id.
-    pub fn begin_create_operation(&self, vm_id: Uuid, now: Timestamp) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT INTO create_operations (vm_id, started_at) VALUES (?1, ?2)
-             ON CONFLICT (vm_id) DO UPDATE SET started_at = excluded.started_at",
-            params![vm_id.to_string(), now.to_rfc3339()],
-        )?;
+    /// Record every VM a create or batch fork is preparing, in one commit.
+    pub fn begin_create_operations(
+        &self,
+        vm_ids: &[Uuid],
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.begin_vm_setups(vm_ids, now, None)
+    }
+
+    pub fn begin_batch_fork(
+        &self,
+        vm_ids: &[Uuid],
+        now: Timestamp,
+        snapshot_id: Uuid,
+        owner: &str,
+    ) -> Result<(), StoreError> {
+        self.begin_vm_setups(vm_ids, now, Some((snapshot_id, owner)))
+    }
+
+    fn begin_vm_setups(
+        &self,
+        vm_ids: &[Uuid],
+        now: Timestamp,
+        capture: Option<(Uuid, &str)>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some((snapshot_id, owner)) = capture {
+            tx.execute(
+                "INSERT INTO batch_fork_captures (snapshot_id, owner_key) VALUES (?1, ?2)",
+                params![snapshot_id.to_string(), owner],
+            )?;
+        }
+        let started_at = now.to_rfc3339();
+        for id in vm_ids {
+            tx.execute(
+                "INSERT INTO create_operations (vm_id, started_at) VALUES (?1, ?2)
+                 ON CONFLICT (vm_id) DO UPDATE SET started_at = excluded.started_at",
+                params![id.to_string(), started_at],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    /// The create of this VM is over: set up, or its VM removed.
-    pub fn finish_create_operation(&self, vm_id: Uuid) -> Result<(), StoreError> {
-        self.conn.execute(
-            "DELETE FROM create_operations WHERE vm_id = ?1",
-            params![vm_id.to_string()],
-        )?;
+    /// Every VM in this group is configured, or has been removed. Do not
+    /// clear only part of a batch if storage fails or the daemon dies.
+    pub fn finish_create_operations(&self, vm_ids: &[Uuid]) -> Result<(), StoreError> {
+        self.finish_vm_setups(vm_ids, None)
+    }
+
+    pub fn finish_batch_fork(&self, vm_ids: &[Uuid], snapshot_id: Uuid) -> Result<(), StoreError> {
+        self.finish_vm_setups(vm_ids, Some(snapshot_id))
+    }
+
+    fn finish_vm_setups(&self, vm_ids: &[Uuid], capture: Option<Uuid>) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(id) = capture {
+            tx.execute(
+                "DELETE FROM batch_fork_captures WHERE snapshot_id = ?1",
+                params![id.to_string()],
+            )?;
+        }
+        for id in vm_ids {
+            tx.execute(
+                "DELETE FROM create_operations WHERE vm_id = ?1",
+                params![id.to_string()],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    /// Creates that began and did not finish.
+    pub fn list_batch_fork_captures(&self) -> Result<Vec<(Uuid, String)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT snapshot_id, owner_key FROM batch_fork_captures")?;
+        let rows = statement.query_map([], |row| {
+            let snapshot_id: String = row.get(0)?;
+            Ok((parse_uuid_col(&snapshot_id, 0)?, row.get(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// VM setups that began and did not finish.
     pub fn list_create_operations(&self) -> Result<Vec<Uuid>, StoreError> {
         let mut statement = self.conn.prepare("SELECT vm_id FROM create_operations")?;
         let rows = statement.query_map([], |row| {
@@ -6327,17 +6396,53 @@ mod tests {
     fn a_create_operation_is_listed_until_it_finishes() {
         let store = Store::open(":memory:").unwrap();
         let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
-        store.begin_create_operation(one, Timestamp::now()).unwrap();
-        store.begin_create_operation(two, Timestamp::now()).unwrap();
-        store.begin_create_operation(two, Timestamp::now()).unwrap();
+        store
+            .begin_create_operations(&[one, two], Timestamp::now())
+            .unwrap();
+        store
+            .begin_create_operations(&[two], Timestamp::now())
+            .unwrap();
+        store
+            .begin_create_operations(&[two], Timestamp::now())
+            .unwrap();
         let mut listed = store.list_create_operations().unwrap();
         listed.sort();
         let mut expected = vec![one, two];
         expected.sort();
         assert_eq!(listed, expected);
-        store.finish_create_operation(one).unwrap();
-        store.finish_create_operation(one).unwrap();
+        store.finish_create_operations(&[one]).unwrap();
+        store.finish_create_operations(&[one]).unwrap();
         assert_eq!(store.list_create_operations().unwrap(), [two]);
+        store
+            .begin_create_operations(&[one], Timestamp::now())
+            .unwrap();
+        let snapshot = Uuid::new_v4();
+        store
+            .begin_batch_fork(&[one, two], Timestamp::now(), snapshot, "tenant")
+            .unwrap();
+        // If SQLite fails partway through the group, the entire group
+        // remains eligible for recovery (never just one surviving child).
+        store
+            .conn
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER batch_clear_failure BEFORE DELETE ON create_operations
+             WHEN old.vm_id = '{two}'
+             BEGIN SELECT RAISE(ABORT, 'simulated failed batch commit'); END;"
+            ))
+            .unwrap();
+        assert!(store.finish_batch_fork(&[one, two], snapshot).is_err());
+        assert_eq!(
+            store.list_batch_fork_captures().unwrap(),
+            [(snapshot, "tenant".into())]
+        );
+        assert_eq!(store.list_create_operations().unwrap().len(), 2);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER batch_clear_failure")
+            .unwrap();
+        store.finish_batch_fork(&[one, two], snapshot).unwrap();
+        assert!(store.list_create_operations().unwrap().is_empty());
+        assert!(store.list_batch_fork_captures().unwrap().is_empty());
     }
 
     #[test]
