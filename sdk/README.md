@@ -16,13 +16,16 @@ in that script. CI regenerates both clients and rejects any diff.
 
 The SDKs and server use one release version. `python sdk/verify_release.py`
 rejects disagreement between the protocol, VMM, orchestrator, Python generator,
-Python package, TypeScript package, and npm lock. A release tag must be exactly
-`vMAJOR.MINOR.PATCH` for that version.
+Python package, TypeScript package, and npm lock. Use `vMAJOR.MINOR.PATCH`
+for a stable release or append `-rc.1`, `-rc.2`, etc. to tag a candidate.
 
 Manual runs of the Release workflow build, inspect, install, checksum, attest,
-and retain both SDK packages without publishing them. A matching release tag publishes the GitHub Release after both build jobs
-succeed. The PyPI and npm jobs also require the repository variable
-`PUBLISH_SDKS=true` and use their trusted OIDC publishers. [Release workflow](../.github/workflows/release.yml)
+and retain both SDK packages without publishing them. After both build jobs
+succeed, a candidate tag publishes the Linux binaries, SBOM, and checksums as
+a GitHub prerelease. Its SDK packages keep the coordinated version and are
+available as workflow artifacts. Only stable tags can publish to PyPI and npm.
+Registry publication also requires the repository variable `PUBLISH_SDKS=true`
+and uses trusted OIDC publishers. [Release workflow](../.github/workflows/release.yml)
 
 Before the first package release, configure these trusted publishers and protect
 both environments with required reviewers:

@@ -17,6 +17,15 @@ class ReleaseMetadataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "versions disagree"):
             validate_versions({"server": "0.1.2", "SDK": "0.1.1"})
 
+    def test_candidate_tags_use_the_coordinated_package_version(self) -> None:
+        for number in (1, 10):
+            self.assertEqual(validate_versions({"server": "0.2.0"}, f"v0.2.0-rc.{number}"), "0.2.0")
+
+    def test_invalid_candidate_tags_are_rejected(self) -> None:
+        for tag in ("v0.1.2-rc.1", "v0.2.0-rc", "v0.2.0-rc.0", "v0.2.0-rc.01", "v0.2.0-beta.1"):
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "does not match"):
+                validate_versions({"server": "0.2.0"}, tag)
+
     def test_wrong_or_unstable_tag_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "does not match"):
             validate_versions({"server": "0.1.2"}, "v0.1.1")

@@ -1,7 +1,8 @@
 name: Release
 
 # Builds static (musl) x86_64 Linux binaries plus Python and TypeScript SDK
-# packages. Tag runs publish the binaries as a GitHub Release and, when the
+# packages. Release candidate tags publish the binaries as a GitHub prerelease.
+# Stable tags publish the binaries as a GitHub Release and, when the
 # PUBLISH_SDKS repository variable is "true", the coordinated SDK version
 # through registry-trusted OIDC identities.
 #
@@ -251,6 +252,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          prerelease: ${{ github.ref_name != format('v{0}', needs.sdk.outputs.version) }}
           files: |
             dist/taritd
             dist/vmm
@@ -273,7 +275,7 @@ jobs:
     needs: [sdk, release]
     # Off until the registry trusted publishers exist; set the repository
     # variable PUBLISH_SDKS=true to publish.
-    if: vars.PUBLISH_SDKS == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: vars.PUBLISH_SDKS == 'true' && github.event_name == 'push' && github.ref == format('refs/tags/v{0}', needs.sdk.outputs.version)
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -295,7 +297,7 @@ jobs:
     needs: [sdk, release]
     # Off until the registry trusted publishers exist; set the repository
     # variable PUBLISH_SDKS=true to publish.
-    if: vars.PUBLISH_SDKS == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: vars.PUBLISH_SDKS == 'true' && github.event_name == 'push' && github.ref == format('refs/tags/v{0}', needs.sdk.outputs.version)
     runs-on: ubuntu-latest
     environment: npm
     permissions:

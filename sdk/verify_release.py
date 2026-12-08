@@ -63,14 +63,14 @@ def validate_versions(versions: dict[str, str], tag: str | None = None) -> str:
     version = next(iter(distinct))
     if SEMVER.fullmatch(version) is None:
         raise ValueError(f"release version is not stable SemVer: {version}")
-    if tag is not None and tag != f"v{version}":
+    if tag is not None and not re.fullmatch(rf"v{re.escape(version)}(?:-rc\.[1-9][0-9]*)?", tag):
         raise ValueError(f"release tag {tag!r} does not match v{version}")
     return version
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tag", help="Require this exact vMAJOR.MINOR.PATCH tag")
+    parser.add_argument("--tag", help="Check a vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N tag")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args(argv)
     try:
