@@ -9616,6 +9616,59 @@ fn wait_for_device_workers(
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+fn restore_vcpus(
+    vm: &crate::kvm::KvmVm,
+    bsp: &crate::vcpu_setup::VcpuFullState,
+    aps: &[crate::vcpu_setup::VcpuFullState],
+    captured_ns: Option<u64>,
+) -> Result<Vec<(crate::vcpu::VcpuId, kvm_ioctls::VcpuFd)>> {
+    // KVM_CREATE_VCPU records a zero TSC write for the new CPU. Interleaving
+    // creation with MSR restore breaks KVM's matching of nearby IA32_TSC
+    // writes once the guest is over a second old. Each restore then adds
+    // setup latency to the skew between CPUs, disrupting local timers.
+    let mut vcpus = Vec::with_capacity(aps.len() + 1);
+    for i in 0..=aps.len() {
+        let id = i as u8;
+        let vcpu = vm.create_vcpu(id)?;
+        if id == 0 {
+            vm.setup_cpuid(&vcpu)?;
+        } else {
+            vm.apply_boot_cpuid(&vcpu, id)?;
+        }
+        vcpus.push((crate::vcpu::VcpuId(id), vcpu));
+    }
+
+    // A migrated guest's TSCs move forward by the blackout, all by the same
+    // number of cycles. A guest whose clocksource is the TSC would otherwise
+    // fall behind by the blackout on every move.
+    let tsc_advance = match captured_ns {
+        Some(ns) => {
+            let khz = vcpus[0]
+                .1
+                .get_tsc_khz()
+                .map_err(|error| VmmError::Kvm(format!("KVM_GET_TSC_KHZ: {error}")))?;
+            let cycles = u128::from(since_capture_ns(ns)) * u128::from(khz) / 1_000_000;
+            Some(u64::try_from(cycles).unwrap_or(u64::MAX))
+        }
+        None => None,
+    };
+    let tsc_advance = tsc_advance.unwrap_or(0);
+    // Finish every LAPIC and register restore before any thread can run.
+    for ((id, vcpu), state) in vcpus.iter().zip(std::iter::once(bsp).chain(aps)) {
+        crate::vcpu_setup::restore_vcpu_full_state_advanced(vcpu, state, tsc_advance)?;
+        vm.apply_cpu_template_msrs(vcpu)?;
+        // Only guests using kvm-clock need this watchdog hint.
+        if let Err(error) = vm.notify_restored_clock(vcpu) {
+            log::warn!(
+                "restored vCPU {} clock notification unavailable: {error}",
+                id.0
+            );
+        }
+    }
+    Ok(vcpus)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 fn build_running_vm(
     mem: vmm_memory_backend::GuestMemory,
     config: &VmConfig,
@@ -9972,54 +10025,12 @@ fn build_running_vm(
     // in place before the guest runs.
     wait_for_device_workers(&mut blk_io_loops, &mut net_io_loops, vsock_pump.as_mut())?;
     kvm_vm.commit_gsi_routing()?;
-    let vcpu = kvm_vm.create_vcpu(0)?;
-    // CPUID must be set on the fresh vCPU before the saved MSRs/state are
-    // applied; the captured LAPIC already carries the LVT config, so we do not
-    // re-run set_lint here.
-    kvm_vm.setup_cpuid(&vcpu)?;
-    // A migrated guest's TSCs move forward by the blackout, all by the same
-    // number of cycles. A guest whose clocksource is the TSC would otherwise
-    // fall behind by the blackout on every move.
-    let tsc_advance = match capture_times {
-        Some(times) => {
-            let khz = vcpu
-                .get_tsc_khz()
-                .map_err(|error| VmmError::Kvm(format!("KVM_GET_TSC_KHZ: {error}")))?;
-            let cycles = u128::from(since_capture_ns(times.vcpus_ns)) * u128::from(khz) / 1_000_000;
-            Some(u64::try_from(cycles).unwrap_or(u64::MAX))
-        }
-        None => None,
-    };
-    let tsc_advance = tsc_advance.unwrap_or(0);
-    crate::vcpu_setup::restore_vcpu_full_state_advanced(&vcpu, restored.vcpu, tsc_advance)?;
-    kvm_vm.apply_cpu_template_msrs(&vcpu)?;
-    if let Err(error) = kvm_vm.notify_restored_clock(&vcpu) {
-        // KVM documents this as meaningful only for guests using kvm-clock;
-        // other clock sources may reject it. The notification is a watchdog
-        // safety hint, not a reason to discard an otherwise valid restore.
-        log::warn!("restored BSP clock notification unavailable: {error}");
-    }
-    // Install every saved BSP/AP state before constructing any runnable
-    // thread. BSP execution can otherwise send IPIs to an absent AP or race
-    // the later LAPIC restore, overwriting guest-visible state.
-    let mut restored_vcpus = Vec::with_capacity(restored.aps.len() + 1);
-    restored_vcpus.push((crate::vcpu::VcpuId(0), vcpu));
-
-    // SMP restore (phase B): recreate each AP (id 1..N) and re-apply its captured
-    // state (which includes its RUNNABLE MP_STATE + LAPIC), so the restored VM
-    // comes back with all vCPUs online. Per-AP CPUID (with its APIC id) is set
-    // before the saved state, matching create_live.
-    for (i, ap_state) in restored.aps.iter().enumerate() {
-        let id = (i + 1) as u8;
-        let ap = kvm_vm.create_vcpu(id)?;
-        kvm_vm.apply_boot_cpuid(&ap, id)?;
-        crate::vcpu_setup::restore_vcpu_full_state_advanced(&ap, ap_state, tsc_advance)?;
-        kvm_vm.apply_cpu_template_msrs(&ap)?;
-        if let Err(error) = kvm_vm.notify_restored_clock(&ap) {
-            log::warn!("restored AP {id} clock notification unavailable: {error}");
-        }
-        restored_vcpus.push((crate::vcpu::VcpuId(id), ap));
-    }
+    let restored_vcpus = restore_vcpus(
+        &kvm_vm,
+        restored.vcpu,
+        restored.aps,
+        capture_times.map(|times| times.vcpus_ns),
+    )?;
 
     // A failed thread spawn or sandbox install cancels the unreleased gate;
     // no CPU can reach KVM_RUN until every worker is ready. Parked-thread Drop
@@ -10783,6 +10794,60 @@ fn serialize_state_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    #[test]
+    #[ignore = "requires /dev/kvm"]
+    fn smp_restore_keeps_an_older_guests_tsc_synchronized() {
+        use crate::cpu_template::CpuTemplate;
+        use crate::kvm::KvmVm;
+        use crate::vcpu_setup::capture_vcpu_full_state;
+        use vmm_memory_backend::GuestMemory;
+
+        let new_vm = || {
+            KvmVm::new_with_options(
+                GuestMemory::new(16 << 20).unwrap(),
+                vec![],
+                CpuTemplate::bare(),
+                true,
+            )
+            .unwrap()
+        };
+        let source = new_vm();
+        let mut states = Vec::new();
+        for id in 0..4 {
+            let cpu = source.create_vcpu(id).unwrap();
+            source.apply_boot_cpuid(&cpu, id).unwrap();
+            let mut state = capture_vcpu_full_state(&cpu).unwrap();
+            // Simulate a two-second guest with 10 ms of accumulated lag
+            // per AP. This is well inside KVM's one-second matching window.
+            let khz = u64::from(cpu.get_tsc_khz().unwrap());
+            state.msrs.iter_mut().find(|m| m.0 == 0x10).unwrap().1 =
+                khz * (2000 - 10 * u64::from(id));
+            states.push(state);
+        }
+        let dest = new_vm();
+        let cpus = restore_vcpus(&dest, &states[0], &states[1..], None).unwrap();
+        assert_eq!(cpus.len(), 4);
+        let read = |i: usize| {
+            let mut msrs = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
+                index: 0x10,
+                ..Default::default()
+            }])
+            .unwrap();
+            assert_eq!(cpus[i].1.get_msrs(&mut msrs).unwrap(), 1);
+            msrs.as_slice()[0].data
+        };
+        for i in 1..cpus.len() {
+            let before = read(0);
+            let ap = read(i);
+            let after = read(0);
+            assert!(
+                (before..=after).contains(&ap),
+                "CPU {i}: {before} {ap} {after}"
+            );
+        }
+    }
 
     #[test]
     fn readiness_requires_current_nonce_and_privileged_transport() {
