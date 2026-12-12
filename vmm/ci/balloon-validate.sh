@@ -153,6 +153,31 @@ wait_for_actual_zero() {
   return 1
 }
 
+# Measure a free in isolation, before any target change or cache eviction.
+# A reporting guest returns unused memory even with the balloon at zero.
+check_free_page_reporting() {
+  local phase=$1 state held sample
+  state=$("$VMM_BIN" --socket "$SOCKET" balloon)
+  [[ $(json_field target_mib <<<"$state") == 0 && $(json_field actual_mib <<<"$state") == 0 ]]
+  # sysfs prints negotiated virtio features starting at bit 0. Reporting is bit 5.
+  guest_exec 'grep -q "^.....1" /sys/bus/virtio/drivers/virtio_balloon/virtio*/features' >/dev/null
+  guest_exec "set -e; mkdir -p /tmp/free-report; mount -t tmpfs -o size=${RESIDENT_FREE_MIB}m tmpfs /tmp/free-report; dd if=/dev/zero of=/tmp/free-report/pages bs=1M count=$RESIDENT_FREE_MIB status=none" >/dev/null
+  held=$(awk '/^VmRSS:/ {print $2}' "/proc/$SERVE_PID/status")
+  [[ $held =~ ^[1-9][0-9]*$ ]]
+  guest_exec 'set -e; rm /tmp/free-report/pages; umount /tmp/free-report' >/dev/null
+  for _ in $(seq 1 75); do
+    sleep 0.2
+    sample=$(awk '/^VmRSS:/ {print $2}' "/proc/$SERVE_PID/status")
+    [[ $sample =~ ^[1-9][0-9]*$ ]]
+    if (( held - sample >= MIN_RECLAIM_KIB )); then
+      echo "balloon-e2e: $phase automatic reporting reclaimed $((held - sample)) KiB at zero target"
+      return 0
+    fi
+  done
+  echo "$phase free page reporting did not reclaim ${MIN_RECLAIM_KIB} KiB (held=$held, final=$sample)" >&2
+  return 1
+}
+
 assert_guest_kernel_live() {
   local result
   result=$(guest_exec 'if dmesg | grep -Eiq "rcu[^[:alnum:]]+.*stall|soft lockup|hard LOCKUP|kernel panic|BUG: unable to handle|general protection fault|virtio_balloon.*(error|fail)"; then dmesg | tail -n 120; exit 1; else printf KERNEL_LIVE; fi')
@@ -207,6 +232,8 @@ if "$VMM_BIN" --socket "$SOCKET" balloon --target 513 >/dev/null 2>&1; then
   exit 1
 fi
 
+check_free_page_reporting boot
+
 # Populate reclaimable resident page cache. Ballooning untouched free guest
 # pages would change `actual` without reducing host RSS, which is not evidence
 # of useful reclaim. Preserve its hash across inflate/deflate and lazy restore.
@@ -226,9 +253,8 @@ grep -q READY <<<"$cache_ready"
 guest_exec 'kill "$(cat /tmp/balloon-cache-pid)"; sleep .2' >/dev/null
 
 # Make free guest pages provably resident on the host. A tmpfs write faults
-# anonymous guest RAM; deleting and unmounting it returns those pages to the
-# guest allocator without any host-side discard hint. Balloon inflation must
-# then discard a material portion of that resident memory.
+# anonymous guest RAM. Inflate immediately after the release to exercise
+# traditional ballooning alongside the asynchronous reporting queue.
 guest_exec "set -e; mkdir -p /tmp/balloon-resident; mount -t tmpfs -o size=${RESIDENT_FREE_MIB}m tmpfs /tmp/balloon-resident; dd if=/dev/zero of=/tmp/balloon-resident/pages bs=1M count=$RESIDENT_FREE_MIB status=none; sync; rm -f /tmp/balloon-resident/pages; umount /tmp/balloon-resident; sync; echo 3 >/proc/sys/vm/drop_caches" >/dev/null
 mem_free_json=$(guest_exec "awk '/MemFree:/ { print \$2 }' /proc/meminfo")
 mem_free_kib=$(json_field stdout <<<"$mem_free_json" | tr -cd '0-9')
@@ -332,6 +358,9 @@ for cycle in $(seq 1 "$RESTORE_CYCLES"); do
   wait_for_actual_at_least "$MIN_ACTUAL_MIB" >/dev/null
   "$VMM_BIN" --socket "$SOCKET" balloon --target 0 >/dev/null
   wait_for_actual_zero
+  if (( cycle == 1 )); then
+    check_free_page_reporting lazy-restore
+  fi
   assert_guest_kernel_live
   guest_exec 'printf balloon-liveness' | grep -q balloon-liveness
 
