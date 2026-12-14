@@ -357,6 +357,34 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn enabling_rx_interrupt_wakes_guest_with_full_fifo() {
+        let irq = test_eventfd();
+        let serial = Serial::new(irq.try_clone().unwrap());
+        serial.write(1, 0x01);
+        serial.write(1, 0x00);
+
+        // Each readiness probe fills half the FIFO, including its trailing newline.
+        let probe = b"\n\n\n\nVMM_PROBE:0000000100000000\n";
+        for _ in 0..2 {
+            assert!(serial.send_within(probe, std::time::Instant::now()));
+        }
+        assert_eq!(irq.read().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        serial.write(1, 0x01);
+        assert!(
+            irq.read().is_ok(),
+            "queued input must raise an IRQ on enable"
+        );
+        for _ in 0..2 {
+            for byte in probe.iter().chain(b"\n") {
+                assert_eq!(serial.read(0), *byte);
+            }
+        }
+        assert!(serial.send_within(probe, std::time::Instant::now()));
+    }
+
+    #[test]
     fn persist_round_trip() {
         let mut serial = Serial::new(test_eventfd());
         let state = serial.save();

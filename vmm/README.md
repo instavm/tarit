@@ -38,7 +38,12 @@ and `create` commands offer that install when `--kernel` is omitted.
 - Guest exec and interactive PTY through the guest agent and vsock path.
 - Host TAP backed virtio-net plus live egress rule updates.
 - Virtio-balloon memory reclaim with bounded guest requests and snapshot/restore
-  state preservation.
+  state preservation. New guests that negotiate `VIRTIO_BALLOON_F_REPORTING`
+  can release free pages to the host even at a zero balloon target. Linux guests
+  need `CONFIG_VIRTIO_BALLOON` and `CONFIG_PAGE_REPORTING`. Older snapshots keep
+  their negotiated features, so rebuild base snapshots to enable reporting.
+  On a Linux/KVM worker, `ci/balloon-validate.sh` checks the host RSS drop after
+  boot and lazy restore separately from manual balloon inflation.
 - Jailer, cgroup, network namespace, uid, gid, and cpuset confinement flags.
 - OCI image pull and ext4 conversion with optional guest agent injection.
 
