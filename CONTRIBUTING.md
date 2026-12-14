@@ -59,6 +59,21 @@ cargo test --workspace
 KVM-dependent end-to-end tests live in `orch/tests/` and `vmm/ci/`; they run on a
 Linux+KVM host. See `orch/docs/RESILIENCE.md` for the tested scenarios.
 
+## Merging into main
+
+Add ready pull requests to the [merge queue](https://github.com/instavm/tarit/queue/main)
+in dependency order. GitHub tests each proposed merge against the latest main
+and the changes ahead of it. A failed group needs investigation before requeueing.
+
+When the queue is active, PR checks can defer unaffected Rust workspaces.
+For example, a VMM-only change defers the orchestrator tests and PostgreSQL
+integration. Documentation and SDK-only changes can defer both Rust workspaces
+and the musl build. The protocol, SDK and guest agent checks always run.
+
+Changes to shared protocol code, build settings, CI or unrecognized paths get
+the full suite. So do merge groups, pushes to main and PRs where CI cannot
+confirm the queue is active. Privileged KVM tests stay on trusted refs.
+
 ## Conventions
 
 - One VMM process per microVM. MMIO-only transport, no
