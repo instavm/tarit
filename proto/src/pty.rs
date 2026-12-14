@@ -39,7 +39,8 @@ pub struct PtyExit {
 }
 
 pub fn write_frame<W: Write>(writer: &mut W, frame_type: u8, payload: &[u8]) -> io::Result<()> {
-    if payload.len() > u32::MAX as usize {
+    // Mirror the reader's cap: never emit a frame `read_frame` must reject.
+    if payload.len() > MAX_FRAME_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "PTY stream frame too large",
@@ -126,6 +127,29 @@ mod tests {
         assert_eq!(json["cols"], 120);
         assert_eq!(json["rows"], 40);
         assert_eq!(json["shell"], "/bin/bash");
+    }
+
+    #[test]
+    fn write_frame_rejects_payload_over_max_before_writing_anything() {
+        // `read_frame` rejects claimed lengths over `MAX_FRAME_LEN`; the
+        // writer must fail before emitting a header the reader cannot accept.
+        let payload = vec![0u8; MAX_FRAME_LEN + 1];
+        let mut buf = Vec::new();
+        let err = write_frame(&mut buf, TYPE_DATA, &payload).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn write_frame_accepts_payload_at_max_frame_len() {
+        let payload = vec![0u8; MAX_FRAME_LEN];
+        let mut buf = Vec::new();
+        write_frame(&mut buf, TYPE_DATA, &payload).unwrap();
+        assert_eq!(buf.len(), MAX_FRAME_LEN + 5);
+        assert_eq!(
+            &buf[1..5],
+            &u32::try_from(MAX_FRAME_LEN).unwrap().to_be_bytes()
+        );
     }
 
     #[test]
