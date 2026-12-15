@@ -13,6 +13,7 @@ mod egress_names;
 mod egress_proxy;
 mod events;
 mod gateway;
+mod http_trace;
 mod idle;
 mod image;
 mod internal;
@@ -109,7 +110,7 @@ type FleetStartup = (
 async fn main() -> anyhow::Result<()> {
     let cli = cli::Cli::parse();
     if cli.runs_server() {
-        init_tracing();
+        init_tracing()?;
         raise_open_file_limit();
         // Refuse an invalid configuration before touching any TAP: a refused
         // start leaves running guests exactly as a stopped taritd does, with
@@ -149,14 +150,72 @@ fn raise_open_file_limit() {
     }
 }
 
-fn init_tracing() {
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "taritd=info,tower_http=info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
+fn log_as_json(format: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
+    match format.and_then(std::ffi::OsStr::to_str) {
+        None if format.is_none() => Ok(false),
+        Some("text") => Ok(false),
+        Some("json") => Ok(true),
+        _ => anyhow::bail!("TARIT_LOG_FORMAT must be text or json"),
+    }
+}
+
+fn init_tracing() -> anyhow::Result<()> {
+    let json = log_as_json(std::env::var_os("TARIT_LOG_FORMAT").as_deref())?;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "taritd=info,tower_http=info".into());
+    log_dispatch(json, filter, std::io::stdout).try_init()?;
+    Ok(())
+}
+
+fn log_dispatch<W>(
+    json: bool,
+    filter: tracing_subscriber::EnvFilter,
+    writer: W,
+) -> tracing::Dispatch
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    let filtered = tracing_subscriber::registry().with(filter);
+    let format = tracing_subscriber::fmt::layer().with_writer(writer);
+    if json {
+        tracing::Dispatch::new(filtered.with(format.json()))
+    } else {
+        tracing::Dispatch::new(filtered.with(format))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn log_format_json_writes_a_typed_single_line_event_and_respects_filter() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let (read, write) = UnixStream::pair().unwrap();
+    read.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let dispatch = log_dispatch(true, "info".into(), Arc::new(write));
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::debug!("not included");
+        tracing::info!(
+            event = "taritd.starting",
+            reap_on_shutdown = false,
+            "starting taritd"
+        );
+    });
+    let mut line = String::new();
+    BufReader::new(read).read_line(&mut line).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(record["fields"]["event"], "taritd.starting");
+    assert_eq!(record["fields"]["reap_on_shutdown"], false);
+}
+
+#[cfg(test)]
+#[test]
+fn log_format_defaults_to_text_and_rejects_unknown_formats() {
+    use std::ffi::OsStr;
+    assert!(!log_as_json(None).unwrap());
+    assert!(!log_as_json(Some(OsStr::new("text"))).unwrap());
+    assert!(log_as_json(Some(OsStr::new("json"))).unwrap());
+    assert!(log_as_json(Some(OsStr::new(""))).is_err());
+    assert!(log_as_json(Some(OsStr::new("other"))).is_err());
 }
 
 fn persist_startup_vm_observation(
@@ -402,6 +461,8 @@ async fn run_server(
     agent_limits: AgentLimits,
 ) -> anyhow::Result<()> {
     tracing::info!(
+        event = "taritd.starting",
+        daemon_version = env!("CARGO_PKG_VERSION"),
         listen = %config.listen,
         host_id = %config.host_id,
         reap_on_shutdown = config.reap_on_shutdown,

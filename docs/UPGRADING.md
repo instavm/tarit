@@ -64,6 +64,42 @@ prints `"compatible":false` and `"legacy_without_manifest":true` and exits
 zero: a restore accepts it, but nothing shows its state matches the new VMM.
 Treat such snapshots as incompatible, or restore one on a test node first.
 
+### Read-only preflight for a rollout
+
+With the installed and candidate binaries on the same host, check the forward
+upgrade direction and each full snapshot you intend to keep:
+
+```sh
+python3 scripts/upgrade-preflight.py --current /usr/local/bin/vmm \
+  --candidate /opt/tarit-next/vmm --snapshot /path/to/first.snap \
+  --snapshot /path/to/second.snap
+```
+
+The command never creates, stops or restores a VM, never adds a verification
+mark to a snapshot, and needs no API key. It emits one JSON event,
+`tarit.vmm.upgrade_preflight`, suitable for your rollout log. Exit 0 means
+the **specified** checks passed; exit 1 holds the rollout for incompatible
+manifests, unverified/legacy snapshots or a failed/timed-out probe. A failing
+snapshot's index is 1-based in command-line order. The timeout is per probe;
+increase `--timeout` for large files. Use trusted local binaries and an
+immutable snapshot inventory: the command neither discovers other saved VMs
+nor tests boot, attached disks, jail behaviour or rollback. Use
+`--manifests-only` for an explicitly narrower result with no file verification.
+
+Check the *running process* before stopping it. Its authenticated `/metrics`
+endpoint reports `taritd_reap_on_shutdown` (1 means restart will stop guest
+processes) and `taritd_node_cordoned` (1 once the daemon observes the cordon).
+For an in-place restart that must keep VMs, also pass
+`--check-keep-running /private/path/to/fresh-node.metrics` from a fresh,
+authenticated scrape of that exact node, not a load balancer or a candidate
+configuration. The command refuses a missing, duplicated or enabled reap
+gauge. Protect/discard the scrape as operational data; it may contain tenant
+labels. It cannot authenticate a file or tell you whether you scraped the
+right node. Neither a cordon nor a zero reap gauge proves a node has drained; use `node
+drain` and the restart tests below. The startup trace event `taritd.starting`
+carries package version, host ID and reap setting for correlation, not a build
+digest. Older daemons do not emit these signals: missing is unknown, not zero.
+
 ## Part 1: the VMM under your own orchestrator
 
 This applies when you start `vmm serve` yourself (see
