@@ -249,9 +249,7 @@ pub(crate) async fn running_local_vm(
             Ok(vm)
         }
         Owner::Remote(_) => Err(OrchError::Conflict(
-            "this VM runs on another node, and exec and file requests are not forwarded \
-             between nodes yet; send the request to the node that owns it"
-                .into(),
+            "VM ownership changed during the guest request, retry the request".into(),
         )),
     }
 }

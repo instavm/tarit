@@ -784,18 +784,10 @@ fn overloaded() -> OrchError {
     }
 }
 
-pub fn router(state: AppState) -> Router {
-    let traffic_limits = ApiTrafficLimits::new(&state.config);
-    let async_executions = AsyncExecutionAdmission::new(
-        state.config.api_max_in_flight,
-        state.config.async_execution_limits,
-    );
-    let max_body_bytes = state.config.api_max_body_bytes;
-    let protected = Router::new()
-        .route("/v1/vms", post(create_vm).get(list_vms))
-        .route("/v1/vms/{id}", get(get_vm).delete(delete_vm))
-        .route("/v1/vms/{id}/status", get(vm_status))
-        .route("/v1/vms/{id}/balloon", get(get_balloon).put(set_balloon))
+// Install exactly the same handlers on the authenticated peer listener. Only
+// the public router can forward, so a stale owner cannot create a proxy loop.
+pub(crate) fn owner_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/v1/vms/{id}/pty/sessions",
             post(crate::pty::create_session).get(crate::pty::list_sessions),
@@ -850,11 +842,6 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/files/move",
             post(crate::sandbox_api::move_file),
         )
-        .route("/v1/vms/{id}/pause", post(pause_vm))
-        .route("/v1/vms/{id}/suspend", post(suspend_vm))
-        .route("/v1/vms/{id}/hibernate", post(hibernate_vm))
-        .route("/v1/vms/{id}/resume", post(resume_vm))
-        .route("/v1/vms/{id}/snapshot", post(snapshot_vm))
         .route(
             "/v1/vms/{id}/snapshots",
             get(crate::checkpoints::list_vm_snapshots),
@@ -863,6 +850,64 @@ pub fn router(state: AppState) -> Router {
             "/v1/vms/{id}/rollback",
             post(crate::checkpoints::rollback_vm),
         )
+}
+
+async fn forward_to_owner(
+    State(state): State<AppState>,
+    Extension(identity): Extension<ApiIdentity>,
+    Path(params): Path<HashMap<String, String>>,
+    request: Request,
+    next: middleware::Next,
+) -> Result<Response, ApiError> {
+    if state.fleet.is_some() {
+        let id = params
+            .get("id")
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .ok_or_else(|| OrchError::BadRequest("invalid VM id".into()))?;
+        // The handlers recheck ownership and can recover a hibernated VM
+        // whose owner is stale. Preserve that path on an unavailable lookup.
+        if !ops::serving_without_fleet(&state, id) {
+            match cluster::resolve_owner(&state, id).await {
+                Ok(Owner::Remote(peer)) => {
+                    return state
+                        .peer
+                        .proxy_sandbox_http(
+                            &peer,
+                            &identity,
+                            request,
+                            state.config.api_max_body_bytes,
+                        )
+                        .await;
+                }
+                Ok(Owner::Local) | Err(OrchError::Unavailable(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(next.run(request).await)
+}
+
+pub fn router(state: AppState) -> Router {
+    let traffic_limits = ApiTrafficLimits::new(&state.config);
+    let async_executions = AsyncExecutionAdmission::new(
+        state.config.api_max_in_flight,
+        state.config.async_execution_limits,
+    );
+    let max_body_bytes = state.config.api_max_body_bytes;
+    let protected = Router::new()
+        .route("/v1/vms", post(create_vm).get(list_vms))
+        .route("/v1/vms/{id}", get(get_vm).delete(delete_vm))
+        .route("/v1/vms/{id}/status", get(vm_status))
+        .route("/v1/vms/{id}/balloon", get(get_balloon).put(set_balloon))
+        .merge(owner_routes().route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            forward_to_owner,
+        )))
+        .route("/v1/vms/{id}/pause", post(pause_vm))
+        .route("/v1/vms/{id}/suspend", post(suspend_vm))
+        .route("/v1/vms/{id}/hibernate", post(hibernate_vm))
+        .route("/v1/vms/{id}/resume", post(resume_vm))
+        .route("/v1/vms/{id}/snapshot", post(snapshot_vm))
         .route("/v1/snapshots", get(list_snapshots))
         .route("/v1/snapshots/{id}", delete(delete_snapshot))
         .route("/v1/vms/{id}/fork", post(fork_vm))
@@ -870,7 +915,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/execute_async", post(execute_async))
         .route("/v1/execute", post(execute))
         .route("/v1/executions/{id}", get(get_execution))
-        .route("/v1/volumes", post(create_volume).get(list_volumes))
+        .route("/v1/volumes", post(create_volume_routed).get(list_volumes))
+        .route("/v1/volumes/{id}/rollback", post(rollback_volume_routed))
         .route("/v1/volumes/{id}", get(get_volume).delete(delete_volume))
         .route("/v1/egress/vm/{id}", patch(update_egress))
         .route("/v1/branches", post(create_branch).get(list_branches))
@@ -1757,7 +1803,134 @@ async fn ensure_unattached(state: &AppState, owner: &str, id: Uuid) -> Result<()
     Ok(())
 }
 
-async fn create_volume(
+async fn boot_disk_image(state: &AppState, image: &str) -> Result<std::fs::File, OrchError> {
+    let policy = &state.config.image_admission_policy;
+    let path = if image == "@default" {
+        if policy.require_signature {
+            return Err(OrchError::Unprocessable(
+                "this node requires a signed image".into(),
+            ));
+        }
+        state.config.rootfs.clone()
+    } else {
+        let request: CreateVmRequest = serde_json::from_value(serde_json::json!({"image": image}))
+            .map_err(|e| OrchError::BadRequest(e.to_string()))?;
+        let resolved = crate::image::resolve_request_image(&state.store, &request, policy).await?;
+        resolved
+            .rootfs_path
+            .ok_or_else(|| OrchError::Internal("image has no root disk".into()))?
+            .into()
+    };
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| OrchError::Unprocessable("cannot open boot image".into()))
+}
+
+/// Hold the operation gate in the copying worker, even when the HTTP caller disconnects.
+async fn checkpoint_disk_gate(
+    state: &AppState,
+    owner: &str,
+    vm_id: Uuid,
+    source: &VolumeRecord,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, OrchError> {
+    let gate = ops::lock_live_operation_gate(state, vm_id).await?;
+    let vm = ops::get_local(state, vm_id)?;
+    ensure_vm_ancestry_owner(owner, &vm)?;
+    if vm.status != VmStatus::Paused
+        || !matches!(cluster::resolve_owner(state, vm_id).await?, Owner::Local)
+    {
+        return Err(OrchError::Conflict(
+            "pause the VM and request the disk checkpoint on its owner".into(),
+        ));
+    }
+    let attachments = if let Some(fleet) = &state.fleet {
+        cluster::fleet_lookup(
+            "checkpoint attachments",
+            fleet.list_vm_volume_attachments(owner, vm_id),
+        )
+        .await?
+        .map_err(volume_fleet_err)?
+    } else {
+        state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock".into()))?
+            .list_vm_volume_attachments(owner, vm_id)
+            .map_err(store_err)?
+    };
+    if !attachments
+        .iter()
+        .any(|a| a.volume_id == source.id && a.volume_generation == source.generation)
+    {
+        return Err(OrchError::Conflict(
+            "source disk is not attached to the paused VM".into(),
+        ));
+    }
+    Ok(gate)
+}
+
+async fn disk_owner(
+    state: &AppState,
+    identity: &ApiIdentity,
+    id: Uuid,
+) -> Result<Option<cluster::PeerTarget>, OrchError> {
+    if state.fleet.is_none() {
+        return Ok(None);
+    }
+    let disk = read_volume(state, &identity.tenant, id).await?;
+    match disk.host_id.as_deref() {
+        Some(host) if host != state.config.host_id => cluster::peer_rpc(state, host).await,
+        _ => Ok(None),
+    }
+}
+
+async fn forward_disk_operation(
+    state: &AppState,
+    target: &cluster::PeerTarget,
+    identity: &ApiIdentity,
+    path: &str,
+    body: &impl Serialize,
+) -> Result<Response, ApiError> {
+    let bytes = serde_json::to_vec(body).map_err(|e| OrchError::Internal(e.to_string()))?;
+    let request = Request::post(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| OrchError::Internal(e.to_string()))?;
+    state
+        .peer
+        .proxy_sandbox_http(target, identity, request, state.config.api_max_body_bytes)
+        .await
+}
+
+async fn create_volume_routed(
+    State(state): State<AppState>,
+    Extension(identity): Extension<ApiIdentity>,
+    Json(request): Json<CreateVolumeRequest>,
+) -> Result<Response, ApiError> {
+    let peer = if let Some(vm) = request.source_vm_id {
+        match cluster::resolve_owner(&state, vm).await? {
+            Owner::Remote(target) => Some(target),
+            Owner::Local => None,
+        }
+    } else if let Some(source) = request.source_volume_id {
+        disk_owner(&state, &identity, source).await?
+    } else {
+        None
+    };
+    if let Some(target) = peer {
+        return forward_disk_operation(&state, &target, &identity, "/v1/volumes", &request).await;
+    }
+    Ok(
+        create_volume(State(state), Extension(identity), Json(request))
+            .await?
+            .into_response(),
+    )
+}
+
+pub(crate) async fn create_volume(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
     Json(request): Json<CreateVolumeRequest>,
@@ -1770,15 +1943,39 @@ async fn create_volume(
             request.provider
         ))
     })?;
-    if !(MIN_BLOCK_VOLUME_BYTES..=max_size_bytes).contains(&request.size_bytes) {
-        return Err(OrchError::BadRequest(format!(
-            "block volume size must be between {MIN_BLOCK_VOLUME_BYTES} and {max_size_bytes} bytes"
-        ))
+    if request.snapshot && request.source_volume_id.is_none() {
+        return Err(
+            OrchError::BadRequest("a disk snapshot requires source_volume_id".into()).into(),
+        );
+    }
+    if (request.source_image.is_some() && request.source_volume_id.is_some())
+        || (request.source_vm_id.is_some() && request.source_volume_id.is_none())
+    {
+        return Err(OrchError::BadRequest(
+            "choose one disk source; source_vm_id requires source_volume_id".into(),
+        )
         .into());
     }
+    let mut size = request.size_bytes;
+    let image = if let Some(name) = request.source_image.as_deref() {
+        let file = boot_disk_image(&state, name).await?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| OrchError::Unprocessable("cannot inspect boot image".into()))?;
+        if !metadata.is_file() || *size.get_or_insert(metadata.len()) != metadata.len() {
+            return Err(OrchError::BadRequest("boot disk size must match its image".into()).into());
+        }
+        Some(file)
+    } else {
+        None
+    };
+    let mut checkpoint_gate = None;
     let id = request.id.unwrap_or_else(Uuid::new_v4);
     let source = match request.source_volume_id {
         Some(source_id) => {
+            if source_id == id {
+                return Err(OrchError::BadRequest("a disk cannot be its own clone".into()).into());
+            }
             let source = read_volume(&state, &identity.tenant, source_id).await?;
             if source.provider != request.provider {
                 return Err(OrchError::BadRequest(format!(
@@ -1787,7 +1984,7 @@ async fn create_volume(
                 ))
                 .into());
             }
-            if source.size_bytes != request.size_bytes {
+            if source.size_bytes != *size.get_or_insert(source.size_bytes) {
                 return Err(OrchError::BadRequest(format!(
                     "a clone has its source's size, {} bytes",
                     source.size_bytes
@@ -1801,10 +1998,14 @@ async fn create_volume(
                 ))
                 .into());
             }
-            ensure_unattached(&state, &identity.tenant, source_id).await?;
+            if let Some(vm_id) = request.source_vm_id {
+                checkpoint_gate =
+                    Some(checkpoint_disk_gate(&state, &identity.tenant, vm_id, &source).await?);
+            } else {
+                ensure_unattached(&state, &identity.tenant, source_id).await?;
+            }
             // The copy runs on this node with this node's provider. A
-            // volume pinned to another host is not here to copy; until a
-            // copy is forwarded, refuse it before anything is recorded.
+            // stale placement must fail before anything is recorded.
             if let Some(host) = crate::volume_provider::placement_target(&state.config, &source)? {
                 if host != state.config.host_id {
                     return Err(OrchError::Conflict(format!(
@@ -1817,9 +2018,22 @@ async fn create_volume(
         }
         None => None,
     };
+    let size_bytes =
+        size.ok_or_else(|| OrchError::BadRequest("a blank volume needs size_bytes".into()))?;
+    if !(MIN_BLOCK_VOLUME_BYTES..=max_size_bytes).contains(&size_bytes) {
+        return Err(OrchError::BadRequest(format!(
+            "block volume size must be between {MIN_BLOCK_VOLUME_BYTES} and {max_size_bytes} bytes"
+        ))
+        .into());
+    }
     let provider = crate::volume_provider::open(&state.config, &request.provider)?;
     let placement = crate::volume_provider::placement(&state.config, &request.provider)?;
     let capabilities = provider.capabilities();
+    if request.snapshot && !capabilities.snapshots {
+        return Err(
+            OrchError::Unprocessable("provider does not support disk snapshots".into()).into(),
+        );
+    }
     let now = Timestamp::now();
     let desired = VolumeRecord {
         id,
@@ -1827,12 +2041,12 @@ async fn create_volume(
         name: request.name,
         provider: provider.provider_name().into(),
         storage_class: VolumeStorageClass::Block,
-        size_bytes: request.size_bytes,
+        size_bytes,
         status: VolumeStatus::Creating,
         capabilities: VolumeCapabilities {
             read_only_many: capabilities.read_only_many,
-            read_write_once: capabilities.read_write_once,
-            read_write_many: capabilities.read_write_many,
+            read_write_once: !request.snapshot && capabilities.read_write_once,
+            read_write_many: !request.snapshot && capabilities.read_write_many,
             snapshots: capabilities.snapshots,
             clones: capabilities.clones,
         },
@@ -1878,23 +2092,45 @@ async fn create_volume(
     } else {
         local_existed
     };
-    if persisted.status == VolumeStatus::Deleting {
-        return Err(OrchError::Conflict(format!("volume {id} is deleting")).into());
+    if matches!(
+        persisted.status,
+        VolumeStatus::Copying | VolumeStatus::Deleting
+    ) {
+        return Err(OrchError::Conflict(format!("volume {id} is busy")).into());
     }
-
+    let replay = persisted.status == VolumeStatus::Available;
     let size_bytes = persisted.size_bytes;
     // While copying, the source is `copying`: it cannot be attached, so no VM
     // writes to it, and a second copy of it waits for this one to end.
-    if let Some(source) = source {
+    let detached = source.filter(|_| !replay && checkpoint_gate.is_none());
+    if let Some(source) = detached {
         reserve_copy_source(&state, &identity.tenant, source).await?;
+        if let Err(error) = ensure_unattached(&state, &identity.tenant, source).await {
+            release_copy_source(&state, &identity.tenant, source).await?;
+            return Err(error.into());
+        }
     }
-    let provider_result = tokio::task::spawn_blocking(move || match source {
-        Some(source) => provider.clone_volume(source, id, size_bytes),
-        None => provider.create(id, size_bytes),
+    let provider_result = tokio::task::spawn_blocking(move || {
+        // A retry must never replace a missing published disk with blank
+        // storage, or seed it again from a potentially changed source.
+        if replay {
+            return provider.backing_metadata(id, size_bytes).map(|_| ());
+        }
+        match source {
+            Some(source) if checkpoint_gate.is_some() => {
+                provider.checkpoint_volume(source, id, size_bytes)
+            }
+            Some(source) => provider.clone_volume(source, id, size_bytes),
+            None => match image {
+                Some(file) => provider.import_image(&file, id, size_bytes),
+                None => provider.create(id, size_bytes),
+            },
+        }
+        .map(|_| ())
     })
     .await
     .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")));
-    if let Some(source) = source {
+    if let Some(source) = detached {
         if let Err(error) = release_copy_source(&state, &identity.tenant, source).await {
             tracing::error!(volume = %source, %error, "volume copy source was not released; a restart releases it");
         }
@@ -1959,6 +2195,10 @@ async fn create_volume(
             }
             authoritative
         }
+        Err(VolumeError::NotFound) if replay => {
+            return Err(OrchError::Unavailable(format!("volume {id} backing is missing")).into());
+        }
+        Err(error) if replay => return Err(volume_provider_error(id, error).into()),
         Err(error) => {
             let safe_error = error.to_string();
             if persisted.status != VolumeStatus::Error {
@@ -2021,6 +2261,115 @@ async fn create_volume(
         StatusCode::CREATED
     };
     Ok((status, Json(public_volume(record))))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RollbackVolumeRequest {
+    source_volume_id: Uuid,
+    expected_revision: u64,
+}
+
+async fn rollback_volume_routed(
+    State(state): State<AppState>,
+    Extension(identity): Extension<ApiIdentity>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<RollbackVolumeRequest>,
+) -> Result<Response, ApiError> {
+    if let Some(target) = disk_owner(&state, &identity, id).await? {
+        return forward_disk_operation(
+            &state,
+            &target,
+            &identity,
+            &format!("/v1/volumes/{id}/rollback"),
+            &request,
+        )
+        .await;
+    }
+    Ok(
+        rollback_volume(State(state), Extension(identity), Path(id), Json(request))
+            .await?
+            .into_response(),
+    )
+}
+
+pub(crate) async fn rollback_volume(
+    State(state): State<AppState>,
+    Extension(identity): Extension<ApiIdentity>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<RollbackVolumeRequest>,
+) -> Result<Json<PublicVolumeRecord>, ApiError> {
+    let owner = &identity.tenant;
+    let source = read_volume(&state, owner, request.source_volume_id).await?;
+    let target = read_volume(&state, owner, id).await?;
+    if source.id == id
+        || source.provider != target.provider
+        || source.size_bytes != target.size_bytes
+    {
+        return Err(OrchError::BadRequest(
+            "rollback requires two distinct disks of the same size and provider".into(),
+        )
+        .into());
+    }
+    if !target.capabilities.read_write_once && !target.capabilities.read_write_many {
+        return Err(
+            OrchError::Conflict("cannot roll back a read-only disk snapshot".into()).into(),
+        );
+    }
+    if target.revision != request.expected_revision {
+        return Err(OrchError::Conflict("stale rollback revision".into()).into());
+    }
+    for disk in [&source, &target] {
+        if crate::volume_provider::placement_target(&state.config, disk)?
+            .is_some_and(|host| host != state.config.host_id)
+        {
+            return Err(
+                OrchError::Conflict("send rollback to the node holding both disks".into()).into(),
+            );
+        }
+        ensure_unattached(&state, owner, disk.id).await?;
+    }
+    let provider = crate::volume_provider::open(&state.config, &target.provider)?;
+    reserve_copy_source(&state, owner, id).await?;
+    let mut held_source = false;
+    let result = async {
+        reserve_copy_source(&state, owner, source.id).await?;
+        held_source = true;
+        // Recheck under both reservations. An attachment may have arrived
+        // between the initial lookup and the transition to copying.
+        for disk in [&source, &target] {
+            ensure_unattached(&state, owner, disk.id).await?;
+            let claimed = read_volume(&state, owner, disk.id).await?;
+            if claimed.status != VolumeStatus::Copying
+                || disk.revision.checked_add(1) != Some(claimed.revision)
+            {
+                return Err(OrchError::Conflict("volume changed during rollback".into()));
+            }
+        }
+        tokio::task::spawn_blocking(move || provider.rollback(source.id, id, target.size_bytes))
+            .await
+            .map_err(|e| OrchError::Internal(format!("rollback worker: {e}")))?
+            .map_err(|e| volume_provider_error(id, e))
+    }
+    .await;
+    let released = if held_source {
+        release_copy_source(&state, owner, source.id).await
+    } else {
+        Ok(())
+    };
+    let target_released = release_copy_source(&state, owner, id).await;
+    result?;
+    released?;
+    target_released?;
+    audit::record(
+        &state,
+        &identity,
+        audit_action::ROLLBACK_VOLUME,
+        None,
+        audit_outcome::OK,
+        Some(format!("volume_id={id};source_volume_id={}", source.id)),
+    );
+    Ok(Json(public_volume(read_volume(&state, owner, id).await?)))
 }
 
 async fn list_volumes(
@@ -3361,14 +3710,15 @@ async fn set_balloon(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DeleteVmQuery {
+pub(crate) struct DeleteVmQuery {
     /// Checkpoint the VM first and answer with the checkpoint.
     #[serde(default)]
     checkpoint: bool,
 }
 
-async fn delete_vm(
+pub(crate) async fn delete_vm(
     State(state): State<AppState>,
+    forwarded: Option<Extension<crate::internal::VerifiedPeerSource>>,
     Extension(identity): Extension<ApiIdentity>,
     Path(id): Path<Uuid>,
     Query(query): Query<DeleteVmQuery>,
@@ -3405,13 +3755,17 @@ async fn delete_vm(
             }
             ops::stop_local(&state, id).await?
         }
-        Owner::Remote(_) if query.checkpoint => {
-            return Err(OrchError::Conflict(
-                "this VM runs on another node, and a delete with a checkpoint is not forwarded \
-                 between nodes yet; send the request to the node that owns it"
-                    .into(),
-            )
-            .into())
+        Owner::Remote(_) if forwarded.is_some() => {
+            return Err(OrchError::Conflict("VM owner changed during deletion".into()).into())
+        }
+        Owner::Remote(rpc) if query.checkpoint => {
+            let request = Request::delete(format!("/v1/vms/{id}?checkpoint=true"))
+                .body(axum::body::Body::empty())
+                .map_err(|e| OrchError::Internal(e.to_string()))?;
+            return state
+                .peer
+                .proxy_sandbox_http(&rpc, &identity, request, state.config.api_max_body_bytes)
+                .await;
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
@@ -3860,6 +4214,15 @@ async fn fork_vm(
                     .into(),
             )
             .into());
+        }
+        if let Owner::Remote(target) = cluster::resolve_owner(&state, source_id).await? {
+            let peer = Arc::clone(&state.peer);
+            let reply = tokio::task::spawn_blocking(move || {
+                peer.fork_many_remote(&target, source_id, &identity, &body)
+            })
+            .await
+            .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+            return Ok((StatusCode::CREATED, Json(reply)));
         }
         return crate::checkpoints::fork_many(
             &state,
@@ -7272,6 +7635,44 @@ pub(crate) mod tests {
             state.store.lock().unwrap().get_volume("tenant-a", id),
             Err(tarit_store::StoreError::NotFound)
         ));
+    }
+
+    #[test]
+    fn volume_replay_never_releases_a_copy_or_recreates_missing_storage() {
+        let state = test_state();
+        let app = router(state.clone());
+        let runtime = test_runtime();
+        let id = Uuid::new_v4();
+        let create = || {
+            runtime.block_on(request_json(
+            app.clone(), "POST", "/v1/volumes", "tenant-a-key",
+            serde_json::json!({"id": id, "name": id.to_string(), "size_bytes": 4 * 1024 * 1024}),
+        )).status()
+        };
+        assert_eq!(create(), StatusCode::CREATED);
+        runtime
+            .block_on(reserve_copy_source(&state, "tenant-a", id))
+            .unwrap();
+        assert_eq!(create(), StatusCode::CONFLICT);
+        let read = || {
+            runtime
+                .block_on(read_volume(&state, "tenant-a", id))
+                .unwrap()
+        };
+        assert_eq!(read().status, VolumeStatus::Copying);
+        runtime
+            .block_on(release_copy_source(&state, "tenant-a", id))
+            .unwrap();
+        let before = read();
+        let path = state
+            .config
+            .images_dir
+            .join("volumes")
+            .join(format!("{id}.block"));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(create(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!path.exists());
+        assert_eq!(read(), before);
     }
 
     #[test]

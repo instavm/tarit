@@ -824,11 +824,19 @@ pub struct CreateVolumeRequest {
     /// Optional client-selected identity for idempotent replay.
     pub id: Option<Uuid>,
     pub name: String,
-    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
     #[serde(default = "default_local_block_provider")]
     pub provider: String,
-    /// Start as a copy of this volume of the same tenant, which no VM may
-    /// have attached. `size_bytes` must be its size.
+    /// Preserve this copy as a read-only recovery volume.
+    #[serde(default)]
+    pub snapshot: bool,
+    /// An operator image reference or the configured "@default" root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_image: Option<String>,
+    /// A paused VM holding the source disk during a disk checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_vm_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_volume_id: Option<Uuid>,
 }
@@ -1237,6 +1245,7 @@ pub mod audit_action {
     pub const ISSUE_SHARE_TOKEN: &str = "issue_share_token";
     pub const CREATE_VOLUME: &str = "create_volume";
     pub const DELETE_VOLUME: &str = "delete_volume";
+    pub const ROLLBACK_VOLUME: &str = "rollback_volume";
     pub const SET_BALLOON: &str = "set_balloon";
     pub const PUT_SECRET: &str = "put_secret";
     pub const DELETE_SECRET: &str = "delete_secret";

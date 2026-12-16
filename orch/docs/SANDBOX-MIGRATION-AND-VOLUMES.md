@@ -77,14 +77,12 @@ before provider mutation. The controller reconciles `attaching`, `attached`,
 fenced by VM incarnation and host boot session. Delete refuses live attachments;
 force deletion is not a public shortcut.
 
-The implemented foundation currently includes the provider-neutral types,
-durable volume/attachment tables, generation and single-writer fencing, atomic
-delete claims, local-block provider, public CRUD, and FD-only VMM attachment.
-Local-block storage is deliberately host pinned. It may hibernate and resume on
-the same host, but it cannot recover on another node. AWS/Azure block, NFS/shared
-filesystem, and object/checkpoint adapters remain separate qualifying backends;
-the existence of the local provider must never be interpreted as those backends
-being complete.
+The [volume API](API.md#persistent-root-and-disk-checkpoints) supports
+host-local files and a configured NFSv4.1 block store. Either can back the
+root or data disks. Local volumes remain host pinned. Shared placement still
+requires a compatible worker, access to the same export and a valid writer
+lock. Restarting two workers on one machine exercises ownership transitions
+but cannot establish behavior across independent kernel or power failures.
 
 The provider library now also contains three deliberately separate adapter
 foundations:

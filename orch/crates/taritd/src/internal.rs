@@ -82,7 +82,7 @@ struct ReplayLimits {
 }
 
 #[derive(Clone)]
-struct VerifiedPeerSource(String);
+pub(crate) struct VerifiedPeerSource(String);
 use crate::config::{ApiIdentity, ApiRole};
 use crate::ops;
 
@@ -132,6 +132,26 @@ struct InternalRestoreRequest {
     api_key_id: String,
 }
 
+async fn require_sandbox_identity(request: Request<Body>, next: Next) -> Response {
+    if request.extensions().get::<ApiIdentity>().is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
+}
+
+async fn internal_fork_many(
+    State(state): State<AppState>,
+    Extension(identity): Extension<ApiIdentity>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<tarit_types::ForkVmRequest>,
+) -> Result<(StatusCode, Json<tarit_types::ForkVmResponse>), ApiError> {
+    let count = body.count.unwrap_or(1);
+    if !(1..=tarit_types::MAX_FORK_COUNT).contains(&count) || body.id.is_some() {
+        return Err(tarit_types::OrchError::BadRequest("invalid multi-fork request".into()).into());
+    }
+    crate::checkpoints::fork_many(&state, &identity, id, count, body.keep_snapshot).await
+}
+
 pub fn internal_router(state: AppState) -> Router {
     let traffic_limits = ApiTrafficLimits::new_peer(&state.config);
     let max_body_bytes = state.config.api_max_body_bytes;
@@ -143,6 +163,22 @@ pub fn internal_router(state: AppState) -> Router {
         );
     }
     router
+        .nest(
+            "/internal/sandbox",
+            crate::api::owner_routes()
+                .route("/v1/volumes", post(crate::api::create_volume))
+                .route(
+                    "/v1/volumes/{id}/rollback",
+                    post(crate::api::rollback_volume),
+                )
+                .route("/v1/vms/{id}", axum::routing::delete(crate::api::delete_vm))
+                .route("/v1/vms/{id}/fork-many", post(internal_fork_many))
+                .route_layer(axum::middleware::from_fn(require_sandbox_identity)),
+        )
+        .route(
+            "/internal/v1/pty/{id}/{pty_id}",
+            get(crate::pty::connect_local_ws),
+        )
         .route("/internal/v1/vms", post(internal_create))
         .route(crate::peer::CREATE_WITH_EGRESS_PATH, post(internal_create))
         .route("/internal/v1/snapshots", get(internal_list_snapshots))
@@ -643,7 +679,7 @@ async fn verify_peer_signature(
 
     let is_share = request.uri().path().starts_with("/internal/v1/shares/");
     let actual_payload_hash = if claimed_payload_hash == STREAMING_PAYLOAD {
-        if !is_share {
+        if !is_share && !crate::peer::is_sandbox_upload(request.method(), request.uri().path()) {
             return None;
         }
         STREAMING_PAYLOAD.to_string()

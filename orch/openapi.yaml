@@ -566,6 +566,9 @@ components:
           description: |
             Mount the volume at this absolute path in the guest once the VM runs (read-only for a
             `read_only` attachment). The create fails, and leaves no VM, if the mount fails.
+            The exact path / on the first attachment selects a persistent boot disk instead of
+            the ephemeral image overlay. Requires read_write, no format, and no image or rootfs_path.
+            The disk must already contain a bootable filesystem. Signed-image-only nodes refuse this mode.
           example: /workspace
         format:
           type: string
@@ -691,10 +694,23 @@ components:
           type: string
           format: uuid
           description: One of the snapshots listed by `GET /v1/vms/{id}/snapshots`.
+    RollbackVolumeRequest:
+      type: object
+      additionalProperties: false
+      required: [source_volume_id, expected_revision]
+      properties:
+        source_volume_id:
+          type: string
+          format: uuid
+        expected_revision:
+          type: integer
+          format: uint64
+          minimum: 1
+          description: Current revision of the destination, from getVolume. A replay with an old revision is refused.
     CreateVolumeRequest:
       type: object
       additionalProperties: false
-      required: [name, size_bytes]
+      required: [name]
       properties:
         id:
           type: string
@@ -709,22 +725,35 @@ components:
           type: integer
           format: uint64
           minimum: 1048576
-          description: Local block volumes are limited to 1 TiB. The NFS limit is set by TARIT_SHARED_BLOCK_MAX_BYTES (1 TiB by default).
+          description: Required for a blank volume. Defaults to the source size for copies. Local block volumes are limited to 1 TiB. The NFS limit is set by TARIT_SHARED_BLOCK_MAX_BYTES (1 TiB by default).
         provider:
           type: string
           enum: [local_block, nfs_v4_1_block]
           default: local_block
+        snapshot:
+          type: boolean
+          description: |
+            With source_volume_id, make a read-only recovery volume. Defaults to false. It can be cloned, read or
+            deleted. It cannot be attached for writing or used as a rollback destination.
+        source_image:
+          type: string
+          description: |
+            Initialize a boot disk from an admitted operator image reference or "@default" for the
+            configured root filesystem. Mutually exclusive with source_volume_id. If specified,
+            size_bytes must match the image. Signed-image-only nodes refuse "@default".
+        source_vm_id:
+          type: string
+          format: uuid
+          description: |
+            With source_volume_id, take a disk-only checkpoint of this paused VM's attached volume
+            through any fleet node. The VM stays paused. Sync in the guest before pausing for application
+            consistency. Repeat for each disk before resuming. The result is an independent volume.
         source_volume_id:
           type: string
           format: uuid
           description: |
-            Start as a copy of this volume of the same tenant and provider, for a provider whose
-            `clones` capability is true. `size_bytes` must be the source's size. The source must be
-            `available` with no VM attached; for the whole copy it is `copying`, which no VM can attach
-            and no request can delete, so the copy is of one instant. Refused with `409` while it is
-            attached or being copied. A `local_block` source is copied by the host that holds it;
-            another host answers `409`. Retrying with the same `id` is safe: concurrent copies into one
-            volume publish one complete copy.
+            Clone a same-tenant volume on the same provider. Fleet requests follow the disk owner. The source must be detached unless source_vm_id identifies its paused VM.
+            A supplied size must match. Clone the result again before boot to keep a recovery point.
     RestoreRequest:
       type: object
       required: [snapshot_id]
@@ -1239,7 +1268,7 @@ components:
           format: uuid
         action:
           type: string
-          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, signal_exec, remove_exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, set_balloon, put_secret, delete_secret, set_vm_secrets, set_egress_exit, set_vm_env, set_vm_labels, set_vm_recording, delete_recording]
+          enum: [create, delete, pause, suspend, resume, snapshot, delete_snapshot, fork, hibernate, create_branch, update_branch, delete_branch, restore, rollback, exec, signal_exec, remove_exec, read_file, write_file, delete_file, attach_pty, ssh_attempt, update_egress, update_idle_policy, create_share, update_share, revoke_share, issue_share_token, create_volume, delete_volume, rollback_volume, set_balloon, put_secret, delete_secret, set_vm_secrets, set_egress_exit, set_vm_env, set_vm_labels, set_vm_recording, delete_recording]
         outcome:
           type: string
           enum: [attempt, ok, denied, error]
@@ -1530,6 +1559,46 @@ paths:
           description: Volume absent or belongs to another tenant
         "409":
           description: Volume transition conflicts with another operation
+  /v1/volumes/{id}/rollback:
+    post:
+      operationId: rollbackVolume
+      summary: Replace a detached disk with the contents of another detached disk
+      description: |
+        Preserves the destination ID and the source. Replaces all destination data.
+        Both disks must be available to this tenant on the same provider and host,
+        have the same size and have no attachments. A successful response follows
+        file and directory sync. After an interrupted request, inspect both disks
+        before retrying. A stale expected_revision is refused.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RollbackVolumeRequest"
+      responses:
+        "200":
+          description: Updated destination volume
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Volume"
+        "400":
+          description: Identical disks, size mismatch or incompatible providers
+        "401":
+          description: Missing or invalid API key
+        "404":
+          description: Volume absent or belongs to another tenant
+        "409":
+          description: Attachment, stale revision, busy volume or wrong host
+        "422":
+          description: Provider does not support rollback
   /v1/vms:
     get:
       operationId: listVms
@@ -1673,7 +1742,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: A checkpoint was asked for a VM that runs on another node, or the VM cannot be checkpointed now
+          description: The VM cannot be checkpointed now or ownership changed
   /v1/vms/{id}/status:
     get:
       operationId: getVmStatus
@@ -1809,7 +1878,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: The VM runs on another node (these requests are not forwarded between nodes)
+          description: VM ownership changed during the request
     put:
       operationId: setVmIdlePolicy
       summary: Set or clear a VM's idle timeout
@@ -1855,7 +1924,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: The VM runs on another node (these requests are not forwarded between nodes)
+          description: VM ownership changed during the request
   /v1/vms/{id}/exec:
     post:
       operationId: execVm
@@ -1908,7 +1977,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates this API
         "429":
@@ -1938,7 +2007,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates tracked commands
   /v1/vms/{id}/exec/{exec_id}:
@@ -1982,7 +2051,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates tracked commands
     delete:
@@ -2011,7 +2080,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates tracked commands
   /v1/vms/{id}/exec/{exec_id}/output:
@@ -2080,7 +2149,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates tracked commands
   /v1/vms/{id}/exec/{exec_id}/kill:
@@ -2118,7 +2187,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, or native shell access is disabled for this service tenant
         "409":
-          description: The command has already ended, the VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: The command has already ended, the VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates tracked commands
   /v1/vms/{id}/files:
@@ -2170,7 +2239,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates this API
         "429":
@@ -2243,7 +2312,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates this API
         "429":
@@ -2282,7 +2351,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates this API
         "429":
@@ -2320,7 +2389,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates this API
         "429":
@@ -2359,7 +2428,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates this API
         "429":
@@ -2393,7 +2462,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates this API
         "429":
@@ -2428,7 +2497,7 @@ paths:
         "403":
           description: VM belongs to a different tenant, the guest refused access to the path, or native shell access is disabled for this service tenant
         "409":
-          description: VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes)
+          description: VM is not running and could not be woken, or ownership changed during the request
         "422":
           description: The image's guest agent predates this API
         "429":
@@ -2437,7 +2506,7 @@ paths:
     post:
       operationId: createPtySession
       summary: Create PTY session
-      description: Registers an interactive PTY session for the VM. Tokens are one-time and expire after five minutes. At most 32 pending sessions may exist per VM. PTY routes operate on the VM's owning node only; on a non-owner node they return 409.
+      description: Registers an interactive PTY session for the VM. Tokens are one-time and expire after five minutes. At most 32 pending sessions may exist per VM. A fleet peer forwards session requests and WebSocket connections to the owning node.
       parameters:
         - name: id
           in: path
@@ -2490,7 +2559,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: VM is owned by another node; connect to the owner
+          description: VM ownership changed during the request
         "429":
           description: Pending or active PTY capacity is exhausted
     get:
@@ -2524,7 +2593,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: VM is owned by another node; connect to the owner
+          description: VM ownership changed during the request
   /v1/vms/{id}/pty/sessions/{pty_id}:
     get:
       operationId: getPtySession
@@ -2556,7 +2625,7 @@ paths:
         "404":
           description: PTY session or VM not found
         "409":
-          description: VM is owned by another node; connect to the owner
+          description: VM ownership changed during the request
     delete:
       operationId: deletePtySession
       summary: Delete PTY session
@@ -2583,7 +2652,7 @@ paths:
         "404":
           description: PTY session or VM not found
         "409":
-          description: VM is owned by another node; connect to the owner
+          description: VM ownership changed during the request
   /v1/vms/{id}/pty/sessions/{pty_id}/resize:
     post:
       operationId: resizePtySession
@@ -2640,7 +2709,7 @@ paths:
         "404":
           description: PTY session or VM not found
         "409":
-          description: VM is owned by another node; connect to the owner
+          description: VM ownership changed during the request
   /v1/vms/{id}/pty/{pty_id}/connect:
     get:
       operationId: connectPty
@@ -2884,7 +2953,7 @@ paths:
         "404":
           description: VM not found
         "409":
-          description: The VM runs on another node (these requests are not forwarded between nodes)
+          description: VM ownership changed during the request
   /v1/vms/{id}/rollback:
     post:
       operationId: rollbackVm
@@ -2932,7 +3001,7 @@ paths:
         "404":
           description: VM not found, or the snapshot is not one this VM can be rolled back to
         "409":
-          description: The VM is not running, has data volumes attached, or runs on another node
+          description: The VM is not running, has attached volumes, or changed owners
         "422":
           description: Malformed request, or the node is part of a fleet
   /v1/vms/{id}/fork:
@@ -2942,7 +3011,7 @@ paths:
       description: |
         Takes a bounded live snapshot of the running source, including RAM, device state, and its private disk upper at one fork point, then restores an isolated child with lazy UFFD memory and a new writable disk overlay. In fleet mode, a request received by a healthy non-owner node securely snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the configured replica policy, and starts the child on that receiving node. Placement identifiers and host paths are never caller-controlled or returned. The source and child must belong to the authenticated tenant, admin keys included.
 
-        With `count`, one capture of the source starts that many children at once, on the node that runs the source. Either all of them are returned running or none is left behind. Each child inherits the source's egress policy and idle timeout. The capture is deleted once the children run unless `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not forwarded between nodes.
+        With `count`, one capture of the source starts that many children at once, on the node that runs the source. Either all of them are returned running or none is left behind. Each child inherits the source's egress policy and idle timeout. The capture is deleted once the children run unless `keep_snapshot` is set. A request with `count` or `keep_snapshot` is forwarded to the owner and is not idempotent.
       parameters:
         - name: id
           in: path
@@ -2978,7 +3047,7 @@ paths:
         "400":
           description: "`count` is outside 1 to 16, or `id` was combined with `count` or `keep_snapshot`"
         "409":
-          description: Source is not running, the requested child id already exists, or a fork with `count` or `keep_snapshot` reached a node that does not run the source. A source busy with another operation, such as a concurrent fork or snapshot capture, returns code busy; retry after it finishes
+          description: Source is not running, the requested child id already exists, or the source has attached volumes. A source busy with another operation, such as a concurrent fork or snapshot capture, returns code busy; retry after it finishes
         "429":
           description: Host capacity is unavailable, or the source VM's storage was too busy to pause in time. Retry after the Retry-After header
         "503":

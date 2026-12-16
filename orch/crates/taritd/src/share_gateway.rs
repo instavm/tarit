@@ -1862,7 +1862,7 @@ struct BridgeForwarding {
     shutdown_rx: watch::Receiver<Option<&'static str>>,
 }
 
-async fn bridge_websocket(
+pub(crate) async fn bridge_websocket(
     client: WebSocket,
     upstream: UpstreamWebSocket,
     idle_timeout: Duration,

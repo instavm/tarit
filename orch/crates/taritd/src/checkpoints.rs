@@ -64,8 +64,7 @@ async fn local_vm_with(
             Ok(vm)
         }
         Owner::Remote(_) => Err(OrchError::Conflict(format!(
-            "this VM runs on another node, and {what} is not forwarded between nodes yet; \
-             send the request to the node that owns it"
+            "VM ownership changed during the {what}, retry the request"
         ))),
     }
 }

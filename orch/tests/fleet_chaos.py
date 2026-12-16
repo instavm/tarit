@@ -568,8 +568,14 @@ class Fleet:
             return
         a, b = 0, 1 % self.n
         vm = self.create_vm(a, image=IMAGE_NAME, track=False)
-        if not vm or self.hibernate(a, vm)[0] != 200:
-            self.check(sc, "hibernate a VM on the node to be cut off", False)
+        if not vm:
+            self.check(sc, "create a VM on the node to be cut off", False)
+            return
+        status, reply = self.hibernate(a, vm)
+        self.check(sc, "hibernate a VM on the node to be cut off", status == 200,
+                   f"{status} {str(reply)[:200]}")
+        if status != 200:
+            self.req(a, "DELETE", f"/v1/vms/{vm}")
             return
         running = [v for v in [self.create_vm(a, image=IMAGE_NAME, marker=False, track=False)] if v]
         self.fault = a
@@ -585,11 +591,13 @@ class Fleet:
             ok, status, _, _ = self.vm_exec(a, vm, timeout=30)
             self.check(sc, "the cut-off node does not wake its hibernated VM",
                        status == 503 and not self.vmm_pids(vm=vm), status)
-            woke = self.first_ok(vm, nodes=[b], timeout=90)
+            # Wake via the session API, which must allow stale-owner recovery
+            # through the same route used for forwarded commands.
+            woke = self.wait(lambda: self.vm_exec(b, vm, timeout=60)[0], 90)
             owner = self.fleet_owner(vm)
             self.check(sc, "another node claims and wakes the hibernated VM with its data",
-                       woke is not None and owner == self.hosts[b] and self.marker_ok(b, vm),
-                       f"after {woke}s, owner {owner}")
+                       bool(woke) and owner == self.hosts[b] and self.marker_ok(b, vm),
+                       f"owner {owner}")
             status = self.vm_exec(a, vm, timeout=30)[1]
             self.check(sc, "the VM runs once while the partition lasts",
                        len(self.vmm_pids(vm=vm)) == 1 and status == 503,
@@ -720,6 +728,7 @@ class Fleet:
         s, j = self.hibernate(a, vm)
         self.check(sc, "hibernate a running VM", s == 200, f"{s} {str(j)[:200]}")
         if s != 200:
+            self.req(a, "DELETE", f"/v1/vms/{vm}")
             return None
         status = self.psql(f"select status from fleet_vms where id='{vm}'")
         self.check(sc, "the fleet records the VM as hibernated", status == "hibernated", status)

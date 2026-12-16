@@ -614,6 +614,34 @@ pub(crate) async fn connect_ws(
     Path((vm_id, pty_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<WsQuery>,
 ) -> Result<Response, ApiError> {
+    if state.fleet.is_some() && state.pty_registry.get(vm_id, pty_id).is_err() {
+        if let Owner::Remote(peer) = crate::cluster::resolve_owner(&state, vm_id).await? {
+            let token = query.token.as_deref().unwrap_or_default();
+            let upstream = state.peer.connect_pty(&peer, vm_id, pty_id, token).await?;
+            let shutdown = state.share_runtime.shutdown_receiver();
+            return Ok(ws
+                .max_frame_size(MAX_FRAME_LEN)
+                .max_message_size(MAX_FRAME_LEN)
+                .on_upgrade(move |socket| {
+                    crate::share_gateway::bridge_websocket(
+                        socket,
+                        upstream,
+                        PTY_IDLE_TIMEOUT,
+                        state.metrics,
+                        shutdown,
+                    )
+                }));
+        }
+    }
+    connect_local_ws(ws, State(state), Path((vm_id, pty_id)), Query(query)).await
+}
+
+pub(crate) async fn connect_local_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path((vm_id, pty_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<WsQuery>,
+) -> Result<Response, ApiError> {
     let provided = query.token.unwrap_or_default();
     let (session, connection_permit) =
         state.pty_registry.admit_connect(vm_id, pty_id, &provided)?;
@@ -967,10 +995,8 @@ async fn ensure_local_vm_for_pty(
             ensure_vm_access(identity, &vm)?;
             ops::ensure_active_local_as(state, &vm, &identity.tenant).await
         }
-        // TODO: proxy the WebSocket to the peer returned here once the internal
-        // peer API grows an upgrade/stream forwarding path.
         Owner::Remote(_) => Err(OrchError::Conflict(
-            "PTY peer forwarding is not implemented yet; connect to the owning node".into(),
+            "VM owner changed during PTY setup".into(),
         )),
     }
 }
