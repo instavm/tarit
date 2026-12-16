@@ -6470,8 +6470,7 @@ pub(crate) mod tests {
             for body in &bodies {
                 let error = fork(front.clone(), identity.clone(), local_id, body.clone())
                     .await
-                    .err()
-                    .expect("a multi-fork past the VM limit must be refused");
+                    .expect_err("a multi-fork past the VM limit must be refused");
                 direct.push(snapshot_error_response(error).await);
             }
             assert!(direct
@@ -6558,8 +6557,7 @@ pub(crate) mod tests {
                 caller.max_vms = max_vms;
                 let error = fork(front.clone(), caller, foreign_id, bodies[0].clone())
                     .await
-                    .err()
-                    .expect("another tenant's VM cannot be forked");
+                    .expect_err("another tenant's VM cannot be forked");
                 foreign_answers.push(snapshot_error_response(error).await);
             }
             assert_eq!(foreign_answers[0].0, StatusCode::FORBIDDEN);
@@ -8017,9 +8015,7 @@ pub(crate) mod tests {
             .unbind_vm_volumes("tenant-a", vm_id)
             .unwrap();
 
-        let refused = rollback(stale)
-            .err()
-            .expect("a stale rollback must be refused");
+        let refused = rollback(stale).expect_err("a stale rollback must be refused");
         let (status, body) = runtime.block_on(snapshot_error_response(refused));
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.contains("stale rollback revision"), "{body}");
@@ -8097,7 +8093,7 @@ pub(crate) mod tests {
             .block_on(read_volume(&state, "tenant-a", target))
             .unwrap()
             .revision;
-        runtime
+        let _rolled_back = runtime
             .block_on(rollback_volume(
                 State(state.clone()),
                 Extension(identity),
