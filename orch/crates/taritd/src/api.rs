@@ -2330,6 +2330,54 @@ async fn rollback_volume_routed(
     )
 }
 
+/// A v0.2.0 worker attaches a disk writable without advancing its revision,
+/// so while one that could attach `disk` is alive, an unchanged revision does
+/// not show that the disk was not written. A rollback then waits until every
+/// such worker is upgraded. A single node has no other worker.
+async fn ensure_revision_tracks_writes(
+    state: &AppState,
+    disk: &VolumeRecord,
+) -> Result<(), OrchError> {
+    let Some(fleet) = &state.fleet else {
+        return Ok(());
+    };
+    const CONTEXT: &str = "fleet list_hosts for a disk rollback";
+    let (now, hosts) = cluster::fleet_lookup(CONTEXT, fleet.list_hosts_with_clock())
+        .await?
+        .map_err(|error| cluster::fleet_error(CONTEXT, error))?;
+    // A host-local disk is attached only on its host, a shared one anywhere.
+    let disk_host = disk
+        .host_id
+        .as_deref()
+        .filter(|_| disk.provider == "local_block");
+    if hosts
+        .iter()
+        .any(|host| holds_back_rollback(host, now, disk_host))
+    {
+        return Err(OrchError::Conflict(
+            "a worker that can attach this disk has not been upgraded and does not advance its \
+             revision when it writes; send the rollback once every worker is upgraded"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `host` is a live worker without this release's sandbox routes
+/// (v0.2.0) that can attach a disk on `disk_host` (any host when `None`).
+/// Live: marked healthy, with a heartbeat younger than 15 s by the
+/// database clock `now`.
+fn holds_back_rollback(
+    host: &tarit_store::HostRecord,
+    now: Timestamp,
+    disk_host: Option<&str>,
+) -> bool {
+    !host.serves_sandbox_routes
+        && host.healthy
+        && tarit_fleet::host_heartbeat_is_fresh(host.last_heartbeat, now)
+        && disk_host.is_none_or(|disk_host| disk_host == host.host_id)
+}
+
 pub(crate) async fn rollback_volume(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
@@ -2366,6 +2414,7 @@ pub(crate) async fn rollback_volume(
         }
         ensure_unattached(&state, owner, disk.id).await?;
     }
+    ensure_revision_tracks_writes(&state, &target).await?;
     let provider = crate::volume_provider::open(&state.config, &target.provider)?;
     reserve_copy_source(&state, owner, id).await?;
     let mut held_source = false;
@@ -8900,6 +8949,32 @@ pub(crate) mod tests {
                 .unwrap(),
         ));
         stale_rollback_after_a_writable_attachment_is_refused(state, runtime);
+    }
+
+    #[test]
+    fn only_a_live_v020_worker_that_can_attach_the_disk_holds_back_a_rollback() {
+        let now = Timestamp::now();
+        let host =
+            |serves_sandbox_routes: bool, healthy: bool, age_secs: i64| tarit_store::HostRecord {
+                serves_sandbox_routes,
+                healthy,
+                last_heartbeat: now - time::SignedDuration::seconds(age_secs),
+                ..tarit_fleet::host_record_from_capacity("old", Uuid::new_v4(), None, None, 0, 0, 0)
+            };
+        assert!(holds_back_rollback(&host(false, true, 1), now, None));
+        assert!(holds_back_rollback(&host(false, true, 1), now, Some("old")));
+        for (label, worker, disk_host) in [
+            ("upgraded", host(true, true, 1), None),
+            ("unhealthy", host(false, false, 1), None),
+            ("heartbeat expired", host(false, true, 20), None),
+            (
+                "another host's local disk",
+                host(false, true, 1),
+                Some("new"),
+            ),
+        ] {
+            assert!(!holds_back_rollback(&worker, now, disk_host), "{label}");
+        }
     }
 
     #[test]
