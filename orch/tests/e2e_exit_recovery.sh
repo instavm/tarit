@@ -27,6 +27,7 @@
 #   TARIT_TEST_UPLINK            the uplink, when the default route is not it
 #   TARIT_TEST_UNSERVED_ADDRESS  an address not on the uplink (192.0.2.77)
 #   E2E_EGRESS_HOST              a public HTTPS host the guest calls (example.com)
+#   E2E_EGRESS_ADDRESS           optional fixed IPv4 address of a private test listener
 #   TARIT_TEST_KEEP_DIR=1        keep the run directory, taritd log included
 set -Eeuo pipefail
 
@@ -167,14 +168,24 @@ chmod 0444 "$DIR/rootfs.ext4"
 
 echo "== a VM on exit second ($EXIT) calls $HOST in a loop"
 start_taritd "second=$EXIT" || fail "taritd did not start"
-created=$(api POST /v1/vms "{\"egress\":{\"allowlist\":[\"$HOST:443\"]},\"egress_exit\":\"second\"}")
+ADDRESS="${E2E_EGRESS_ADDRESS:-}"
+DESTINATION="$HOST"
+if [[ -n "$ADDRESS" ]]; then
+  ADDRESS=$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv4Address(sys.argv[1]))' "$ADDRESS")
+  DESTINATION="$ADDRESS/32"
+fi
+created=$(api POST /v1/vms "{\"egress\":{\"allowlist\":[\"$DESTINATION:443\"]},\"egress_exit\":\"second\"}")
 [ "$(status_of "$created")" = 201 ] || fail "create: $created"
 VM=$(body_of "$created" | json "d['id']")
 wait_status running || fail "the VM did not start"
-ADDRESS=$(body_of "$(api GET "/v1/vms/$VM/egress-policy/resolved")" | json "d['rules'][0]['addresses'][0]")
-loop="while :; do curl -s -o /dev/null --max-time 3 --resolve $HOST:443:$ADDRESS https://$HOST/; sleep 1; done"
-started=$(api POST "/v1/vms/$VM/exec" "$(python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1], "background": True}))' "$loop")")
-[ "$(status_of "$started")" = 200 ] || fail "start the loop: $started"
+[[ -n "$ADDRESS" ]] || ADDRESS=$(body_of "$(api GET "/v1/vms/$VM/egress-policy/resolved")" | json "d['rules'][0]['addresses'][0]")
+start_probe_loop() {
+  local loop started
+  loop="rm -f /tmp/exit-drained /tmp/exit-stop; while [ ! -e /tmp/exit-stop ]; do curl -s -o /dev/null --max-time 3 --resolve $HOST:443:$ADDRESS https://$HOST/; sleep 1; done; touch /tmp/exit-drained"
+  started=$(api POST "/v1/vms/$VM/exec" "$(python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1], "background": True}))' "$loop")")
+  [ "$(status_of "$started")" = 200 ] || fail "start the loop: $started"
+}
+start_probe_loop
 sources=$(syn_sources "$ADDRESS" 6)
 [ "$sources" = "$EXIT" ] && check ok "its traffic leaves from the exit" || check fail "its traffic leaves from the exit" "$sources"
 
@@ -221,6 +232,11 @@ start_taritd "second=$EXIT" || fail "taritd did not start with the exit back"
 wait_status running && check ok "the VM is recovered, still running" || check fail "the VM is recovered, still running"
 sources=$(syn_sources "$ADDRESS" 6)
 [ "$sources" = "$EXIT" ] && check ok "it leaves from the exit again" || check fail "it leaves from the exit again" "$sources"
+# A SYN retry belongs to the original NAT flow. Wait for the last curl
+# to exit before changing the route, then check fresh connections.
+drained=$(api POST "/v1/vms/$VM/exec" '{"command":"touch /tmp/exit-stop; for i in 1 2 3 4 5 6; do test -e /tmp/exit-drained && exit 0; sleep 1; done; exit 1","timeout_ms":8000}')
+[[ "$(status_of "$drained")" == 200 && "$(body_of "$drained" | json "d.get('exit_code')")" == 0 ]] ||
+  fail "the old probe loop did not drain: $drained"
 put=$(api PUT "/v1/vms/$VM/egress-exit" '{"exit":null}')
 [ "$(status_of "$put")" = 200 ] && check ok "it is moved to the default while running" ||
   check fail "it is moved to the default while running" "$put"
@@ -229,6 +245,7 @@ start_taritd "" && check ok "taritd starts without the exit once no running VM u
   check fail "taritd starts without the exit once no running VM uses it" "$(tail -3 "$DIR/taritd.log")"
 [ -n "$TARITD_PID" ] || start_taritd "second=$EXIT" || fail "taritd did not start"
 wait_status running && check ok "the VM keeps running" || check fail "the VM keeps running"
+start_probe_loop
 sources=$(syn_sources "$ADDRESS" 8)
 [ "$sources" = "$DEFAULT" ] && check ok "and leaves from the host's default address" ||
   check fail "and leaves from the host's default address" "$sources"
@@ -239,7 +256,7 @@ deleted=$(api DELETE "/v1/vms/$VM")
 echo "== a hibernated VM on exit second across exit changes"
 stop_taritd
 start_taritd "second=$EXIT" || fail "taritd did not start with the exit"
-created=$(api POST /v1/vms "{\"egress\":{\"allowlist\":[\"$HOST:443\"]},\"egress_exit\":\"second\"}")
+created=$(api POST /v1/vms "{\"egress\":{\"allowlist\":[\"$DESTINATION:443\"]},\"egress_exit\":\"second\"}")
 [ "$(status_of "$created")" = 201 ] || fail "create: $created"
 VM=$(body_of "$created" | json "d['id']")
 wait_status running || fail "the VM did not start"

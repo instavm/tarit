@@ -33,7 +33,7 @@ Required guest asset:
 Useful overrides:
   TARITD_BIN, TARIT_VMM_BIN (or VMM_BIN), TARIT_KERNEL, TARIT_SHARE_ROOTFS
   TARIT_DATABASE_URL                 Existing PostgreSQL fleet database.
-  TARIT_E2E_BASE_PORT                First of five local listener ports.
+  TARIT_E2E_BASE_PORT                First of seven local listener ports.
   TARIT_E2E_EDGE_SLUG                Fixed Caddy test hostname label (default: tarit-e2e-edge).
   TARIT_CADDY_BIN                    Caddy executable (default: caddy).
   TARIT_E2E_GUEST_PORT               Guest test-server port (default 43127).
@@ -518,17 +518,21 @@ allocate_listener_ports() {
     SHARE_PORT_A="$((TARIT_E2E_BASE_PORT + 2))"
     SHARE_PORT_B="$((TARIT_E2E_BASE_PORT + 3))"
     CADDY_PORT="$((TARIT_E2E_BASE_PORT + 4))"
+    PEER_PORT_A="$((TARIT_E2E_BASE_PORT + 5))"
+    PEER_PORT_B="$((TARIT_E2E_BASE_PORT + 6))"
   else
     local listener_ports=()
-    mapfile -t listener_ports < <(allocate_ports 5)
+    mapfile -t listener_ports < <(allocate_ports 7)
     CONTROL_PORT_A="${listener_ports[0]}"
     CONTROL_PORT_B="${listener_ports[1]}"
     SHARE_PORT_A="${listener_ports[2]}"
     SHARE_PORT_B="${listener_ports[3]}"
     CADDY_PORT="${listener_ports[4]}"
+    PEER_PORT_A="${listener_ports[5]}"
+    PEER_PORT_B="${listener_ports[6]}"
   fi
 
-  python3 - "$CONTROL_PORT_A" "$CONTROL_PORT_B" "$SHARE_PORT_A" "$SHARE_PORT_B" "$CADDY_PORT" <<'PY'
+  python3 - "$CONTROL_PORT_A" "$CONTROL_PORT_B" "$SHARE_PORT_A" "$SHARE_PORT_B" "$CADDY_PORT" "$PEER_PORT_A" "$PEER_PORT_B" <<'PY'
 import sys
 
 ports = [int(port) for port in sys.argv[1:]]
@@ -2620,18 +2624,18 @@ print(uuid.uuid4())
 PY
 )"
 
-  http_request GET "$CONTROL_URL_A/internal/v1/vms/$VM1" ""
+  http_request GET "http://127.0.0.1:$PEER_PORT_A/internal/v1/vms/$VM1" ""
   expect_status 401 "missing peer secret must be rejected"
 
-  http_request GET "$CONTROL_URL_A/internal/v1/vms/$VM1" "" \
+  http_request GET "http://127.0.0.1:$PEER_PORT_A/internal/v1/vms/$VM1" "" \
     -H 'X-Peer-Secret: forged-peer-secret'
   expect_status 401 "forged peer secret must be rejected"
 
-  http_request GET "$CONTROL_URL_A/internal/v1/vms/$VM1" "" \
+  http_request GET "http://127.0.0.1:$PEER_PORT_A/internal/v1/vms/$VM1" "" \
     -H "X-Peer-Secret: $PEER_SECRET"
   expect_status 401 "peer calls without a signed identity must be rejected"
 
-  http_request GET "$CONTROL_URL_A/internal/v1/vms/$VM1" "" \
+  http_request GET "http://127.0.0.1:$PEER_PORT_A/internal/v1/vms/$VM1" "" \
     -H "X-Peer-Secret: $PEER_SECRET" \
     -H "X-Tarit-Tenant: $OWNER_KEY" \
     -H 'X-Tarit-Role: user' \
@@ -2641,10 +2645,10 @@ PY
     -H 'X-Tarit-Identity-Signature: invalid'
   expect_status 401 "forged signed peer identity must be rejected"
 
-  http_request GET "$CONTROL_URL_A/internal/v1/shares/$SHARE_ID" ""
+  http_request GET "http://127.0.0.1:$PEER_PORT_A/internal/v1/shares/$SHARE_ID" ""
   expect_status 503 "unauthenticated internal share path must not disclose a share"
 
-  http_request GET "$CONTROL_URL_A/internal/v1/shares/$SHARE_ID" "" \
+  http_request GET "http://127.0.0.1:$PEER_PORT_A/internal/v1/shares/$SHARE_ID" "" \
     -H "X-Peer-Secret: $PEER_SECRET"
   expect_status 503 "unsigned internal share path must fail closed"
 }
@@ -2730,8 +2734,7 @@ assert_metric_secrecy() {
     "$VM2" \
     "$TOKEN_EXPIRING" \
     "$TOKEN_BEFORE_RETARGET" \
-    "$TOKEN_AFTER_RETARGET" \
-    "$TOKEN_TARGET_UNAVAILABLE"; do
+    "$TOKEN_AFTER_RETARGET"; do
     [[ -n "$value" ]] || continue
     grep -Fq -- "$value" "$metrics_file" &&
       fail "share metrics on node $node leaked a confidential share, tenant, token, or VM identifier"
@@ -2791,7 +2794,7 @@ assert_no_vmm_sockets() {
 start_node() {
   local node="$1"
   local host_id=""
-  local control_port=""
+  local control_port="" peer_port=""
   local share_port=""
   local node_dir=""
   local node_log=""
@@ -2801,6 +2804,7 @@ start_node() {
     a)
       host_id="$NODE_A_HOST"
       control_port="$CONTROL_PORT_A"
+      peer_port="$PEER_PORT_A"
       share_port="$SHARE_PORT_A"
       node_dir="$NODE_A_DIR"
       node_log="$NODE_A_LOG"
@@ -2809,6 +2813,7 @@ start_node() {
     b)
       host_id="$NODE_B_HOST"
       control_port="$CONTROL_PORT_B"
+      peer_port="$PEER_PORT_B"
       share_port="$SHARE_PORT_B"
       node_dir="$NODE_B_DIR"
       node_log="$NODE_B_LOG"
@@ -2832,7 +2837,7 @@ start_node() {
     export TARIT_SHARE_TOKEN_TTL_SECS="${TARIT_E2E_TOKEN_TTL_SECS:-3}"
     export TARIT_SHARE_CONNECT_TIMEOUT_MS="${TARIT_E2E_CONNECT_TIMEOUT_MS:-5000}"
     export TARIT_SHARE_IDLE_TIMEOUT_SECS="${TARIT_E2E_IDLE_TIMEOUT_SECS:-45}"
-    export TARIT_RPC_ADDR="http://127.0.0.1:$control_port"
+    export TARIT_PEER_LISTEN="127.0.0.1:$peer_port" TARIT_RPC_ADDR="http://127.0.0.1:$peer_port"
     export TARIT_ALLOW_INSECURE_PEER_HTTP=1
     export TARIT_VMM_BIN="$VMM_LAUNCHER"
     export TARIT_E2E_VMM_REAL="$VMM_BIN_REAL"
@@ -3790,21 +3795,15 @@ SQL
   expect_status 200 "retargeted private-share request"
   json_assert_eq "$LAST_BODY" instance "$VM2"
 
-  log "== stopped target and revoke gate =="
+  log "== target deletion revokes the share =="
   api_empty a DELETE "/v1/vms/$VM2"
-  expect_status 204 "stop retargeted VM"
+  expect_status 204 "delete retargeted VM"
 
   api_empty b POST "/v1/shares/$SHARE_ID/tokens"
-  expect_status 200 "issue token for stopped target"
-  TOKEN_TARGET_UNAVAILABLE="$(json_get "$LAST_BODY" token)"
-  share_request GET / "$TOKEN_TARGET_UNAVAILABLE"
-  expect_status 503 "stopped share target"
-  json_assert_exact_error "$LAST_BODY" "share unavailable"
-
-  api_empty b DELETE "/v1/shares/$SHARE_ID"
-  expect_status 204 "revoke retargeted share"
-  share_request GET / "$TOKEN_TARGET_UNAVAILABLE"
-  expect_status 404 "revoked share"
+  expect_status 400 "deleted target revokes share and rejects token issuance"
+  share_request GET / "$TOKEN_AFTER_RETARGET"
+  expect_status 404 "old private token cannot access revoked share after target deletion"
+  log "Automatic revocation after target deletion verified"
 
   log "== metrics secrecy, bounded cardinality, and gauge cleanup gate =="
   wait_until "final share gauge cleanup" 20 share_gauges_are_zero_on_all_nodes

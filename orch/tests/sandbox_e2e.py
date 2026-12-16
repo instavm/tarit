@@ -1164,12 +1164,31 @@ def stage_volumes(run: Run) -> None:
     sbx = run.sandbox(options={"volumes": [mount]})
     fstype = sbx.run("findmnt -n -o FSTYPE /workspace").stdout.strip()
     run.check(fstype == "ext4", "a new volume is formatted and mounted at its mount_path", fstype)
-    run.check(sbx.run("echo kept > /workspace/note && sync").ok, "and is writable")
+    payload = os.urandom(2 * 1024 * 1024)
+    sbx.files.write("/workspace/input", payload)
+    # Disconnect after the guest has acknowledged the write, before the
+    # command exits. Its process must go away and the synced bytes must stay.
+    stream = sbx.stream("cp /workspace/input /workspace/output && sync && echo synced && exec sleep 300")
+    try:
+        first = next(stream)
+        run.need(isinstance(first, Started), "the writer starts", first)
+        ack = next(stream)
+        run.need(isinstance(ack, Stdout) and ack.data.strip() == "synced", "the guest synced its copy", ack)
+    finally:
+        stream.close()
+    run.check(wait_for(lambda: not alive(sbx, first.pid), 10), "disconnecting stops the writer")
+    run.check(sbx.files.read("/workspace/output") == payload, "the mounted file survives the disconnect")
     attached = create_volume(f"e2e-{tag}-early", volume)
     run.check(attached.status_code == 409, "a volume that a VM has attached is not copied", attached.text)
 
     sbx.delete()
     run.sandboxes.remove(sbx)
+    reopened = run.sandbox(options={"volumes": [{k: v for k, v in mount.items() if k != "format"}]})
+    digest = reopened.run("sha256sum /workspace/output").stdout.split()
+    run.check(digest[:1] == [hashlib.sha256(payload).hexdigest()], "a fresh VM reads the synced bytes", digest)
+    run.check(reopened.run("echo kept > /workspace/note && sync").ok, "the reattached volume is writable")
+    reopened.delete()
+    run.sandboxes.remove(reopened)
     # Retries of one copy, sent together, as a client that timed out would.
     copy = str(uuid.uuid4())
     run.volumes.append(copy)
@@ -1194,6 +1213,7 @@ def stage_volumes(run: Run) -> None:
     run.check(state == "available", "and the source is available again", state)
     reader = run.sandbox(options={"volumes": [{"volume_id": copy, "mode": "read_only", "mount_path": "/data"}]})
     shown = reader.run("cat /data/note").stdout.strip()
+    run.check(reader.files.read("/data/output") == payload, "the clone retains the guest's binary file")
     run.check(shown == "kept", "the copy holds what was written, already formatted", shown)
     run.check(not reader.run("touch /data/new").ok, "a read-only attachment is mounted read-only")
 

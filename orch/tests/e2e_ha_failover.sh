@@ -13,13 +13,13 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
-TARIT="${TARIT:-$ROOT/target/release/taritd}"
+TARIT="${TARITD_BIN:-${TARIT:-$ROOT/target/release/taritd}}"
 BASE_PORT="${BASE_PORT:-19080}"
 RUN_ID="ha-$(date +%H%M%S)-$$"
 API_KEY="ha-api-$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
 PEER_SECRET="ha-peer-$(python3 -c 'import secrets;print(secrets.token_hex(24))')"
-RUN_DIR="$ROOT/e/$RUN_ID"
 : "${TARIT_DATABASE_URL:?source cp-rds.env first}"
+RUN_DIR=$(mktemp -d "${TARIT_TEST_SOCKET_ROOT:-${TMPDIR:-/tmp}}/$RUN_ID.XXXXXX") || exit 1
 export PGSSLMODE=require PGSSLROOTCERT="${TARIT_RDS_CA_FILE:-}" PGCONNECT_TIMEOUT=6
 HOSTS=("$RUN_ID-n1" "$RUN_ID-n2" "$RUN_ID-n3")
 PORTS=("$BASE_PORT" "$((BASE_PORT+1))" "$((BASE_PORT+2))")
@@ -35,10 +35,12 @@ except Exception: print(-1)'; }
 leader_id(){ psql "$TARIT_DATABASE_URL" -qAtc "select leader_id from fleet_leader where id=1 and expires_at>now()" 2>/dev/null | tr -d '[:space:]'; }
 
 start_node(){
-  local i="$1" nd="$RUN_DIR/node$((i+1))"; mkdir -p "$nd/sockets"
+  local i="$1"
+  local nd="$RUN_DIR/node$((i+1))"
+  mkdir -p "$nd/sockets" || exit 1
   ( export TARIT_API_KEY="$API_KEY" TARIT_PEER_SECRET="$PEER_SECRET" \
       TARIT_DATABASE_URL="$TARIT_DATABASE_URL" TARIT_RDS_CA_FILE="${TARIT_RDS_CA_FILE:-}" \
-      TARIT_LISTEN="127.0.0.1:${PORTS[$i]}" TARIT_RPC_ADDR="http://127.0.0.1:${PORTS[$i]}" \
+      TARIT_LISTEN="127.0.0.1:${PORTS[$i]}" TARIT_PEER_LISTEN="127.0.0.1:$((BASE_PORT+3+i))" TARIT_RPC_ADDR="http://127.0.0.1:$((BASE_PORT+3+i))" \
       TARIT_ALLOW_INSECURE_PEER_HTTP=1 \
       TARIT_HOST_ID="${HOSTS[$i]}" TARIT_SOCKET_DIR="$nd/sockets" TARIT_DB="$nd/taritd.sqlite" \
       TARIT_VMM_BIN="${TARIT_VMM_BIN:-$ROOT/../vmm/target/debug/vmm}" \
@@ -46,12 +48,33 @@ start_node(){
       TARIT_CONFIG="$nd/none.toml" TARIT_WARM_POOL=0 TARIT_MAX_VMS=2 \
       TARIT_AUTOSCALE=1 TARIT_AUTOSCALE_MIN=1 TARIT_AUTOSCALE_MAX=100 \
       RUST_LOG="taritd=info,tower_http=warn"
-    exec "$TARIT" >"$nd/taritd.log" 2>&1 ) &
+    exec "$TARIT" serve >"$nd/taritd.log" 2>&1 ) &
   PIDS[$i]=$!
 }
 
-pg_cleanup(){ psql "$TARIT_DATABASE_URL" -qAtc "delete from fleet_vms where host_id like '$RUN_ID-%'; delete from fleet_hosts where host_id like '$RUN_ID-%'; delete from fleet_leader where leader_id like '$RUN_ID-%';" >/dev/null 2>&1 || true; }
-cleanup(){ for i in 1 2 3; do cp "$RUN_DIR/node$i/taritd.log" "/tmp/ha-node$i.log" 2>/dev/null; done; for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && kill "$p" 2>/dev/null; done; sleep 1; for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && kill -9 "$p" 2>/dev/null; done; pg_cleanup; rm -rf "$RUN_DIR"; }
+pg_cleanup() {
+  psql "$TARIT_DATABASE_URL" -qAtc "
+    delete from fleet_vms where host_id like '$RUN_ID-%';
+    delete from fleet_hosts where host_id like '$RUN_ID-%';
+    delete from fleet_leader where leader_id like '$RUN_ID-%';" >/dev/null 2>&1 || true
+}
+
+cleanup() {
+  local status=$? p
+  for p in "${PIDS[@]}"; do [[ -z "$p" ]] || kill "$p" 2>/dev/null; done
+  sleep 1
+  for p in "${PIDS[@]}"; do
+    [[ -n "$p" ]] || continue
+    kill -9 "$p" 2>/dev/null
+    wait "$p" 2>/dev/null
+  done
+  pg_cleanup
+  if [[ $status -eq 0 && ${TARIT_TEST_KEEP_DIR:-0} != 1 ]]; then
+    rm -rf -- "$RUN_DIR"
+  else
+    log "Failover logs in $RUN_DIR"
+  fi
+}
 trap cleanup EXIT
 
 wait_healthy(){ # node_idx, want_count, timeout
@@ -59,10 +82,7 @@ wait_healthy(){ # node_idx, want_count, timeout
   while (( SECONDS < dl )); do [ "$(healthy_count "$idx")" = "$want" ] && return 0; sleep 2; done; return 1; }
 
 log "== HA failover run_id=$RUN_ID base_port=$BASE_PORT =="
-# Clear any stray taritd processes that could occupy our ports.
-for p in $(pgrep -f 'target/release/taritd' 2>/dev/null); do kill "$p" 2>/dev/null; done
-sleep 2
-mkdir -p "$RUN_DIR"; pg_cleanup
+pg_cleanup
 [ -x "$TARIT" ] || { echo "missing $TARIT"; exit 1; }
 for i in 0 1 2; do start_node "$i"; done
 
