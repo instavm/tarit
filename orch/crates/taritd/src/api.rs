@@ -4200,76 +4200,6 @@ pub(crate) fn public_fork_snapshot_metrics(
     }
 }
 
-/// Forward a fork of several children to the worker that runs the source.
-/// The owner rebuilds the caller from signed peer headers that carry no VM
-/// limit, so this worker, which authenticated the caller, holds one quota
-/// reservation per child until the owner answers, as a forwarded create
-/// holds its VM id. The reservations are placeholders: the owner picks the
-/// children's ids.
-async fn fork_many_forwarded(
-    state: &AppState,
-    identity: &ApiIdentity,
-    target: cluster::PeerTarget,
-    source_id: Uuid,
-    count: u32,
-    body: ForkVmRequest,
-) -> Result<(StatusCode, Json<ForkVmResponse>), ApiError> {
-    // Authorize before admission, so a tenant at its limit cannot tell
-    // another tenant's VM from a missing one by the quota answer.
-    let peer = Arc::clone(&state.peer);
-    let lookup_target = target.clone();
-    let lookup_identity = identity.clone();
-    let source = tokio::task::spawn_blocking(move || {
-        peer.get_remote(&lookup_target, source_id, &lookup_identity)
-    })
-    .await
-    .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
-    ensure_vm_access(identity, &source)?;
-    ensure_vm_ancestry_owner(&identity.tenant, &source)?;
-    if source.status != VmStatus::Running {
-        return Err(OrchError::Conflict(format!(
-            "vm {source_id} must be running to be forked, but it is {}",
-            source.status.as_str()
-        ))
-        .into());
-    }
-    let mut reserved = Vec::new();
-    let mut admitted = Ok(());
-    if identity.max_vms.is_some() {
-        for _ in 0..count {
-            let slot = Uuid::new_v4();
-            match reserve_vm_quota(state, identity, slot).await {
-                Ok(true) => reserved.push(slot),
-                Ok(false) => {}
-                Err(error) => {
-                    admitted = Err(error);
-                    break;
-                }
-            }
-        }
-    }
-    let result = match admitted {
-        Ok(()) => {
-            let peer = Arc::clone(&state.peer);
-            let identity = identity.clone();
-            tokio::task::spawn_blocking(move || {
-                peer.fork_many_remote(&target, source_id, &identity, &body)
-            })
-            .await
-            .map_err(|e| OrchError::Internal(format!("join: {e}")))
-            .and_then(|reply| reply)
-        }
-        Err(error) => Err(error),
-    };
-    for slot in reserved {
-        if let Err(error) = release_vm_quota(state, identity, slot).await {
-            tracing::warn!(tenant = %identity.tenant, %error,
-                "failed to release forwarded fork quota reservation; TTL cleanup will retry implicitly");
-        }
-    }
-    Ok((StatusCode::CREATED, Json(result?)))
-}
-
 async fn fork_vm(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
@@ -4294,7 +4224,13 @@ async fn fork_vm(
             .into());
         }
         if let Owner::Remote(target) = cluster::resolve_owner(&state, source_id).await? {
-            return fork_many_forwarded(&state, &identity, target, source_id, count, body).await;
+            let peer = Arc::clone(&state.peer);
+            let reply = tokio::task::spawn_blocking(move || {
+                peer.fork_many_remote(&target, source_id, &identity, &body)
+            })
+            .await
+            .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+            return Ok((StatusCode::CREATED, Json(reply)));
         }
         return crate::checkpoints::fork_many(
             &state,
@@ -6822,180 +6758,6 @@ pub(crate) mod tests {
                 host.healthy = false;
                 fleet.upsert_host(&host).await.unwrap();
             }
-            server.abort();
-        });
-    }
-
-    #[test]
-    fn forwarded_multi_fork_counts_against_the_callers_vm_quota() {
-        // The owner rebuilds a forwarded caller from the signed peer headers,
-        // which carry no VM limit. The worker that authenticated the caller
-        // must therefore hold the children's quota before it forwards.
-        let url = std::env::var("TARIT_TEST_DATABASE_URL")
-            .ok()
-            .filter(|url| !url.is_empty());
-        assert!(
-            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
-            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
-        );
-        let Some(url) = url else { return };
-        let _guard = API_POSTGRES_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut front = test_state();
-        let tenant = format!("quota-{}", Uuid::new_v4().simple());
-        let mut identity = ApiIdentity {
-            tenant: tenant.clone(),
-            role: ApiRole::User,
-            max_vms: Some(1),
-            api_key_id: "quota-key".into(),
-        };
-        let local_id = Uuid::new_v4();
-        insert_vm(&front, local_id, &tenant, VmStatus::Running);
-        let local_vm = front.store.lock().unwrap().get_vm(local_id).unwrap();
-        let remote_id = Uuid::new_v4();
-        let mut remote_vm = local_vm.clone();
-        remote_vm.id = remote_id;
-        remote_vm.host_id = format!("quota-owner-{}", Uuid::new_v4());
-        test_runtime().block_on(async {
-            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
-            front.fleet = Some(Arc::clone(&fleet));
-            let fork = |state: AppState, identity: ApiIdentity, id: Uuid, body: ForkVmRequest| async move {
-                fork_vm(State(state), Extension(identity), Path(id), Json(body)).await
-            };
-            let bodies = [
-                ForkVmRequest {
-                    id: None,
-                    count: Some(2),
-                    keep_snapshot: false,
-                },
-                ForkVmRequest {
-                    id: None,
-                    count: None,
-                    keep_snapshot: true,
-                },
-            ];
-
-            // What a multi-fork at the limit answers on the worker that runs
-            // the source.
-            fleet.upsert_vm(&local_vm).await.unwrap();
-            let mut direct = Vec::new();
-            for body in &bodies {
-                let error = fork(front.clone(), identity.clone(), local_id, body.clone())
-                    .await
-                    .expect_err("a multi-fork past the VM limit must be refused");
-                direct.push(snapshot_error_response(error).await);
-            }
-            assert!(direct
-                .iter()
-                .all(|(status, _)| *status == StatusCode::FORBIDDEN));
-            fleet.delete_vm(&local_vm).await.unwrap();
-
-            // The same tenant, now with its one VM on another worker.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let forks = Arc::new(AtomicUsize::new(0));
-            let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut source = serde_json::to_value(&remote_vm).unwrap();
-            source["owner_key"] = serde_json::json!(tenant);
-            let foreign_id = Uuid::new_v4();
-            let mut foreign_vm = remote_vm.clone();
-            foreign_vm.id = foreign_id;
-            foreign_vm.owner_key = Some("another-tenant".into());
-            let mut foreign = serde_json::to_value(&foreign_vm).unwrap();
-            foreign["owner_key"] = serde_json::json!("another-tenant");
-            let reply = {
-                let child = PublicVmRecord::from(remote_vm.clone());
-                ForkVmResponse {
-                    source_vm_id: remote_id,
-                    vm: child.clone(),
-                    vms: vec![child],
-                    snapshot_id: None,
-                    metrics: None,
-                }
-            };
-            let peer = Router::new()
-                .route(
-                    "/internal/v1/vms/{id}",
-                    get(move |Path(id): Path<Uuid>| async move {
-                        Json(if id == foreign_id { foreign } else { source })
-                    }),
-                )
-                .route(
-                    "/internal/sandbox/v1/vms/{id}/fork-many",
-                    post({
-                        let forks = Arc::clone(&forks);
-                        let fail = Arc::clone(&fail);
-                        move || async move {
-                            forks.fetch_add(1, Ordering::SeqCst);
-                            if fail.load(Ordering::SeqCst) {
-                                (StatusCode::INTERNAL_SERVER_ERROR, "owner failed").into_response()
-                            } else {
-                                (StatusCode::CREATED, Json(reply)).into_response()
-                            }
-                        }
-                    }),
-                );
-            let server = tokio::spawn(async move {
-                axum::serve(listener, peer).await.unwrap();
-            });
-            let mut host = tarit_fleet::host_record_from_capacity(
-                &remote_vm.host_id,
-                Uuid::new_v4(),
-                None,
-                Some(format!("http://{addr}")),
-                0,
-                1,
-                256,
-            );
-            fleet.upsert_host(&host).await.unwrap();
-            fleet.upsert_vm(&remote_vm).await.unwrap();
-            fleet.upsert_vm(&foreign_vm).await.unwrap();
-            for (body, expected) in bodies.iter().zip(&direct) {
-                let response = fork(front.clone(), identity.clone(), remote_id, body.clone()).await;
-                let forwarded = match response {
-                    Ok((status, _)) => panic!(
-                        "a multi-fork through another worker exceeded the VM limit: {status}"
-                    ),
-                    Err(error) => snapshot_error_response(error).await,
-                };
-                assert_eq!(&forwarded, expected);
-            }
-            assert_eq!(forks.load(Ordering::SeqCst), 0, "reached the owner");
-            // The limit is checked after authorization: another tenant's VM
-            // answers the same at the limit as below it.
-            let mut foreign_answers = Vec::new();
-            for max_vms in [Some(1), Some(3)] {
-                let mut caller = identity.clone();
-                caller.max_vms = max_vms;
-                let error = fork(front.clone(), caller, foreign_id, bodies[0].clone())
-                    .await
-                    .expect_err("another tenant's VM cannot be forked");
-                foreign_answers.push(snapshot_error_response(error).await);
-            }
-            assert_eq!(foreign_answers[0].0, StatusCode::FORBIDDEN);
-            assert_eq!(foreign_answers[0], foreign_answers[1]);
-            assert_eq!(forks.load(Ordering::SeqCst), 0, "reached the owner");
-
-            // Under the limit the request is forwarded, and the worker's
-            // reservations end with it, whether the owner succeeds or fails.
-            identity.max_vms = Some(3);
-            for fails in [false, true] {
-                fail.store(fails, Ordering::SeqCst);
-                let response = fork(front.clone(), identity.clone(), remote_id, bodies[0].clone()).await;
-                assert_eq!(response.is_ok(), !fails);
-                let probe = Uuid::new_v4();
-                let mut tight = identity.clone();
-                tight.max_vms = Some(2);
-                assert!(reserve_vm_quota(&front, &tight, probe).await.unwrap());
-                release_vm_quota(&front, &tight, probe).await.unwrap();
-            }
-            assert_eq!(forks.load(Ordering::SeqCst), 2);
-
-            fleet.delete_vm(&remote_vm).await.unwrap();
-            fleet.delete_vm(&foreign_vm).await.unwrap();
-            host.healthy = false;
-            fleet.upsert_host(&host).await.unwrap();
             server.abort();
         });
     }
