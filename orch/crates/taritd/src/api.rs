@@ -8903,6 +8903,176 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_disk_rollback_waits_until_every_worker_that_can_attach_it_is_upgraded() {
+        // A v0.2.0 worker attaches a disk writable without advancing its
+        // revision, so while one that can attach the disk is alive, a
+        // matching revision does not show the disk is unwritten.
+        let Some(url) = postgres_test_url() else {
+            return;
+        };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut state = test_state();
+        // Shared disks are placed by this configuration. An empty endpoint
+        // makes the provider fail to open, the first step after the check,
+        // so a rollback that passes the check stops there with nothing
+        // changed and without an NFS server.
+        state.config.shared_block = Some(crate::config::SharedBlockConfig {
+            kind: crate::config::SharedBlockProviderKind::NfsV4_1,
+            security: tarit_volume::NfsSecurityFlavor::Sys,
+            endpoint: String::new(),
+            export: "/tarit".into(),
+            mount_root: std::env::temp_dir().join(format!("tarit-nfs-{}", Uuid::new_v4())),
+            max_size_bytes: 4 * MIN_BLOCK_VOLUME_BYTES,
+            operation_timeout_ms: 1_000,
+        });
+        let identity = state.config.api_keys.resolve("tenant-a-key").unwrap();
+        let runtime = test_runtime();
+        let fleet = Arc::new(
+            runtime
+                .block_on(tarit_fleet::PostgresFleet::connect(&url))
+                .unwrap(),
+        );
+        state.fleet = Some(Arc::clone(&fleet));
+        let now = Timestamp::now();
+        let shared = |name: &str| VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: format!("{name}-{}", Uuid::new_v4().simple()),
+            provider: "nfs_v4_1_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: MIN_BLOCK_VOLUME_BYTES,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: false,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: None,
+            region: Some("local".into()),
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let (source, target) = (shared("source"), shared("target"));
+        for disk in [&source, &target] {
+            runtime.block_on(fleet.insert_volume(disk)).unwrap();
+        }
+        let rollback = |source: Uuid, target: Uuid, expected_revision: u64| {
+            runtime.block_on(async {
+                match rollback_volume(
+                    State(state.clone()),
+                    Extension(identity.clone()),
+                    Path(target),
+                    Json(RollbackVolumeRequest {
+                        source_volume_id: source,
+                        expected_revision,
+                    }),
+                )
+                .await
+                {
+                    Ok(Json(disk)) => Ok(disk.id),
+                    Err(error) => Err(snapshot_error_response(error).await),
+                }
+            })
+        };
+        let stored = |id: Uuid| {
+            let disk = runtime.block_on(fleet.get_volume("tenant-a", id)).unwrap();
+            (disk.status, disk.revision)
+        };
+        let unchanged = [(VolumeStatus::Available, 1); 2];
+
+        // A v0.2.0 worker, alive, with its own heartbeat statement.
+        let mut old = tarit_fleet::host_record_from_capacity(
+            &format!("v020-attacher-{}", Uuid::new_v4()),
+            Uuid::new_v4(),
+            None,
+            Some("http://127.0.0.1:9".into()),
+            0,
+            0,
+            0,
+        );
+        runtime.block_on(fleet.upsert_host_as_v0_2_0(&old)).unwrap();
+        let (status, body) = rollback(source.id, target.id, 1).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("every worker is upgraded"), "{body}");
+        assert_eq!([stored(source.id), stored(target.id)], unchanged);
+
+        // Not alive, or upgraded: the rollback goes on as before.
+        let passes = |label: &str| {
+            let (status, body) = rollback(source.id, target.id, 1).unwrap_err();
+            // The provider cannot open: an internal error, whose text is
+            // not shown.
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{label}: {body}");
+            assert_eq!([stored(source.id), stored(target.id)], unchanged, "{label}");
+        };
+        old.healthy = false;
+        runtime.block_on(fleet.upsert_host_as_v0_2_0(&old)).unwrap();
+        passes("unhealthy v0.2.0 worker");
+        old.healthy = true;
+        runtime.block_on(fleet.upsert_host(&old)).unwrap();
+        passes("upgraded worker");
+
+        // A host-local disk is attached only on its own host, so a v0.2.0
+        // worker elsewhere does not hold its rollback.
+        runtime.block_on(fleet.upsert_host_as_v0_2_0(&old)).unwrap();
+        let app = router(state.clone());
+        let local = [Uuid::new_v4(), Uuid::new_v4()];
+        for id in local {
+            let response = runtime.block_on(request_json(
+                app.clone(),
+                "POST",
+                "/v1/volumes",
+                "tenant-a-key",
+                serde_json::json!({
+                    "id": id,
+                    "name": format!("local-{}", id.simple()),
+                    "size_bytes": 4 * 1024 * 1024,
+                }),
+            ));
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+        let revision = runtime
+            .block_on(read_volume(&state, "tenant-a", local[1]))
+            .unwrap()
+            .revision;
+        assert_eq!(rollback(local[0], local[1], revision), Ok(local[1]));
+
+        old.healthy = false;
+        runtime.block_on(fleet.upsert_host_as_v0_2_0(&old)).unwrap();
+        for id in local {
+            let deleted = runtime.block_on(request_json(
+                app.clone(),
+                "DELETE",
+                &format!("/v1/volumes/{id}"),
+                "tenant-a-key",
+                serde_json::json!({}),
+            ));
+            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        }
+        for disk in [&source, &target] {
+            let deleting = runtime
+                .block_on(fleet.begin_volume_delete(
+                    "tenant-a",
+                    disk.id,
+                    VolumeStatus::Available,
+                    1,
+                    Timestamp::now(),
+                ))
+                .unwrap();
+            runtime
+                .block_on(fleet.delete_volume_metadata("tenant-a", disk.id, deleting.revision))
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn volume_rollback_is_audited_with_an_action_released_sdks_read() {
         // v0.2.0 SDKs decode the audit action as a closed set that has
         // `rollback` but no volume-specific action.
