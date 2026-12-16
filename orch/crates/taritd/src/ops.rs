@@ -9044,6 +9044,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         let writer = |vm_id| VmVolumeAttachmentRecord {
             vm_id,
@@ -9379,6 +9380,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         let writer = VmVolumeAttachmentRecord {
             vm_id: failed.id,

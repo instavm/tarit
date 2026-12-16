@@ -9534,6 +9534,7 @@ pub(crate) mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         let (source, target) = (shared("source"), shared("target"));
         for disk in [&source, &target] {
