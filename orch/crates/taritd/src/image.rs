@@ -567,6 +567,19 @@ fn verify_oci_provenance(
     Ok(Some(key_digest))
 }
 
+/// Hashing a cold root image can take longer than a fleet heartbeat interval.
+/// Keep verification off the async workers that service peer requests.
+pub(crate) async fn verify_admitted_image_async(
+    image: &ImageRecord,
+    policy: &ImageAdmissionPolicy,
+) -> Result<()> {
+    let image = image.clone();
+    let policy = policy.clone();
+    tokio::task::spawn_blocking(move || verify_admitted_image(&image, &policy))
+        .await
+        .context("join image verification")?
+}
+
 pub(crate) fn verify_admitted_image(
     image: &ImageRecord,
     policy: &ImageAdmissionPolicy,

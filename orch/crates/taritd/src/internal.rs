@@ -284,13 +284,13 @@ async fn internal_artifact_descriptor(
                 "artifact immutable image admission record is missing".into(),
             )
         })?;
-    crate::image::verify_admitted_image(&image, &state.config.image_admission_policy).map_err(
-        |error| {
+    crate::image::verify_admitted_image_async(&image, &state.config.image_admission_policy)
+        .await
+        .map_err(|error| {
             tarit_types::OrchError::Unavailable(format!(
                 "artifact immutable image failed admission: {error}"
             ))
-        },
-    )?;
+        })?;
     let rootfs_digest = image.rootfs_digest.clone().ok_or_else(|| {
         tarit_types::OrchError::Unavailable("artifact image rootfs digest is missing".into())
     })?;

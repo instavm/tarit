@@ -3725,7 +3725,7 @@ pub async fn recover_hibernated_on_stale_owner(
             "localized hibernation snapshot identity is invalid".into(),
         ));
     }
-    verify_artifact_boot_metadata(state, &snapshot, &artifact)?;
+    verify_artifact_boot_metadata(state, &snapshot, &artifact).await?;
 
     // Carry the authoritative environment to the new owner, including
     // an explicit clear. It may need to serve sessions while disconnected.
@@ -4788,14 +4788,17 @@ async fn snapshot_local_locked(
     } else {
         None
     };
+    if let Some(image_record) = &admitted_image {
+        image::verify_admitted_image_async(image_record, &state.config.image_admission_policy)
+            .await
+            .map_err(|error| {
+                OrchError::Unprocessable(format!(
+                    "snapshot image failed immutable admission: {error}"
+                ))
+            })?;
+    }
     let artifact_identity = admitted_image
         .map(|image_record| {
-            image::verify_admitted_image(&image_record, &state.config.image_admission_policy)
-                .map_err(|error| {
-                    OrchError::Unprocessable(format!(
-                        "snapshot image failed immutable admission: {error}"
-                    ))
-                })?;
             let immutable_image_digest = image_record.source_digest.ok_or_else(|| {
                 OrchError::Unprocessable("snapshot image has no immutable source digest".into())
             })?;
@@ -5053,7 +5056,7 @@ async fn verify_snapshot_artifact_ready(
             "snapshot artifact is not verified and replication-ready".into(),
         ));
     }
-    verify_artifact_boot_metadata(state, snapshot, &local)?;
+    verify_artifact_boot_metadata(state, snapshot, &local).await?;
     if let Some(fleet) = state.fleet.as_ref() {
         let global = crate::cluster::fleet_lookup(
             "fleet get_artifact",
@@ -5087,7 +5090,7 @@ async fn verify_snapshot_artifact_ready(
     Ok(Some(local))
 }
 
-fn verify_artifact_boot_metadata(
+async fn verify_artifact_boot_metadata(
     state: &AppState,
     snapshot: &tarit_store::SnapshotRecord,
     artifact: &ArtifactRecord,
@@ -5105,7 +5108,8 @@ fn verify_artifact_boot_metadata(
         .get_image_by_rootfs_path(rootfs_path)
         .map_err(crate::api::store_err)?
         .ok_or_else(|| OrchError::Unavailable("artifact image is not admitted locally".into()))?;
-    image::verify_admitted_image(&image_record, &state.config.image_admission_policy)
+    image::verify_admitted_image_async(&image_record, &state.config.image_admission_policy)
+        .await
         .map_err(|error| OrchError::Unavailable(format!("artifact image verification: {error}")))?;
     let immutable_image_digest = image_record.source_digest.ok_or_else(|| {
         OrchError::Unprocessable("artifact image has no immutable source digest".into())
@@ -5190,7 +5194,7 @@ pub async fn localize_branch_artifact(
         if local.status == ArtifactStatus::Available
             && local.replication_state == ArtifactReplicationState::Ready
         {
-            verify_artifact_boot_metadata(state, &snapshot, &local)?;
+            verify_artifact_boot_metadata(state, &snapshot, &local).await?;
             if let Some(fleet) = state.fleet.as_ref() {
                 let replica = tarit_types::ArtifactReplicaRecord {
                     artifact_id: artifact.artifact_id,
@@ -5314,9 +5318,20 @@ pub async fn localize_branch_artifact(
         image_record.rootfs_digest.as_deref() == Some(descriptor.rootfs_digest.as_str())
             && image_record.size_bytes == descriptor.rootfs_bytes
             && image_record.agent_digest.as_deref() == Some(artifact.agent_digest.as_str())
-            && image::verify_admitted_image(image_record, &state.config.image_admission_policy)
-                .is_ok()
     });
+    let local_image = match local_image {
+        Some(record)
+            if image::verify_admitted_image_async(
+                &record,
+                &state.config.image_admission_policy,
+            )
+            .await
+            .is_ok() =>
+        {
+            Some(record)
+        }
+        _ => None,
+    };
 
     let boot_dir = state.config.images_dir.join("peer-boot-inputs");
     if local_kernel.is_none() || local_image.is_none() {
@@ -5440,8 +5455,11 @@ pub async fn localize_branch_artifact(
                 golden_snapshot_path: None,
                 prewarm: None,
             };
-            if let Err(error) =
-                image::verify_admitted_image(&image_record, &state.config.image_admission_policy)
+            if let Err(error) = image::verify_admitted_image_async(
+                &image_record,
+                &state.config.image_admission_policy,
+            )
+            .await
             {
                 cleanup_replica_paths([&final_rootfs]);
                 return Err(OrchError::Unavailable(format!(
@@ -6846,7 +6864,11 @@ mod tests {
         let mut tampered_boot = snapshot.clone();
         tampered_boot.cmdline = Some("console=ttyS0 init=/bin/sh".into());
         assert!(matches!(
-            verify_artifact_boot_metadata(&state, &tampered_boot, &artifact),
+            runtime.block_on(verify_artifact_boot_metadata(
+                &state,
+                &tampered_boot,
+                &artifact
+            )),
             Err(OrchError::Unavailable(_))
         ));
 
