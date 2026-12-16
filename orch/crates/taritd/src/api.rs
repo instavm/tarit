@@ -7449,6 +7449,43 @@ pub(crate) mod tests {
         });
     }
 
+    /// Removes the fleet VM and retires the host a PostgreSQL test recorded,
+    /// also when the test panics, so a failure cannot leave a VM that counts
+    /// against another test's quota or a healthy host other tests route to.
+    /// It uses its own connection: the test's runtime may be unwinding.
+    struct FleetLeftovers {
+        url: String,
+        vms: Vec<VmRecord>,
+        hosts: Vec<tarit_store::HostRecord>,
+    }
+
+    impl Drop for FleetLeftovers {
+        fn drop(&mut self) {
+            let (url, vms) = (self.url.clone(), std::mem::take(&mut self.vms));
+            let hosts = std::mem::take(&mut self.hosts);
+            let _ = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let fleet = tarit_fleet::PostgresFleet::unmigrated(&url).unwrap();
+                    for vm in &vms {
+                        if let Some(owner) = &vm.owner_key {
+                            let _ = fleet.unbind_vm_volumes(owner, vm.id).await;
+                        }
+                        let _ = fleet.delete_vm(vm).await;
+                    }
+                    for mut host in hosts {
+                        host.healthy = false;
+                        let _ = fleet.upsert_host(&host).await;
+                    }
+                });
+            })
+            .join();
+        }
+    }
+
     /// A retry of a finished copy whose disk another worker holds is routed
     /// exactly as the same request for a disk that was never made: an owner
     /// without the sandbox routes (v0.2.0) is never contacted, and one with
@@ -7562,6 +7599,11 @@ pub(crate) mod tests {
                 1,
                 256,
             );
+            let _leftovers = FleetLeftovers {
+                url: url.clone(),
+                vms: vec![vm.clone()],
+                hosts: vec![host.clone()],
+            };
             fleet.upsert_host_as_v0_2_0(&host).await.unwrap();
             fleet.upsert_vm(&vm).await.unwrap();
             for volume in std::iter::once(&source).chain(&settled) {
