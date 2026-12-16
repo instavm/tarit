@@ -839,7 +839,9 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                     // creation timestamp are this record's. A binding an
                     // earlier VM with this id left (its worker died between
                     // the reference and publication) answers Conflict and
-                    // stays for its own cleanup. An outage keeps the phase
+                    // stays: only a release carrying that earlier record
+                    // frees it, and nothing holds one once the worker that
+                    // took it is gone. An outage keeps the phase
                     // retryable: nothing later releases the reference before
                     // `Complete` must retire a fork child's snapshot.
                     match fleet.release_vm_artifact_ref(&record).await {
@@ -9137,8 +9139,9 @@ mod tests {
 
     /// A worker that died between acquiring a restore's artifact reference
     /// and publishing the VM leaves that binding behind; once its quota
-    /// reservation expires the id can be created again. The crash of that
-    /// later VM must complete without touching the earlier binding.
+    /// reservation expires the id can be created again. The crash and the
+    /// DELETE of that later VM must complete without touching the earlier
+    /// binding.
     #[test]
     fn a_crashed_vm_leaves_an_earlier_incarnations_artifact_binding_alone() {
         let url = std::env::var("TARIT_TEST_DATABASE_URL")
@@ -9249,12 +9252,30 @@ mod tests {
                 1
             );
 
+            // DELETE of the later VM completes and still leaves the earlier
+            // binding alone.
+            start_terminal_transition(&state, reborn.id, VmStatus::Stopped, false).unwrap();
+            finish_terminal_transition(&state, reborn.id)
+                .await
+                .unwrap_or_else(|error| panic!("delete of the later VM: {error}"));
+            assert!(matches!(
+                fleet.get_vm(reborn.id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+            assert_eq!(
+                fleet
+                    .get_artifact(&owner, artifact_id)
+                    .await
+                    .unwrap()
+                    .reference_count,
+                1
+            );
+
             fleet.release_vm_artifact_ref(&abandoned).await.unwrap();
             assert!(matches!(
                 fleet.get_artifact(&owner, artifact_id).await,
                 Err(tarit_fleet::FleetError::NotFound)
             ));
-            fleet.delete_vm(&reborn).await.unwrap();
         });
     }
 
