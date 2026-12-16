@@ -1507,7 +1507,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Volume"
         "400":
-          description: Invalid name or size
+          description: Invalid name or size, or a clone whose id is its source's
         "401":
           description: Missing or invalid API key
         "409":

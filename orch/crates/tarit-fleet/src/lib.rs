@@ -319,6 +319,63 @@ impl PostgresFleet {
         Ok(())
     }
 
+    /// Hold an exclusive lock on `table` until the returned sender fires or
+    /// is dropped, so a test can stop a request at the first statement that
+    /// reads the table. Returns once the lock is held. Only for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn lock_table_for_test(
+        &self,
+        table: &str,
+    ) -> Result<tokio::sync::oneshot::Sender<()>, FleetError> {
+        let mut client = self.pool.get().await?;
+        let sql = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (held, acquired) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let tx = match client.transaction().await {
+                Ok(tx) => tx,
+                Err(error) => return drop(held.send(Err(error))),
+            };
+            if let Err(error) = tx.batch_execute(&sql).await {
+                return drop(held.send(Err(error)));
+            }
+            let _ = held.send(Ok(()));
+            let _ = released.await;
+            let _ = tx.rollback().await;
+        });
+        acquired
+            .await
+            .map_err(|_| FleetError::Config("table lock task ended".into()))??;
+        Ok(release)
+    }
+
+    /// How many sessions wait for a lock on `table`. Only for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn table_lock_waiters_for_test(&self, table: &str) -> Result<i64, FleetError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND relation = $1::text::regclass",
+                &[&table],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    /// Unexpired VM quota reservations a tenant holds. Only for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn count_vm_reservations_for_test(&self, owner_key: &str) -> Result<i64, FleetError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT COUNT(*) FROM tenant_vm_reservations
+                 WHERE owner_key = $1 AND expires_at > NOW()",
+                &[&owner_key],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     pub async fn connect_with_replication_policy(
         database_url: &str,
         min_artifact_replicas: u64,
@@ -2320,7 +2377,11 @@ impl PostgresFleet {
         }
         // The lazy-restore binding is acquired before fleet VM publication, so
         // failed boots must release it even when no fleet_vms row was reached.
-        release_vm_artifact_ref_tx(&tx, &vm).await?;
+        // A binding an earlier VM with this id left (its worker died before
+        // publication) is not this VM's: it stays, and the delete goes on.
+        if !release_own_vm_artifact_ref_tx(&tx, &vm).await? {
+            tracing::warn!(vm = %vm.id, "left an artifact reference an earlier VM with this id holds");
+        }
         if let Some(row) = tx
             .query_opt(
                 "DELETE FROM fleet_hibernations WHERE vm_id = $1 RETURNING artifact_id, owner_key",
@@ -4251,6 +4312,20 @@ async fn release_vm_artifact_ref_tx(
     tx: &tokio_postgres::Transaction<'_>,
     vm: &VmRecord,
 ) -> Result<(), FleetError> {
+    if release_own_vm_artifact_ref_tx(tx, vm).await? {
+        return Ok(());
+    }
+    Err(FleetError::Conflict(
+        "refusing stale VM artifact reference release".into(),
+    ))
+}
+
+/// Release `vm`'s artifact binding, if any. Answers `false`, changing
+/// nothing, when the binding belongs to another incarnation of the id.
+async fn release_own_vm_artifact_ref_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    vm: &VmRecord,
+) -> Result<bool, FleetError> {
     let Some(row) = tx
         .query_opt(
             "SELECT owner_key, artifact_id, vm_created_at
@@ -4259,15 +4334,13 @@ async fn release_vm_artifact_ref_tx(
         )
         .await?
     else {
-        return Ok(());
+        return Ok(true);
     };
     let owner_key: String = row.get(0);
     let artifact_id: Uuid = row.get(1);
     let created_at: Timestamp = row.get(2);
     if vm.owner_key.as_deref() != Some(owner_key.as_str()) || vm.created_at != created_at {
-        return Err(FleetError::Conflict(
-            "refusing stale VM artifact reference release".into(),
-        ));
+        return Ok(false);
     }
     tx.execute(
         "DELETE FROM fleet_vm_artifact_refs
@@ -4289,7 +4362,7 @@ async fn release_vm_artifact_ref_tx(
         ));
     }
     delete_unreferenced_artifact_chain_tx(tx, &owner_key, artifact_id).await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn delete_unreferenced_artifact_chain_tx(
