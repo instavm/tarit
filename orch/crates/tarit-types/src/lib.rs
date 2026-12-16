@@ -779,6 +779,10 @@ pub struct VolumeRecord {
     pub last_error: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// What the volume was initialised from, as the request that created it
+    /// said. Written only by the insert that creates the row; `None` on rows
+    /// recorded before it existed.
+    pub init_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1962,6 +1966,7 @@ mod tests {
             last_error: Some("/private/provider/path".into()),
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         });
         let value = serde_json::to_value(public).unwrap();
         for private in ["owner_key", "host_id", "last_error", "private_path"] {

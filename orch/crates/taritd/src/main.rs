@@ -2435,6 +2435,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         store.insert_volume(&volume).unwrap();
         store.insert_vm(&record).unwrap();

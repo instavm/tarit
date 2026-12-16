@@ -2064,6 +2064,7 @@ pub(crate) async fn create_volume(
         last_error: None,
         created_at: now,
         updated_at: now,
+        init_fingerprint: None,
     };
     let (fleet_persisted, existed) = if let Some(fleet) = &state.fleet {
         // Only a missing row means the volume is new; a store that cannot be

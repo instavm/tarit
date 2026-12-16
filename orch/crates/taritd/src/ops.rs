@@ -10642,6 +10642,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         {
             let record = state.vm_cache.read().unwrap()[&id].clone();
@@ -11098,6 +11099,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         {
             let store = state.store.lock().unwrap();

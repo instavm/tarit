@@ -583,6 +583,7 @@ impl Store {
         ensure_column(&conn, "snapshots", "memory_mib", "INTEGER")?;
         ensure_column(&conn, "snapshots", "overlay_path", "TEXT")?;
         ensure_column(&conn, "images", "prewarm", "TEXT")?;
+        ensure_column(&conn, "volumes", "init_fingerprint", "TEXT")?;
         // Before this column, only the operator image builder and peer
         // localization registered images; peer localization always writes
         // `peer-<artifact id>:immutable` under `peer-boot-inputs/`. Carry the
@@ -4073,8 +4074,9 @@ impl Store {
             "INSERT INTO volumes (
                id, owner_key, name, provider, storage_class, size_bytes, status,
                read_only_many, read_write_once, read_write_many, snapshots, clones,
-               host_id, region, zone, generation, revision, last_error, created_at, updated_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+               host_id, region, zone, generation, revision, last_error, created_at, updated_at,
+               init_fingerprint
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
              ON CONFLICT DO NOTHING",
             params![
                 volume.id.to_string(),
@@ -4097,6 +4099,7 @@ impl Store {
                 volume.last_error,
                 volume.created_at.to_rfc3339(),
                 volume.updated_at.to_rfc3339(),
+                volume.init_fingerprint,
             ],
         )?;
         if inserted == 1 {
@@ -4119,7 +4122,8 @@ impl Store {
             .query_row(
                 "SELECT id, owner_key, name, provider, storage_class, size_bytes, status,
                         read_only_many, read_write_once, read_write_many, snapshots, clones,
-                        host_id, region, zone, generation, revision, last_error, created_at, updated_at
+                        host_id, region, zone, generation, revision, last_error, created_at, updated_at,
+                        init_fingerprint
                  FROM volumes WHERE id = ?1 AND owner_key = ?2",
                 params![id.to_string(), owner_key],
                 row_to_volume,
@@ -4133,7 +4137,8 @@ impl Store {
             .query_row(
                 "SELECT id, owner_key, name, provider, storage_class, size_bytes, status,
                         read_only_many, read_write_once, read_write_many, snapshots, clones,
-                        host_id, region, zone, generation, revision, last_error, created_at, updated_at
+                        host_id, region, zone, generation, revision, last_error, created_at, updated_at,
+                        init_fingerprint
                  FROM volumes WHERE name = ?1 AND owner_key = ?2",
                 params![name, owner_key],
                 row_to_volume,
@@ -4146,7 +4151,8 @@ impl Store {
         let mut statement = self.conn.prepare(
             "SELECT id, owner_key, name, provider, storage_class, size_bytes, status,
                     read_only_many, read_write_once, read_write_many, snapshots, clones,
-                    host_id, region, zone, generation, revision, last_error, created_at, updated_at
+                    host_id, region, zone, generation, revision, last_error, created_at, updated_at,
+                    init_fingerprint
              FROM volumes WHERE owner_key = ?1 ORDER BY created_at, id",
         )?;
         let volumes = statement
@@ -5078,10 +5084,13 @@ fn row_to_volume(row: &rusqlite::Row<'_>) -> Result<VolumeRecord, rusqlite::Erro
         last_error: row.get(17)?,
         created_at: parse_ts(&created_at)?,
         updated_at: parse_ts(&updated_at)?,
+        init_fingerprint: row.get(20)?,
     })
 }
 
-fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
+/// Whether two records describe the same volume resource; status, revision
+/// and what it was initialised from are not compared.
+pub fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
     left.id == right.id
         && left.owner_key == right.owner_key
         && left.name == right.name
@@ -6712,6 +6721,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         store.insert_volume(&volume).unwrap();
         let copying = store
@@ -7330,6 +7340,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         assert_eq!(store.insert_volume(&volume).unwrap(), volume);
         assert_eq!(store.insert_volume(&volume).unwrap(), volume);
@@ -7404,6 +7415,235 @@ mod tests {
         ));
     }
 
+    /// `init_fingerprint` is an added nullable column: a database from
+    /// v0.2.0 opens with its rows unmarked, and the statements v0.2.0 runs
+    /// on `volumes` (copied from that release) still work on the new schema
+    /// without disturbing a marked row.
+    #[test]
+    fn volume_init_fingerprint_is_additive_and_v0_2_0_statements_still_work() {
+        const V0_2_0_INSERT: &str = "INSERT INTO volumes (
+               id, owner_key, name, provider, storage_class, size_bytes, status,
+               read_only_many, read_write_once, read_write_many, snapshots, clones,
+               host_id, region, zone, generation, revision, last_error, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+             ON CONFLICT DO NOTHING";
+        const V0_2_0_GET: &str = "SELECT id, owner_key, name, provider, storage_class, size_bytes, status,
+                        read_only_many, read_write_once, read_write_many, snapshots, clones,
+                        host_id, region, zone, generation, revision, last_error, created_at, updated_at
+                 FROM volumes WHERE id = ?1 AND owner_key = ?2";
+        const V0_2_0_LIST: &str =
+            "SELECT id, owner_key, name, provider, storage_class, size_bytes, status,
+                    read_only_many, read_write_once, read_write_many, snapshots, clones,
+                    host_id, region, zone, generation, revision, last_error, created_at, updated_at
+             FROM volumes WHERE owner_key = ?1 ORDER BY created_at, id";
+        const V0_2_0_TRANSITION: &str = "UPDATE volumes
+             SET status = ?5, revision = revision + 1, last_error = ?6, updated_at = ?7
+             WHERE id = ?1 AND owner_key = ?2 AND status = ?3 AND revision = ?4";
+        const V0_2_0_RELEASE_COPYING: &str =
+            "UPDATE volumes SET status = 'available', revision = revision + 1, updated_at = ?2
+              WHERE status = 'copying' AND (host_id = ?1 OR host_id IS NULL)";
+        const V0_2_0_BEGIN_DELETE: &str =
+            "UPDATE volumes SET status = 'deleting', revision = ?1, last_error = NULL,
+             updated_at = ?2 WHERE id = ?3 AND owner_key = ?4 AND status = ?5 AND revision = ?6";
+        const V0_2_0_DELETE: &str = "DELETE FROM volumes
+             WHERE id = ?1 AND owner_key = ?2 AND status = 'deleting' AND revision = ?3";
+        fn v0_2_0_insert(conn: &Connection, volume: &VolumeRecord) -> usize {
+            conn.execute(
+                V0_2_0_INSERT,
+                params![
+                    volume.id.to_string(),
+                    volume.owner_key,
+                    volume.name,
+                    volume.provider,
+                    volume.storage_class.as_str(),
+                    u64_to_sql_i64(volume.size_bytes).unwrap(),
+                    volume.status.as_str(),
+                    volume.capabilities.read_only_many as i64,
+                    volume.capabilities.read_write_once as i64,
+                    volume.capabilities.read_write_many as i64,
+                    volume.capabilities.snapshots as i64,
+                    volume.capabilities.clones as i64,
+                    volume.host_id,
+                    volume.region,
+                    volume.zone,
+                    u64_to_sql_i64(volume.generation).unwrap(),
+                    u64_to_sql_i64(volume.revision).unwrap(),
+                    volume.last_error,
+                    volume.created_at.to_rfc3339(),
+                    volume.updated_at.to_rfc3339(),
+                ],
+            )
+            .unwrap()
+        }
+        let path = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/store-v0-2-0-volumes-{}.db", Uuid::new_v4()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = Timestamp::now();
+        let volume = |name: &str, init_fingerprint: Option<&str>| VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: name.into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Creating,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: Some("host-a".into()),
+            region: Some("local".into()),
+            zone: Some("local".into()),
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            init_fingerprint: init_fingerprint.map(str::to_owned),
+        };
+        let legacy = volume("legacy", None);
+        {
+            // The v0.2.0 `volumes` table, with a row written by v0.2.0.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS volumes (
+               id TEXT PRIMARY KEY NOT NULL,
+               owner_key TEXT NOT NULL,
+               name TEXT NOT NULL,
+               provider TEXT NOT NULL,
+               storage_class TEXT NOT NULL,
+               size_bytes INTEGER NOT NULL,
+               status TEXT NOT NULL,
+               read_only_many INTEGER NOT NULL,
+               read_write_once INTEGER NOT NULL,
+               read_write_many INTEGER NOT NULL,
+               snapshots INTEGER NOT NULL,
+               clones INTEGER NOT NULL,
+               host_id TEXT,
+               region TEXT,
+               zone TEXT,
+               generation INTEGER NOT NULL,
+               revision INTEGER NOT NULL,
+               last_error TEXT,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL,
+               UNIQUE(owner_key, name)
+             );",
+            )
+            .unwrap();
+            assert_eq!(v0_2_0_insert(&conn, &legacy), 1);
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.get_volume("tenant-a", legacy.id).unwrap(), legacy);
+
+        let blank = "v1;kind=blank;source=;vm=;snapshot=0";
+        let marked = volume("marked", Some(blank));
+        assert_eq!(store.insert_volume(&marked).unwrap(), marked);
+        assert_eq!(store.get_volume("tenant-a", marked.id).unwrap(), marked);
+        // Only the creating insert writes it: a replay that names another
+        // source neither replaces it nor is refused by the store.
+        let replay = VolumeRecord {
+            init_fingerprint: Some(format!(
+                "v1;kind=volume;source={};vm=;snapshot=0",
+                legacy.id
+            )),
+            ..marked.clone()
+        };
+        assert_eq!(store.insert_volume(&replay).unwrap(), marked);
+        let mut listed = store.list_volumes("tenant-a").unwrap();
+        listed.sort_by_key(|volume| volume.name.clone());
+        assert_eq!(listed, vec![legacy.clone(), marked.clone()]);
+        let available = store
+            .transition_volume(
+                "tenant-a",
+                marked.id,
+                VolumeTransition {
+                    expected_status: VolumeStatus::Creating,
+                    expected_revision: 1,
+                    status: VolumeStatus::Available,
+                    last_error: None,
+                    updated_at: now,
+                },
+            )
+            .unwrap();
+        assert_eq!(available.init_fingerprint.as_deref(), Some(blank));
+
+        // What a v0.2.0 taritd does with the same database.
+        let written_by_old = volume("written-by-v0-2-0", None);
+        assert_eq!(v0_2_0_insert(&store.conn, &written_by_old), 1);
+        assert_eq!(
+            store.get_volume("tenant-a", written_by_old.id).unwrap(),
+            written_by_old
+        );
+        let old_row = store
+            .conn
+            .query_row(
+                V0_2_0_GET,
+                params![marked.id.to_string(), "tenant-a"],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(16)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(old_row, ("marked".into(), "available".into(), 2));
+        let listed: Vec<String> = store
+            .conn
+            .prepare(V0_2_0_LIST)
+            .unwrap()
+            .query_map(params!["tenant-a"], |row| row.get(2))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(listed.len(), 3);
+        let at = now.to_rfc3339();
+        let id = marked.id.to_string();
+        let changed =
+            |sql: &str, params: &[&dyn rusqlite::ToSql]| store.conn.execute(sql, params).unwrap();
+        assert_eq!(
+            changed(
+                V0_2_0_TRANSITION,
+                params![
+                    id,
+                    "tenant-a",
+                    "available",
+                    2,
+                    "copying",
+                    None::<String>,
+                    at
+                ]
+            ),
+            1
+        );
+        assert_eq!(changed(V0_2_0_RELEASE_COPYING, params!["host-a", at]), 1);
+        assert_eq!(
+            changed(
+                V0_2_0_BEGIN_DELETE,
+                params![5, at, id, "tenant-a", "available", 4]
+            ),
+            1
+        );
+        let deleting = store.get_volume("tenant-a", marked.id).unwrap();
+        assert_eq!(deleting.status, VolumeStatus::Deleting);
+        assert_eq!(deleting.init_fingerprint.as_deref(), Some(blank));
+        assert_eq!(changed(V0_2_0_DELETE, params![id, "tenant-a", 5]), 1);
+        assert!(matches!(
+            store.get_volume("tenant-a", marked.id),
+            Err(StoreError::NotFound)
+        ));
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    }
+
     #[test]
     fn volume_attachments_are_atomic_tenant_scoped_and_single_writer_fenced() {
         let store = Store::open(":memory:").unwrap();
@@ -7431,6 +7671,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         let first_vm = Uuid::new_v4();
         let second_vm = Uuid::new_v4();
@@ -7534,6 +7775,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         store.insert_volume(&volume).unwrap();
         for vm_id in [first_vm, second_vm] {
