@@ -218,6 +218,7 @@ pub(crate) enum LifecyclePause {
     SQLite,
     Cache,
     VolumeReplay,
+    VolumeCopy,
 }
 
 #[cfg(test)]
@@ -1782,6 +1783,54 @@ pub(crate) async fn release_unfinished_copies(state: &AppState) {
     }
 }
 
+/// Refuse when the volume row is definitely no longer `recorded`: missing
+/// answers as a transition of a missing row does, any other change as a
+/// stale transition. A store that cannot answer leaves the request to
+/// today's path.
+async fn ensure_same_volume_row(
+    state: &AppState,
+    owner: &str,
+    recorded: &VolumeRecord,
+) -> Result<(), OrchError> {
+    let current = match &state.fleet {
+        Some(fleet) => match cluster::fleet_lookup_within(
+            Duration::from_secs(1),
+            "fleet get_volume",
+            fleet.get_volume(owner, recorded.id),
+        )
+        .await
+        {
+            Ok(Ok(row)) => row,
+            Ok(Err(tarit_fleet::FleetError::NotFound)) => {
+                return Err(volume_fleet_err(tarit_fleet::FleetError::NotFound))
+            }
+            _ => return Ok(()),
+        },
+        None => match state
+            .store
+            .lock()
+            .map(|store| store.get_volume(owner, recorded.id))
+        {
+            Ok(Ok(row)) => row,
+            Ok(Err(tarit_store::StoreError::NotFound)) => {
+                return Err(store_err(tarit_store::StoreError::NotFound))
+            }
+            _ => return Ok(()),
+        },
+    };
+    // PostgreSQL keeps microseconds; the recorded row may carry more.
+    let same = current.status == recorded.status
+        && current.revision == recorded.revision
+        && current.created_at.to_microsecond_precision()
+            == recorded.created_at.to_microsecond_precision()
+        && current.init_fingerprint == recorded.init_fingerprint;
+    if same {
+        Ok(())
+    } else {
+        Err(OrchError::Conflict("stale volume transition".into()))
+    }
+}
+
 /// A volume can be copied only while no VM has it attached.
 async fn ensure_unattached(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
     let attachments = match &state.fleet {
@@ -2418,6 +2467,8 @@ async fn create_volume_after(
         // The disk was finished by another request meanwhile: a replay.
         (Some(source), None) => release_copy_source(&state, &identity.tenant, source).await?,
         (None, Some(source)) => {
+            #[cfg(test)]
+            ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeCopy).await;
             reserve_copy_source(&state, &identity.tenant, source).await?;
             if let Err(error) = ensure_unattached(&state, &identity.tenant, source).await {
                 release_copy_source(&state, &identity.tenant, source).await?;
@@ -2425,6 +2476,15 @@ async fn create_volume_after(
             }
         }
         _ => {}
+    }
+    // With the source held, nothing else can finish this disk, so it can
+    // change only by being deleted or recorded again. A copy goes ahead only
+    // into the disk this request recorded or found.
+    if let Some(source) = detached {
+        if let Err(error) = ensure_same_volume_row(&state, &identity.tenant, &persisted).await {
+            release_copy_source(&state, &identity.tenant, source).await?;
+            return Err(error.into());
+        }
     }
     let provider_result = tokio::task::spawn_blocking(move || {
         // A retry must never replace a missing published disk with blank
@@ -10755,6 +10815,140 @@ pub(crate) mod tests {
     #[test]
     fn a_refused_copy_gives_its_source_back() {
         on_both_stores(refused_copy_releases_its_source);
+    }
+
+    /// A copy that waited for its source while its disk was finished by
+    /// another request and then deleted, or deleted and recorded again,
+    /// writes nothing: no file is left where a later disk with that id would
+    /// find it, and a disk recorded again is left to its own request.
+    fn copy_into_a_changed_disk(
+        state: AppState,
+        runtime: &tokio::runtime::Runtime,
+        recorded_again: bool,
+    ) {
+        let size = 4 * 1024 * 1024;
+        let host = state.config.host_id.clone();
+        let make = |key: &str, marker: &[u8]| {
+            let id = Uuid::new_v4();
+            let (status, body) = post_volume(
+                &state,
+                runtime,
+                key,
+                serde_json::json!({"id": id, "name": format!("source-{}", id.simple()), "size_bytes": size}),
+            );
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            mark_backing(&state, id, marker);
+            id
+        };
+        let first = make("tenant-a-key", b"contents of the first source");
+        // The disk as an earlier identical request recorded it.
+        let template = seed_volume(&state, runtime, Uuid::new_v4(), false, Some(&host), None);
+        let id = Uuid::new_v4();
+        let disk = VolumeRecord {
+            id,
+            name: format!("copy-{}", id.simple()),
+            status: VolumeStatus::Creating,
+            revision: 1,
+            init_fingerprint: Some(format!("v1;kind=volume;source={first};vm=;snapshot=0")),
+            ..template
+        };
+        if let Some(fleet) = &state.fleet {
+            runtime.block_on(fleet.insert_volume(&disk)).unwrap();
+        }
+        state.store.lock().unwrap().insert_volume(&disk).unwrap();
+        let copy = serde_json::json!({"id": id, "name": disk.name, "source_volume_id": first});
+        // This request waits before it takes the source.
+        let pause = ops::pause_lifecycle(&state, LifecyclePause::VolumeCopy);
+        let app = router(state.clone());
+        let body = copy.clone();
+        let waiting = runtime.spawn(async move {
+            let response = request_json(app, "POST", "/v1/volumes", "tenant-a-key", body).await;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        });
+        runtime.block_on(pause.entered.notified());
+        state
+            .lifecycle_pauses
+            .lock()
+            .unwrap()
+            .remove(&LifecyclePause::VolumeCopy);
+        let (status, body) = post_volume(&state, runtime, "tenant-a-key", copy);
+        assert!(
+            [StatusCode::OK, StatusCode::CREATED].contains(&status),
+            "{body}"
+        );
+        let deleted = runtime.block_on(request_json(
+            router(state.clone()),
+            "DELETE",
+            &format!("/v1/volumes/{id}"),
+            "tenant-a-key",
+            serde_json::json!({}),
+        ));
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let again = recorded_again.then(|| {
+            let other = make("tenant-a-key", b"contents of another source");
+            let now = Timestamp::now().to_microsecond_precision();
+            let again = VolumeRecord {
+                init_fingerprint: Some(format!("v1;kind=volume;source={other};vm=;snapshot=0")),
+                created_at: now,
+                updated_at: now,
+                ..disk.clone()
+            };
+            if let Some(fleet) = &state.fleet {
+                runtime.block_on(fleet.insert_volume(&again)).unwrap();
+            }
+            state.store.lock().unwrap().insert_volume(&again).unwrap();
+            again
+        });
+        pause.release.notify_one();
+        let answer = runtime.block_on(waiting).unwrap();
+        assert!(!volume_backing(&state, id).exists(), "{answer:?}");
+        if let Some(again) = again {
+            assert_eq!(
+                answer,
+                (
+                    StatusCode::CONFLICT,
+                    r#"{"error":"conflict: stale volume transition"}"#.to_owned()
+                )
+            );
+            let row = runtime
+                .block_on(read_volume(&state, "tenant-a", id))
+                .unwrap();
+            assert_eq!(row, again);
+            return;
+        }
+        assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.1);
+        // Another tenant's disk with this id holds its own source's bytes.
+        let theirs = make("tenant-b-key", b"contents of tenant-b's source");
+        let (status, body) = post_volume(
+            &state,
+            runtime,
+            "tenant-b-key",
+            serde_json::json!({"id": id, "name": format!("copy-{}", id.simple()), "source_volume_id": theirs}),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(std::fs::read(volume_backing(&state, id))
+            .unwrap()
+            .starts_with(b"contents of tenant-b's source"));
+    }
+
+    fn copy_into_a_deleted_disk(state: AppState, runtime: &tokio::runtime::Runtime) {
+        copy_into_a_changed_disk(state, runtime, false);
+    }
+
+    fn copy_into_a_disk_recorded_again(state: AppState, runtime: &tokio::runtime::Runtime) {
+        copy_into_a_changed_disk(state, runtime, true);
+    }
+
+    #[test]
+    fn a_copy_into_a_deleted_disk_writes_nothing() {
+        on_both_stores(copy_into_a_deleted_disk);
+    }
+
+    #[test]
+    fn a_copy_into_a_disk_recorded_again_writes_nothing() {
+        on_both_stores(copy_into_a_disk_recorded_again);
     }
 
     /// The same clone sent twice at once makes one disk: at least one
