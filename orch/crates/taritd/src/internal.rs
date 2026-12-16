@@ -149,6 +149,20 @@ async fn internal_fork_many(
     if !(1..=tarit_types::MAX_FORK_COUNT).contains(&count) || body.id.is_some() {
         return Err(tarit_types::OrchError::BadRequest("invalid multi-fork request".into()).into());
     }
+    // The signed identity carries no VM limit, and the forwarding worker
+    // holds none. This node reserves the children under its own limit for
+    // the signed key, as for a multi-fork sent here directly. A key it does
+    // not have is refused, never taken as unlimited.
+    let mut identity = identity;
+    identity.max_vms = state
+        .config
+        .api_keys
+        .configured_max_vms(&identity)
+        .ok_or_else(|| {
+            tarit_types::OrchError::Unavailable(
+                "the worker running this VM does not have the caller's API key".into(),
+            )
+        })?;
     crate::checkpoints::fork_many(&state, &identity, id, count, body.keep_snapshot).await
 }
 

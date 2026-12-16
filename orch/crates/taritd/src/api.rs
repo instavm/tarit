@@ -6474,10 +6474,16 @@ pub(crate) mod tests {
                 .expect("a multi-fork past the VM limit must be refused"),
             )
             .await;
+            let refusal = format!("tenant {} VM quota exceeded: max_vms 2", fleet.tenant);
             assert_eq!(direct.0, StatusCode::FORBIDDEN);
-            assert!(direct.1.contains("VM quota exceeded"), "{}", direct.1);
-            // Through another worker.
-            assert_eq!(fleet.fork(2, source).await, Err(direct.clone()));
+            assert!(direct.1.contains(&refusal), "{}", direct.1);
+            // Through another worker: the same status and the owner's own
+            // words, inside the text every forwarded error carries.
+            let same_refusal = |(status, body): (StatusCode, String)| {
+                assert_eq!(status, direct.0, "{body}");
+                assert!(body.contains(&refusal), "{body}");
+            };
+            same_refusal(fleet.fork(2, source).await.unwrap_err());
             // The owner itself refuses, whoever forwards: the forwarding
             // worker may hold nothing for it.
             let peer = Arc::clone(&fleet.front.peer);
@@ -6490,10 +6496,7 @@ pub(crate) mod tests {
             .unwrap()
             .err()
             .expect("the owner must refuse a multi-fork past the caller's limit");
-            assert_eq!(
-                snapshot_error_response(ApiError::from(owner_answer)).await,
-                direct
-            );
+            same_refusal(snapshot_error_response(ApiError::from(owner_answer)).await);
             assert_eq!(fleet.held().await, 1, "a refused fork left something");
 
             // A key the owner does not have is not treated as unlimited.

@@ -453,22 +453,52 @@ impl ApiKeyRegistry {
                 identity.tenant
             )));
         }
-        // Direct keys for one tenant may have different limits. Delegation
-        // uses the tightest configured tenant quota. An unprovisioned tenant
-        // inherits the service credential's limit.
-        let max_vms = self
-            .entries
-            .iter()
-            .map(|entry| &entry.identity)
-            .filter(|key| key.role == ApiRole::User && key.tenant == tenant)
-            .min_by_key(|key| key.max_vms.unwrap_or(usize::MAX))
-            .map_or(identity.max_vms, |key| key.max_vms);
         Ok(ApiIdentity {
-            max_vms,
+            max_vms: self.delegated_max_vms(&identity, tenant),
             api_key_id: format!("service:{}/{tenant}", identity.api_key_id),
             tenant: tenant.to_string(),
             ..identity
         })
+    }
+
+    /// Direct keys for one tenant may have different limits. Delegation
+    /// uses the tightest configured tenant quota. An unprovisioned tenant
+    /// inherits the service credential's limit.
+    fn delegated_max_vms(&self, service: &ApiIdentity, tenant: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .map(|entry| &entry.identity)
+            .filter(|key| key.role == ApiRole::User && key.tenant == tenant)
+            .min_by_key(|key| key.max_vms.unwrap_or(usize::MAX))
+            .map_or(service.max_vms, |key| key.max_vms)
+    }
+
+    /// The VM limit this node's own keys give an identity another worker
+    /// authenticated and signed: that of the key its id names, for its
+    /// tenant and role, as `resolve_acting` would give it here. `None` when
+    /// this node does not have that key.
+    pub(crate) fn configured_max_vms(&self, identity: &ApiIdentity) -> Option<Option<usize>> {
+        let keys = || self.entries.iter().map(|entry| &entry.identity);
+        let Some(delegated) = identity.api_key_id.strip_prefix("service:") else {
+            return keys()
+                .find(|key| {
+                    key.api_key_id == identity.api_key_id
+                        && key.tenant == identity.tenant
+                        && key.role == identity.role
+                        && key.role != ApiRole::Service
+                })
+                .map(|key| key.max_vms);
+        };
+        let (service_key_id, tenant) = delegated.split_once('/')?;
+        if identity.role != ApiRole::Service || tenant != identity.tenant {
+            return None;
+        }
+        let service = keys().find(|key| {
+            key.role == ApiRole::Service
+                && key.api_key_id == service_key_id
+                && namespace_member(&key.tenant, tenant).is_some()
+        })?;
+        Some(self.delegated_max_vms(service, tenant))
     }
 
     /// The service namespace a tenant belongs to, if any.
@@ -3016,6 +3046,69 @@ mod tests {
         )
         .unwrap();
         ApiKeyRegistry::from_plaintext_entries(parsed).unwrap()
+    }
+
+    #[test]
+    fn a_signed_identity_gets_this_nodes_limit_for_its_key() {
+        let registry = ApiKeyRegistry::from_plaintext_entries(
+            parse_api_keys_env(
+                "user-key:tenant-a:user:3,admin-key:default:admin,service-key:svc:service:2,\
+                 provisioned-key:svc.bob:user:1",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for (key, acting) in [
+            ("user-key", None),
+            ("admin-key", None),
+            ("service-key", Some("svc.alice")),
+            ("service-key", Some("svc.bob")),
+        ] {
+            let assertion = acting.map(str::as_bytes);
+            let identity = registry
+                .resolve_acting(key, assertion.as_slice())
+                .unwrap();
+            assert_eq!(
+                registry.configured_max_vms(&identity),
+                Some(identity.max_vms),
+                "{key} {acting:?}"
+            );
+        }
+        let user = registry.resolve("user-key").unwrap();
+        let elsewhere = ApiKeyRegistry::from_plaintext_entries(
+            parse_api_keys_env("other-key:tenant-a:user:9").unwrap(),
+        )
+        .unwrap();
+        // A key this node does not have, or one named for another tenant or
+        // role, has no limit here rather than an unlimited one.
+        assert_eq!(elsewhere.configured_max_vms(&user), None);
+        for forged in [
+            ApiIdentity {
+                tenant: "tenant-b".into(),
+                ..user.clone()
+            },
+            ApiIdentity {
+                role: ApiRole::Admin,
+                ..user.clone()
+            },
+        ] {
+            assert_eq!(registry.configured_max_vms(&forged), None);
+        }
+        let alice = registry
+            .resolve_acting("service-key", &[b"svc.alice"])
+            .unwrap();
+        for forged in [
+            ApiIdentity {
+                tenant: "svc.bob".into(),
+                ..alice.clone()
+            },
+            ApiIdentity {
+                role: ApiRole::User,
+                ..alice.clone()
+            },
+        ] {
+            assert_eq!(registry.configured_max_vms(&forged), None);
+        }
     }
 
     #[test]
