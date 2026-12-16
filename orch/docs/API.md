@@ -1105,7 +1105,9 @@ must reside on that host. During a rolling upgrade, a disk or VM on a node
 still running v0.2.0 is not forwarded to: copies, disk checkpoints and
 rollbacks for it are refused with `409` until that node is upgraded, and a
 rollback of a disk a healthy v0.2.0 node can attach (any shared disk) is refused
-with `409` until every such node is upgraded. For shared storage, configure the same NFS export on
+with `409` until every such node is upgraded. A v0.2.0 node's writes do not
+advance a disk's revision, so finish the upgrade before using disk rollback and
+re-read the revision after it completes. For shared storage, configure the same NFS export on
 each eligible node and pass `"provider":"nfs_v4_1_block"` on every create.
 The operator must provide working locks, stable writes and atomic directory
 operations. A hard NFS mount can block I/O while the server is unreachable.
