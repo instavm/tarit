@@ -66,6 +66,15 @@ pub enum FleetError {
     InvalidShareRow(String),
 }
 
+/// What [`PostgresFleet::release_own_vm_artifact_ref`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmArtifactRefRelease {
+    /// The VM's binding was released, or it had none.
+    Released,
+    /// The binding belongs to another incarnation of the id; it is untouched.
+    OtherIncarnation,
+}
+
 /// Tries of the startup schema migration when PostgreSQL picks it as a
 /// deadlock victim.
 const SCHEMA_MIGRATION_ATTEMPTS: u64 = 5;
@@ -1555,6 +1564,24 @@ impl PostgresFleet {
         release_vm_artifact_ref_tx(&tx, &vm).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Release `vm`'s artifact binding, reporting rather than refusing a
+    /// binding that belongs to another incarnation of the id.
+    pub async fn release_own_vm_artifact_ref(
+        &self,
+        vm: &VmRecord,
+    ) -> Result<VmArtifactRefRelease, FleetError> {
+        let vm = normalize_vm_timestamps_for_postgres(vm);
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let released = release_own_vm_artifact_ref_tx(&tx, &vm).await?;
+        tx.commit().await?;
+        Ok(if released {
+            VmArtifactRefRelease::Released
+        } else {
+            VmArtifactRefRelease::OtherIncarnation
+        })
     }
 
     pub async fn insert_artifact(&self, artifact: &ArtifactRecord) -> Result<(), FleetError> {
