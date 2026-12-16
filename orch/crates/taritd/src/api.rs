@@ -10597,6 +10597,11 @@ pub(crate) mod tests {
             created_at: Timestamp::now(),
         };
         if let Some(fleet) = &state.fleet {
+            let _leftovers = FleetLeftovers {
+                url: std::env::var("TARIT_TEST_DATABASE_URL").unwrap(),
+                vms: vec![vm.clone()],
+                hosts: Vec::new(),
+            };
             runtime.block_on(fleet.upsert_vm(&vm)).unwrap();
             runtime
                 .block_on(fleet.bind_vm_volumes(std::slice::from_ref(&attachment)))
