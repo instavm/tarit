@@ -41,6 +41,8 @@ holds the gate. The `error` text is unchanged from earlier releases; match on
 `code`, not on the text.
 
 The peer HMAC middleware returns a bare `401 Unauthorized` with no JSON body.
+If a peer rejects the forwarding worker's session, the public API returns
+`503`. The caller can retry through another healthy worker with the same key.
 
 API keys are configured either with legacy `TARIT_API_KEY` (tenant `default`,
 role `admin`, unlimited VMs), `TARIT_API_KEYS="key:tenant:role:max_vms,..."`,

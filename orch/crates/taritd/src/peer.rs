@@ -560,6 +560,9 @@ impl PeerClient {
             .send()
             .await
             .map_err(|error| peer_send_error("sandbox", error))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(peer_auth_error().into());
+        }
         let mut builder = Response::builder().status(response.status());
         for name in [
             axum::http::header::CONTENT_TYPE,
@@ -874,7 +877,7 @@ impl PeerClient {
             let status = response.status();
             let body = response.text().unwrap_or_default();
             return Err(match status.as_u16() {
-                401 => OrchError::Unauthorized,
+                401 => peer_auth_error(),
                 403 => OrchError::Forbidden("peer artifact denied".into()),
                 404 => OrchError::NotFound("peer artifact not found".into()),
                 409 => OrchError::Conflict("peer artifact conflict".into()),
@@ -957,7 +960,7 @@ impl PeerClient {
         let status = response.status();
         let body = response.text().unwrap_or_default();
         Err(match status.as_u16() {
-            401 => OrchError::Unauthorized,
+            401 => peer_auth_error(),
             403 => OrchError::Forbidden("peer artifact localization denied".into()),
             404 => OrchError::NotFound("peer artifact localization source not found".into()),
             409 => OrchError::Conflict("peer artifact localization conflict".into()),
@@ -1005,7 +1008,7 @@ impl PeerClient {
                 return Err(OrchError::Forbidden(format!("peer {what}: {body}")));
             }
             if status.as_u16() == 401 {
-                return Err(OrchError::Unauthorized);
+                return Err(peer_auth_error());
             }
             if status.as_u16() == 503 {
                 return Err(OrchError::Unavailable(format!(
@@ -1546,6 +1549,12 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+// Ingress already authenticated the API key. A worker whose registration
+// expired during a partition can be refused until its next heartbeat.
+fn peer_auth_error() -> OrchError {
+    OrchError::Unavailable("peer rejected the worker session".into())
+}
+
 /// Map a peer call that got no HTTP response. The owner node is unreachable or
 /// stopped answering, which is the same condition as a stale owner, so answer
 /// 503 rather than 500. Without a connection the request never reached the
@@ -1566,6 +1575,36 @@ fn peer_send_error(what: &str, error: reqwest::Error) -> OrchError {
 mod tests {
     use super::*;
     use crate::config::ApiRole;
+
+    #[test]
+    fn peer_session_rejection_does_not_invalidate_the_client_key() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let response = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}"))
+            .send()
+            .unwrap();
+        assert!(matches!(
+            PeerClient::decode::<VmRecord>(response, "get"),
+            Err(OrchError::Unavailable(_))
+        ));
+        server.join().unwrap();
+    }
 
     #[test]
     fn configured_create_does_not_fall_back_to_the_legacy_peer_route() {

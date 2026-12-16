@@ -949,8 +949,11 @@ class Fleet:
                 self.fault = None
                 if self.ensure_healthy(name):
                     self.verify_all(name)
-                self.scenarios.append({"scenario": name, "start": start, "end": self.now(),
-                                       "traffic": self.traffic(start, self.now())})
+                end = self.now()
+                traffic = self.traffic(start, end)
+                rejected = sum(group["codes"].get("401", 0) for group in traffic.values())
+                self.check(name, "worker faults never invalidate the client key", rejected == 0, rejected)
+                self.scenarios.append({"scenario": name, "start": start, "end": end, "traffic": traffic})
             code = 0
         except Exception as e:
             self.check("run", "setup", False, f"{type(e).__name__}: {e}")
