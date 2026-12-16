@@ -361,6 +361,7 @@ impl PostgresFleet {
              ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS vcpus INTEGER;
              -- A volume being copied is 'copying'; databases made before that
              -- state existed refuse it.
+             ALTER TABLE fleet_volumes ADD COLUMN IF NOT EXISTS copy_host_id TEXT;
              ALTER TABLE fleet_volumes DROP CONSTRAINT IF EXISTS fleet_volumes_status_check;
              ALTER TABLE fleet_volumes ADD CONSTRAINT fleet_volumes_status_check
                CHECK (status IN ('creating','available','copying','deleting','error'));
@@ -2432,8 +2433,8 @@ impl PostgresFleet {
         let client = self.pool.get().await?;
         Ok(client
             .execute(
-                "UPDATE fleet_volumes SET status = 'available', revision = revision + 1, updated_at = now()
-                  WHERE status = 'copying' AND host_id = $1",
+                "UPDATE fleet_volumes SET status = 'available', copy_host_id = NULL, revision = revision + 1, updated_at = now()
+                  WHERE status = 'copying' AND COALESCE(copy_host_id, host_id) = $1",
                 &[&host_id],
             )
             .await?)
@@ -2445,6 +2446,19 @@ impl PostgresFleet {
         id: Uuid,
         transition: VolumeTransition<'_>,
     ) -> Result<VolumeRecord, FleetError> {
+        self.transition_volume_on_host(owner_key, id, transition, None)
+            .await
+    }
+
+    /// Shared volumes have no placement host. Track the worker holding a copy
+    /// reservation so another worker restarting cannot release it.
+    pub async fn transition_volume_on_host(
+        &self,
+        owner_key: &str,
+        id: Uuid,
+        transition: VolumeTransition<'_>,
+        copy_host: Option<&str>,
+    ) -> Result<VolumeRecord, FleetError> {
         let client = self.pool.get().await?;
         let next_revision = transition
             .expected_revision
@@ -2454,7 +2468,8 @@ impl PostgresFleet {
             .query_opt(
                 &format!(
                     "UPDATE fleet_volumes
-                     SET status = $5, revision = $6, last_error = $7, updated_at = $8
+                     SET status = $5, revision = $6, last_error = $7, updated_at = $8,
+                         copy_host_id = CASE WHEN $5 = 'copying' THEN $9::text ELSE NULL END
                      WHERE id = $1 AND owner_key = $2 AND status = $3 AND revision = $4
                      RETURNING {VOLUME_COLUMNS}"
                 ),
@@ -2467,6 +2482,7 @@ impl PostgresFleet {
                     &u64_to_sql_i64(next_revision)?,
                     &transition.last_error,
                     &transition.updated_at,
+                    &copy_host,
                 ],
             )
             .await?;
@@ -3979,7 +3995,7 @@ fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
         && left.provider == right.provider
         && left.storage_class == right.storage_class
         && left.size_bytes == right.size_bytes
-        && left.capabilities == right.capabilities
+        && left.capabilities.same_access_modes(&right.capabilities)
         && left.host_id == right.host_id
         && left.region == right.region
         && left.zone == right.zone
@@ -5503,10 +5519,12 @@ mod tests {
         let owner = format!("copy-owner-{suffix}");
         let host = format!("copy-host-{suffix}");
         let mut volume = test_volume(&owner, &host, suffix);
+        volume.host_id = None;
+        volume.provider = "nfs_v4_1_block".into();
         volume.status = VolumeStatus::Available;
         fleet.insert_volume(&volume).await?;
         let copying = fleet
-            .transition_volume(
+            .transition_volume_on_host(
                 &owner,
                 volume.id,
                 VolumeTransition {
@@ -5516,6 +5534,7 @@ mod tests {
                     last_error: None,
                     updated_at: Timestamp::now(),
                 },
+                Some(&host),
             )
             .await?;
         assert_eq!(copying.status, VolumeStatus::Copying);
@@ -5539,6 +5558,7 @@ mod tests {
             .await
             .is_err());
         // A taritd that stopped mid-copy releases it at startup.
+        assert_eq!(fleet.release_copying_volumes("other-host").await?, 0);
         assert_eq!(fleet.release_copying_volumes(&host).await?, 1);
         let released = fleet.get_volume(&owner, volume.id).await?;
         assert_eq!(released.status, VolumeStatus::Available);

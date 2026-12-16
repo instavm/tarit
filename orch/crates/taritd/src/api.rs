@@ -1632,7 +1632,7 @@ async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
             return Err(busy());
         }
         fleet
-            .transition_volume(
+            .transition_volume_on_host(
                 owner,
                 id,
                 VolumeTransition {
@@ -1642,6 +1642,7 @@ async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
                     last_error: None,
                     updated_at: Timestamp::now(),
                 },
+                Some(&state.config.host_id),
             )
             .await
             .map_err(|error| match error {

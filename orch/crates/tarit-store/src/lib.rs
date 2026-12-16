@@ -5077,7 +5077,7 @@ fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
         && left.provider == right.provider
         && left.storage_class == right.storage_class
         && left.size_bytes == right.size_bytes
-        && left.capabilities == right.capabilities
+        && left.capabilities.same_access_modes(&right.capabilities)
         && left.host_id == right.host_id
         && left.region == right.region
         && left.zone == right.zone

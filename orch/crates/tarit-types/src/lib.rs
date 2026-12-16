@@ -749,6 +749,16 @@ pub struct VolumeCapabilities {
     pub clones: bool,
 }
 
+impl VolumeCapabilities {
+    /// An upgrade may add copy operations to existing disks. Access modes
+    /// remain part of their identity, including on an idempotent create.
+    pub fn same_access_modes(&self, other: &Self) -> bool {
+        self.read_only_many == other.read_only_many
+            && self.read_write_once == other.read_write_once
+            && self.read_write_many == other.read_write_many
+    }
+}
+
 /// Private durable volume record. Provider locators and credentials are never
 /// fields on the public projection.
 #[derive(Debug, Clone, PartialEq, Eq)]

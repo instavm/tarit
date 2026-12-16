@@ -649,8 +649,8 @@ impl BlockVolumeProvider for NfsBackedBlockProvider {
             read_only_many: true,
             read_write_once: true,
             read_write_many: false,
-            snapshots: false,
-            clones: false,
+            snapshots: true,
+            clones: true,
         }
     }
 
@@ -662,6 +662,66 @@ impl BlockVolumeProvider for NfsBackedBlockProvider {
             volume_id,
             size_bytes,
             constraint: self.placement_constraint(),
+        })
+    }
+
+    fn import_image(
+        &self,
+        image: &File,
+        target: Uuid,
+        size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
+        self.with_mounted_volume(target, 1, false, |provider| {
+            provider.import_image(image, target, size_bytes)
+        })?;
+        Ok(ProviderVolume {
+            volume_id: target,
+            size_bytes,
+            constraint: self.placement_constraint(),
+        })
+    }
+
+    fn clone_volume(
+        &self,
+        source: Uuid,
+        target: Uuid,
+        size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
+        self.with_mounted_volume(target, 1, false, |provider| {
+            provider.clone_volume(source, target, size_bytes)
+        })?;
+        Ok(ProviderVolume {
+            volume_id: target,
+            size_bytes,
+            constraint: self.placement_constraint(),
+        })
+    }
+
+    fn checkpoint_volume(
+        &self,
+        source: Uuid,
+        target: Uuid,
+        size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
+        self.with_mounted_volume(target, 1, false, |provider| {
+            provider.checkpoint_volume(source, target, size_bytes)
+        })?;
+        Ok(ProviderVolume {
+            volume_id: target,
+            size_bytes,
+            constraint: self.placement_constraint(),
+        })
+    }
+
+    fn backing_metadata(&self, id: Uuid, size_bytes: u64) -> Result<fs::Metadata, VolumeError> {
+        self.with_mounted_volume(id, 1, true, |provider| {
+            provider.backing_metadata(id, size_bytes)
+        })
+    }
+
+    fn rollback(&self, source: Uuid, target: Uuid, size_bytes: u64) -> Result<(), VolumeError> {
+        self.with_mounted_volume(target, 1, false, |provider| {
+            provider.rollback(source, target, size_bytes)
         })
     }
 

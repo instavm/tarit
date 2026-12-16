@@ -1748,6 +1748,18 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     }
     let volumes = req.volumes.clone();
     crate::volume_mounts::validate(&volumes)?;
+    if crate::volume_mounts::has_root(&volumes) {
+        if req.image.is_some() || req.rootfs_path.is_some() {
+            return Err(OrchError::BadRequest(
+                "a boot volume replaces image and rootfs_path".into(),
+            ));
+        }
+        if state.config.image_admission_policy.require_signature || state.config.rootfs_read_only {
+            return Err(OrchError::Unprocessable(
+                "this node requires an immutable boot image".into(),
+            ));
+        }
+    }
     let recorded = req.record;
     let labels = req.labels.clone();
     crate::labels::validate(&labels)?;

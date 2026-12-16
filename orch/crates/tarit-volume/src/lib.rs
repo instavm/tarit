@@ -174,6 +174,44 @@ pub trait BlockVolumeProvider: Send + Sync {
         mode: AccessMode,
         generation: u64,
     ) -> Result<PreparedBlockAttachment, VolumeError>;
+    /// Look up the backing device without requesting another attachment.
+    fn backing_metadata(&self, _id: Uuid, _size_bytes: u64) -> Result<fs::Metadata, VolumeError> {
+        Err(VolumeError::Unsupported(
+            "no backing device metadata".into(),
+        ))
+    }
+
+    /// Replace one detached disk atomically, retaining its identity.
+    fn rollback(&self, _source: Uuid, _target: Uuid, _size_bytes: u64) -> Result<(), VolumeError> {
+        Err(VolumeError::Unsupported(
+            "provider cannot roll back disks".into(),
+        ))
+    }
+
+    /// Publish a complete boot disk from a verified, already open image.
+    fn import_image(
+        &self,
+        _image: &File,
+        _target: Uuid,
+        _size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
+        Err(VolumeError::Unsupported(
+            "provider cannot import images".into(),
+        ))
+    }
+
+    /// Copy an attached disk while its owning VM is paused under the operation gate.
+    fn checkpoint_volume(
+        &self,
+        _source: Uuid,
+        _target: Uuid,
+        _size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
+        Err(VolumeError::Unsupported(
+            "provider cannot checkpoint an attached disk".into(),
+        ))
+    }
+
     /// Create `target` with the contents of `source`. The caller makes sure
     /// nothing writes to `source` meanwhile.
     fn clone_volume(
@@ -274,7 +312,7 @@ impl BlockVolumeProvider for LocalBlockProvider {
             read_only_many: true,
             read_write_once: true,
             read_write_many: false,
-            snapshots: false,
+            snapshots: true,
             clones: true,
         }
     }
@@ -328,6 +366,32 @@ impl BlockVolumeProvider for LocalBlockProvider {
         target: Uuid,
         size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
+        let from = self.open_existing(&self.path(source), true, Some(size_bytes))?;
+        lock_attachment(&from, true)?;
+        ensure_current_file(&self.path(source), &from)?;
+        self.import_image(&from, target, size_bytes)
+    }
+
+    fn checkpoint_volume(
+        &self,
+        source: Uuid,
+        target: Uuid,
+        size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
+        let from = self.open_existing(&self.path(source), true, Some(size_bytes))?;
+        self.import_image(&from, target, size_bytes)
+    }
+
+    fn import_image(
+        &self,
+        from: &File,
+        target: Uuid,
+        size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
+        let metadata = from.metadata()?;
+        if !metadata.is_file() || metadata.len() != size_bytes {
+            return Err(VolumeError::IdentityMismatch);
+        }
         self.validate_size(size_bytes)?;
         let path = self.path(target);
         let done = ProviderVolume {
@@ -349,7 +413,7 @@ impl BlockVolumeProvider for LocalBlockProvider {
             Err(VolumeError::NotFound) => {}
             Err(error) => return Err(error),
         }
-        let from = self.open_existing(&self.path(source), true, Some(size_bytes))?;
+
         // A name of its own, so no other copy can remove or publish it.
         let staging = self.root.join(format!(
             "{target}.block.cloning-{}",
@@ -364,8 +428,10 @@ impl BlockVolumeProvider for LocalBlockProvider {
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
         let to = options.open(&staging)?;
         let copied = (|| -> io::Result<()> {
-            copy_sparse(&from, &to, size_bytes)?;
+            copy_sparse(from, &to, size_bytes)?;
             to.sync_all()?;
+            // NFS can retain a hidden link when unlinking an open staging file.
+            drop(to);
             // Publish only a complete copy, and never over an existing one:
             // link fails if the destination exists.
             fs::hard_link(&staging, &path)?;
@@ -382,27 +448,57 @@ impl BlockVolumeProvider for LocalBlockProvider {
             }
             return Err(error.into());
         }
-        validate_owned_file(&to, Some(size_bytes))?;
+        self.open_existing(&path, true, Some(size_bytes))?;
         Ok(done)
+    }
+
+    fn backing_metadata(&self, id: Uuid, size_bytes: u64) -> Result<fs::Metadata, VolumeError> {
+        Ok(self
+            .open_existing(&self.path(id), true, Some(size_bytes))?
+            .metadata()?)
+    }
+
+    fn rollback(&self, source: Uuid, target: Uuid, size_bytes: u64) -> Result<(), VolumeError> {
+        if source == target {
+            return Err(VolumeError::Conflict);
+        }
+        self.validate_size(size_bytes)?;
+        let _guard = clone_lock(target);
+        let from = self.open_existing(&self.path(source), true, Some(size_bytes))?;
+        lock_attachment(&from, true)?;
+        let path = self.path(target);
+        let current = self.open_existing(&path, false, Some(size_bytes))?;
+        lock_attachment(&current, false)?;
+        let staging = self
+            .root
+            .join(format!("{target}.block.rollback-{}", Uuid::new_v4()));
+        let replacement = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&staging)?;
+        let result = (|| -> Result<(), VolumeError> {
+            copy_sparse(&from, &replacement, size_bytes)?;
+            replacement.sync_all()?;
+            validate_owned_file(&replacement, Some(size_bytes))?;
+            ensure_current_file(&path, &current)?;
+            fs::rename(&staging, &path)?;
+            sync_directory(&self.root)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(staging);
+        }
+        result
     }
 
     fn delete(&self, volume_id: Uuid) -> Result<(), VolumeError> {
         let path = self.path(volume_id);
         let file = self.open_existing(&path, false, None)?;
-        let opened = file.metadata()?;
-        let current = fs::symlink_metadata(&path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                VolumeError::NotFound
-            } else {
-                VolumeError::Io(error)
-            }
-        })?;
-        if !current.file_type().is_file()
-            || current.dev() != opened.dev()
-            || current.ino() != opened.ino()
-        {
-            return Err(VolumeError::UnsafeObject);
-        }
+        lock_attachment(&file, false)?;
+        ensure_current_file(&path, &file)?;
         fs::remove_file(&path)?;
         sync_directory(&self.root)?;
         Ok(())
@@ -429,6 +525,8 @@ impl BlockVolumeProvider for LocalBlockProvider {
         let read_only = mode == AccessMode::ReadOnlyMany;
         let path = self.path(volume_id);
         let file = self.open_existing(&path, read_only, Some(size_bytes))?;
+        lock_attachment(&file, read_only)?;
+        ensure_current_file(&path, &file)?;
         Ok(PreparedBlockAttachment {
             volume_id,
             size_bytes,
@@ -438,6 +536,38 @@ impl BlockVolumeProvider for LocalBlockProvider {
             private_path: path,
         })
     }
+}
+
+fn ensure_current_file(path: &Path, file: &File) -> Result<(), VolumeError> {
+    let opened = file.metadata()?;
+    let current = fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            VolumeError::NotFound
+        } else {
+            VolumeError::Io(error)
+        }
+    })?;
+    if !current.file_type().is_file()
+        || current.dev() != opened.dev()
+        || current.ino() != opened.ino()
+    {
+        return Err(VolumeError::UnsafeObject);
+    }
+    Ok(())
+}
+
+// The lock follows the open file description passed to the VMM. A daemon
+// restart must not release an active writer's lease.
+fn lock_attachment(file: &File, read_only: bool) -> Result<(), VolumeError> {
+    let result = if read_only {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    result.map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => VolumeError::Busy,
+        std::fs::TryLockError::Error(error) => VolumeError::Io(error),
+    })
 }
 
 fn ensure_private_root(root: &Path) -> Result<(), VolumeError> {
@@ -549,7 +679,13 @@ fn copy_sparse(from: &File, to: &File, len: u64) -> io::Result<()> {
         }
         // SAFETY: as above.
         let hole = unsafe { libc::lseek(from.as_raw_fd(), data, libc::SEEK_HOLE) };
-        let hole = if hole < 0 { end } else { hole.min(end) };
+        if hole < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if hole <= data {
+            return Err(io::Error::other("invalid volume extent"));
+        }
+        let hole = hole.min(end);
         let mut offset = data;
         while offset < hole {
             let want =
@@ -557,7 +693,7 @@ fn copy_sparse(from: &File, to: &File, len: u64) -> io::Result<()> {
             let read =
                 std::os::unix::fs::FileExt::read_at(from, &mut buffer[..want], offset as u64)?;
             if read == 0 {
-                break;
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
             std::os::unix::fs::FileExt::write_all_at(to, &buffer[..read], offset as u64)?;
             offset += read as i64;
@@ -686,6 +822,43 @@ mod tests {
             .file_name()
             .to_string_lossy()
             .contains(".cloning")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn writer_descriptor_fences_delete_rollback_and_concurrent_attach() {
+        let root = test_root("rollback");
+        let size = MIN_BLOCK_VOLUME_BYTES;
+        let provider = LocalBlockProvider::open(&root, "a", size).unwrap();
+        let id = Uuid::new_v4();
+        let checkpoint = Uuid::new_v4();
+        provider.create(id, size).unwrap();
+        provider.clone_volume(id, checkpoint, size).unwrap();
+        let writer = provider
+            .prepare(id, size, AccessMode::ReadWriteOnce, 1)
+            .unwrap();
+        let mut inherited = writer.file.try_clone().unwrap();
+        drop(writer);
+        inherited.write_all(b"later").unwrap();
+        inherited.sync_all().unwrap();
+        assert!(matches!(
+            provider.clone_volume(id, Uuid::new_v4(), size),
+            Err(VolumeError::Busy)
+        ));
+        for mode in [AccessMode::ReadOnlyMany, AccessMode::ReadWriteOnce] {
+            assert!(matches!(
+                provider.prepare(id, size, mode, 1),
+                Err(VolumeError::Busy)
+            ));
+        }
+        assert!(matches!(provider.delete(id), Err(VolumeError::Busy)));
+        assert!(matches!(
+            provider.rollback(checkpoint, id, size),
+            Err(VolumeError::Busy)
+        ));
+        drop(inherited);
+        provider.rollback(checkpoint, id, size).unwrap();
+        assert_eq!(fs::read(provider.path(id)).unwrap(), vec![0; size as usize]);
         fs::remove_dir_all(root).unwrap();
     }
 
