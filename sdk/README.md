@@ -44,58 +44,123 @@ the release owners can create them.
 or from `TARIT_URL` and `TARIT_API_KEY`.
 
 ```python
-from tarit_sdk.sandbox import Sandbox, Stdout
+from tarit_sdk.sandbox import Sandbox
 
-with Sandbox.create(memory_mib=512, idle_timeout=300, egress=["pypi.org:443"]) as sbx:
-    sbx.files.write("/work/app.py", "print('hello')", parents=True)
-    result = sbx.run("python3 /work/app.py", check=True)   # CommandResult
-    print(result.stdout, result.exit_code, result.duration_ms)
-
-    for event in sbx.stream("pip install requests", timeout=300):
-        if isinstance(event, Stdout):
-            print(event.data, end="")
-
-    pid = sbx.spawn("python3 -m http.server 8000", log_path="/tmp/http.log")
-
-    clean = sbx.checkpoint("clean")          # snapshot; becomes the head
-    sbx.run("rm -rf /work")
-    sbx.rollback(clean)                      # same VM, state as of "clean"
-
-    children = sbx.fork_many(4)              # four copies of the running VM
-    results = [child.run("hostname") for child in children]
-    for child in children:
-        child.delete()
-
-    sbx.hibernate()                          # frees host memory and CPU
-    sbx.run("true")                          # any call wakes it
+with Sandbox.create(memory_mib=256, vcpus=1) as vm:
+    vm.files.write("/work/note", "original", parents=True)
+    print(vm.run("cat /work/note", check=True).stdout)
+    saved = vm.checkpoint("before-edit")
+    try:
+        vm.files.write("/work/note", "edited")
+        vm.rollback(saved)
+        with vm.fork() as child:
+            child.files.write("/work/note", "child")
+        vm.hibernate()
+        assert vm.files.read_text("/work/note") == "original"
+    finally:
+        vm.delete_checkpoint(saved)
 ```
 
 ```typescript
 import { Sandbox } from "@tarit/sdk";
 
-const sbx = await Sandbox.create({ memoryMib: 512, idleTimeoutSecs: 300, egress: ["registry.npmjs.org:443"] });
+const vm = await Sandbox.create({ memoryMib: 256, vcpus: 1 });
 try {
-  await sbx.files.write("/work/app.js", "console.log('hello')", { parents: true });
-  const result = await sbx.run("node /work/app.js", { check: true });
-  for await (const event of sbx.stream("npm install", { timeoutMs: 300_000 })) {
-    if (event.type === "stdout") process.stdout.write(event.data);
+  await vm.files.write("/work/note", "original", { parents: true });
+  console.log((await vm.run("cat /work/note", { check: true })).stdout);
+  const saved = await vm.checkpoint("before-edit");
+  try {
+    await vm.files.write("/work/note", "edited");
+    await vm.rollback(saved);
+    const child = await vm.fork();
+    try {
+      await child.files.write("/work/note", "child");
+    } finally {
+      await child.delete();
+    }
+    await vm.hibernate();
+    console.log(await vm.files.readText("/work/note")); // original
+  } finally {
+    await vm.deleteCheckpoint(saved);
   }
-  const clean = await sbx.checkpoint("clean");
-  await sbx.rollback(clean);
-  const children = await sbx.forkMany(4);
-  await Promise.all(children.map((child) => child.delete()));
 } finally {
-  await sbx.delete();
+  await vm.delete();
 }
 ```
+
+### Persistent disks
+
+Create a volume once. Deleting a VM detaches the disk. Another VM can mount it
+using the same volume ID. These examples delete the disk after checking the
+contents. Omit that last deletion to keep the data.
+
+```python
+from uuid import uuid4
+
+from tarit_sdk.sandbox import Sandbox, Volumes
+
+with Volumes() as disks:
+    disk = disks.create(f"work-{uuid4().hex[:8]}", size_bytes=64 * 1024**2)
+    try:
+        with Sandbox.create(memory_mib=256, volumes=[{
+            "volume_id": disk.id, "mode": "read_write", "mount_path": "/data", "format": "ext4"
+        }]) as writer:
+            writer.run("echo saved > /data/note && sync", check=True)
+        with Sandbox.create(memory_mib=256, volumes=[{
+            "volume_id": disk.id, "mode": "read_only", "mount_path": "/data"
+        }]) as reader:
+            print(reader.files.read_text("/data/note"))
+    finally:
+        disks.delete(disk.id)
+```
+
+```typescript
+import { Sandbox, Volumes } from "@tarit/sdk";
+
+const disks = new Volumes();
+const disk = await disks.create(`work-${crypto.randomUUID().slice(0, 8)}`, { sizeBytes: 64 * 1024 ** 2 });
+const mount = { volumeId: disk.id, mountPath: "/data" };
+try {
+  const writer = await Sandbox.create({
+    memoryMib: 256, volumes: [{ ...mount, mode: "read_write", format: "ext4" }],
+  });
+  try {
+    await writer.run("echo saved > /data/note && sync", { check: true });
+  } finally {
+    await writer.delete();
+  }
+  const reader = await Sandbox.create({
+    memoryMib: 256, volumes: [{ ...mount, mode: "read_only" }],
+  });
+  try {
+    console.log(await reader.files.readText("/data/note"));
+  } finally {
+    await reader.delete();
+  }
+} finally {
+  await disks.delete(disk.id);
+}
+```
+
+Use `format` only with a writable mount. It initializes a disk with no detected
+filesystem. For a raw block device omit the mount path and format. The guest
+needs the appropriate mount and filesystem tools. Deleting an attached disk
+returns HTTP 409. To clone a detached local volume, pass its ID as
+`source_volume_id` or `sourceVolumeId` and request the same size. Supply a
+stable `id` when retrying a create or clone. Use `AsyncVolumes` with
+`AsyncSandbox` in Python asyncio applications.
+
+### Sandbox methods
 
 | Python | TypeScript | Does |
 |---|---|---|
 | `Sandbox.create(...)` | `Sandbox.create({...})` | Start a VM. `idle_timeout` / `idleTimeoutSecs` hibernates it when unused; `egress` is what it may reach; `secrets` are added to its HTTPS requests. |
-| `Sandbox.connect(id)` | `Sandbox.connect(id)` | Attach to an existing VM. |
+| `Volumes().create / get / list / delete` | `new Volumes().create / get / list / delete` | Manage disks independently of VMs. Pass `volumes` to `Sandbox.create` to attach them. |
+| `Sandbox.connect(id)` | `Volumes().create / get / list / delete` | `new Volumes().create / get / list / delete` | Manage disks independently of VMs. Pass `volumes` to `Sandbox.create` to attach them. |
+| `Sandbox.connect(id)` | Attach to an existing VM. |
 | `Sandbox.restore(checkpoint)` | `Sandbox.restore(checkpoint)` | Start a new VM from a checkpoint. |
 | `run(cmd, env=, cwd=, stdin=, timeout=, check=)` | `run(cmd, {env, cwd, stdin, timeoutMs, check})` | Run and wait. A string runs under `sh -c`; a list is an exact argument vector. |
-| `stream(cmd, ...)` | `stream(cmd, {...})` | Run and iterate over output as it is produced. Leaving the loop kills the command. |
+| `stream(cmd, ...)` | `stream(cmd, {...})` | Run and iterate over output as it is produced. Close the stream to stop the command. In Python use `contextlib.closing` if you may break early. |
 | `start(cmd, log_path=)` | `start(cmd, {logPath})` | Start a command in the background and return a `Process`: `wait()`, `logs()`, `output()`, `kill(signal)`, `remove()`. The guest keeps its exit code and the newest 1 MiB of each output stream, through hibernation and into forks. |
 | `processes()`, `process(id)` | same | Background commands the guest keeps records of, and a handle to one by id. |
 | `spawn(cmd, log_path=)` | `spawn(cmd, {logPath})` | Start a long-lived process, return its pid. Its output goes only to `log_path`. |
@@ -115,7 +180,7 @@ try {
 | `labels()`, `set_labels({...})`, `Sandbox.find(labels)` | `labels()`, `setLabels({...})`, `Sandbox.find(labels)` | Labels to find sandboxes by; forks inherit them. |
 | `delete(checkpoint=)` | `delete({checkpoint})` | Stop and remove the VM; with `checkpoint`, keep a checkpoint and return it. |
 
-Behaviour worth knowing:
+### Deadlines and cleanup
 
 - A command that exits non-zero or times out is a result, not an error: read
   `ok`, `exit_code` and `timed_out`. `check=True` raises `CommandFailed`, which
@@ -137,6 +202,17 @@ Behaviour worth knowing:
 - Requests from `Sandbox` are not retried. Exec, files, idle policy,
   checkpoints, rollback, multi-fork and the resolved egress view are served by
   the node that runs the VM and are refused with 409 elsewhere.
+
+### Running the live sandbox tests
+
+On a disposable node with the current guest agent and a filesystem that supports
+reflinks, set `TARIT_URL` and `TARIT_API_KEY`. Run these from the repository root
+after installing the SDK dependencies.
+
+```sh
+uv run --project sdk/python python sdk/tests/python/sandbox_e2e.py
+sdk/typescript/node_modules/.bin/tsx sdk/tests/typescript/sandbox-e2e.ts
+```
 
 ## Python
 

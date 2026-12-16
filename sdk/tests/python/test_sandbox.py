@@ -14,6 +14,7 @@ from tarit_sdk.high_level import AsyncTaritClient, TaritApiError, TaritClient
 from tarit_sdk.sandbox import (
     AsyncSandbox,
     AsyncSecrets,
+    AsyncVolumes,
     CommandFailed,
     EventsTruncated,
     Exited,
@@ -23,6 +24,7 @@ from tarit_sdk.sandbox import (
     Started,
     Stderr,
     Stdout,
+    Volumes,
     follow_events,
 )
 
@@ -98,6 +100,68 @@ class Server:
 
 def json_response(status: int, body: object) -> Handler:
     return lambda _request: httpx.Response(status, json=body)
+
+
+def volume_server() -> Server:
+    disk = {
+        "id": str(CHILD_A),
+        "name": "work",
+        "size_bytes": 67108864,
+        "provider": "local_block",
+        "storage_class": "block",
+        "status": "available",
+        "generation": 1,
+        "revision": 1,
+        "created_at": NOW,
+        "updated_at": NOW,
+        "capabilities": {
+            "read_only_many": True,
+            "read_write_once": True,
+            "read_write_many": False,
+            "snapshots": False,
+            "clones": True,
+        },
+    }
+    return Server(
+        {
+            "POST /v1/volumes": json_response(200, disk),
+            "GET /v1/volumes": json_response(200, [disk]),
+            f"GET /v1/volumes/{CHILD_A}": json_response(200, disk),
+            f"DELETE /v1/volumes/{CHILD_A}": json_response(409, {"error": "attached"}),
+            "POST /v1/vms": json_response(201, vm()),
+            f"DELETE {VM}": lambda _request: httpx.Response(204),
+        }
+    )
+
+
+class VolumeTests(unittest.IsolatedAsyncioTestCase):
+    def test_clone_mount_and_busy_delete(self) -> None:
+        server = volume_server()
+        with server.client() as client, Volumes(client=client) as disks:
+            disk = disks.create("work", size_bytes=67108864, id=CHILD_A, source_volume_id=CHILD_B)
+            self.assertEqual(disks.list(), [disks.get(disk.id)])
+            self.assertEqual(server.bodies("POST", "/v1/volumes")[0]["source_volume_id"], str(CHILD_B))
+            with Sandbox.create(
+                client=client, volumes=[{"volume_id": disk.id, "mode": "read_only", "mount_path": "/data"}]
+            ):
+                with self.assertRaises(TaritApiError) as error:
+                    disks.delete(disk.id)
+                self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(
+            server.bodies("POST", "/v1/vms"),
+            [{"volumes": [{"volume_id": str(CHILD_A), "mode": "read_only", "mount_path": "/data"}]}],
+        )
+
+    async def test_async_mount_and_cleanup(self) -> None:
+        server = volume_server()
+        async with server.async_client() as client, AsyncVolumes(client=client) as disks:
+            disk = await disks.create("work", size_bytes=67108864, id=CHILD_A)
+            self.assertEqual(await disks.list(), [await disks.get(disk.id)])
+            async with await AsyncSandbox.create(client=client, volumes=[{"volume_id": disk.id, "mode": "read_write"}]):
+                self.assertEqual(
+                    server.bodies("POST", "/v1/vms")[0]["volumes"], [{"volume_id": str(CHILD_A), "mode": "read_write"}]
+                )
+            await disks.delete(CHILD_B)  # already absent
 
 
 class SandboxLifecycleTests(unittest.TestCase):

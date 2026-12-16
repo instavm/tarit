@@ -33,7 +33,7 @@ from collections import abc
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal, Self
+from typing import Any, Literal, NotRequired, Self, TypedDict
 from uuid import UUID
 
 import httpx
@@ -46,6 +46,11 @@ from .high_level import (
     TaritClient,
     _error_message,
 )
+from .models.create_volume_request import CreateVolumeRequest
+from .models.vm_volume_attachment_request_format import VmVolumeAttachmentRequestFormat
+from .models.vm_volume_attachment_request_mode import VmVolumeAttachmentRequestMode
+from .models.volume import Volume
+from .models.volume_provider import VolumeProvider
 
 URL_ENV = "TARIT_URL"
 API_KEY_ENV = "TARIT_API_KEY"
@@ -355,6 +360,15 @@ def _info(body: Mapping[str, Any]) -> SandboxInfo:
     )
 
 
+class VolumeMount(TypedDict):
+    """Attach a persistent disk. Omit mount_path for a raw block device."""
+
+    volume_id: UUID | str
+    mode: VmVolumeAttachmentRequestMode
+    mount_path: NotRequired[str]
+    format: NotRequired[VmVolumeAttachmentRequestFormat]
+
+
 def _create_body(
     *,
     memory_mib: int | None,
@@ -368,6 +382,7 @@ def _create_body(
     labels: Mapping[str, str] | None,
     record: bool,
     vm_id: UUID | str | None,
+    volumes: Sequence[VolumeMount] | None,
     options: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = dict(options or {})
@@ -391,6 +406,8 @@ def _create_body(
         body["labels"] = dict(labels)
     if record:
         body["record"] = True
+    if volumes is not None:
+        body["volumes"] = [{**item, "volume_id": str(item["volume_id"])} for item in volumes]
     if vm_id is not None:
         body["id"] = str(vm_id)
     return body
@@ -1010,6 +1027,7 @@ class Sandbox:
         env: Mapping[str, str] | None = None,
         labels: Mapping[str, str] | None = None,
         record: bool = False,
+        volumes: Sequence[VolumeMount] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: TaritClient | None = None,
@@ -1020,8 +1038,9 @@ class Sandbox:
 
         ``idle_timeout`` hibernates it after that many seconds without use; the next call wakes it.
         ``egress`` is what it may reach (``"pypi.org:443"``, ``"10.0.0.0/8"``, ``"1.1.1.1:53/udp"``);
-        without it a networked sandbox reaches nothing. ``options`` are further create fields,
-        such as ``volumes``, sent as given. ``secrets`` names secrets (see :class:`Secrets`) the
+        without it a networked sandbox reaches nothing. ``volumes`` attaches existing disks.
+        Set ``mount_path`` to mount one in the guest and ``format="ext4"`` to initialize an empty disk.
+        ``options`` passes additional create fields through to the server. ``secrets`` names secrets (see :class:`Secrets`) the
         server adds to the sandbox's HTTPS requests to their hosts; the sandbox never sees them.
         ``egress_exit`` is the node's named exit its traffic leaves from. ``env`` is given to
         every command and shell in it. ``labels`` let :meth:`find` find it again.
@@ -1041,6 +1060,7 @@ class Sandbox:
                 labels=labels,
                 record=record,
                 vm_id=id,
+                volumes=volumes,
                 options=options,
             )
             response = opened.raw.get_httpx_client().post("/v1/vms", json=body, timeout=LIFECYCLE_TIMEOUT)
@@ -1450,6 +1470,75 @@ class Sandbox:
         return f"{type(self).__name__}({str(self.id)!r})"
 
 
+def _volume_body(
+    name: str, size_bytes: int, provider: VolumeProvider, volume_id: UUID | str | None, source: UUID | str | None
+) -> dict[str, Any]:
+    request = CreateVolumeRequest(name=name, size_bytes=size_bytes, provider=provider)
+    if volume_id is not None:
+        request.id = UUID(str(volume_id))
+    if source is not None:
+        request.source_volume_id = UUID(str(source))
+    return request.to_dict()
+
+
+def _volume_list(response: httpx.Response) -> list[Volume]:
+    if response.status_code != 200:
+        raise _fail("list volumes", response)
+    items = response.json()
+    if not isinstance(items, list):
+        raise TaritApiError("list volumes", response.status_code, "response is not a JSON array")
+    return [Volume.from_dict(item) for item in items]
+
+
+class Volumes:
+    """Manage persistent disks independently of the sandboxes that attach them."""
+
+    def __init__(
+        self, *, client: TaritClient | None = None, base_url: str | None = None, api_key: str | None = None
+    ) -> None:
+        self.client, self._owns_client = Sandbox._open(client, base_url, api_key)
+
+    @property
+    def _http(self) -> httpx.Client:
+        return self.client.raw.get_httpx_client()
+
+    def create(
+        self,
+        name: str,
+        *,
+        size_bytes: int,
+        provider: VolumeProvider = "local_block",
+        id: UUID | str | None = None,
+        source_volume_id: UUID | str | None = None,
+    ) -> Volume:
+        """Create a disk or clone a detached disk. Reuse the same id to retry a create."""
+        body = _volume_body(name, size_bytes, provider, id, source_volume_id)
+        response = self._http.post("/v1/volumes", json=body, timeout=LIFECYCLE_TIMEOUT)
+        return Volume.from_dict(_object("create volume", response, 201, 200))
+
+    def get(self, volume_id: UUID | str) -> Volume:
+        response = self._http.get(f"/v1/volumes/{UUID(str(volume_id))}")
+        return Volume.from_dict(_object("get volume", response))
+
+    def list(self) -> list[Volume]:
+        return _volume_list(self._http.get("/v1/volumes"))
+
+    def delete(self, volume_id: UUID | str) -> None:
+        """Delete a detached volume and its data. A missing volume is already gone."""
+        response = self._http.delete(f"/v1/volumes/{UUID(str(volume_id))}", timeout=LIFECYCLE_TIMEOUT)
+        _empty("delete volume", response, 204, 404)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self.client.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+
 class Secrets:
     """The tenant's secrets for the egress proxy. Values are write-only.
 
@@ -1709,6 +1798,7 @@ class AsyncSandbox:
         env: Mapping[str, str] | None = None,
         labels: Mapping[str, str] | None = None,
         record: bool = False,
+        volumes: Sequence[VolumeMount] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
         client: AsyncTaritClient | None = None,
@@ -1729,6 +1819,7 @@ class AsyncSandbox:
                 labels=labels,
                 record=record,
                 vm_id=id,
+                volumes=volumes,
                 options=options,
             )
             http = opened.raw.get_async_httpx_client()
@@ -2046,6 +2137,55 @@ class AsyncSandbox:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({str(self.id)!r})"
+
+
+class AsyncVolumes:
+    """Manage persistent disks independently of the sandboxes that attach them."""
+
+    def __init__(
+        self, *, client: AsyncTaritClient | None = None, base_url: str | None = None, api_key: str | None = None
+    ) -> None:
+        self.client, self._owns_client = AsyncSandbox._open(client, base_url, api_key)
+
+    @property
+    def _http(self) -> httpx.AsyncClient:
+        return self.client.raw.get_async_httpx_client()
+
+    async def create(
+        self,
+        name: str,
+        *,
+        size_bytes: int,
+        provider: VolumeProvider = "local_block",
+        id: UUID | str | None = None,
+        source_volume_id: UUID | str | None = None,
+    ) -> Volume:
+        """Create a disk or clone a detached disk. Reuse the same id to retry a create."""
+        body = _volume_body(name, size_bytes, provider, id, source_volume_id)
+        response = await self._http.post("/v1/volumes", json=body, timeout=LIFECYCLE_TIMEOUT)
+        return Volume.from_dict(_object("create volume", response, 201, 200))
+
+    async def get(self, volume_id: UUID | str) -> Volume:
+        response = await self._http.get(f"/v1/volumes/{UUID(str(volume_id))}")
+        return Volume.from_dict(_object("get volume", response))
+
+    async def list(self) -> list[Volume]:
+        return _volume_list(await self._http.get("/v1/volumes"))
+
+    async def delete(self, volume_id: UUID | str) -> None:
+        """Delete a detached volume and its data. A missing volume is already gone."""
+        response = await self._http.delete(f"/v1/volumes/{UUID(str(volume_id))}", timeout=LIFECYCLE_TIMEOUT)
+        _empty("delete volume", response, 204, 404)
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self.client.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        await self.close()
 
 
 class AsyncSecrets:
