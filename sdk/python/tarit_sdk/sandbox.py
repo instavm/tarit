@@ -1489,6 +1489,8 @@ def _volume_body(
         request.source_image = source_image
     if source_vm_id is not None:
         request.source_vm_id = UUID(str(source_vm_id))
+    if volume_id is not None and source is not None and UUID(str(volume_id)) == UUID(str(source)):
+        raise ValueError("a clone needs an id other than its source's")
     if volume_id is not None:
         request.id = UUID(str(volume_id))
     if source is not None:

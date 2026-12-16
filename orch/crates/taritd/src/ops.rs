@@ -814,6 +814,17 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                 // Withdrawing ownership here made GET and DELETE answer 404
                 // everywhere while the owner still held the failed record.
                 claim_lifecycle_ownership(state, &record).await?;
+                // The dead VMM no longer reads its backing artifact. Release
+                // that reference (once: the binding row goes with it) so the
+                // cleanup below can retire the child's fork artifact.
+                if let Some(fleet) = state.fleet.as_ref() {
+                    fleet
+                        .release_vm_artifact_ref(&record)
+                        .await
+                        .map_err(|error| {
+                            cluster::fleet_error("release failed VM artifact reference", error)
+                        })?;
+                }
                 set_lifecycle_state(
                     state,
                     id,
@@ -8680,6 +8691,245 @@ mod tests {
             finish_terminal_transition(&state, id).await.unwrap();
         });
         assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
+    }
+
+    #[test]
+    fn a_failed_fork_child_retires_its_artifact_backed_fork_snapshot() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let socket_dir =
+            std::env::temp_dir().join(format!("tarit-failed-fork-child-{}", Uuid::new_v4()));
+        let (mut state, writes) = test_state_with_config(|config| {
+            config.host_id = format!("failed-fork-host-{}", Uuid::new_v4());
+            config.socket_dir = socket_dir.clone();
+        });
+        drop(writes);
+        let snapshots = socket_dir.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = format!("tenant-{}", Uuid::new_v4());
+        let now = Timestamp::now();
+        let child = VmRecord {
+            id: Uuid::new_v4(),
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            status: VmStatus::Running,
+            revision: 1,
+            startup_path: Some(VmStartupPath::SnapshotRestore),
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: "kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: true,
+            cmdline: "console=ttyS0".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        };
+        // The fork's private capture of an admitted-image source: leased to
+        // the child and backed by an immutable artifact the child restored from.
+        let snapshot_id = Uuid::new_v4();
+        let snapshot = tarit_store::SnapshotRecord {
+            snapshot_id,
+            path: snapshots
+                .join(format!("bundle-{snapshot_id}.ram"))
+                .display()
+                .to_string(),
+            overlay_path: None,
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            vm_id: Uuid::new_v4(),
+            ephemeral_owner_vm_id: Some(child.id),
+            memory_mib: Some(256),
+            vcpus: Some(1),
+            kernel_path: Some("kernel".into()),
+            rootfs_path: None,
+            rootfs_read_only: Some(true),
+            cmdline: Some("console=ttyS0".into()),
+            content_digest: Some("sha256:fork".into()),
+            size_bytes: Some(3),
+            created_at: now,
+        };
+        let artifact = ArtifactRecord {
+            artifact_id: snapshot_id,
+            owner_key: owner.clone(),
+            host_id: state.config.host_id.clone(),
+            storage_locator: snapshot.path.clone(),
+            kind: ArtifactKind::VmSnapshot,
+            status: ArtifactStatus::Available,
+            content_digest: "sha256:fork".into(),
+            size_bytes: 3,
+            immutable_image_digest: "sha256:image".into(),
+            agent_digest: "sha256:agent".into(),
+            boot_manifest_digest: "sha256:boot".into(),
+            parent_artifact_id: None,
+            source_vm_id: Some(snapshot.vm_id),
+            creation_revision: 1,
+            integrity_manifest_digest: "sha256:fork".into(),
+            chunk_size_bytes: 4096,
+            chunk_count: 1,
+            replication_state: ArtifactReplicationState::Ready,
+            reference_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        std::fs::write(&snapshot.path, b"ram").unwrap();
+        std::fs::set_permissions(&snapshot.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let store = state.store.lock().unwrap();
+            store.insert_vm(&child).unwrap();
+            store.insert_snapshot(&snapshot).unwrap();
+            store.insert_artifact(&artifact).unwrap();
+        }
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(child.id, child.clone());
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            state.fleet = Some(Arc::clone(&fleet));
+            fleet.upsert_snapshot(&snapshot).await.unwrap();
+            fleet.insert_artifact(&artifact).await.unwrap();
+            fleet
+                .acquire_vm_artifact_ref(&child, snapshot_id)
+                .await
+                .unwrap();
+            fleet.upsert_vm(&child).await.unwrap();
+
+            // The child's VMM dies unexpectedly.
+            start_terminal_transition(&state, child.id, VmStatus::Error, false).unwrap();
+            finish_terminal_transition(&state, child.id)
+                .await
+                .unwrap_or_else(|error| panic!("failed child cleanup: {error}"));
+            assert!(lifecycle_state(&state, child.id).unwrap().is_none());
+            // The failed VM stays visible and owned until DELETE...
+            assert_eq!(
+                fleet.get_vm(child.id).await.unwrap().status,
+                VmStatus::Error
+            );
+            // ...while its private fork snapshot is retired everywhere.
+            assert!(matches!(
+                fleet.get_artifact(&owner, snapshot_id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+            assert!(fleet
+                .get_snapshot_location(snapshot_id)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(!Path::new(&snapshot.path).exists());
+            assert!(state
+                .store
+                .lock()
+                .unwrap()
+                .list_ephemeral_snapshots_for_vm(child.id)
+                .unwrap()
+                .is_empty());
+
+            // DELETE of the failed VM withdraws its ownership.
+            start_terminal_transition(&state, child.id, VmStatus::Stopped, false).unwrap();
+            finish_terminal_transition(&state, child.id)
+                .await
+                .unwrap_or_else(|error| panic!("delete failed child: {error}"));
+            assert!(matches!(
+                fleet.get_vm(child.id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+
+            // A failed VM restored from a user snapshot that another VM also
+            // runs from releases only its own reference, once, across a
+            // retried failure transition and the later DELETE.
+            let durable_id = Uuid::new_v4();
+            let mut durable = snapshot.clone();
+            durable.snapshot_id = durable_id;
+            durable.path = snapshots
+                .join(format!("bundle-{durable_id}.ram"))
+                .display()
+                .to_string();
+            durable.ephemeral_owner_vm_id = None;
+            let mut durable_artifact = artifact.clone();
+            durable_artifact.artifact_id = durable_id;
+            durable_artifact.storage_locator = durable.path.clone();
+            fleet.upsert_snapshot(&durable).await.unwrap();
+            fleet.insert_artifact(&durable_artifact).await.unwrap();
+            let failed = VmRecord {
+                id: Uuid::new_v4(),
+                ..child.clone()
+            };
+            let other = VmRecord {
+                id: Uuid::new_v4(),
+                ..child.clone()
+            };
+            for vm in [&failed, &other] {
+                fleet.acquire_vm_artifact_ref(vm, durable_id).await.unwrap();
+            }
+            fleet.upsert_vm(&failed).await.unwrap();
+            state.store.lock().unwrap().insert_vm(&failed).unwrap();
+            state
+                .vm_cache
+                .write()
+                .unwrap()
+                .insert(failed.id, failed.clone());
+            let references = |artifact: ArtifactRecord| artifact.reference_count;
+            assert_eq!(
+                references(fleet.get_artifact(&owner, durable_id).await.unwrap()),
+                2
+            );
+            start_terminal_transition(&state, failed.id, VmStatus::Error, false).unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+            assert_eq!(
+                references(fleet.get_artifact(&owner, durable_id).await.unwrap()),
+                1
+            );
+            set_lifecycle_state(
+                &state,
+                failed.id,
+                LifecycleState::Terminal {
+                    record: vm_get(&state, failed.id).unwrap(),
+                    phase: TerminalPhase::PublishFailedOwnership,
+                },
+            )
+            .unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+            assert_eq!(
+                references(fleet.get_artifact(&owner, durable_id).await.unwrap()),
+                1
+            );
+            start_terminal_transition(&state, failed.id, VmStatus::Stopped, false).unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+            assert_eq!(
+                references(fleet.get_artifact(&owner, durable_id).await.unwrap()),
+                1
+            );
+            fleet.release_vm_artifact_ref(&other).await.unwrap();
+            fleet
+                .delete_snapshot_by_id(&owner, durable_id)
+                .await
+                .unwrap();
+            fleet
+                .delete_artifact_if_unreferenced(&owner, durable_id)
+                .await
+                .unwrap();
+        });
+        assert_eq!(vm_get(&state, child.id).unwrap().status, VmStatus::Stopped);
+        std::fs::remove_dir_all(&socket_dir).unwrap();
     }
 
     #[test]

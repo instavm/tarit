@@ -127,6 +127,16 @@ test("clone and mount a volume, propagate busy deletes and accept a missing disk
   await assert.rejects(disks.delete(".."), TypeError);
 });
 
+test("a volume clone of itself is refused before sending", async () => {
+  const fake = server({});
+  const disks = new Volumes(fake.options);
+  await assert.rejects(
+    disks.create("work", { sizeBytes: 67108864, id: childA, sourceVolumeId: childA.toUpperCase() }),
+    TypeError,
+  );
+  assert.equal(fake.requests.length, 0);
+});
+
 test("create sends only what was asked, with the API key", async () => {
   const fake = server({ "POST /v1/vms": () => json(201, vm()), [`DELETE ${vmPath}`]: () => new Response(null, { status: 204 }) });
   const sandbox = await Sandbox.create({

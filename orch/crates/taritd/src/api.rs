@@ -1971,6 +1971,12 @@ pub(crate) async fn create_volume(
     };
     let mut checkpoint_gate = None;
     let id = request.id.unwrap_or_else(Uuid::new_v4);
+    // The source's own row would answer as an already finished copy.
+    if request.source_volume_id == Some(id) {
+        return Err(
+            OrchError::BadRequest("a clone needs an id other than its source's".into()).into(),
+        );
+    }
     let source = match request.source_volume_id {
         Some(source_id) => {
             if source_id == id {
@@ -8241,6 +8247,55 @@ pub(crate) mod tests {
                 .get_volume("tenant-a", invalid_id),
             Err(tarit_store::StoreError::NotFound)
         ));
+    }
+
+    #[test]
+    fn a_volume_cannot_be_created_as_a_clone_of_itself() {
+        let state = test_state();
+        let app = router(state.clone());
+        let runtime = test_runtime();
+        let source = Uuid::new_v4();
+        let body = |id: Uuid, source_volume_id: Option<Uuid>| {
+            serde_json::json!({
+                "id": id,
+                "name": format!("workspace-{}", id.simple()),
+                "size_bytes": 4 * 1024 * 1024,
+                "provider": "local_block",
+                "source_volume_id": source_volume_id,
+            })
+        };
+        let post = |body: serde_json::Value| {
+            runtime.block_on(request_json(
+                app.clone(),
+                "POST",
+                "/v1/volumes",
+                "tenant-a-key",
+                body,
+            ))
+        };
+        assert_eq!(post(body(source, None)).status(), StatusCode::CREATED);
+
+        // Same name and size as the source, so only the id check stops it
+        // from replaying the source as its own "copy".
+        let itself = post(body(source, Some(source)));
+        let status = itself.status();
+        let error = runtime.block_on(response_json(itself));
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        let stored = state
+            .store
+            .lock()
+            .unwrap()
+            .get_volume("tenant-a", source)
+            .unwrap();
+        assert_eq!(stored.status, VolumeStatus::Available);
+
+        // A clone with its own id, and a replay of it, answer as before.
+        let clone = Uuid::new_v4();
+        let created = post(body(clone, Some(source)));
+        let created_status = created.status();
+        let created = runtime.block_on(response_json(created));
+        assert_eq!(created_status, StatusCode::CREATED, "{created}");
+        assert_eq!(post(body(clone, Some(source))).status(), StatusCode::OK);
     }
 
     #[test]
