@@ -184,8 +184,12 @@ pub(crate) enum TerminalPhase {
     PublishFailedOwnership,
     CommitCacheAndRelease,
     CommitCacheOnly,
+    /// A crash after which a process may still write the VM's disks: they
+    /// stay attached in both stores until DELETE.
+    CommitCacheKeepingDisks,
     ReleaseReservation,
     Complete,
+    CompleteKeepingDisks,
 }
 
 impl LifecycleState {

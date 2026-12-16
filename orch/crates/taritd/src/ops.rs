@@ -831,6 +831,10 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                 // Withdrawing ownership here made GET and DELETE answer 404
                 // everywhere while the owner still held the failed record.
                 claim_lifecycle_ownership(state, &record).await?;
+                // The launcher may die before the VMM child that holds the
+                // disks, and a cgroup removal can time out: release them only
+                // once no process can still write them, else leave them to DELETE.
+                let keep_disks = !state.supervisor.disk_writers_exited(id);
                 // The dead VMM no longer reads its backing artifact. Release
                 // that reference (once: the binding row goes with it) so the
                 // cleanup below can retire the child's fork artifact.
@@ -859,7 +863,7 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                     // hang off, and the row is kept, so this id has no other
                     // VM's bindings. `Complete` drops the SQLite copies. A
                     // failure keeps the phase for the reconciler's retry.
-                    if let Some(owner_key) = record.owner_key.as_deref() {
+                    if let (Some(owner_key), false) = (record.owner_key.as_deref(), keep_disks) {
                         unbind_failed_vm_volumes(state, fleet, owner_key, id)
                             .await
                             .map_err(|error| {
@@ -867,12 +871,19 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                             })?;
                     }
                 }
+                if keep_disks {
+                    tracing::warn!(vm = %id, "left a crashed VM's volume attachments for DELETE: a process may still write them");
+                }
                 set_lifecycle_state(
                     state,
                     id,
                     LifecycleState::Terminal {
                         record,
-                        phase: TerminalPhase::CommitCacheOnly,
+                        phase: if keep_disks {
+                            TerminalPhase::CommitCacheKeepingDisks
+                        } else {
+                            TerminalPhase::CommitCacheOnly
+                        },
                     },
                 )?;
             }
@@ -892,17 +903,23 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                     },
                 )?;
             }
-            TerminalPhase::CommitCacheAndRelease | TerminalPhase::CommitCacheOnly => {
+            TerminalPhase::CommitCacheAndRelease
+            | TerminalPhase::CommitCacheOnly
+            | TerminalPhase::CommitCacheKeepingDisks => {
                 commit_vm_record(state, record.clone())?;
                 set_lifecycle_state(
                     state,
                     id,
                     LifecycleState::Terminal {
                         record,
-                        phase: if phase == TerminalPhase::CommitCacheAndRelease {
-                            TerminalPhase::ReleaseReservation
-                        } else {
-                            TerminalPhase::Complete
+                        phase: match phase {
+                            TerminalPhase::CommitCacheAndRelease => {
+                                TerminalPhase::ReleaseReservation
+                            }
+                            TerminalPhase::CommitCacheKeepingDisks => {
+                                TerminalPhase::CompleteKeepingDisks
+                            }
+                            _ => TerminalPhase::Complete,
                         },
                     },
                 )?;
@@ -918,7 +935,7 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                     },
                 )?;
             }
-            TerminalPhase::Complete => {
+            TerminalPhase::Complete | TerminalPhase::CompleteKeepingDisks => {
                 // Every way a VM ends comes here, under the gates its path
                 // holds: its id may be used again, and the next VM with it
                 // must not start on this one's exit.
@@ -945,9 +962,11 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                         Ok(_) | Err(tarit_store::StoreError::NotFound) => {}
                         Err(error) => return Err(crate::api::store_err(error)),
                     }
-                    store
-                        .unbind_vm_volumes(owner_key, id)
-                        .map_err(crate::api::store_err)?;
+                    if phase == TerminalPhase::Complete {
+                        store
+                            .unbind_vm_volumes(owner_key, id)
+                            .map_err(crate::api::store_err)?;
+                    }
                 }
                 cleanup_ephemeral_snapshots_for_vm(state, id).await?;
                 state.supervisor.clear_runtime_stopped(id)?;
@@ -8938,6 +8957,219 @@ mod tests {
         });
         assert_eq!(vm_get(&state, child.id).unwrap().status, VmStatus::Stopped);
         std::fs::remove_dir_all(&socket_dir).unwrap();
+    }
+
+    /// How a crash scenario leaves the VM's exact cgroup.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CrashCgroup {
+        /// No exact cgroup; the VMM runs behind a PID-namespace launcher.
+        LauncherWithout,
+        /// An exact cgroup that teardown could not remove.
+        StillPresent,
+        /// An exact cgroup teardown removed: every process in it exited.
+        Removed,
+    }
+
+    /// Crash a VM holding a read-write disk, then DELETE it. Answers the
+    /// disk's attachment count in SQLite and, with PostgreSQL, the fleet,
+    /// right after the crash completes.
+    fn crash_a_vm_with_a_disk(cgroup: CrashCgroup) -> (u64, Option<u64>) {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // Under the working directory, whose ancestors a jail base accepts.
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/crash-disks-{}", Uuid::new_v4().simple()));
+        let (mut state, writes) = test_state_with_config(|config| {
+            config.host_id = format!("crash-disks-host-{}", Uuid::new_v4());
+            config.socket_dir = root.join("sockets");
+            if cgroup == CrashCgroup::LauncherWithout {
+                // A jail resolves the VMM binary, which must exist.
+                config.vmm_bin = std::env::current_exe().unwrap();
+                config.vm_jail = Some(crate::config::VmJailConfig {
+                    base_dir: root.join("jails"),
+                    uid_base: 20_000,
+                    gid_base: 30_000,
+                    id_count: 4,
+                    profile: crate::config::SUPPORTED_VM_JAIL_PROFILE.into(),
+                    seccomp: true,
+                    pid_namespace: true,
+                    network_namespace: true,
+                });
+            } else {
+                config.vm_cgroup_parent = Some(root.join("cgroups").display().to_string());
+            }
+        });
+        drop(writes);
+        let owner = format!("tenant-{}", Uuid::new_v4());
+        let now = Timestamp::now();
+        let failed = VmRecord {
+            id: Uuid::new_v4(),
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            status: VmStatus::Running,
+            revision: 1,
+            startup_path: None,
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: "kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: true,
+            cmdline: "console=ttyS0".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        };
+        if cgroup == CrashCgroup::StillPresent {
+            std::fs::create_dir_all(root.join("cgroups").join(format!("tarit-{}", failed.id)))
+                .unwrap();
+        }
+        let volume = tarit_types::VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: owner.clone(),
+            name: format!("data-{}", Uuid::new_v4()),
+            provider: "local_block".into(),
+            storage_class: tarit_types::VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: tarit_types::VolumeStatus::Available,
+            capabilities: tarit_types::VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: false,
+            },
+            host_id: Some(state.config.host_id.clone()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let writer = VmVolumeAttachmentRecord {
+            vm_id: failed.id,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: owner.clone(),
+            mode: VolumeAttachmentMode::ReadWrite,
+            volume_generation: volume.generation,
+            created_at: now,
+        };
+        {
+            let store = state.store.lock().unwrap();
+            store.insert_vm(&failed).unwrap();
+            store.insert_volume(&volume).unwrap();
+            store
+                .bind_vm_volumes(std::slice::from_ref(&writer))
+                .unwrap();
+        }
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(failed.id, failed.clone());
+        let sqlite = |state: &AppState| {
+            state
+                .store
+                .lock()
+                .unwrap()
+                .volume_attachment_count(&owner, volume.id)
+                .unwrap()
+        };
+        let counts = test_runtime().block_on(async {
+            let fleet = match &url {
+                Some(url) => {
+                    let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(url).await.unwrap());
+                    fleet.insert_volume(&volume).await.unwrap();
+                    fleet.upsert_vm(&failed).await.unwrap();
+                    fleet
+                        .bind_vm_volumes(std::slice::from_ref(&writer))
+                        .await
+                        .unwrap();
+                    state.fleet = Some(Arc::clone(&fleet));
+                    Some(fleet)
+                }
+                None => None,
+            };
+            // The VMM dies; the crash completes, nothing stays pending.
+            start_terminal_transition(&state, failed.id, VmStatus::Error, false).unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+            assert!(lifecycle_state(&state, failed.id).unwrap().is_none());
+            assert_eq!(vm_get(&state, failed.id).unwrap().status, VmStatus::Error);
+            let mut counts = (sqlite(&state), None);
+            if let Some(fleet) = &fleet {
+                counts.1 = Some(
+                    fleet
+                        .volume_attachment_count(&owner, volume.id)
+                        .await
+                        .unwrap(),
+                );
+            }
+            // DELETE works and releases the disk in both stores.
+            stop_local(&state, failed.id).await.unwrap();
+            assert_eq!(sqlite(&state), 0);
+            if let Some(fleet) = &fleet {
+                assert_eq!(
+                    fleet
+                        .volume_attachment_count(&owner, volume.id)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                fleet
+                    .begin_volume_delete(
+                        &owner,
+                        volume.id,
+                        tarit_types::VolumeStatus::Available,
+                        volume.revision,
+                        Timestamp::now(),
+                    )
+                    .await
+                    .unwrap();
+                fleet
+                    .delete_volume_metadata(&owner, volume.id, volume.revision + 1)
+                    .await
+                    .unwrap();
+            }
+            counts
+        });
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+        counts
+    }
+
+    #[test]
+    fn a_crash_behind_a_launcher_without_a_cgroup_leaves_the_disk_for_delete() {
+        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::LauncherWithout);
+        assert_eq!(sqlite, 1);
+        assert!(fleet.is_none_or(|count| count == 1));
+    }
+
+    #[test]
+    fn a_crash_whose_cgroup_is_still_present_leaves_the_disk_for_delete() {
+        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::StillPresent);
+        assert_eq!(sqlite, 1);
+        assert!(fleet.is_none_or(|count| count == 1));
+    }
+
+    #[test]
+    fn a_crash_whose_cgroup_is_gone_releases_the_disk_at_once() {
+        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::Removed);
+        assert_eq!(sqlite, 0);
+        assert!(fleet.is_none_or(|count| count == 0));
     }
 
     #[test]
