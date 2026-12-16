@@ -299,9 +299,14 @@ versions may contain breaking changes.
   the command had run, the request answered with an error (`500`, or `503`
   with `Retry-After`), so a client that retried ran the command again, and
   the command was neither metered nor audited. It now answers `200` with the
-  completed record, meters and audits it, logs the execution ID and counts
-  it in `taritd_execution_records_unsaved_total`; `GET /v1/executions/{id}`
-  may answer `404` for that ID. An exec that failed answers as before.
+  completed record, queues its usage and audit events, logs the execution ID
+  and counts it in `taritd_execution_records_unsaved_total`;
+  `GET /v1/executions/{id}` may answer `404` for that ID. Those events go
+  through the local store, so they can still be lost if it stays unwritable.
+  An exec that failed and a command that timed out answer as before. The
+  result is still lost, as a `504`, if the API request deadline passes while
+  the record is being saved (the write can take up to 5 seconds), as for a
+  command that ends just before the deadline.
 
 - A guest FLUSH no longer blocks a pause or snapshot. On a disk backed by
   an NBD device, a FLUSH writes every page the host has buffered for it to

@@ -1119,7 +1119,7 @@ Request:
 
 Response `200`: final `ExecutionRecord` with `status: "completed"` (result fields `exit_code`, `stdout`, `stderr`, `duration_ms` set) or `status: "failed"` (`error` set). A command that runs but exits non-zero is still `completed`; check `exit_code`. An exec that could not run at all (for example, guest agent unavailable) returns `200` with `status: "failed"`, not an HTTP error.
 
-A command that finished in the guest returns `200` with its completed record even if the server could not save that record (for example, the fleet store became unavailable while the command ran). The command is metered and audited as usual; the server logs the execution ID and counts it in `taritd_execution_records_unsaved_total`, and a later `GET /v1/executions/{id}` for that ID may return `404`.
+A command that exited in the guest returns `200` with its completed record even if the server could not save that record (for example, the fleet store became unavailable while the command ran). Its usage and audit events are queued as usual, through the local store, so they can still be lost if that store stays unwritable; the server logs the execution ID and counts it in `taritd_execution_records_unsaved_total`, and a later `GET /v1/executions/{id}` for that ID may return `404`. A command that timed out answers as before (`503` or `500`). If the API request deadline passes while the record is being saved (the write can take up to 5 seconds, so for example a command that ends just before the deadline), the request answers `504` and the result is lost.
 
 Status codes:
 
@@ -1132,7 +1132,7 @@ Status codes:
 | `404` | VM not found. |
 | `409` | VM is not running, or stayed busy with another operation for too long (`"code": "busy"`, see [Busy VM](#busy-vm)). |
 | `500` | Owner resolution, peer, or internal failure. |
-| `503` | The owner or the fleet store is unavailable; a fleet store outage includes `Retry-After` in seconds. Returned before the command starts, or after an exec that failed whose record could not be saved. A completed command is returned as `200` instead. |
+| `503` | The owner or the fleet store is unavailable; a fleet store outage includes `Retry-After` in seconds. Returned before the command starts, or after an exec that failed or a command that timed out whose record could not be saved. A command that exited in the guest is returned as `200` instead. |
 
 ### `POST /v1/execute_async`
 

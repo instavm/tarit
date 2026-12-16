@@ -81,9 +81,9 @@ def sync_detailed(
 
      Runs the command and returns the finished execution record in one request, no polling. The record is
     `completed` or `failed`; an exec that could not run at all is still a 200 with `status:"failed"` and
-    `error` set. A command that finished in the guest is returned as a 200 with its completed record
-    even if the server could not save that record; `GET /v1/executions/{id}` may then answer 404 for it.
-    User keys can execute only in their tenant's VMs.
+    `error` set. A command that exited in the guest is returned as a 200 with its completed record even
+    if the server could not save that record; `GET /v1/executions/{id}` may then answer 404 for it. A
+    command that timed out keeps the error. User keys can execute only in their tenant's VMs.
 
     Args:
         body (ExecuteRequest):
@@ -116,9 +116,9 @@ def sync(
 
      Runs the command and returns the finished execution record in one request, no polling. The record is
     `completed` or `failed`; an exec that could not run at all is still a 200 with `status:"failed"` and
-    `error` set. A command that finished in the guest is returned as a 200 with its completed record
-    even if the server could not save that record; `GET /v1/executions/{id}` may then answer 404 for it.
-    User keys can execute only in their tenant's VMs.
+    `error` set. A command that exited in the guest is returned as a 200 with its completed record even
+    if the server could not save that record; `GET /v1/executions/{id}` may then answer 404 for it. A
+    command that timed out keeps the error. User keys can execute only in their tenant's VMs.
 
     Args:
         body (ExecuteRequest):
@@ -146,9 +146,9 @@ async def asyncio_detailed(
 
      Runs the command and returns the finished execution record in one request, no polling. The record is
     `completed` or `failed`; an exec that could not run at all is still a 200 with `status:"failed"` and
-    `error` set. A command that finished in the guest is returned as a 200 with its completed record
-    even if the server could not save that record; `GET /v1/executions/{id}` may then answer 404 for it.
-    User keys can execute only in their tenant's VMs.
+    `error` set. A command that exited in the guest is returned as a 200 with its completed record even
+    if the server could not save that record; `GET /v1/executions/{id}` may then answer 404 for it. A
+    command that timed out keeps the error. User keys can execute only in their tenant's VMs.
 
     Args:
         body (ExecuteRequest):
@@ -179,9 +179,9 @@ async def asyncio(
 
      Runs the command and returns the finished execution record in one request, no polling. The record is
     `completed` or `failed`; an exec that could not run at all is still a 200 with `status:"failed"` and
-    `error` set. A command that finished in the guest is returned as a 200 with its completed record
-    even if the server could not save that record; `GET /v1/executions/{id}` may then answer 404 for it.
-    User keys can execute only in their tenant's VMs.
+    `error` set. A command that exited in the guest is returned as a 200 with its completed record even
+    if the server could not save that record; `GET /v1/executions/{id}` may then answer 404 for it. A
+    command that timed out keeps the error. User keys can execute only in their tenant's VMs.
 
     Args:
         body (ExecuteRequest):
