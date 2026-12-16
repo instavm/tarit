@@ -4903,6 +4903,23 @@ impl VmmSupervisor {
             .map(|parent| Path::new(parent).join(format!("tarit-{id}")))
     }
 
+    /// Whether every process that can hold this VM's disks is known to have
+    /// exited. Its exact cgroup holds them all and is removable only once
+    /// they have closed their files, so it must be gone. Without one, the
+    /// tracked process must be the VMM itself: a PID-namespace launcher's
+    /// death says nothing about the VMM child it leaves.
+    pub(crate) fn disk_writers_exited(&self, id: Uuid) -> bool {
+        match self.exact_vm_cgroup_path(id) {
+            Some(path) => std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            None => !self
+                .config
+                .vm_jail
+                .as_ref()
+                .is_some_and(|jail| jail.pid_namespace),
+        }
+    }
+
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire) || self.admission.is_closed()
     }

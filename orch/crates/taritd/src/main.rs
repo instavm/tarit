@@ -248,13 +248,16 @@ fn fence_unadoptable_vms(
                 "persist terminal status for startup-reconciled VM"
             },
         )?;
-        // A journaled death means this process, or the one before it, killed
-        // or reaped the VMM, so nothing reads its disks any more. Without one
-        // the VMM may still hold them; a resumable hibernation reads them.
-        if let (Some(_), None, Some(owner_key)) = (
+        // Release only on a death recorded for this runtime, whichever
+        // daemon recorded it after confirming the process exit: starting a
+        // runtime under this id first removes any earlier record. Its disks
+        // must also have no process left that can write them. Without both,
+        // or with a resumable hibernation, which reads them, they stay.
+        if let (Some(_), None, Some(owner_key), true) = (
             confirmed_end,
             recoverable_hibernation,
             vm.owner_key.as_deref(),
+            supervisor.disk_writers_exited(vm.id),
         ) {
             match store.unbind_vm_volumes(owner_key, vm.id) {
                 Ok(()) => released.push((owner_key.to_string(), vm.id)),
@@ -270,27 +273,12 @@ fn fence_unadoptable_vms(
 }
 
 /// Release in the fleet store the disks of a VM whose death startup
-/// confirmed, once this host's published row for that VM is the record
-/// SQLite holds. On any doubt or error the attachments stay, as before.
-async fn release_dead_vm_fleet_volumes(
-    fleet: &PostgresFleet,
-    vm: &tarit_types::VmRecord,
-    owner_key: &str,
-) {
-    match fleet.get_vm(vm.id).await {
-        Ok(row)
-            if row.host_id == vm.host_id
-                && row.revision == vm.revision
-                && row.status == VmStatus::Error
-                && row.owner_key.as_deref() == Some(owner_key) =>
-        {
-            if let Err(error) = fleet.unbind_vm_volumes(owner_key, vm.id).await {
-                tracing::warn!(vm = %vm.id, %error,
-                    "startup reconciliation kept a dead VM's fleet volume attachments");
-            }
-        }
-        result => tracing::warn!(vm = %vm.id, held = result.is_ok(),
-            "startup reconciliation kept fleet volume attachments of a VM it does not hold"),
+/// confirmed, only while the fleet row is this exact failed record. On any
+/// error the attachments stay, as before, for DELETE.
+async fn release_dead_vm_fleet_volumes(fleet: &PostgresFleet, vm: &tarit_types::VmRecord) {
+    if let Err(error) = fleet.unbind_failed_vm_volumes(vm).await {
+        tracing::warn!(vm = %vm.id, %error,
+            "startup reconciliation kept a dead VM's fleet volume attachments");
     }
 }
 
@@ -855,9 +843,9 @@ async fn run_server(
         }
         // Every failed VM above was just published by this host. Its disks
         // follow the SQLite release made when its death was confirmed.
-        for (owner_key, id) in &released_disks {
+        for (_, id) in &released_disks {
             if let Some(vm) = persisted_vms.iter().find(|vm| vm.id == *id) {
-                release_dead_vm_fleet_volumes(&fleet, vm, owner_key).await;
+                release_dead_vm_fleet_volumes(&fleet, vm).await;
             }
         }
         if !stale_hibernations.is_empty() {
@@ -2591,7 +2579,28 @@ mod tests {
     }
 
     fn unadoptable_vm() -> UnadoptableVm {
-        let root = std::env::temp_dir().join(format!("tarit-dead-{}", Uuid::new_v4().simple()));
+        unadoptable_vm_with(|_, _| {})
+    }
+
+    /// Jail configuration a PID-namespace launcher runs the VMM under.
+    fn pid_namespace_jail(root: &Path) -> config::VmJailConfig {
+        config::VmJailConfig {
+            base_dir: root.join("jails"),
+            uid_base: 20_000,
+            gid_base: 30_000,
+            id_count: 4,
+            profile: config::SUPPORTED_VM_JAIL_PROFILE.into(),
+            seccomp: true,
+            pid_namespace: true,
+            network_namespace: true,
+        }
+    }
+
+    fn unadoptable_vm_with(configure: impl FnOnce(&mut Config, &Path)) -> UnadoptableVm {
+        // Under the working directory, whose ancestors a jail base accepts.
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/dead-vm-{}", Uuid::new_v4().simple()));
         let mut config = test_config();
         config.host_id = format!("startup-host-{}", Uuid::new_v4());
         config.socket_dir = root.join("sockets");
@@ -2599,6 +2608,7 @@ mod tests {
         // /proc for its processes; a real file that runs no VMM for this id
         // leaves nothing to contain, as for a dead VM's leftovers.
         config.vmm_bin = std::env::current_exe().unwrap();
+        configure(&mut config, &root);
         let mut state = test_state();
         state.supervisor = Arc::new(VmmSupervisor::new(config.clone()));
         state.config = config.clone();
@@ -2717,11 +2727,12 @@ mod tests {
     }
 
     #[test]
-    fn startup_releases_the_disks_of_a_vm_whose_death_is_confirmed() {
+    fn startup_releases_disks_on_a_death_recorded_for_this_runtime() {
         let fixture = unadoptable_vm();
         on_runtime(async {
             let id = fixture.vm.id;
-            // The previous process confirmed the VMM dead before it crashed.
+            // The daemon before this one confirmed this runtime's exit and
+            // recorded it, then crashed before persisting the failed record.
             fixture.state.supervisor.record_runtime_stopped(id).unwrap();
 
             let (failed, released) = fixture.restart(&[]).await;
@@ -2787,7 +2798,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_keeps_the_disks_of_a_vm_without_a_confirmed_death() {
+    fn startup_keeps_disks_without_a_death_recorded_for_this_runtime() {
         let fixture = unadoptable_vm();
 
         let (failed, released) = on_runtime(fixture.restart(&[]));
@@ -2796,6 +2807,43 @@ mod tests {
         assert!(released.is_empty());
         assert_eq!(fixture.attachments(), 1);
         assert!(fixture.other_tenant_attached());
+    }
+
+    #[test]
+    fn startup_keeps_disks_while_a_pid_namespace_vmm_child_may_live() {
+        // The recorded death is the launcher's; with no exact cgroup nothing
+        // shows its VMM child has closed the disks.
+        let fixture = unadoptable_vm_with(|config, root| {
+            config.vm_jail = Some(pid_namespace_jail(root));
+        });
+        let id = fixture.vm.id;
+        fixture.state.supervisor.record_runtime_stopped(id).unwrap();
+
+        let (failed, released) = on_runtime(fixture.restart(&[]));
+
+        assert_eq!(failed.status, VmStatus::Error);
+        assert!(released.is_empty());
+        assert_eq!(fixture.attachments(), 1);
+    }
+
+    #[test]
+    fn startup_releases_disks_of_a_pid_namespace_vm_once_its_cgroup_is_gone() {
+        let fixture = unadoptable_vm_with(|config, root| {
+            config.vm_jail = Some(pid_namespace_jail(root));
+            config.vm_cgroup_parent = Some(root.join("cgroups").display().to_string());
+        });
+        let id = fixture.vm.id;
+        let cgroup = fixture.root.join("cgroups").join(format!("tarit-{id}"));
+        // Containment removes the empty exact cgroup, which only exits allow.
+        std::fs::create_dir_all(&cgroup).unwrap();
+        fixture.state.supervisor.record_runtime_stopped(id).unwrap();
+
+        let (failed, released) = on_runtime(fixture.restart(&[]));
+
+        assert!(!cgroup.exists());
+        assert_eq!(failed.status, VmStatus::Error);
+        assert_eq!(released, vec![(fixture.volume.owner_key.clone(), id)]);
+        assert_eq!(fixture.attachments(), 0);
     }
 
     #[test]
@@ -2886,9 +2934,9 @@ mod tests {
             let (failed, released) = fixture.restart(&[]).await;
             // Startup publishes the fenced record, then releases its disks.
             fleet.upsert_vm(&failed).await.unwrap();
-            for (owner_key, vm_id) in &released {
+            for (_, vm_id) in &released {
                 assert_eq!(*vm_id, id);
-                release_dead_vm_fleet_volumes(&fleet, &failed, owner_key).await;
+                release_dead_vm_fleet_volumes(&fleet, &failed).await;
             }
 
             assert_eq!(fleet.get_vm(id).await.unwrap().status, VmStatus::Error);
@@ -2911,7 +2959,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("replacement attach: {error}"));
             // Idempotent: a repeat finds nothing and leaves the new owner.
-            release_dead_vm_fleet_volumes(&fleet, &failed, &owner).await;
+            release_dead_vm_fleet_volumes(&fleet, &failed).await;
             assert_eq!(
                 fleet
                     .list_vm_volume_attachments(&owner, fixture.replacement.id)
@@ -2938,7 +2986,13 @@ mod tests {
             fleet.upsert_vm(&moved).await.unwrap();
             let mut local_copy = moved.clone();
             local_copy.host_id = fixture.state.config.host_id.clone();
-            release_dead_vm_fleet_volumes(&fleet, &local_copy, &other_owner).await;
+            release_dead_vm_fleet_volumes(&fleet, &local_copy).await;
+            // Nor does a copy of an earlier incarnation of that id.
+            let mut earlier = moved.clone();
+            earlier.created_at =
+                tarit_types::Timestamp::from_timestamp(moved.created_at.unix_timestamp() - 3600, 0)
+                    .unwrap();
+            release_dead_vm_fleet_volumes(&fleet, &earlier).await;
             assert_eq!(
                 fleet
                     .volume_attachment_count(&other_owner, moved_volume.id)

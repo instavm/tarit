@@ -2766,6 +2766,31 @@ impl PostgresFleet {
         Ok(())
     }
 
+    /// Release a failed VM's bindings only while its row is that exact
+    /// failed record (incarnation, host and revision), in one statement.
+    pub async fn unbind_failed_vm_volumes(&self, vm: &VmRecord) -> Result<u64, FleetError> {
+        let vm = normalize_vm_timestamps_for_postgres(vm);
+        let revision = i64::try_from(vm.revision)
+            .map_err(|_| FleetError::Config("VM revision exceeds PostgreSQL BIGINT".into()))?;
+        let client = self.pool.get().await?;
+        Ok(client
+            .execute(
+                "DELETE FROM fleet_vm_volume_attachments a USING fleet_vms v
+                 WHERE a.vm_id = $1 AND a.owner_key = $2 AND v.id = a.vm_id
+                   AND v.owner_key = $2 AND v.host_id = $3 AND v.created_at = $4
+                   AND v.revision = $5 AND v.status = $6",
+                &[
+                    &vm.id,
+                    &vm.owner_key,
+                    &vm.host_id,
+                    &vm.created_at,
+                    &revision,
+                    &VmStatus::Error.as_str(),
+                ],
+            )
+            .await?)
+    }
+
     /// Reserve a tenant quota slot before placement. The tenant-scoped advisory
     /// lock makes count+reserve atomic across all API nodes. Reservations expire
     /// automatically if a request is cancelled before it can release the slot.
