@@ -4243,76 +4243,6 @@ pub(crate) fn public_fork_snapshot_metrics(
     }
 }
 
-/// Forward a fork of several children to the worker that runs the source.
-/// The owner rebuilds the caller from signed peer headers that carry no VM
-/// limit, so this worker, which authenticated the caller, holds one quota
-/// reservation per child until the owner answers, as a forwarded create
-/// holds its VM id. The reservations are placeholders: the owner picks the
-/// children's ids.
-async fn fork_many_forwarded(
-    state: &AppState,
-    identity: &ApiIdentity,
-    target: cluster::PeerTarget,
-    source_id: Uuid,
-    count: u32,
-    body: ForkVmRequest,
-) -> Result<(StatusCode, Json<ForkVmResponse>), ApiError> {
-    // Authorize before admission, so a tenant at its limit cannot tell
-    // another tenant's VM from a missing one by the quota answer.
-    let peer = Arc::clone(&state.peer);
-    let lookup_target = target.clone();
-    let lookup_identity = identity.clone();
-    let source = tokio::task::spawn_blocking(move || {
-        peer.get_remote(&lookup_target, source_id, &lookup_identity)
-    })
-    .await
-    .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
-    ensure_vm_access(identity, &source)?;
-    ensure_vm_ancestry_owner(&identity.tenant, &source)?;
-    if source.status != VmStatus::Running {
-        return Err(OrchError::Conflict(format!(
-            "vm {source_id} must be running to be forked, but it is {}",
-            source.status.as_str()
-        ))
-        .into());
-    }
-    let mut reserved = Vec::new();
-    let mut admitted = Ok(());
-    if identity.max_vms.is_some() {
-        for _ in 0..count {
-            let slot = Uuid::new_v4();
-            match reserve_vm_quota(state, identity, slot).await {
-                Ok(true) => reserved.push(slot),
-                Ok(false) => {}
-                Err(error) => {
-                    admitted = Err(error);
-                    break;
-                }
-            }
-        }
-    }
-    let result = match admitted {
-        Ok(()) => {
-            let peer = Arc::clone(&state.peer);
-            let identity = identity.clone();
-            tokio::task::spawn_blocking(move || {
-                peer.fork_many_remote(&target, source_id, &identity, &body)
-            })
-            .await
-            .map_err(|e| OrchError::Internal(format!("join: {e}")))
-            .and_then(|reply| reply)
-        }
-        Err(error) => Err(error),
-    };
-    for slot in reserved {
-        if let Err(error) = release_vm_quota(state, identity, slot).await {
-            tracing::warn!(tenant = %identity.tenant, %error,
-                "failed to release forwarded fork quota reservation; TTL cleanup will retry implicitly");
-        }
-    }
-    Ok((StatusCode::CREATED, Json(result?)))
-}
-
 async fn fork_vm(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
@@ -4340,8 +4270,13 @@ async fn fork_vm(
         // record is read or quota is held, as before forwarding existed.
         if let Owner::Remote(target) = cluster::resolve_owner(&state, source_id).await? {
             if target.serves_sandbox_routes {
-                return fork_many_forwarded(&state, &identity, target, source_id, count, body)
-                    .await;
+                let peer = Arc::clone(&state.peer);
+                let reply = tokio::task::spawn_blocking(move || {
+                    peer.fork_many_remote(&target, source_id, &identity, &body)
+                })
+                .await
+                .map_err(|e| OrchError::Internal(format!("join: {e}")))??;
+                return Ok((StatusCode::CREATED, Json(reply)));
             }
         }
         return crate::checkpoints::fork_many(
@@ -6264,6 +6199,423 @@ pub(crate) mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
+    /// Stands in front of a real owner's peer router. With `detach` set it
+    /// answers a multi-fork at once with 502 and passes it on to the owner
+    /// only when `go` is notified: a connection lost after the owner accepted
+    /// the request.
+    #[derive(Default)]
+    struct OwnerDoor {
+        detach: std::sync::atomic::AtomicBool,
+        go: tokio::sync::Notify,
+        detached: Mutex<Option<tokio::task::JoinHandle<Response>>>,
+    }
+
+    /// One tenant whose running VM is on `owner`, a worker the caller reaches
+    /// through `front`. Both workers share the fleet and its quota table, and
+    /// have the same API keys: `<tenant>-key-<n>` with VM limit n, n = 1..=4.
+    /// The front also has `<tenant>-key-5`, which the owner does not.
+    struct ForwardedForkFleet {
+        front: AppState,
+        owner: AppState,
+        fleet: Arc<tarit_fleet::PostgresFleet>,
+        tenant: String,
+        source: VmRecord,
+        foreign: VmRecord,
+        target: cluster::PeerTarget,
+        door: Arc<OwnerDoor>,
+        hosts: Vec<tarit_store::HostRecord>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    const VOLUME_ATTACHMENTS_TABLE: &str = "fleet_vm_volume_attachments";
+
+    impl ForwardedForkFleet {
+        /// The two workers. Built outside the test's runtime, which must not
+        /// drop the peer HTTP client; the test keeps them until it ends.
+        fn states() -> (AppState, AppState) {
+            let tenant = format!("fq-{}", Uuid::new_v4().simple());
+            let other = format!("{tenant}-other");
+            let keys = |limits: std::ops::RangeInclusive<usize>| {
+                let mut entries: Vec<_> = limits
+                    .map(|n| {
+                        (
+                            format!("{tenant}-key-{n}"),
+                            tenant.clone(),
+                            ApiRole::User,
+                            n,
+                        )
+                    })
+                    .collect();
+                entries.push((format!("{other}-key"), other.clone(), ApiRole::User, 4));
+                ApiKeyRegistry::from_plaintext_entries(entries).unwrap()
+            };
+            let mut front = test_state();
+            front.config.host_id = format!("fq-front-{}", Uuid::new_v4());
+            front.config.host_session_id = Uuid::new_v4();
+            front.config.api_keys = keys(1..=5);
+            front.peer = Arc::new(
+                PeerClient::new_for_host(
+                    "peer-secret".into(),
+                    true,
+                    front.config.host_id.clone(),
+                    front.config.host_session_id,
+                    None,
+                )
+                .unwrap(),
+            );
+            let mut owner = test_state();
+            owner.config.host_id = format!("fq-owner-{}", Uuid::new_v4());
+            owner.config.host_session_id = Uuid::new_v4();
+            owner.config.api_keys = keys(1..=4);
+            insert_vm(&owner, Uuid::new_v4(), &tenant, VmStatus::Running);
+            insert_vm(&owner, Uuid::new_v4(), &other, VmStatus::Running);
+            (front, owner)
+        }
+
+        async fn start(url: &str, (mut front, mut owner): (AppState, AppState)) -> Self {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
+            owner.fleet = Some(Arc::clone(&fleet));
+            let vms = owner.store.lock().unwrap().list_vms().unwrap();
+            let source = vms
+                .iter()
+                .find(|vm| !vm.owner_key.as_deref().unwrap().ends_with("-other"))
+                .unwrap()
+                .clone();
+            let foreign = vms.iter().find(|vm| vm.id != source.id).unwrap().clone();
+            let tenant = source.owner_key.clone().unwrap();
+
+            let door = Arc::new(OwnerDoor::default());
+            let app =
+                crate::internal::internal_router(owner.clone()).layer(axum::middleware::from_fn({
+                    let door = Arc::clone(&door);
+                    move |request: Request<Body>, next: axum::middleware::Next| {
+                        let door = Arc::clone(&door);
+                        async move {
+                            if !door.detach.load(Ordering::SeqCst)
+                                || !request.uri().path().ends_with("/fork-many")
+                            {
+                                return next.run(request).await;
+                            }
+                            let later = Arc::clone(&door);
+                            let handle = tokio::spawn(async move {
+                                later.go.notified().await;
+                                next.run(request).await
+                            });
+                            *door.detached.lock().unwrap() = Some(handle);
+                            StatusCode::BAD_GATEWAY.into_response()
+                        }
+                    }
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let hosts = vec![
+                tarit_fleet::host_record_from_capacity(
+                    &owner.config.host_id,
+                    owner.config.host_session_id,
+                    None,
+                    Some(format!("http://{address}")),
+                    0,
+                    1,
+                    256,
+                ),
+                // The owner authenticates the front's peer requests against
+                // the registry. Nothing is placed on it: it has no room.
+                tarit_fleet::host_record_from_capacity(
+                    &front.config.host_id,
+                    front.config.host_session_id,
+                    None,
+                    Some("http://127.0.0.1:9".into()),
+                    0,
+                    0,
+                    0,
+                ),
+            ];
+            for host in &hosts {
+                fleet.upsert_host(host).await.unwrap();
+            }
+            fleet.upsert_vm(&source).await.unwrap();
+            fleet.upsert_vm(&foreign).await.unwrap();
+            let target = cluster::PeerTarget {
+                host_id: owner.config.host_id.clone(),
+                boot_session_id: owner.config.host_session_id,
+                rpc_addr: format!("http://{address}"),
+                serves_sandbox_routes: true,
+            };
+            Self {
+                front,
+                owner,
+                fleet,
+                tenant,
+                source,
+                foreign,
+                target,
+                door,
+                hosts,
+                server,
+            }
+        }
+
+        fn identity(&self, key: usize) -> ApiIdentity {
+            self.front
+                .config
+                .api_keys
+                .resolve(&format!("{}-key-{key}", self.tenant))
+                .unwrap()
+        }
+
+        /// A multi-fork sent to the front, which forwards it to the owner.
+        async fn fork(&self, key: usize, id: Uuid) -> Result<StatusCode, (StatusCode, String)> {
+            match fork_vm(
+                State(self.front.clone()),
+                Extension(self.identity(key)),
+                Path(id),
+                Json(two_children()),
+            )
+            .await
+            {
+                Ok((status, _)) => Ok(status),
+                Err(error) => Err(snapshot_error_response(error).await),
+            }
+        }
+
+        /// VMs and quota reservations the tenant holds across the fleet.
+        async fn held(&self) -> i64 {
+            let active = self
+                .fleet
+                .count_active_vms_for_owner(&self.tenant)
+                .await
+                .unwrap();
+            let reserved = self
+                .fleet
+                .count_vm_reservations_for_test(&self.tenant)
+                .await
+                .unwrap();
+            i64::try_from(active).unwrap() + reserved
+        }
+
+        /// Wait until a request waits on the locked volume-attachment table,
+        /// or `done` says it ended.
+        async fn wait_at_volume_check(&self, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done()
+                && self
+                    .fleet
+                    .table_lock_waiters_for_test(VOLUME_ATTACHMENTS_TABLE)
+                    .await
+                    .unwrap()
+                    == 0
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "the owner never reached its volume check"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        async fn finish(mut self) {
+            self.fleet.delete_vm(&self.source).await.unwrap();
+            self.fleet.delete_vm(&self.foreign).await.unwrap();
+            for host in &mut self.hosts {
+                host.healthy = false;
+                self.fleet.upsert_host(host).await.unwrap();
+            }
+            self.server.abort();
+        }
+    }
+
+    fn two_children() -> ForkVmRequest {
+        ForkVmRequest {
+            id: None,
+            count: Some(2),
+            keep_snapshot: false,
+        }
+    }
+
+    fn postgres_test_url() -> Option<String> {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        url
+    }
+
+    #[test]
+    fn a_forwarded_multi_fork_is_counted_once() {
+        // Limit 4, one VM, two children: while the owner holds the children's
+        // reservations, the tenant has room for one more VM.
+        let Some(url) = postgres_test_url() else {
+            return;
+        };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let states = ForwardedForkFleet::states();
+        test_runtime().block_on(async {
+            let fleet = Arc::new(ForwardedForkFleet::start(&url, states.clone()).await);
+            // Stop the owner after it reserved the children: its next step,
+            // the source's volume check, reads the locked table.
+            let release = fleet
+                .fleet
+                .lock_table_for_test(VOLUME_ATTACHMENTS_TABLE)
+                .await
+                .unwrap();
+            let fork = tokio::spawn({
+                let fleet = Arc::clone(&fleet);
+                async move { fleet.fork(4, fleet.source.id).await }
+            });
+            fleet.wait_at_volume_check(|| fork.is_finished()).await;
+            assert_eq!(fleet.held().await, 3, "the children were counted twice");
+            let create = Uuid::new_v4();
+            assert!(
+                reserve_vm_quota(&fleet.front, &fleet.identity(4), create)
+                    .await
+                    .unwrap(),
+                "a concurrent create was refused although the tenant had room"
+            );
+            release_vm_quota(&fleet.front, &fleet.identity(4), create)
+                .await
+                .unwrap();
+            drop(release);
+            // The fork was admitted; it fails later only because no VMM runs
+            // in this test, and then holds nothing.
+            let (status, body) = fork.await.unwrap().expect_err("no VMM runs here");
+            assert!(
+                !body.contains("quota"),
+                "the owner refused room the tenant had: {status} {body}"
+            );
+            assert_eq!(fleet.held().await, 1);
+            Arc::into_inner(fleet).unwrap().finish().await;
+        });
+    }
+
+    #[test]
+    fn the_owner_refuses_a_forwarded_multi_fork_past_the_callers_limit() {
+        let Some(url) = postgres_test_url() else {
+            return;
+        };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let states = ForwardedForkFleet::states();
+        test_runtime().block_on(async {
+            let fleet = ForwardedForkFleet::start(&url, states.clone()).await;
+            let source = fleet.source.id;
+            // Limit 2, one VM, two children. What the owner answers to the
+            // same request sent to it directly:
+            let owner_identity = fleet
+                .owner
+                .config
+                .api_keys
+                .resolve(&format!("{}-key-2", fleet.tenant))
+                .unwrap();
+            let direct = snapshot_error_response(
+                fork_vm(
+                    State(fleet.owner.clone()),
+                    Extension(owner_identity),
+                    Path(source),
+                    Json(two_children()),
+                )
+                .await
+                .map(|_| ())
+                .expect_err("a multi-fork past the VM limit must be refused"),
+            )
+            .await;
+            let refusal = format!("tenant {} VM quota exceeded: max_vms 2", fleet.tenant);
+            assert_eq!(direct.0, StatusCode::FORBIDDEN);
+            assert!(direct.1.contains(&refusal), "{}", direct.1);
+            // Through another worker: the same status and the owner's own
+            // words, inside the text every forwarded error carries.
+            let same_refusal = |(status, body): (StatusCode, String)| {
+                assert_eq!(status, direct.0, "{body}");
+                assert!(body.contains(&refusal), "{body}");
+            };
+            same_refusal(fleet.fork(2, source).await.unwrap_err());
+            // The owner itself refuses, whoever forwards: the forwarding
+            // worker may hold nothing for it.
+            let peer = Arc::clone(&fleet.front.peer);
+            let target = fleet.target.clone();
+            let identity = fleet.identity(2);
+            let owner_answer = tokio::task::spawn_blocking(move || {
+                peer.fork_many_remote(&target, source, &identity, &two_children())
+            })
+            .await
+            .unwrap()
+            .map(|_| ())
+            .expect_err("the owner must refuse a multi-fork past the caller's limit");
+            same_refusal(snapshot_error_response(ApiError::from(owner_answer)).await);
+            assert_eq!(fleet.held().await, 1, "a refused fork left something");
+
+            // A key the owner does not have is not treated as unlimited.
+            let (status, body) = fleet.fork(5, source).await.unwrap_err();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(fleet.held().await, 1);
+
+            // Another tenant's VM answers the same at the limit and below it.
+            let at_limit = fleet.fork(1, fleet.foreign.id).await.unwrap_err();
+            assert_eq!(at_limit.0, StatusCode::FORBIDDEN);
+            assert_eq!(fleet.fork(3, fleet.foreign.id).await, Err(at_limit));
+            assert_eq!(fleet.held().await, 1);
+            fleet.finish().await;
+        });
+    }
+
+    #[test]
+    fn a_forwarded_multi_fork_keeps_the_limit_when_the_caller_loses_the_owner() {
+        // Limit 3, one VM, two children. The forwarding worker loses the
+        // connection after the owner accepted, and two creates take the room
+        // while the owner has not reserved yet.
+        let Some(url) = postgres_test_url() else {
+            return;
+        };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let states = ForwardedForkFleet::states();
+        test_runtime().block_on(async {
+            let fleet = ForwardedForkFleet::start(&url, states.clone()).await;
+            fleet.door.detach.store(true, Ordering::SeqCst);
+            let lost = fleet.fork(3, fleet.source.id).await;
+            assert!(lost.is_err(), "the caller lost the owner: {lost:?}");
+            let creates = [Uuid::new_v4(), Uuid::new_v4()];
+            for create in creates {
+                assert!(reserve_vm_quota(&fleet.front, &fleet.identity(3), create)
+                    .await
+                    .unwrap());
+            }
+            let release = fleet
+                .fleet
+                .lock_table_for_test(VOLUME_ATTACHMENTS_TABLE)
+                .await
+                .unwrap();
+            let owner = fleet.door.detached.lock().unwrap().take().unwrap();
+            fleet.door.go.notify_one();
+            fleet.wait_at_volume_check(|| owner.is_finished()).await;
+            assert!(
+                fleet.held().await <= 3,
+                "the tenant holds {} VMs against a limit of 3",
+                fleet.held().await
+            );
+            drop(release);
+            let response = owner.await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            for create in creates {
+                release_vm_quota(&fleet.front, &fleet.identity(3), create)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(fleet.held().await, 1);
+            fleet.finish().await;
+        });
+    }
+
     #[test]
     fn admin_snapshot_list_and_delete_are_scoped_to_its_own_tenant() {
         // Owner decision 2026-11-13: an admin key sees and deletes only its
@@ -6463,180 +6815,6 @@ pub(crate) mod tests {
                 host.healthy = false;
                 fleet.upsert_host(&host).await.unwrap();
             }
-            server.abort();
-        });
-    }
-
-    #[test]
-    fn forwarded_multi_fork_counts_against_the_callers_vm_quota() {
-        // The owner rebuilds a forwarded caller from the signed peer headers,
-        // which carry no VM limit. The worker that authenticated the caller
-        // must therefore hold the children's quota before it forwards.
-        let url = std::env::var("TARIT_TEST_DATABASE_URL")
-            .ok()
-            .filter(|url| !url.is_empty());
-        assert!(
-            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
-            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
-        );
-        let Some(url) = url else { return };
-        let _guard = API_POSTGRES_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut front = test_state();
-        let tenant = format!("quota-{}", Uuid::new_v4().simple());
-        let mut identity = ApiIdentity {
-            tenant: tenant.clone(),
-            role: ApiRole::User,
-            max_vms: Some(1),
-            api_key_id: "quota-key".into(),
-        };
-        let local_id = Uuid::new_v4();
-        insert_vm(&front, local_id, &tenant, VmStatus::Running);
-        let local_vm = front.store.lock().unwrap().get_vm(local_id).unwrap();
-        let remote_id = Uuid::new_v4();
-        let mut remote_vm = local_vm.clone();
-        remote_vm.id = remote_id;
-        remote_vm.host_id = format!("quota-owner-{}", Uuid::new_v4());
-        test_runtime().block_on(async {
-            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
-            front.fleet = Some(Arc::clone(&fleet));
-            let fork = |state: AppState, identity: ApiIdentity, id: Uuid, body: ForkVmRequest| async move {
-                fork_vm(State(state), Extension(identity), Path(id), Json(body)).await
-            };
-            let bodies = [
-                ForkVmRequest {
-                    id: None,
-                    count: Some(2),
-                    keep_snapshot: false,
-                },
-                ForkVmRequest {
-                    id: None,
-                    count: None,
-                    keep_snapshot: true,
-                },
-            ];
-
-            // What a multi-fork at the limit answers on the worker that runs
-            // the source.
-            fleet.upsert_vm(&local_vm).await.unwrap();
-            let mut direct = Vec::new();
-            for body in &bodies {
-                let error = fork(front.clone(), identity.clone(), local_id, body.clone())
-                    .await
-                    .expect_err("a multi-fork past the VM limit must be refused");
-                direct.push(snapshot_error_response(error).await);
-            }
-            assert!(direct
-                .iter()
-                .all(|(status, _)| *status == StatusCode::FORBIDDEN));
-            fleet.delete_vm(&local_vm).await.unwrap();
-
-            // The same tenant, now with its one VM on another worker.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let forks = Arc::new(AtomicUsize::new(0));
-            let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut source = serde_json::to_value(&remote_vm).unwrap();
-            source["owner_key"] = serde_json::json!(tenant);
-            let foreign_id = Uuid::new_v4();
-            let mut foreign_vm = remote_vm.clone();
-            foreign_vm.id = foreign_id;
-            foreign_vm.owner_key = Some("another-tenant".into());
-            let mut foreign = serde_json::to_value(&foreign_vm).unwrap();
-            foreign["owner_key"] = serde_json::json!("another-tenant");
-            let reply = {
-                let child = PublicVmRecord::from(remote_vm.clone());
-                ForkVmResponse {
-                    source_vm_id: remote_id,
-                    vm: child.clone(),
-                    vms: vec![child],
-                    snapshot_id: None,
-                    metrics: None,
-                }
-            };
-            let peer = Router::new()
-                .route(
-                    "/internal/v1/vms/{id}",
-                    get(move |Path(id): Path<Uuid>| async move {
-                        Json(if id == foreign_id { foreign } else { source })
-                    }),
-                )
-                .route(
-                    "/internal/sandbox/v1/vms/{id}/fork-many",
-                    post({
-                        let forks = Arc::clone(&forks);
-                        let fail = Arc::clone(&fail);
-                        move || async move {
-                            forks.fetch_add(1, Ordering::SeqCst);
-                            if fail.load(Ordering::SeqCst) {
-                                (StatusCode::INTERNAL_SERVER_ERROR, "owner failed").into_response()
-                            } else {
-                                (StatusCode::CREATED, Json(reply)).into_response()
-                            }
-                        }
-                    }),
-                );
-            let server = tokio::spawn(async move {
-                axum::serve(listener, peer).await.unwrap();
-            });
-            let mut host = tarit_fleet::host_record_from_capacity(
-                &remote_vm.host_id,
-                Uuid::new_v4(),
-                None,
-                Some(format!("http://{addr}")),
-                0,
-                1,
-                256,
-            );
-            fleet.upsert_host(&host).await.unwrap();
-            fleet.upsert_vm(&remote_vm).await.unwrap();
-            fleet.upsert_vm(&foreign_vm).await.unwrap();
-            for (body, expected) in bodies.iter().zip(&direct) {
-                let response = fork(front.clone(), identity.clone(), remote_id, body.clone()).await;
-                let forwarded = match response {
-                    Ok((status, _)) => panic!(
-                        "a multi-fork through another worker exceeded the VM limit: {status}"
-                    ),
-                    Err(error) => snapshot_error_response(error).await,
-                };
-                assert_eq!(&forwarded, expected);
-            }
-            assert_eq!(forks.load(Ordering::SeqCst), 0, "reached the owner");
-            // The limit is checked after authorization: another tenant's VM
-            // answers the same at the limit as below it.
-            let mut foreign_answers = Vec::new();
-            for max_vms in [Some(1), Some(3)] {
-                let mut caller = identity.clone();
-                caller.max_vms = max_vms;
-                let error = fork(front.clone(), caller, foreign_id, bodies[0].clone())
-                    .await
-                    .expect_err("another tenant's VM cannot be forked");
-                foreign_answers.push(snapshot_error_response(error).await);
-            }
-            assert_eq!(foreign_answers[0].0, StatusCode::FORBIDDEN);
-            assert_eq!(foreign_answers[0], foreign_answers[1]);
-            assert_eq!(forks.load(Ordering::SeqCst), 0, "reached the owner");
-
-            // Under the limit the request is forwarded, and the worker's
-            // reservations end with it, whether the owner succeeds or fails.
-            identity.max_vms = Some(3);
-            for fails in [false, true] {
-                fail.store(fails, Ordering::SeqCst);
-                let response = fork(front.clone(), identity.clone(), remote_id, bodies[0].clone()).await;
-                assert_eq!(response.is_ok(), !fails);
-                let probe = Uuid::new_v4();
-                let mut tight = identity.clone();
-                tight.max_vms = Some(2);
-                assert!(reserve_vm_quota(&front, &tight, probe).await.unwrap());
-                release_vm_quota(&front, &tight, probe).await.unwrap();
-            }
-            assert_eq!(forks.load(Ordering::SeqCst), 2);
-
-            fleet.delete_vm(&remote_vm).await.unwrap();
-            fleet.delete_vm(&foreign_vm).await.unwrap();
-            host.healthy = false;
-            fleet.upsert_host(&host).await.unwrap();
             server.abort();
         });
     }
