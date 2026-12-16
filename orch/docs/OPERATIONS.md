@@ -174,6 +174,16 @@ node, it skips v0.2.0 nodes for a create that boots from a disk (`mount_path`
 `/`), which they refuse. Everything else (creates, `/v1/execute`, lifecycle,
 snapshots, restore, shares) is forwarded in both directions as before.
 
+A disk rollback (`POST /v1/volumes/{id}/rollback`) is refused with `409` while
+a healthy v0.2.0 worker that can attach the disk is registered (any v0.2.0 worker
+for a shared disk), because v0.2.0 does not advance a disk's revision when it
+attaches it writable; send rollbacks once every worker is upgraded. The refusal
+covers only workers running now: a disk written by a v0.2.0 worker that has since
+been upgraded or stopped keeps its old revision, and a rollback at that revision
+would discard those writes. Finish the upgrade from v0.2.0 before using disk
+rollback, and re-read each disk's `revision` after the upgrade completes; never
+use a revision read before then.
+
 ## Load balancer
 
 Use `/health` for target health checks. It does not require authentication and always returns `{"status":"ok"}` when the HTTP server is alive.

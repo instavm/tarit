@@ -365,6 +365,23 @@ async fn claim_lifecycle_ownership(state: &AppState, record: &VmRecord) -> Resul
     cluster::record_ownership_required(state, record).await
 }
 
+async fn unbind_failed_vm_volumes(
+    state: &AppState,
+    fleet: &tarit_fleet::PostgresFleet,
+    owner_key: &str,
+    id: Uuid,
+) -> Result<(), tarit_fleet::FleetError> {
+    #[cfg(test)]
+    if take_lifecycle_fault(state, LifecycleFault::FleetVolumeUnbind) {
+        return Err(tarit_fleet::FleetError::Config(
+            "injected fleet volume unbind failure".into(),
+        ));
+    }
+    #[cfg(not(test))]
+    let _ = state;
+    fleet.unbind_vm_volumes(owner_key, id).await
+}
+
 async fn clear_lifecycle_ownership(state: &AppState, id: Uuid) -> Result<(), OrchError> {
     #[cfg(test)]
     if take_lifecycle_fault(state, LifecycleFault::FleetClear) {
@@ -818,12 +835,39 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                 // that reference (once: the binding row goes with it) so the
                 // cleanup below can retire the child's fork artifact.
                 if let Some(fleet) = state.fleet.as_ref() {
-                    fleet
-                        .release_vm_artifact_ref(&record)
-                        .await
-                        .map_err(|error| {
-                            cluster::fleet_error("release failed VM artifact reference", error)
-                        })?;
+                    // The store releases a binding only when its tenant and
+                    // creation timestamp are this record's. A binding an
+                    // earlier VM with this id left (its worker died between
+                    // the reference and publication) answers Conflict and
+                    // stays: only a release carrying that earlier record
+                    // frees it, and nothing holds one once the worker that
+                    // took it is gone. An outage keeps the phase
+                    // retryable: nothing later releases the reference before
+                    // `Complete` must retire a fork child's snapshot.
+                    match fleet.release_vm_artifact_ref(&record).await {
+                        Ok(()) => {}
+                        Err(tarit_fleet::FleetError::Conflict(reason)) => {
+                            tracing::warn!(vm = %id, %reason, "left an artifact reference this VM does not hold");
+                        }
+                        Err(error) => {
+                            return Err(cluster::fleet_error(
+                                "release failed VM artifact reference",
+                                error,
+                            ))
+                        }
+                    }
+                    // Its disks too, as a stopped VM's are. The claim above
+                    // proved this incarnation holds the row the bindings
+                    // hang off, and the row is kept, so this id has no other
+                    // VM's bindings. `Complete` drops the SQLite copies. If
+                    // this fails, DELETE removes the row and these with it.
+                    if let Some(owner_key) = record.owner_key.as_deref() {
+                        if let Err(error) =
+                            unbind_failed_vm_volumes(state, fleet, owner_key, id).await
+                        {
+                            tracing::warn!(vm = %id, %error, "left a failed VM's fleet volume attachments for DELETE");
+                        }
+                    }
                 }
                 set_lifecycle_state(
                     state,
@@ -8930,6 +8974,499 @@ mod tests {
         });
         assert_eq!(vm_get(&state, child.id).unwrap().status, VmStatus::Stopped);
         std::fs::remove_dir_all(&socket_dir).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_vm_releases_its_fleet_volume_attachments() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (mut state, writes) = test_state_with_config(|config| {
+            config.host_id = format!("crashed-volume-host-{}", Uuid::new_v4());
+        });
+        drop(writes);
+        let owner = format!("tenant-{}", Uuid::new_v4());
+        let now = Timestamp::now();
+        let failed = VmRecord {
+            id: Uuid::new_v4(),
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            status: VmStatus::Running,
+            revision: 1,
+            startup_path: None,
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: "kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: true,
+            cmdline: "console=ttyS0".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let replacement = VmRecord {
+            id: Uuid::new_v4(),
+            ..failed.clone()
+        };
+        let volume = tarit_types::VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: owner.clone(),
+            name: format!("data-{}", Uuid::new_v4()),
+            provider: "local_block".into(),
+            storage_class: tarit_types::VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: tarit_types::VolumeStatus::Available,
+            capabilities: tarit_types::VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: false,
+            },
+            host_id: Some(state.config.host_id.clone()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let writer = |vm_id| VmVolumeAttachmentRecord {
+            vm_id,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: owner.clone(),
+            mode: VolumeAttachmentMode::ReadWrite,
+            volume_generation: volume.generation,
+            created_at: now,
+        };
+        {
+            let store = state.store.lock().unwrap();
+            store.insert_vm(&failed).unwrap();
+            store.insert_vm(&replacement).unwrap();
+            store.insert_volume(&volume).unwrap();
+            store.bind_vm_volumes(&[writer(failed.id)]).unwrap();
+        }
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(failed.id, failed.clone());
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            state.fleet = Some(Arc::clone(&fleet));
+            fleet.insert_volume(&volume).await.unwrap();
+            fleet.upsert_vm(&failed).await.unwrap();
+            fleet.upsert_vm(&replacement).await.unwrap();
+            fleet.bind_vm_volumes(&[writer(failed.id)]).await.unwrap();
+
+            // The VMM dies unexpectedly.
+            start_terminal_transition(&state, failed.id, VmStatus::Error, false).unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+            // The failed VM stays visible and owned until DELETE...
+            assert_eq!(vm_get(&state, failed.id).unwrap().status, VmStatus::Error);
+            assert_eq!(
+                fleet.get_vm(failed.id).await.unwrap().status,
+                VmStatus::Error
+            );
+            // ...while both stores release its disk, as single-node mode does.
+            assert_eq!(
+                fleet
+                    .volume_attachment_count(&owner, volume.id)
+                    .await
+                    .unwrap(),
+                0,
+                "the fleet store still holds the dead VM's volume attachment"
+            );
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .volume_attachment_count(&owner, volume.id)
+                    .unwrap(),
+                0
+            );
+            // A replacement VM may take the disk read-write.
+            fleet
+                .bind_vm_volumes(&[writer(replacement.id)])
+                .await
+                .unwrap_or_else(|error| panic!("replacement attach: {error}"));
+            state
+                .store
+                .lock()
+                .unwrap()
+                .bind_vm_volumes(&[writer(replacement.id)])
+                .unwrap();
+
+            // A retried failure transition and the later DELETE of the failed
+            // VM neither error nor touch the replacement's attachment.
+            set_lifecycle_state(
+                &state,
+                failed.id,
+                LifecycleState::Terminal {
+                    record: vm_get(&state, failed.id).unwrap(),
+                    phase: TerminalPhase::PublishFailedOwnership,
+                },
+            )
+            .unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+            start_terminal_transition(&state, failed.id, VmStatus::Stopped, false).unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+            assert!(matches!(
+                fleet.get_vm(failed.id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+            let attached = fleet
+                .list_vm_volume_attachments(&owner, replacement.id)
+                .await
+                .unwrap();
+            assert_eq!(attached.len(), 1);
+            assert_eq!(
+                (attached[0].vm_id, attached[0].volume_id),
+                (replacement.id, volume.id)
+            );
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .volume_attachment_count(&owner, volume.id)
+                    .unwrap(),
+                1
+            );
+
+            fleet.delete_vm(&replacement).await.unwrap();
+            // Claim the delete at the disk's current revision, not the one
+            // read before the attachments above.
+            let revision = fleet.get_volume(&owner, volume.id).await.unwrap().revision;
+            fleet
+                .begin_volume_delete(
+                    &owner,
+                    volume.id,
+                    tarit_types::VolumeStatus::Available,
+                    revision,
+                    Timestamp::now(),
+                )
+                .await
+                .unwrap();
+            fleet
+                .delete_volume_metadata(&owner, volume.id, revision + 1)
+                .await
+                .unwrap();
+        });
+    }
+
+    /// A worker that died between acquiring a restore's artifact reference
+    /// and publishing the VM leaves that binding behind; once its quota
+    /// reservation expires the id can be created again. The crash and the
+    /// DELETE of that later VM must complete without touching the earlier
+    /// binding.
+    #[test]
+    fn a_crashed_vm_leaves_an_earlier_incarnations_artifact_binding_alone() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (mut state, writes) = test_state_with_config(|config| {
+            config.host_id = format!("stale-binding-host-{}", Uuid::new_v4());
+        });
+        drop(writes);
+        let owner = format!("tenant-{}", Uuid::new_v4());
+        let now = Timestamp::now();
+        let earlier = Timestamp::from_timestamp(now.unix_timestamp() - 3600, 0).unwrap();
+        let reborn = VmRecord {
+            id: Uuid::new_v4(),
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            status: VmStatus::Running,
+            revision: 1,
+            startup_path: None,
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: "kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: true,
+            cmdline: "console=ttyS0".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        };
+        // The same id, restored an hour earlier by the worker that died.
+        let abandoned = VmRecord {
+            startup_path: Some(VmStartupPath::SnapshotRestore),
+            created_at: earlier,
+            updated_at: earlier,
+            ..reborn.clone()
+        };
+        let artifact_id = Uuid::new_v4();
+        let artifact = ArtifactRecord {
+            artifact_id,
+            owner_key: owner.clone(),
+            host_id: state.config.host_id.clone(),
+            storage_locator: format!("/nonexistent/bundle-{artifact_id}.ram"),
+            kind: ArtifactKind::VmSnapshot,
+            status: ArtifactStatus::Available,
+            content_digest: "sha256:user".into(),
+            size_bytes: 3,
+            immutable_image_digest: "sha256:image".into(),
+            agent_digest: "sha256:agent".into(),
+            boot_manifest_digest: "sha256:boot".into(),
+            parent_artifact_id: None,
+            source_vm_id: Some(Uuid::new_v4()),
+            creation_revision: 1,
+            integrity_manifest_digest: "sha256:user".into(),
+            chunk_size_bytes: 4096,
+            chunk_count: 1,
+            replication_state: ArtifactReplicationState::Ready,
+            reference_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.lock().unwrap().insert_vm(&reborn).unwrap();
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(reborn.id, reborn.clone());
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            state.fleet = Some(Arc::clone(&fleet));
+            fleet.insert_artifact(&artifact).await.unwrap();
+            fleet
+                .acquire_vm_artifact_ref(&abandoned, artifact_id)
+                .await
+                .unwrap();
+            fleet.upsert_vm(&reborn).await.unwrap();
+
+            // The later VM's VMM dies unexpectedly.
+            start_terminal_transition(&state, reborn.id, VmStatus::Error, false).unwrap();
+            finish_terminal_transition(&state, reborn.id)
+                .await
+                .unwrap_or_else(|error| panic!("crash of the later VM: {error}"));
+            assert!(lifecycle_state(&state, reborn.id).unwrap().is_none());
+            assert_eq!(vm_get(&state, reborn.id).unwrap().status, VmStatus::Error);
+            assert_eq!(
+                fleet.get_vm(reborn.id).await.unwrap().status,
+                VmStatus::Error
+            );
+            // The earlier binding still holds its reference.
+            assert_eq!(
+                fleet
+                    .get_artifact(&owner, artifact_id)
+                    .await
+                    .unwrap()
+                    .reference_count,
+                1
+            );
+
+            // DELETE of the later VM completes and still leaves the earlier
+            // binding alone.
+            start_terminal_transition(&state, reborn.id, VmStatus::Stopped, false).unwrap();
+            finish_terminal_transition(&state, reborn.id)
+                .await
+                .unwrap_or_else(|error| panic!("delete of the later VM: {error}"));
+            assert!(matches!(
+                fleet.get_vm(reborn.id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+            assert_eq!(
+                fleet
+                    .get_artifact(&owner, artifact_id)
+                    .await
+                    .unwrap()
+                    .reference_count,
+                1
+            );
+
+            fleet.release_vm_artifact_ref(&abandoned).await.unwrap();
+            assert!(matches!(
+                fleet.get_artifact(&owner, artifact_id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+        });
+    }
+
+    /// The fleet copy of a crashed VM's attachments goes with its fleet row
+    /// at DELETE, so failing to release it early must not hold up the crash.
+    #[test]
+    fn a_crashed_vm_whose_volume_release_fails_leaves_it_for_delete() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (mut state, writes) = test_state_with_config(|config| {
+            config.host_id = format!("volume-release-host-{}", Uuid::new_v4());
+        });
+        drop(writes);
+        let owner = format!("tenant-{}", Uuid::new_v4());
+        let now = Timestamp::now();
+        let failed = VmRecord {
+            id: Uuid::new_v4(),
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            status: VmStatus::Running,
+            revision: 1,
+            startup_path: None,
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: "kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: true,
+            cmdline: "console=ttyS0".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let volume = tarit_types::VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: owner.clone(),
+            name: format!("data-{}", Uuid::new_v4()),
+            provider: "local_block".into(),
+            storage_class: tarit_types::VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: tarit_types::VolumeStatus::Available,
+            capabilities: tarit_types::VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: false,
+            },
+            host_id: Some(state.config.host_id.clone()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let writer = VmVolumeAttachmentRecord {
+            vm_id: failed.id,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: owner.clone(),
+            mode: VolumeAttachmentMode::ReadWrite,
+            volume_generation: volume.generation,
+            created_at: now,
+        };
+        {
+            let store = state.store.lock().unwrap();
+            store.insert_vm(&failed).unwrap();
+            store.insert_volume(&volume).unwrap();
+            store
+                .bind_vm_volumes(std::slice::from_ref(&writer))
+                .unwrap();
+        }
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(failed.id, failed.clone());
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            state.fleet = Some(Arc::clone(&fleet));
+            fleet.insert_volume(&volume).await.unwrap();
+            fleet.upsert_vm(&failed).await.unwrap();
+            fleet
+                .bind_vm_volumes(std::slice::from_ref(&writer))
+                .await
+                .unwrap();
+            state
+                .lifecycle_faults
+                .lock()
+                .unwrap()
+                .push(LifecycleFault::FleetVolumeUnbind);
+
+            // The VMM dies and the store blinks as its disks are released.
+            start_terminal_transition(&state, failed.id, VmStatus::Error, false).unwrap();
+            finish_terminal_transition(&state, failed.id)
+                .await
+                .unwrap_or_else(|error| panic!("crash with a failed volume release: {error}"));
+            assert!(lifecycle_state(&state, failed.id).unwrap().is_none());
+            assert_eq!(vm_get(&state, failed.id).unwrap().status, VmStatus::Error);
+            assert_eq!(
+                fleet.get_vm(failed.id).await.unwrap().status,
+                VmStatus::Error
+            );
+            assert_eq!(
+                fleet
+                    .volume_attachment_count(&owner, volume.id)
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // DELETE removes the fleet row and the attachment with it.
+            start_terminal_transition(&state, failed.id, VmStatus::Stopped, false).unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+            assert!(matches!(
+                fleet.get_vm(failed.id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+            assert_eq!(
+                fleet
+                    .volume_attachment_count(&owner, volume.id)
+                    .await
+                    .unwrap(),
+                0
+            );
+
+            let revision = fleet.get_volume(&owner, volume.id).await.unwrap().revision;
+            fleet
+                .begin_volume_delete(
+                    &owner,
+                    volume.id,
+                    tarit_types::VolumeStatus::Available,
+                    revision,
+                    Timestamp::now(),
+                )
+                .await
+                .unwrap();
+            fleet
+                .delete_volume_metadata(&owner, volume.id, revision + 1)
+                .await
+                .unwrap();
+        });
     }
 
     #[test]
