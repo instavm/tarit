@@ -120,6 +120,11 @@ async fn local_owner(
             vm.owner_key
                 .ok_or_else(|| OrchError::Conflict(format!("VM {id} has no tenant owner")))
         }
+        Owner::Remote(peer) if !peer.serves_sandbox_routes => Err(OrchError::Conflict(
+            "this VM runs on another node, and idle policy requests are not forwarded \
+             between nodes yet; send the request to the node that owns it"
+                .into(),
+        )),
         Owner::Remote(_) => Err(OrchError::Conflict(
             "VM ownership changed during the idle policy request, retry the request".into(),
         )),

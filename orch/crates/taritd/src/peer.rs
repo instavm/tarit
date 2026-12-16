@@ -1654,6 +1654,7 @@ mod tests {
             host_id: "node-b".into(),
             boot_session_id: Uuid::new_v4(),
             rpc_addr: format!("http://{address}"),
+            serves_sandbox_routes: true,
         };
         let identity = ApiIdentity {
             api_key_id: "test-key-id".into(),
@@ -1703,6 +1704,7 @@ mod tests {
             host_id: "node-b".into(),
             boot_session_id: Uuid::new_v4(),
             rpc_addr: format!("http://{address}"),
+            serves_sandbox_routes: true,
         };
         let identity = ApiIdentity {
             api_key_id: "key-a".into(),
@@ -1762,6 +1764,7 @@ mod tests {
             host_id: "node-b".into(),
             boot_session_id: Uuid::new_v4(),
             rpc_addr: format!("http://{address}"),
+            serves_sandbox_routes: true,
         };
         let identity = ApiIdentity {
             api_key_id: "key-a".into(),
@@ -1800,6 +1803,7 @@ mod tests {
             host_id: "node-b".into(),
             boot_session_id: Uuid::new_v4(),
             rpc_addr: format!("http://{address}"),
+            serves_sandbox_routes: true,
         };
         let identity = ApiIdentity {
             api_key_id: "key-a".into(),
@@ -1876,6 +1880,7 @@ mod tests {
             host_id: "owner".into(),
             boot_session_id: Uuid::nil(),
             rpc_addr: "https://owner.example".into(),
+            serves_sandbox_routes: true,
         };
         let sanitized = client
             .share_headers(

@@ -152,6 +152,28 @@ Cluster startup checks:
 4. Each node has its own socket directory and SQLite DB path.
 5. Kernel, rootfs, and VMM binary paths are valid on every node.
 
+### Rolling upgrade from v0.2.0
+
+Upgrade one node at a time; v0.2.0 and newer nodes run against the same
+database meanwhile. Newer nodes forward to the node that owns the VM or disk
+requests that v0.2.0 does not forward: exec and tracked commands, files, PTY
+sessions and connects, idle policy, a VM's snapshot list and rollback, forks
+with `count` or `keep_snapshot`, `DELETE /v1/vms/{id}?checkpoint=true`, and
+disk copies, checkpoints and rollbacks. v0.2.0 has no peer routes for them, so
+each process records in `fleet_hosts.sandbox_routes_session` (a nullable
+column added on startup) that it serves them. A v0.2.0 node never writes it,
+and a value left by an earlier process of the host does not count.
+
+Until the owner is upgraded, a newer node does not contact it for those
+requests and refuses them: `409` ("this VM runs on another node ...", "volume
+... is on host ...; send the copy to that host" or "send rollback to the node
+holding both disks") and `401` for a PTY WebSocket connect, as a v0.2.0 node
+answers for any VM on another node. Nothing is recorded or changed for a
+refused request. When a newer node is full and passes a create to another
+node, it skips v0.2.0 nodes for a create that boots from a disk (`mount_path`
+`/`), which they refuse. Everything else (creates, `/v1/execute`, lifecycle,
+snapshots, restore, shares) is forwarded in both directions as before.
+
 ## Load balancer
 
 Use `/health` for target health checks. It does not require authentication and always returns `{"status":"ok"}` when the HTTP server is alive.

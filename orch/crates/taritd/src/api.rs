@@ -868,7 +868,9 @@ async fn forward_to_owner(
         // whose owner is stale. Preserve that path on an unavailable lookup.
         if !ops::serving_without_fleet(&state, id) {
             match cluster::resolve_owner(&state, id).await {
-                Ok(Owner::Remote(peer)) => {
+                // An owner without these routes (v0.2.0) is answered here, by
+                // the handler, as before forwarding existed.
+                Ok(Owner::Remote(peer)) if peer.serves_sandbox_routes => {
                     return state
                         .peer
                         .proxy_sandbox_http(
@@ -879,7 +881,7 @@ async fn forward_to_owner(
                         )
                         .await;
                 }
-                Ok(Owner::Local) | Err(OrchError::Unavailable(_)) => {}
+                Ok(_) | Err(OrchError::Unavailable(_)) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -2112,7 +2114,33 @@ async fn create_volume_routed(
         None
     };
     if let Some(target) = peer {
-        return forward_disk_operation(&state, &target, &identity, "/v1/volumes", &request).await;
+        if target.serves_sandbox_routes {
+            return forward_disk_operation(&state, &target, &identity, "/v1/volumes", &request)
+                .await;
+        }
+        // The owner lacks the route (v0.2.0) and is not contacted. A copy
+        // gets the local "is on host" 409 below, before anything is recorded.
+        if let Some(vm) = request.source_vm_id {
+            let visible = match &state.fleet {
+                Some(fleet) => match cluster::fleet_lookup("fleet get_vm", fleet.get_vm(vm)).await?
+                {
+                    Ok(record) => record.owner_key.as_deref() == Some(identity.tenant.as_str()),
+                    Err(tarit_fleet::FleetError::NotFound) => false,
+                    Err(error) => return Err(cluster::fleet_error("fleet get_vm", error).into()),
+                },
+                None => true,
+            };
+            // Another tenant's VM answers as an unknown one does.
+            if !visible {
+                return Err(cluster::vm_not_found(&state, vm).into());
+            }
+            return Err(OrchError::Conflict(
+                "this VM runs on another node, and a disk checkpoint is not forwarded \
+                 between nodes yet; send the request to the node that owns it"
+                    .into(),
+            )
+            .into());
+        }
     }
     Ok(
         create_volume(State(state), Extension(identity), Json(request))
@@ -2487,7 +2515,10 @@ async fn rollback_volume_routed(
     Path(id): Path<Uuid>,
     Json(request): Json<RollbackVolumeRequest>,
 ) -> Result<Response, ApiError> {
-    if let Some(target) = disk_owner(&state, &identity, id).await? {
+    // An owner without the route (v0.2.0) is not contacted: the local path
+    // refuses a disk on another node with 409 before changing anything.
+    let target = disk_owner(&state, &identity, id).await?;
+    if let Some(target) = target.filter(|target| target.serves_sandbox_routes) {
         return forward_disk_operation(
             &state,
             &target,
@@ -3383,6 +3414,10 @@ async fn place_on_peer(
 ) -> Result<Option<VmRecord>, ApiError> {
     let candidates = cluster::place_candidates(state, req.vcpus, req.memory_mib).await;
     for rpc in candidates {
+        // v0.2.0 refuses a boot disk (a `/` mount) with 400; skip the RPC.
+        if crate::volume_mounts::has_root(&req.volumes) && !rpc.serves_sandbox_routes {
+            continue;
+        }
         // An old peer may hand out a warm clone restored without the hook.
         if let Err(error) = cluster::ensure_peer_repair_policy(state, &rpc).await {
             tracing::debug!(peer = %rpc, "create: skipping peer: {error}");
@@ -3971,7 +4006,7 @@ pub(crate) async fn delete_vm(
         Owner::Remote(_) if forwarded.is_some() => {
             return Err(OrchError::Conflict("VM owner changed during deletion".into()).into())
         }
-        Owner::Remote(rpc) if query.checkpoint => {
+        Owner::Remote(rpc) if query.checkpoint && rpc.serves_sandbox_routes => {
             let request = Request::delete(format!("/v1/vms/{id}?checkpoint=true"))
                 .body(axum::body::Body::empty())
                 .map_err(|e| OrchError::Internal(e.to_string()))?;
@@ -3979,6 +4014,14 @@ pub(crate) async fn delete_vm(
                 .peer
                 .proxy_sandbox_http(&rpc, &identity, request, state.config.api_max_body_bytes)
                 .await;
+        }
+        Owner::Remote(_) if query.checkpoint => {
+            return Err(OrchError::Conflict(
+                "this VM runs on another node, and a delete with a checkpoint is not forwarded \
+                 between nodes yet; send the request to the node that owns it"
+                    .into(),
+            )
+            .into())
         }
         Owner::Remote(rpc) => {
             let peer = Arc::clone(&state.peer);
@@ -4498,8 +4541,13 @@ async fn fork_vm(
             )
             .into());
         }
+        // An owner without the route gets the local answer below, before its
+        // record is read or quota is held, as before forwarding existed.
         if let Owner::Remote(target) = cluster::resolve_owner(&state, source_id).await? {
-            return fork_many_forwarded(&state, &identity, target, source_id, count, body).await;
+            if target.serves_sandbox_routes {
+                return fork_many_forwarded(&state, &identity, target, source_id, count, body)
+                    .await;
+            }
         }
         return crate::checkpoints::fork_many(
             &state,
@@ -6798,6 +6846,609 @@ pub(crate) mod tests {
         });
     }
 
+    /// A request the fake owner received: method and path.
+    pub(crate) type PeerCalls = Arc<Mutex<Vec<String>>>;
+
+    /// An owner that records every request and answers 201 with `vm`.
+    pub(crate) fn recording_peer(vm: VmRecord) -> (Router, PeerCalls) {
+        let calls = PeerCalls::default();
+        let recorded = Arc::clone(&calls);
+        let router = Router::new().fallback(move |request: Request<Body>| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", request.method(), request.uri().path()));
+            let vm = vm.clone();
+            async move { (StatusCode::CREATED, Json(vm)) }
+        });
+        (router, calls)
+    }
+
+    /// Status, headers that matter, and body of a public response.
+    async fn pinned(response: Response) -> (StatusCode, String, Option<String>, String) {
+        let status = response.status();
+        let header = |name: header::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_owned())
+        };
+        let content_type = header(header::CONTENT_TYPE).unwrap_or_default();
+        let retry_after = header(header::RETRY_AFTER);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            content_type,
+            retry_after,
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
+    }
+
+    /// The answer the release before forwarding (branch `pr-272`) gave for a
+    /// VM on another node: a 409 with the handler's own text, no code and no
+    /// retry hint. The texts are copied from that branch.
+    fn released_conflict(error: &str) -> (StatusCode, String, Option<String>, String) {
+        (
+            StatusCode::CONFLICT,
+            "application/json".into(),
+            None,
+            serde_json::json!({ "error": format!("conflict: {error}") }).to_string(),
+        )
+    }
+
+    #[test]
+    fn an_owner_without_the_sandbox_routes_gets_the_released_answers() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut front = test_state();
+        let owner_host = format!("v020-owner-{}", Uuid::new_v4());
+        let vm_id = Uuid::new_v4();
+        let scratch = test_state();
+        insert_vm(&scratch, vm_id, "tenant-a", VmStatus::Running);
+        let mut vm = scratch.store.lock().unwrap().get_vm(vm_id).unwrap();
+        vm.host_id = owner_host.clone();
+        let now = Timestamp::now();
+        let disk = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: format!("data-{}", Uuid::new_v4().simple()),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: MIN_BLOCK_VOLUME_BYTES,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: false,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: true,
+            },
+            host_id: Some(owner_host.clone()),
+            region: Some("local".into()),
+            zone: Some("local".into()),
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let exec_and_files = released_conflict(
+            "this VM runs on another node, and exec and file requests are not forwarded \
+             between nodes yet; send the request to the node that owns it",
+        );
+        let checkpoint = |what: &str| {
+            released_conflict(&format!(
+                "this VM runs on another node, and {what} is not forwarded between nodes yet; \
+                 send the request to the node that owns it"
+            ))
+        };
+        let snapshot = Uuid::new_v4();
+        let multi_fork = checkpoint("a fork of several children");
+        let cases = [
+            ("POST", format!("/v1/vms/{vm_id}/exec"), serde_json::json!({"command": "true", "timeout_ms": 1000}), exec_and_files.clone()),
+            ("GET", format!("/v1/vms/{vm_id}/exec"), serde_json::Value::Null, exec_and_files.clone()),
+            ("GET", format!("/v1/vms/{vm_id}/exec/{}", Uuid::new_v4()), serde_json::Value::Null, exec_and_files.clone()),
+            ("GET", format!("/v1/vms/{vm_id}/files?path=/etc/hostname"), serde_json::Value::Null, exec_and_files.clone()),
+            ("PUT", format!("/v1/vms/{vm_id}/files?path=/tmp/upload"), serde_json::json!("bytes"), exec_and_files.clone()),
+            ("GET", format!("/v1/vms/{vm_id}/files/stat?path=/"), serde_json::Value::Null, exec_and_files.clone()),
+            ("POST", format!("/v1/vms/{vm_id}/pty/sessions"), serde_json::json!({"cols": 80, "rows": 24}),
+                released_conflict("PTY peer forwarding is not implemented yet; connect to the owning node")),
+            ("GET", format!("/v1/vms/{vm_id}/idle-policy"), serde_json::Value::Null, released_conflict(
+                "this VM runs on another node, and idle policy requests are not forwarded \
+                 between nodes yet; send the request to the node that owns it",
+            )),
+            ("GET", format!("/v1/vms/{vm_id}/snapshots"), serde_json::Value::Null, checkpoint("its snapshot list")),
+            ("POST", format!("/v1/vms/{vm_id}/rollback"), serde_json::json!({"snapshot_id": snapshot}), checkpoint("rollback")),
+            ("POST", format!("/v1/vms/{vm_id}/fork"), serde_json::json!({"count": 2}), multi_fork.clone()),
+            ("POST", format!("/v1/vms/{vm_id}/fork"), serde_json::json!({"keep_snapshot": true}), multi_fork.clone()),
+            ("DELETE", format!("/v1/vms/{vm_id}?checkpoint=true"), serde_json::Value::Null, released_conflict(
+                "this VM runs on another node, and a delete with a checkpoint is not forwarded \
+                 between nodes yet; send the request to the node that owns it",
+            )),
+            ("POST", "/v1/volumes".into(), serde_json::json!({
+                "name": "copy", "size_bytes": MIN_BLOCK_VOLUME_BYTES, "source_volume_id": disk.id,
+            }), released_conflict(&format!(
+                "volume {} is on host {owner_host}; send the copy to that host", disk.id
+            ))),
+        ];
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (peer, calls) = recording_peer(vm.clone());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, peer).await.unwrap();
+            });
+            // The owner heartbeats as v0.2.0 does.
+            let mut host = tarit_fleet::host_record_from_capacity(
+                &owner_host,
+                Uuid::new_v4(),
+                None,
+                Some(format!("http://{addr}")),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host_as_v0_2_0(&host).await.unwrap();
+            fleet.upsert_vm(&vm).await.unwrap();
+            fleet.insert_volume(&disk).await.unwrap();
+            let app = router(front.clone());
+            let send =
+                |method: &'static str, path: String, key: &'static str, body: serde_json::Value| {
+                    let app = app.clone();
+                    async move {
+                        let body = if body.is_null() {
+                            String::new()
+                        } else {
+                            body.to_string()
+                        };
+                        pinned(request_raw(app, method, &path, Some(key), &body).await).await
+                    }
+                };
+
+            let mut wrong = Vec::new();
+            for (method, path, body, expected) in &cases {
+                let answer = send(method, path.clone(), "tenant-a-key", body.clone()).await;
+                if &answer != expected {
+                    wrong.push(format!("{method} {path}: {answer:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                Vec::<String>::new(),
+                "reached the old owner"
+            );
+
+            // As on the released code, another tenant cannot tell this VM
+            // from its own VM on another node, and an unknown id is 404.
+            let foreign = send(
+                "POST",
+                format!("/v1/vms/{vm_id}/exec"),
+                "tenant-b-key",
+                serde_json::json!({"command": "true", "timeout_ms": 1000}),
+            )
+            .await;
+            assert_eq!(foreign, exec_and_files);
+            let unknown = Uuid::new_v4();
+            let missing = send(
+                "POST",
+                format!("/v1/vms/{unknown}/exec"),
+                "tenant-b-key",
+                serde_json::json!({"command": "true", "timeout_ms": 1000}),
+            )
+            .await;
+            assert_eq!(missing.0, StatusCode::NOT_FOUND);
+            assert_eq!(
+                missing.3,
+                serde_json::json!({"error": format!("not found: vm {unknown} not found in fleet")})
+                    .to_string()
+            );
+            assert!(calls.lock().unwrap().is_empty());
+
+            // A multi-fork through this worker holds no quota for the old owner.
+            // The source belongs to the caller's own tenant, which has room
+            // for exactly one more VM, so a reservation left behind would
+            // make the probe below fail.
+            let identity = ApiIdentity {
+                tenant: format!("quota-{}", Uuid::new_v4().simple()),
+                role: ApiRole::User,
+                max_vms: Some(2),
+                api_key_id: "quota-key".into(),
+            };
+            let mut quota_vm = vm.clone();
+            quota_vm.id = Uuid::new_v4();
+            quota_vm.owner_key = Some(identity.tenant.clone());
+            fleet.upsert_vm(&quota_vm).await.unwrap();
+            for _ in 0..2 {
+                let error = fork_vm(
+                    State(front.clone()),
+                    Extension(identity.clone()),
+                    Path(quota_vm.id),
+                    Json(ForkVmRequest {
+                        id: None,
+                        count: Some(2),
+                        keep_snapshot: false,
+                    }),
+                )
+                .await
+                .expect_err("the old owner cannot fork several children");
+                assert_eq!(
+                    snapshot_error_response(error).await,
+                    (multi_fork.0, multi_fork.3.clone())
+                );
+            }
+            let probe = Uuid::new_v4();
+            assert!(reserve_vm_quota(&front, &identity, probe).await.unwrap());
+            release_vm_quota(&front, &identity, probe).await.unwrap();
+            fleet.delete_vm(&quota_vm).await.unwrap();
+            assert!(calls.lock().unwrap().is_empty());
+
+            // Routes v0.2.0 serves are still sent to it.
+            send(
+                "POST",
+                format!("/v1/vms/{vm_id}/pause"),
+                "tenant-a-key",
+                serde_json::json!({}),
+            )
+            .await;
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![format!("POST /internal/v1/vms/{vm_id}/pause")]
+            );
+            calls.lock().unwrap().clear();
+
+            // Once the owner runs this release, the same request is forwarded.
+            fleet.upsert_host(&host).await.unwrap();
+            let forwarded = send(
+                "POST",
+                format!("/v1/vms/{vm_id}/exec"),
+                "tenant-a-key",
+                serde_json::json!({"command": "true", "timeout_ms": 1000}),
+            )
+            .await;
+            assert_eq!(forwarded.0, StatusCode::CREATED);
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![format!("POST /internal/sandbox/v1/vms/{vm_id}/exec")]
+            );
+
+            fleet.delete_vm(&vm).await.unwrap();
+            fleet
+                .begin_volume_delete(
+                    "tenant-a",
+                    disk.id,
+                    VolumeStatus::Available,
+                    1,
+                    Timestamp::now(),
+                )
+                .await
+                .unwrap();
+            fleet
+                .delete_volume_metadata("tenant-a", disk.id, 2)
+                .await
+                .unwrap();
+            host.healthy = false;
+            fleet.upsert_host(&host).await.unwrap();
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn disk_requests_v020_cannot_serve_are_refused_without_contacting_it() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut front = test_state();
+        let owner_host = format!("v020-disk-owner-{}", Uuid::new_v4());
+        let vm_id = Uuid::new_v4();
+        let scratch = test_state();
+        insert_vm(&scratch, vm_id, "tenant-a", VmStatus::Paused);
+        let mut vm = scratch.store.lock().unwrap().get_vm(vm_id).unwrap();
+        vm.host_id = owner_host.clone();
+        let now = Timestamp::now();
+        let disk = |name: &str| VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: format!("{name}-{}", Uuid::new_v4().simple()),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: MIN_BLOCK_VOLUME_BYTES,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: false,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: Some(owner_host.clone()),
+            region: Some("local".into()),
+            zone: Some("local".into()),
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let (source, target) = (disk("source"), disk("target"));
+        // The requests v0.2.0 has no peer route for, each with the id of the
+        // disk it would create, if any.
+        let requests = |source: Uuid, target: Uuid, vm: Uuid| {
+            let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+            vec![
+                (
+                    "/v1/volumes".to_string(),
+                    serde_json::json!({"id": ids[0], "name": "copy", "source_volume_id": source}),
+                    Some(ids[0]),
+                ),
+                (
+                    "/v1/volumes".to_string(),
+                    serde_json::json!({"id": ids[1], "name": "snap", "source_volume_id": source, "snapshot": true}),
+                    Some(ids[1]),
+                ),
+                (
+                    "/v1/volumes".to_string(),
+                    serde_json::json!({
+                        "id": ids[2], "name": "checkpoint", "source_volume_id": source,
+                        "source_vm_id": vm, "snapshot": true,
+                    }),
+                    Some(ids[2]),
+                ),
+                (
+                    format!("/v1/volumes/{target}/rollback"),
+                    serde_json::json!({"source_volume_id": source, "expected_revision": 1}),
+                    None,
+                ),
+            ]
+        };
+        let on_host = released_conflict(&format!(
+            "volume {} is on host {owner_host}; send the copy to that host",
+            source.id
+        ));
+        let expected = [
+            on_host.clone(),
+            on_host,
+            released_conflict(
+                "this VM runs on another node, and a disk checkpoint is not forwarded \
+                 between nodes yet; send the request to the node that owns it",
+            ),
+            released_conflict("send rollback to the node holding both disks"),
+        ];
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (peer, calls) = recording_peer(vm.clone());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, peer).await.unwrap();
+            });
+            let mut host = tarit_fleet::host_record_from_capacity(
+                &owner_host,
+                Uuid::new_v4(),
+                None,
+                Some(format!("http://{addr}")),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host_as_v0_2_0(&host).await.unwrap();
+            fleet.upsert_vm(&vm).await.unwrap();
+            fleet.insert_volume(&source).await.unwrap();
+            fleet.insert_volume(&target).await.unwrap();
+            let app = router(front.clone());
+            let send = |path: String, key: &'static str, body: serde_json::Value| {
+                let app = app.clone();
+                async move {
+                    pinned(request_raw(app, "POST", &path, Some(key), &body.to_string()).await)
+                        .await
+                }
+            };
+            let unchanged = |fleet: Arc<tarit_fleet::PostgresFleet>| async move {
+                for disk in [source.id, target.id] {
+                    let stored = fleet.get_volume("tenant-a", disk).await.unwrap();
+                    assert_eq!(
+                        (stored.status, stored.revision),
+                        (VolumeStatus::Available, 1)
+                    );
+                }
+            };
+
+            let mut wrong = Vec::new();
+            for ((path, body, created), expected) in requests(source.id, target.id, vm_id)
+                .into_iter()
+                .zip(&expected)
+            {
+                let answer = send(path.clone(), "tenant-a-key", body.clone()).await;
+                if &answer != expected {
+                    wrong.push(format!("{path} {body}: {answer:?}"));
+                }
+                if let Some(id) = created {
+                    assert!(
+                        fleet.get_volume("tenant-a", id).await.is_err(),
+                        "{path} {body} recorded a disk"
+                    );
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                Vec::<String>::new(),
+                "reached the old owner"
+            );
+            unchanged(Arc::clone(&fleet)).await;
+
+            // Another tenant gets what it gets for ids it cannot see.
+            let (unknown_source, unknown_target, unknown_vm) =
+                (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            for (foreign, unknown) in requests(source.id, target.id, vm_id)
+                .into_iter()
+                .zip(requests(unknown_source, unknown_target, unknown_vm))
+            {
+                let theirs = send(foreign.0.clone(), "tenant-b-key", foreign.1.clone()).await;
+                let missing = send(unknown.0.clone(), "tenant-b-key", unknown.1.clone()).await;
+                assert_eq!(theirs.0, StatusCode::NOT_FOUND, "{}", foreign.1);
+                // Bodies name the requested id; compare them without it.
+                let strip = |text: &str| {
+                    [
+                        source.id,
+                        target.id,
+                        vm_id,
+                        unknown_source,
+                        unknown_target,
+                        unknown_vm,
+                    ]
+                    .iter()
+                    .fold(text.to_string(), |text, id| {
+                        text.replace(&id.to_string(), "ID")
+                    })
+                };
+                assert_eq!(
+                    (theirs.0, strip(&theirs.3)),
+                    (missing.0, strip(&missing.3)),
+                    "{}",
+                    foreign.1
+                );
+            }
+            assert!(calls.lock().unwrap().is_empty(), "reached the old owner");
+            unchanged(Arc::clone(&fleet)).await;
+
+            // An owner of this release still receives every one of them.
+            fleet.upsert_host(&host).await.unwrap();
+            for (path, body, _) in requests(source.id, target.id, vm_id) {
+                send(path, "tenant-a-key", body).await;
+            }
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![
+                    "POST /internal/sandbox/v1/volumes".to_string(),
+                    "POST /internal/sandbox/v1/volumes".to_string(),
+                    "POST /internal/sandbox/v1/volumes".to_string(),
+                    format!("POST /internal/sandbox/v1/volumes/{}/rollback", target.id),
+                ]
+            );
+
+            fleet.delete_vm(&vm).await.unwrap();
+            for disk in [&source, &target] {
+                fleet
+                    .begin_volume_delete(
+                        "tenant-a",
+                        disk.id,
+                        VolumeStatus::Available,
+                        1,
+                        Timestamp::now(),
+                    )
+                    .await
+                    .unwrap();
+                fleet
+                    .delete_volume_metadata("tenant-a", disk.id, 2)
+                    .await
+                    .unwrap();
+            }
+            host.healthy = false;
+            fleet.upsert_host(&host).await.unwrap();
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn spill_skips_an_old_peer_only_for_a_persistent_root_create() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut front = test_state();
+        let identity = front.config.api_keys.resolve("tenant-a-key").unwrap();
+        let vm_id = Uuid::new_v4();
+        insert_vm(&front, vm_id, "tenant-a", VmStatus::Running);
+        let vm = front.store.lock().unwrap().get_vm(vm_id).unwrap();
+        let create = |volumes: serde_json::Value| -> CreateVmRequest {
+            serde_json::from_value(
+                serde_json::json!({"vcpus": 1, "memory_mib": 256, "volumes": volumes}),
+            )
+            .unwrap()
+        };
+        let root = create(serde_json::json!([
+            {"volume_id": Uuid::new_v4(), "mode": "read_write", "mount_path": "/"}
+        ]));
+        let plain = create(serde_json::json!([]));
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (peer, calls) = recording_peer(vm);
+            let server = tokio::spawn(async move {
+                axum::serve(listener, peer).await.unwrap();
+            });
+            let mut host = tarit_fleet::host_record_from_capacity(
+                &format!("v020-spill-{}", Uuid::new_v4()),
+                Uuid::new_v4(),
+                None,
+                Some(format!("http://{addr}")),
+                0,
+                4,
+                4096,
+            );
+            fleet.upsert_host_as_v0_2_0(&host).await.unwrap();
+            // v0.2.0 refuses a `/` mount, so the create is not sent to it.
+            assert!(place_on_peer(&front, &root, &identity)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.0))
+                .is_none());
+            assert!(calls.lock().unwrap().is_empty());
+            // Any other create still goes to it, as before.
+            assert!(place_on_peer(&front, &plain, &identity)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.0))
+                .is_some());
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec!["POST /internal/v1/vms".to_string()]
+            );
+            calls.lock().unwrap().clear();
+            // A worker of this release receives both.
+            fleet.upsert_host(&host).await.unwrap();
+            assert!(place_on_peer(&front, &root, &identity)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.0))
+                .is_some());
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec!["POST /internal/v1/vms".to_string()]
+            );
+            host.healthy = false;
+            fleet.upsert_host(&host).await.unwrap();
+            server.abort();
+        });
+    }
+
     #[test]
     fn fleet_snapshot_listing_and_delete_reach_the_owner_and_stay_tenant_scoped() {
         let url = std::env::var("TARIT_TEST_DATABASE_URL")
@@ -6858,6 +7509,7 @@ pub(crate) mod tests {
                     free_memory_mib: 256,
                     healthy: true,
                     last_heartbeat: Timestamp::now(),
+                    serves_sandbox_routes: true,
                 })
                 .await
                 .unwrap();
