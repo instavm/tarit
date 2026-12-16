@@ -1209,6 +1209,9 @@ export class Volumes {
   }
 
   async create(name: string, options: CreateVolumeOptions): Promise<VolumeInfo> {
+    if (options.id !== undefined && options.id.toLowerCase() === options.sourceVolumeId?.toLowerCase()) {
+      throw new TypeError("a clone needs an id other than its source's");
+    }
     const response = await send(this.link, "POST", "/v1/volumes", {
       json: {
         name,

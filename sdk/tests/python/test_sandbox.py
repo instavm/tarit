@@ -152,6 +152,16 @@ class VolumeTests(unittest.IsolatedAsyncioTestCase):
             [{"volumes": [{"volume_id": str(CHILD_A), "mode": "read_only", "mount_path": "/data"}]}],
         )
 
+    async def test_a_clone_of_itself_is_refused_before_sending(self) -> None:
+        server = volume_server()
+        same = str(CHILD_A).upper()
+        with server.client() as client, Volumes(client=client) as disks, self.assertRaises(ValueError):
+            disks.create("work", size_bytes=67108864, id=CHILD_A, source_volume_id=same)
+        async with server.async_client() as client, AsyncVolumes(client=client) as disks:
+            with self.assertRaises(ValueError):
+                await disks.create("work", size_bytes=67108864, id=same, source_volume_id=CHILD_A)
+        self.assertEqual(server.requests, [])
+
     async def test_async_mount_and_cleanup(self) -> None:
         server = volume_server()
         async with server.async_client() as client, AsyncVolumes(client=client) as disks:

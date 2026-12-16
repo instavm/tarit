@@ -1474,6 +1474,8 @@ def _volume_body(
     name: str, size_bytes: int, provider: VolumeProvider, volume_id: UUID | str | None, source: UUID | str | None
 ) -> dict[str, Any]:
     request = CreateVolumeRequest(name=name, size_bytes=size_bytes, provider=provider)
+    if volume_id is not None and source is not None and UUID(str(volume_id)) == UUID(str(source)):
+        raise ValueError("a clone needs an id other than its source's")
     if volume_id is not None:
         request.id = UUID(str(volume_id))
     if source is not None:
