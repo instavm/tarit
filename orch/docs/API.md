@@ -1090,7 +1090,9 @@ Deleting the VM releases its attachments and leaves the volumes.
    current volume `revision` and send `POST /v1/volumes/<root>/rollback` with
    `{"source_volume_id":"<saved>","expected_revision":3}`, substituting that
    revision. The root keeps its ID. Reattach it to a new VM. A stale revision,
-   an attached disk or a read-only destination returns `409`.
+   an attached disk or a read-only destination returns `409`. The audit log
+   records the rollback as `rollback` without a `vm_id`, with `volume_id` and
+   `source_volume_id` in the detail.
 
 Use the same provider for every copy and rollback. A fleet peer forwards
 operations on host-local disks to their owner. Both local disks in a rollback

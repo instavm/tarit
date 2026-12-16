@@ -2361,10 +2361,12 @@ pub(crate) async fn rollback_volume(
     result?;
     released?;
     target_released?;
+    // `rollback` with no VM and the disks in the detail: released SDKs read
+    // the audit action as a closed set without a volume-specific value.
     audit::record(
         &state,
         &identity,
-        audit_action::ROLLBACK_VOLUME,
+        audit_action::ROLLBACK,
         None,
         audit_outcome::OK,
         Some(format!("volume_id={id};source_volume_id={}", source.id)),
@@ -8066,6 +8068,69 @@ pub(crate) mod tests {
                 .unwrap(),
         ));
         stale_rollback_after_a_writable_attachment_is_refused(state, runtime);
+    }
+
+    #[test]
+    fn volume_rollback_is_audited_with_an_action_released_sdks_read() {
+        // v0.2.0 SDKs decode the audit action as a closed set that has
+        // `rollback` but no volume-specific action.
+        let (state, mut writes) = test_state_with_audit();
+        let app = router(state.clone());
+        let runtime = test_runtime();
+        let identity = state.config.api_keys.resolve("tenant-a-key").unwrap();
+        let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [source, target] {
+            let response = runtime.block_on(request_json(
+                app.clone(),
+                "POST",
+                "/v1/volumes",
+                "tenant-a-key",
+                serde_json::json!({
+                    "id": id,
+                    "name": format!("audited-{}", id.simple()),
+                    "size_bytes": 4 * 1024 * 1024,
+                }),
+            ));
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+        let expected_revision = runtime
+            .block_on(read_volume(&state, "tenant-a", target))
+            .unwrap()
+            .revision;
+        runtime
+            .block_on(rollback_volume(
+                State(state.clone()),
+                Extension(identity),
+                Path(target),
+                Json(RollbackVolumeRequest {
+                    source_volume_id: source,
+                    expected_revision,
+                }),
+            ))
+            .unwrap_or_else(|error| panic!("{}", error.0));
+        let detail = format!("volume_id={target};source_volume_id={source}");
+        let mut events = Vec::new();
+        while let Ok(write) = writes.try_recv() {
+            if let StoreWrite::Audit(event) = write {
+                if event.detail.as_deref() == Some(detail.as_str()) {
+                    events.push(event);
+                }
+            }
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, audit_action::ROLLBACK);
+        assert_eq!(events[0].outcome, audit_outcome::OK);
+        assert_eq!(events[0].vm_id, None);
+        for id in [source, target] {
+            let deleted = runtime.block_on(request_json(
+                app.clone(),
+                "DELETE",
+                &format!("/v1/volumes/{id}"),
+                "tenant-a-key",
+                serde_json::json!({}),
+            ));
+            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        }
     }
 
     #[test]

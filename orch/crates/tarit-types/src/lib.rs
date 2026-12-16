@@ -1245,7 +1245,6 @@ pub mod audit_action {
     pub const ISSUE_SHARE_TOKEN: &str = "issue_share_token";
     pub const CREATE_VOLUME: &str = "create_volume";
     pub const DELETE_VOLUME: &str = "delete_volume";
-    pub const ROLLBACK_VOLUME: &str = "rollback_volume";
     pub const SET_BALLOON: &str = "set_balloon";
     pub const PUT_SECRET: &str = "put_secret";
     pub const DELETE_SECRET: &str = "delete_secret";
