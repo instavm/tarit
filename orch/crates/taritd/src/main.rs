@@ -2595,6 +2595,10 @@ mod tests {
         let mut config = test_config();
         config.host_id = format!("startup-host-{}", Uuid::new_v4());
         config.socket_dir = root.join("sockets");
+        // Recovery on Linux resolves the configured VMM binary and scans
+        // /proc for its processes; a real file that runs no VMM for this id
+        // leaves nothing to contain, as for a dead VM's leftovers.
+        config.vmm_bin = std::env::current_exe().unwrap();
         let mut state = test_state();
         state.supervisor = Arc::new(VmmSupervisor::new(config.clone()));
         state.config = config.clone();
