@@ -675,6 +675,7 @@ async fn run_server(
             free_memory_mib: cap.free_memory_mib,
             healthy: true,
             last_heartbeat: tarit_types::Timestamp::now(),
+            serves_sandbox_routes: true,
         };
         store.upsert_host(&host).ok();
     }

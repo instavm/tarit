@@ -40,6 +40,7 @@ fn row_to_host(row: &tokio_postgres::Row) -> HostRecord {
         free_memory_mib: row.get::<_, i64>(6) as u64,
         healthy: row.get(7),
         last_heartbeat: row.get(8),
+        serves_sandbox_routes: row.get(10),
     }
 }
 
@@ -283,6 +284,41 @@ impl PostgresFleet {
         })
     }
 
+    /// The heartbeat of a v0.2.0 worker: its literal statement, which names
+    /// only the columns that release knew. For mixed-version tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn upsert_host_as_v0_2_0(&self, host: &HostRecord) -> Result<(), FleetError> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO fleet_hosts (host_id, boot_session_id, peer_certificate_sha256, rpc_addr, sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat, required_hook_session)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),$9)
+                 ON CONFLICT (host_id) DO UPDATE SET
+                   boot_session_id = EXCLUDED.boot_session_id,
+                   required_hook_session = EXCLUDED.required_hook_session,
+                   peer_certificate_sha256 = EXCLUDED.peer_certificate_sha256,
+                   rpc_addr = EXCLUDED.rpc_addr,
+                   sandbox_count = EXCLUDED.sandbox_count,
+                   free_vcpus = EXCLUDED.free_vcpus,
+                   free_memory_mib = EXCLUDED.free_memory_mib,
+                   healthy = EXCLUDED.healthy,
+                   last_heartbeat = EXCLUDED.last_heartbeat",
+                &[
+                    &host.host_id,
+                    &host.boot_session_id,
+                    &host.peer_certificate_sha256,
+                    &host.rpc_addr,
+                    &(host.sandbox_count as i64),
+                    &(host.free_vcpus as i64),
+                    &(host.free_memory_mib as i64),
+                    &host.healthy,
+                    &None::<Uuid>,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn connect_with_replication_policy(
         database_url: &str,
         min_artifact_replicas: u64,
@@ -427,14 +463,18 @@ impl PostgresFleet {
         require_post_fork_hook: bool,
     ) -> Result<(), FleetError> {
         let hook_session = host.boot_session_id.filter(|_| require_post_fork_hook);
+        // Bound to the session like the hook: a v0.2.0 heartbeat replaces
+        // boot_session_id but leaves this column as the last process left it.
+        let routes_session = host.boot_session_id.filter(|_| host.serves_sandbox_routes);
         let client = self.pool.get().await?;
         client
             .execute(
-                "INSERT INTO fleet_hosts (host_id, boot_session_id, peer_certificate_sha256, rpc_addr, sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat, required_hook_session)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),$9)
+                "INSERT INTO fleet_hosts (host_id, boot_session_id, peer_certificate_sha256, rpc_addr, sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat, required_hook_session, sandbox_routes_session)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),$9,$10)
                  ON CONFLICT (host_id) DO UPDATE SET
                    boot_session_id = EXCLUDED.boot_session_id,
                    required_hook_session = EXCLUDED.required_hook_session,
+                   sandbox_routes_session = EXCLUDED.sandbox_routes_session,
                    peer_certificate_sha256 = EXCLUDED.peer_certificate_sha256,
                    rpc_addr = EXCLUDED.rpc_addr,
                    sandbox_count = EXCLUDED.sandbox_count,
@@ -452,6 +492,7 @@ impl PostgresFleet {
                     &(host.free_memory_mib as i64),
                     &host.healthy,
                     &hook_session,
+                    &routes_session,
                 ],
             )
             .await?;
@@ -487,7 +528,7 @@ impl PostgresFleet {
             .query(
                 "SELECT host_id, boot_session_id, peer_certificate_sha256, rpc_addr,
                     sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat,
-                    statement_timestamp()
+                    statement_timestamp(), COALESCE(sandbox_routes_session = boot_session_id, FALSE)
                FROM (SELECT 1) clock LEFT JOIN fleet_hosts ON TRUE ORDER BY host_id",
                 &[],
             )
@@ -1041,7 +1082,7 @@ impl PostgresFleet {
             .query_opt(
                 "SELECT host_id, boot_session_id, peer_certificate_sha256, rpc_addr,
                     sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat,
-                    statement_timestamp()
+                    statement_timestamp(), COALESCE(sandbox_routes_session = boot_session_id, FALSE)
                FROM fleet_hosts WHERE host_id = $1",
                 &[&host_id],
             )
@@ -3680,6 +3721,9 @@ CREATE TABLE IF NOT EXISTS fleet_hosts (
 );
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS boot_session_id UUID;
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS required_hook_session UUID;
+-- The boot session that serves the owner routes v0.2.0 lacks; NULL for a
+-- v0.2.0 writer, and stale once another process heartbeats for the host.
+ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS sandbox_routes_session UUID;
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS peer_certificate_sha256 TEXT;
 -- Operator-owned: set by 'taritd node cordon', never by heartbeats, so a
 -- cordon survives restarts of the node it applies to.
@@ -4509,6 +4553,7 @@ pub fn host_record_from_capacity(
         free_memory_mib,
         healthy: true,
         last_heartbeat: Timestamp::now(),
+        serves_sandbox_routes: true,
     }
 }
 
@@ -4714,6 +4759,110 @@ mod tests {
         assert_eq!(older.to_rfc3339(), "1970-01-01T00:00:00.123400+00:00");
         assert_eq!(bound.to_rfc3339(), "2025-12-31T19:30:00.123456+00:00");
         Ok(())
+    }
+
+    /// The host SELECTs of v0.2.0, verbatim, which a worker still on that
+    /// release runs against the migrated table during a rolling upgrade.
+    const V0_2_0_LIST_HOSTS: &str =
+        "SELECT host_id, boot_session_id, peer_certificate_sha256, rpc_addr,
+                    sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat,
+                    statement_timestamp()
+               FROM (SELECT 1) clock LEFT JOIN fleet_hosts ON TRUE ORDER BY host_id";
+    const V0_2_0_GET_HOST: &str =
+        "SELECT host_id, boot_session_id, peer_certificate_sha256, rpc_addr,
+                    sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat,
+                    statement_timestamp()
+               FROM fleet_hosts WHERE host_id = $1";
+
+    #[tokio::test]
+    async fn sandbox_routes_are_advertised_only_by_the_current_new_process(
+    ) -> Result<(), FleetError> {
+        let Some(url) = postgres_test_database_url() else {
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect_with_replication_policy(&url, 1, 1).await?;
+        let suffix = Uuid::new_v4();
+        let new_id = format!("routes-new-{suffix}");
+        let old_id = format!("routes-old-{suffix}");
+        async fn advertised(fleet: &PostgresFleet, id: String) -> Result<bool, FleetError> {
+            let (_, one) = fleet.get_host_with_clock(&id).await?.unwrap();
+            let (_, all) = fleet.list_hosts_with_clock().await?;
+            let listed = all.into_iter().find(|h| h.host_id == id).unwrap();
+            assert_eq!(one.serves_sandbox_routes, listed.serves_sandbox_routes);
+            Ok(one.serves_sandbox_routes)
+        }
+        let result = async {
+            // A new worker advertises the routes for its own session.
+            let session = Uuid::new_v4();
+            let mut host = host_record_from_capacity(
+                &new_id,
+                session,
+                None,
+                Some("https://new".into()),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host(&host).await?;
+            assert!(advertised(&fleet, new_id.clone()).await?);
+            host.serves_sandbox_routes = false;
+            fleet.upsert_host(&host).await?;
+            assert!(!advertised(&fleet, new_id.clone()).await?);
+            host.serves_sandbox_routes = true;
+            fleet.upsert_host(&host).await?;
+
+            // The same host restarted on v0.2.0: its heartbeat replaces the
+            // session and leaves the column, which then names a dead process.
+            let mut downgraded = host.clone();
+            downgraded.boot_session_id = Some(Uuid::new_v4());
+            fleet.upsert_host_as_v0_2_0(&downgraded).await?;
+            assert!(!advertised(&fleet, new_id.clone()).await?);
+            // Upgraded again, it advertises for its new session.
+            downgraded.boot_session_id = Some(Uuid::new_v4());
+            fleet.upsert_host(&downgraded).await?;
+            assert!(advertised(&fleet, new_id.clone()).await?);
+
+            // A host only ever written by v0.2.0 has NULL in the column.
+            let old = host_record_from_capacity(
+                &old_id,
+                Uuid::new_v4(),
+                None,
+                Some("https://old".into()),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host_as_v0_2_0(&old).await?;
+            fleet.upsert_host_as_v0_2_0(&old).await?;
+            assert!(!advertised(&fleet, old_id.clone()).await?);
+
+            // v0.2.0's own SELECTs still decode both rows.
+            let client = fleet.pool.get().await?;
+            let rows = client.query(V0_2_0_LIST_HOSTS, &[]).await?;
+            for id in [&new_id, &old_id] {
+                let row = rows
+                    .iter()
+                    .find(|row| row.get::<_, Option<String>>(0).as_deref() == Some(id.as_str()))
+                    .unwrap();
+                assert_eq!(row.len(), 10);
+                let _: Timestamp = row.get(9);
+                let one = client.query_one(V0_2_0_GET_HOST, &[id]).await?;
+                assert_eq!(one.len(), 10);
+                assert_eq!(one.get::<_, Option<Uuid>>(1), row.get::<_, Option<Uuid>>(1));
+                assert!(one.get::<_, bool>(7));
+            }
+            Ok::<(), FleetError>(())
+        }
+        .await;
+        let client = fleet.pool.get().await?;
+        client
+            .execute(
+                "DELETE FROM fleet_hosts WHERE host_id = $1 OR host_id = $2",
+                &[&new_id, &old_id],
+            )
+            .await?;
+        result
     }
 
     #[tokio::test]

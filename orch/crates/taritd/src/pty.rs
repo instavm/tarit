@@ -628,7 +628,13 @@ pub(crate) async fn connect_ws(
             Err(error) if crate::cluster::is_fleet_outage(&error) => return Err(error.into()),
             Err(_) => return Err(OrchError::Unauthorized.into()),
         };
+        // An owner without the peer PTY route (v0.2.0) is answered locally,
+        // as before forwarding existed: 401, since the session is not here.
         if let Owner::Remote(peer) = owner {
+            if !peer.serves_sandbox_routes {
+                return connect_local_ws(ws, State(state), Path((vm_id, pty_id)), Query(query))
+                    .await;
+            }
             let upstream = state
                 .peer
                 .connect_pty(&peer, vm_id, pty_id, token)
@@ -1018,6 +1024,9 @@ async fn ensure_local_vm_for_pty(
             ensure_vm_access(identity, &vm)?;
             ops::ensure_active_local_as(state, &vm, &identity.tenant).await
         }
+        Owner::Remote(peer) if !peer.serves_sandbox_routes => Err(OrchError::Conflict(
+            "PTY peer forwarding is not implemented yet; connect to the owning node".into(),
+        )),
         Owner::Remote(_) => Err(OrchError::Conflict(
             "VM owner changed during PTY setup".into(),
         )),
@@ -1684,6 +1693,78 @@ mod tests {
 
             fleet.delete_vm(&remote_vm).await.unwrap();
             fleet.delete_vm(&orphan_vm).await.unwrap();
+            host.healthy = false;
+            fleet.upsert_host(&host).await.unwrap();
+            front_server.abort();
+            owner_server.abort();
+        });
+    }
+
+    #[test]
+    fn pty_connect_is_not_forwarded_to_an_owner_without_the_route() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut front = crate::api::tests::test_state();
+        let scratch = crate::api::tests::test_state();
+        let vm_id = Uuid::new_v4();
+        crate::api::tests::insert_vm(&scratch, vm_id, "tenant-a", tarit_types::VmStatus::Running);
+        let mut vm = scratch.store.lock().unwrap().get_vm(vm_id).unwrap();
+        vm.host_id = format!("v020-pty-owner-{}", Uuid::new_v4());
+        let (pty, token) = (Uuid::new_v4(), generate_connect_token());
+        crate::api::tests::test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
+            let owner_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let owner_address = owner_listener.local_addr().unwrap();
+            let (owner_app, calls) = crate::api::tests::recording_peer(vm.clone());
+            let owner_server = tokio::spawn(async move {
+                axum::serve(owner_listener, owner_app).await.unwrap();
+            });
+            let mut host = tarit_fleet::host_record_from_capacity(
+                &vm.host_id,
+                Uuid::new_v4(),
+                None,
+                Some(format!("http://{owner_address}")),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host_as_v0_2_0(&host).await.unwrap();
+            fleet.upsert_vm(&vm).await.unwrap();
+            let front_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front_address = front_listener.local_addr().unwrap();
+            let front_app = crate::api::router(front.clone());
+            let front_server = tokio::spawn(async move {
+                axum::serve(front_listener, front_app).await.unwrap();
+            });
+
+            // A v0.2.0 owner has no peer PTY route: answer here, as v0.2.0 did.
+            assert_eq!(
+                ws_handshake_status(front_address, vm_id, pty, Some(&token)).await,
+                401
+            );
+            assert!(calls.lock().unwrap().is_empty(), "reached the old owner");
+            // An owner of this release receives the connect.
+            fleet.upsert_host(&host).await.unwrap();
+            assert_eq!(
+                ws_handshake_status(front_address, vm_id, pty, Some(&token)).await,
+                401
+            );
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![format!("GET /internal/v1/pty/{vm_id}/{pty}")]
+            );
+
+            fleet.delete_vm(&vm).await.unwrap();
             host.healthy = false;
             fleet.upsert_host(&host).await.unwrap();
             front_server.abort();

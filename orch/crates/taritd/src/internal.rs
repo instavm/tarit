@@ -2067,6 +2067,7 @@ mod tests {
             free_memory_mib: 4096,
             healthy: true,
             last_heartbeat: now,
+            serves_sandbox_routes: true,
         };
         assert!(current_peer_source(
             &host,

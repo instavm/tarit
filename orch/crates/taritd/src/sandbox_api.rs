@@ -248,6 +248,11 @@ pub(crate) async fn running_local_vm(
             }
             Ok(vm)
         }
+        Owner::Remote(peer) if !peer.serves_sandbox_routes => Err(OrchError::Conflict(
+            "this VM runs on another node, and exec and file requests are not forwarded \
+             between nodes yet; send the request to the node that owns it"
+                .into(),
+        )),
         Owner::Remote(_) => Err(OrchError::Conflict(
             "VM ownership changed during the guest request, retry the request".into(),
         )),

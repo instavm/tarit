@@ -32,6 +32,11 @@ pub struct HostRecord {
     pub free_memory_mib: u64,
     pub healthy: bool,
     pub last_heartbeat: Timestamp,
+    /// Whether this process serves the owner routes v0.2.0 lacks
+    /// (`/internal/sandbox/*` and `/internal/v1/pty/*`). The fleet store
+    /// reports it only for the process that wrote it, so a v0.2.0 worker
+    /// reads as false. Not kept in the local SQLite roster.
+    pub serves_sandbox_routes: bool,
 }
 
 /// Registered immutable rootfs image.
@@ -3883,6 +3888,7 @@ impl Store {
                 free_memory_mib: row.get::<_, i64>(6)? as u64,
                 healthy: row.get::<_, i64>(7)? != 0,
                 last_heartbeat: parse_ts(&hb)?,
+                serves_sandbox_routes: false,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -8289,6 +8295,7 @@ mod tests {
             free_memory_mib: 4096,
             healthy: true,
             last_heartbeat: Timestamp::now(),
+            serves_sandbox_routes: false,
         };
         store.upsert_host(&host).unwrap();
         assert_eq!(
