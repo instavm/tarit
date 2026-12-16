@@ -634,7 +634,10 @@ pub(crate) async fn connect_ws(
                 .connect_pty(&peer, vm_id, pty_id, token)
                 .await
                 .map_err(|error| match error {
-                    // The owner answers these only after accepting the token.
+                    // The owner answers 409 and its PTY admission 429 only
+                    // after accepting the token. Its peer traffic limit can
+                    // also answer 429 first, but that limit is shared by all
+                    // callers of this worker, so it is kept for the retry hint.
                     OrchError::Conflict(_) | OrchError::Overloaded { .. } => error,
                     _ => OrchError::Unauthorized,
                 })?;
