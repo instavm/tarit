@@ -284,7 +284,10 @@ coverage:
 - `aarch64` guests are unsupported (KVM VM/vCPU/GIC/PSCI/FDT path pending).
 - Cold boot (create to first exec) is not latency-optimized; sub-100ms today
   comes from restore/warm-pool, not cold boot.
-- If the fleet store fails while a crashed VM is being recorded as failed,
-  and DELETE for that VM arrives before the reconciler retries, DELETE only
-  finishes recording the crash and answers `204`; the failed VM remains until
-  a second DELETE removes it.
+- Changing `TARIT_VM_CGROUP_PARENT` while VMs run is unsupported; the systemd
+  unit and [configuration](CONFIGURATION.md) already allow it only on a node
+  with no running VMs. taritd does not record which cgroup a VM started in, so
+  after a restart with a different parent it looks for the VM's cgroup under the
+  new one. A VMM left under the old parent is stopped and its VM marked failed,
+  and its disk attachments can be released before the VMM child in the old
+  cgroup has exited.

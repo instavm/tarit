@@ -3215,7 +3215,11 @@ pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
         match lifecycle_state(state, id)? {
             Some(LifecycleState::Terminal { .. }) => {
                 finish_terminal_transition(state, id).await?;
-                return Ok(());
+                // A pending crash ends in a failed VM, which this DELETE
+                // must still delete; a pending DELETE has done so.
+                if !vm_get(state, id).is_ok_and(|record| record.status == VmStatus::Error) {
+                    return Ok(());
+                }
             }
             Some(LifecycleState::Publishing { .. }) => finish_publication(state, id).await?,
             Some(LifecycleState::Hibernating { .. }) => finish_hibernation(state, id).await?,
@@ -8972,8 +8976,9 @@ mod tests {
 
     /// Crash a VM holding a read-write disk, then DELETE it. Answers the
     /// disk's attachment count in SQLite and, with PostgreSQL, the fleet,
-    /// right after the crash completes.
-    fn crash_a_vm_with_a_disk(cgroup: CrashCgroup) -> (u64, Option<u64>) {
+    /// right after the crash is recorded. An `interrupted` crash fails to
+    /// commit its cache, and DELETE arrives before the reconciler retries.
+    fn crash_a_vm_with_a_disk(cgroup: CrashCgroup, interrupted: bool) -> (u64, Option<u64>) {
         let url = std::env::var("TARIT_TEST_DATABASE_URL")
             .ok()
             .filter(|url| !url.is_empty());
@@ -9106,9 +9111,20 @@ mod tests {
             };
             // The VMM dies; the crash completes, nothing stays pending.
             start_terminal_transition(&state, failed.id, VmStatus::Error, false).unwrap();
-            finish_terminal_transition(&state, failed.id).await.unwrap();
-            assert!(lifecycle_state(&state, failed.id).unwrap().is_none());
-            assert_eq!(vm_get(&state, failed.id).unwrap().status, VmStatus::Error);
+            if interrupted {
+                inject_lifecycle_fault(&state, LifecycleFault::CacheCommit);
+                finish_terminal_transition(&state, failed.id)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    lifecycle_state(&state, failed.id).unwrap(),
+                    Some(LifecycleState::Terminal { .. })
+                ));
+            } else {
+                finish_terminal_transition(&state, failed.id).await.unwrap();
+                assert!(lifecycle_state(&state, failed.id).unwrap().is_none());
+                assert_eq!(vm_get(&state, failed.id).unwrap().status, VmStatus::Error);
+            }
             let mut counts = (sqlite(&state), None);
             if let Some(fleet) = &fleet {
                 counts.1 = Some(
@@ -9118,8 +9134,11 @@ mod tests {
                         .unwrap(),
                 );
             }
-            // DELETE works and releases the disk in both stores.
+            // DELETE works: it deletes the VM and releases the disk in both
+            // stores.
             stop_local(&state, failed.id).await.unwrap();
+            assert!(lifecycle_state(&state, failed.id).unwrap().is_none());
+            assert_eq!(vm_get(&state, failed.id).unwrap().status, VmStatus::Stopped);
             assert_eq!(sqlite(&state), 0);
             if let Some(fleet) = &fleet {
                 assert_eq!(
@@ -9153,21 +9172,28 @@ mod tests {
 
     #[test]
     fn a_crash_behind_a_launcher_without_a_cgroup_leaves_the_disk_for_delete() {
-        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::LauncherWithout);
+        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::LauncherWithout, false);
         assert_eq!(sqlite, 1);
         assert!(fleet.is_none_or(|count| count == 1));
     }
 
     #[test]
     fn a_crash_whose_cgroup_is_still_present_leaves_the_disk_for_delete() {
-        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::StillPresent);
+        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::StillPresent, false);
+        assert_eq!(sqlite, 1);
+        assert!(fleet.is_none_or(|count| count == 1));
+    }
+
+    #[test]
+    fn delete_during_a_pending_crash_that_keeps_the_disk_deletes_and_releases_it() {
+        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::StillPresent, true);
         assert_eq!(sqlite, 1);
         assert!(fleet.is_none_or(|count| count == 1));
     }
 
     #[test]
     fn a_crash_whose_cgroup_is_gone_releases_the_disk_at_once() {
-        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::Removed);
+        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::Removed, false);
         assert_eq!(sqlite, 0);
         assert!(fleet.is_none_or(|count| count == 0));
     }
