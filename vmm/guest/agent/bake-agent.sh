@@ -29,8 +29,8 @@ need_cmd ln
 need_cmd sync
 need_cmd mountpoint
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-MNT="$SCRIPT_DIR/.mount"
+need_cmd mktemp
+MNT=$(mktemp -d "${TMPDIR:-/tmp}/tarit-agent.XXXXXX")
 LOOP=
 MOUNTED=0
 
@@ -47,7 +47,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM HUP
 
-mkdir -p "$MNT"
 LOOP=$(losetup --find --show "$IMAGE")
 mount -t ext4 "$LOOP" "$MNT"
 MOUNTED=1

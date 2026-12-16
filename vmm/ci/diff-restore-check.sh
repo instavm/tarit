@@ -214,7 +214,7 @@ take_snapshot() {
   local socket=$1 mode=${2:-}
   local args=()
   [[ -n "$mode" ]] && args+=("$mode")
-  "$VMM" --socket "$socket" snapshot "${args[@]}" |
+  "$VMM" --socket "$socket" snapshot --memory-only "${args[@]}" |
     python3 -c 'import json,sys; row=json.load(sys.stdin); assert row.get("status") == "snapshot" and row.get("path"), row; print(row["path"])'
 }
 
@@ -268,7 +268,7 @@ guest_stdout "$S1" 'dd if=/dev/urandom of=/run/ramcheck/F bs=1M count=48 2>/dev/
 SHA_F=$(guest_stdout "$S1" 'sha256sum /run/ramcheck/F | cut -c1-64')
 
 # A diff request without a parent must be a complete full snapshot. Publishing
-# a VMSD tip here would silently omit every clean page in the guest.
+# a VMSA tip here would silently omit every clean page in the guest.
 SNAP_FIRST=$(take_snapshot "$S1" --diff)
 [[ "$(snapshot_kind "$SNAP_FIRST")" == "VMSN:0" ]]
 FIRST_SHA_BEFORE=$(sha256sum "$SNAP_FIRST" | awk '{print $1}')
@@ -282,7 +282,7 @@ pressure_vmm_into_swap "$P1" "$HOST_SWAP_PRESSURE_MIB"
 guest_stdout "$S1" 'dd if=/dev/urandom of=/run/ramcheck/G bs=1M count=32 2>/dev/null; sync'
 SHA_G=$(guest_stdout "$S1" 'sha256sum /run/ramcheck/G | cut -c1-64')
 SNAP_DIFF=$(take_snapshot "$S1" --diff)
-[[ "$(snapshot_kind "$SNAP_DIFF")" == "VMSD:0" ]]
+[[ "$(snapshot_kind "$SNAP_DIFF")" == "VMSA:0" ]]
 release_host_pressure
 
 stop_server "$S1" "$P1"

@@ -161,11 +161,13 @@ python3 -c 'import json,sys; row=json.load(sys.stdin); assert row.get("status") 
 echo "source: waiting for Ubuntu guest agent"
 wait_ready "$SOURCE_SOCK"
 guest_stdout "$SOURCE_SOCK" 'test -d /sys/bus/acpi/devices/VMGENCTR:00 && grep -q "ACPI:Ged" /proc/interrupts'
-if [[ "$EXPECT_VMGENID_DRIVER" == 1 ]]; then
-  guest_stdout "$SOURCE_SOCK" 'test -L /sys/bus/acpi/devices/VMGENCTR:00/driver && readlink /sys/bus/acpi/devices/VMGENCTR:00/driver | grep -q "/vmgenid$"'
-else
-  guest_stdout "$SOURCE_SOCK" 'test ! -e /sys/bus/acpi/devices/VMGENCTR:00/driver'
-fi
+# Depending on the kernel the driver binds to the platform device
+# enumerated by ACPI or directly to the ACPI device.
+driver=$(guest_stdout "$SOURCE_SOCK" 'for bus in platform acpi; do
+  link=/sys/bus/$bus/devices/VMGENCTR:00/driver
+  if [ -L "$link" ] && readlink "$link" | grep -q "/vmgenid$"; then echo 1; exit 0; fi
+done; echo 0')
+[[ "$driver" == "$EXPECT_VMGENID_DRIVER" ]]
 
 SOURCE_GENERATION=$(generation_id "$SOURCE_SOCK")
 SOURCE_RANDOM=$(random_sample "$SOURCE_SOCK")
