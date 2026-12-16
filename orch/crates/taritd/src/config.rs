@@ -3065,9 +3065,7 @@ mod tests {
             ("service-key", Some("svc.bob")),
         ] {
             let assertion = acting.map(str::as_bytes);
-            let identity = registry
-                .resolve_acting(key, assertion.as_slice())
-                .unwrap();
+            let identity = registry.resolve_acting(key, assertion.as_slice()).unwrap();
             assert_eq!(
                 registry.configured_max_vms(&identity),
                 Some(identity.max_vms),

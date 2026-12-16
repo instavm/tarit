@@ -6190,7 +6190,14 @@ pub(crate) mod tests {
             let other = format!("{tenant}-other");
             let keys = |limits: std::ops::RangeInclusive<usize>| {
                 let mut entries: Vec<_> = limits
-                    .map(|n| (format!("{tenant}-key-{n}"), tenant.clone(), ApiRole::User, n))
+                    .map(|n| {
+                        (
+                            format!("{tenant}-key-{n}"),
+                            tenant.clone(),
+                            ApiRole::User,
+                            n,
+                        )
+                    })
                     .collect();
                 entries.push((format!("{other}-key"), other.clone(), ApiRole::User, 4));
                 ApiKeyRegistry::from_plaintext_entries(entries).unwrap()
@@ -6232,8 +6239,8 @@ pub(crate) mod tests {
             let tenant = source.owner_key.clone().unwrap();
 
             let door = Arc::new(OwnerDoor::default());
-            let app = crate::internal::internal_router(owner.clone()).layer(
-                axum::middleware::from_fn({
+            let app =
+                crate::internal::internal_router(owner.clone()).layer(axum::middleware::from_fn({
                     let door = Arc::clone(&door);
                     move |request: Request<Body>, next: axum::middleware::Next| {
                         let door = Arc::clone(&door);
@@ -6252,8 +6259,7 @@ pub(crate) mod tests {
                             StatusCode::BAD_GATEWAY.into_response()
                         }
                     }
-                }),
-            );
+                }));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
@@ -6470,8 +6476,8 @@ pub(crate) mod tests {
                     Json(two_children()),
                 )
                 .await
-                .err()
-                .expect("a multi-fork past the VM limit must be refused"),
+                .map(|_| ())
+                .expect_err("a multi-fork past the VM limit must be refused"),
             )
             .await;
             let refusal = format!("tenant {} VM quota exceeded: max_vms 2", fleet.tenant);
@@ -6494,8 +6500,8 @@ pub(crate) mod tests {
             })
             .await
             .unwrap()
-            .err()
-            .expect("the owner must refuse a multi-fork past the caller's limit");
+            .map(|_| ())
+            .expect_err("the owner must refuse a multi-fork past the caller's limit");
             same_refusal(snapshot_error_response(ApiError::from(owner_answer)).await);
             assert_eq!(fleet.held().await, 1, "a refused fork left something");
 
