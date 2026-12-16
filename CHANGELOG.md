@@ -294,6 +294,15 @@ versions may contain breaking changes.
 
 ### Fixed
 
+- `POST /v1/execute` returns a completed command's result when its execution
+  record cannot be saved. If the fleet store or the local store failed after
+  the command had run, the request answered with an error (`500`, or `503`
+  with `Retry-After`), so a client that retried ran the command again, and
+  the command was neither metered nor audited. It now answers `200` with the
+  completed record, meters and audits it, logs the execution ID and counts
+  it in `taritd_execution_records_unsaved_total`; `GET /v1/executions/{id}`
+  may answer `404` for that ID. An exec that failed answers as before.
+
 - A guest FLUSH no longer blocks a pause or snapshot. On a disk backed by
   an NBD device, a FLUSH writes every page the host has buffered for it to
   storage, which under heavy guest writes takes seconds; the block worker
