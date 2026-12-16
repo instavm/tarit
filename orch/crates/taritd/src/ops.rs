@@ -6486,7 +6486,7 @@ fn inject_lifecycle_fault(state: &AppState, fault: LifecycleFault) {
 }
 
 #[cfg(test)]
-pub(crate) async fn wait_lifecycle_pause(state: &AppState, pause: LifecyclePause) {
+async fn wait_lifecycle_pause(state: &AppState, pause: LifecyclePause) {
     let control = state
         .lifecycle_pauses
         .lock()
@@ -6499,7 +6499,7 @@ pub(crate) async fn wait_lifecycle_pause(state: &AppState, pause: LifecyclePause
 }
 
 #[cfg(test)]
-pub(crate) fn pause_lifecycle(state: &AppState, pause: LifecyclePause) -> LifecyclePauseControl {
+fn pause_lifecycle(state: &AppState, pause: LifecyclePause) -> LifecyclePauseControl {
     let control = LifecyclePauseControl::default();
     state
         .lifecycle_pauses
