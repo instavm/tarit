@@ -790,16 +790,36 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                 // fails; never publish inactive state before closing its usage.
                 crate::usage::meter_vm_final_at(state, id, record.updated_at)?;
                 persist_vm_record(state, record.clone()).await?;
+                // An unexpected VMM exit (Error without a reservation to
+                // release) leaves a failed VM the client still owns. A failed
+                // create, which releases its reservation, and DELETE withdraw
+                // fleet ownership instead.
+                let next = if phase == TerminalPhase::PersistRecordAndRelease {
+                    TerminalPhase::ClearFleetOwnershipAndRelease
+                } else if record.status == VmStatus::Error {
+                    TerminalPhase::PublishFailedOwnership
+                } else {
+                    TerminalPhase::ClearFleetOwnershipOnly
+                };
                 set_lifecycle_state(
                     state,
                     id,
                     LifecycleState::Terminal {
                         record,
-                        phase: if phase == TerminalPhase::PersistRecordAndRelease {
-                            TerminalPhase::ClearFleetOwnershipAndRelease
-                        } else {
-                            TerminalPhase::ClearFleetOwnershipOnly
-                        },
+                        phase: next,
+                    },
+                )?;
+            }
+            TerminalPhase::PublishFailedOwnership => {
+                // Withdrawing ownership here made GET and DELETE answer 404
+                // everywhere while the owner still held the failed record.
+                claim_lifecycle_ownership(state, &record).await?;
+                set_lifecycle_state(
+                    state,
+                    id,
+                    LifecycleState::Terminal {
+                        record,
+                        phase: TerminalPhase::CommitCacheOnly,
                     },
                 )?;
             }
@@ -1265,9 +1285,10 @@ async fn cleanup_ephemeral_snapshots(
                 {
                     Ok(_) | Err(tarit_fleet::FleetError::NotFound) => {}
                     Err(error) => {
-                        return Err(OrchError::Internal(format!(
-                            "retire fork artifact from fleet: {error}"
-                        )))
+                        return Err(crate::cluster::fleet_error(
+                            "retire fork artifact from fleet",
+                            error,
+                        ))
                     }
                 }
             }
@@ -1275,7 +1296,7 @@ async fn cleanup_ephemeral_snapshots(
                 .delete_snapshot_by_id(owner_key, snapshot.snapshot_id)
                 .await
                 .map_err(|error| {
-                    OrchError::Internal(format!("retire fork snapshot from fleet: {error}"))
+                    crate::cluster::fleet_error("retire fork snapshot from fleet", error)
                 })?;
         }
         removed_files = removed_files.saturating_add(
@@ -2449,10 +2470,12 @@ async fn bind_requested_vm_volumes(
             )));
         }
         let volume = if let Some(fleet) = &state.fleet {
-            fleet
-                .get_volume(owner_key, requested.volume_id)
-                .await
-                .map_err(crate::api::volume_fleet_err)?
+            crate::cluster::fleet_lookup(
+                "fleet get_volume",
+                fleet.get_volume(owner_key, requested.volume_id),
+            )
+            .await?
+            .map_err(crate::api::volume_fleet_err)?
         } else {
             state
                 .store
@@ -2531,10 +2554,12 @@ async fn attached_volume_spawn_config(
     vm_id: Uuid,
 ) -> Result<Vec<VmDataVolumeConfig>, OrchError> {
     let attachments = if let Some(fleet) = &state.fleet {
-        fleet
-            .list_vm_volume_attachments(owner_key, vm_id)
-            .await
-            .map_err(crate::api::volume_fleet_err)?
+        crate::cluster::fleet_lookup(
+            "fleet list_vm_volume_attachments",
+            fleet.list_vm_volume_attachments(owner_key, vm_id),
+        )
+        .await?
+        .map_err(crate::api::volume_fleet_err)?
     } else {
         state
             .store
@@ -2546,10 +2571,12 @@ async fn attached_volume_spawn_config(
     let mut spawn = Vec::with_capacity(attachments.len());
     for attachment in &attachments {
         let volume = if let Some(fleet) = &state.fleet {
-            fleet
-                .get_volume(owner_key, attachment.volume_id)
-                .await
-                .map_err(crate::api::volume_fleet_err)?
+            crate::cluster::fleet_lookup(
+                "fleet get_volume",
+                fleet.get_volume(owner_key, attachment.volume_id),
+            )
+            .await?
+            .map_err(crate::api::volume_fleet_err)?
         } else {
             state
                 .store
@@ -2781,9 +2808,7 @@ async fn restore_local_owned(
         fleet
             .acquire_vm_artifact_ref(&record, artifact.artifact_id)
             .await
-            .map_err(|error| {
-                OrchError::Internal(format!("acquire VM artifact reference: {error}"))
-            })?;
+            .map_err(|error| crate::cluster::fleet_error("acquire VM artifact reference", error))?;
     }
     let binding_record = record.clone();
     let result = async {
@@ -2967,6 +2992,7 @@ pub async fn exec_local(
     let current = ensure_vm_status(state, vm_id, "exec", &[VmStatus::Running])?;
     ensure_vm_incarnation(expected_vm, &current)?;
     let sup = Arc::clone(&state.supervisor);
+    crate::api::ensure_command_requested()?;
     let execution = sup.begin_execution(vm_id, operation)?;
     tokio::task::spawn_blocking(move || sup.exec_vm(vm_id, &command, timeout_ms, &execution))
         .await
@@ -3569,7 +3595,7 @@ async fn finish_hibernation(state: &AppState, id: Uuid) -> Result<(), OrchError>
             })
             .await
             .map_err(|error| {
-                OrchError::Internal(format!("publish durable fleet hibernation: {error}"))
+                crate::cluster::fleet_error("publish durable fleet hibernation", error)
             })?;
     }
     let stopped_at = match stopped_at {
@@ -3625,10 +3651,12 @@ pub async fn recover_hibernated_on_stale_owner(
         .fleet
         .as_ref()
         .ok_or_else(|| OrchError::Unavailable("fleet recovery is not configured".into()))?;
-    let fleet_vm = fleet.get_vm(id).await.map_err(|error| match error {
-        tarit_fleet::FleetError::NotFound => OrchError::NotFound(format!("vm {id} not found")),
-        other => OrchError::Internal(format!("read fleet VM for recovery: {other}")),
-    })?;
+    let fleet_vm = crate::cluster::fleet_lookup("read fleet VM for recovery", fleet.get_vm(id))
+        .await?
+        .map_err(|error| match error {
+            tarit_fleet::FleetError::NotFound => OrchError::NotFound(format!("vm {id} not found")),
+            other => crate::cluster::fleet_error("read fleet VM for recovery", other),
+        })?;
     if fleet_vm.owner_key.as_deref() != Some(identity.tenant.as_str()) {
         return Err(OrchError::Forbidden("VM belongs to another tenant".into()));
     }
@@ -3642,24 +3670,28 @@ pub async fn recover_hibernated_on_stale_owner(
         .owner_key
         .clone()
         .ok_or_else(|| OrchError::Internal(format!("hibernated VM {id} has no tenant owner")))?;
-    let durable = fleet
-        .get_hibernation(&owner_key, id)
-        .await
-        .map_err(|error| match error {
-            tarit_fleet::FleetError::NotFound => {
-                OrchError::Unavailable("durable hibernation binding is missing".into())
-            }
-            other => OrchError::Internal(format!("read durable hibernation: {other}")),
-        })?;
-    let artifact = fleet
-        .get_artifact(&owner_key, durable.artifact_id)
-        .await
-        .map_err(|error| match error {
-            tarit_fleet::FleetError::NotFound => {
-                OrchError::Unavailable("hibernation artifact is missing".into())
-            }
-            other => OrchError::Internal(format!("read hibernation artifact: {other}")),
-        })?;
+    let durable = crate::cluster::fleet_lookup(
+        "read durable hibernation",
+        fleet.get_hibernation(&owner_key, id),
+    )
+    .await?
+    .map_err(|error| match error {
+        tarit_fleet::FleetError::NotFound => {
+            OrchError::Unavailable("durable hibernation binding is missing".into())
+        }
+        other => crate::cluster::fleet_error("read durable hibernation", other),
+    })?;
+    let artifact = crate::cluster::fleet_lookup(
+        "read hibernation artifact",
+        fleet.get_artifact(&owner_key, durable.artifact_id),
+    )
+    .await?
+    .map_err(|error| match error {
+        tarit_fleet::FleetError::NotFound => {
+            OrchError::Unavailable("hibernation artifact is missing".into())
+        }
+        other => crate::cluster::fleet_error("read hibernation artifact", other),
+    })?;
     if artifact.source_vm_id != Some(id)
         || artifact.status != ArtifactStatus::Available
         || !matches!(
@@ -3695,6 +3727,14 @@ pub async fn recover_hibernated_on_stale_owner(
     }
     verify_artifact_boot_metadata(state, &snapshot, &artifact)?;
 
+    // Carry the authoritative environment to the new owner, including
+    // an explicit clear. It may need to serve sessions while disconnected.
+    let recovered_env = cluster::fleet_lookup(
+        "read hibernated VM environment",
+        fleet.get_vm_env(&owner_key, id),
+    )
+    .await?
+    .map_err(|error| cluster::fleet_error("read hibernated VM environment", error))?;
     let mut claimed = fleet
         .claim_hibernated_vm(
             &owner_key,
@@ -3706,7 +3746,7 @@ pub async fn recover_hibernated_on_stale_owner(
         .map_err(|error| match error {
             tarit_fleet::FleetError::NotFound => OrchError::NotFound(format!("vm {id} not found")),
             tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
-            other => OrchError::Internal(format!("claim hibernated VM: {other}")),
+            other => crate::cluster::fleet_error("claim hibernated VM", other),
         })?;
     claimed.memory_mib = snapshot.memory_mib.ok_or_else(|| {
         OrchError::Unavailable("hibernation snapshot is missing memory metadata".into())
@@ -3738,6 +3778,11 @@ pub async fn recover_hibernated_on_stale_owner(
             .lock()
             .map_err(|_| OrchError::Internal("store lock poisoned".into()))?;
         store.insert_vm(&claimed).map_err(crate::api::store_err)?;
+        if let Some(env) = recovered_env {
+            store
+                .set_vm_env(&owner_key, id, claimed.created_at, &env, Timestamp::now())
+                .map_err(crate::api::store_err)?;
+        }
         store
             .upsert_hibernation(&local_hibernation)
             .map_err(crate::api::store_err)?;
@@ -3755,11 +3800,37 @@ pub async fn recover_hibernated_on_stale_owner(
 
 /// Resolve an activation-capable ingress and transparently recover a durable
 /// hibernated VM when its former owner is stale. Healthy remote owners remain
-/// remote and continue through the ordinary fenced peer path.
+/// remote and continue through the ordinary fenced peer path. Fails closed
+/// while the fleet store is unavailable; see [`resolve_owner_for_session`].
 pub async fn resolve_owner_for_activation(
     state: &AppState,
     id: Uuid,
     identity: &crate::config::ApiIdentity,
+) -> Result<cluster::Owner, OrchError> {
+    resolve_activation_owner(state, id, identity, false).await
+}
+
+/// [`resolve_owner_for_activation`] for ingress that keeps no fleet-wide
+/// record of its own (exec and files under `/v1/vms/{id}`, PTY, SSH): while
+/// the fleet store is unavailable it still reaches a running VM this node
+/// supervises. `/v1/execute` must not use it: its command runs before its
+/// fleet-wide execution record is written, so it would run commands whose
+/// result no other node can find and then report them as failed. Shares do
+/// not use it either: in fleet mode share records, and their revocation, live
+/// only in the store.
+pub async fn resolve_owner_for_session(
+    state: &AppState,
+    id: Uuid,
+    identity: &crate::config::ApiIdentity,
+) -> Result<cluster::Owner, OrchError> {
+    resolve_activation_owner(state, id, identity, true).await
+}
+
+async fn resolve_activation_owner(
+    state: &AppState,
+    id: Uuid,
+    identity: &crate::config::ApiIdentity,
+    serve_during_outage: bool,
 ) -> Result<cluster::Owner, OrchError> {
     match cluster::resolve_owner(state, id).await {
         Ok(cluster::Owner::Local) => {
@@ -3769,12 +3840,36 @@ pub async fn resolve_owner_for_activation(
             Ok(cluster::Owner::Local)
         }
         Ok(owner) => Ok(owner),
+        // Without the fleet store ownership cannot be read, but a VM whose VMM
+        // this process runs is owned here: running VMs never change owner (only
+        // hibernated ones can be claimed by another node), and no other node
+        // can delete one while this node is unreachable. Serve it so that exec,
+        // files, PTY and SSH keep working through the outage. Nothing else
+        // is: a VM that is not running would need a wake, which requires the
+        // store (see `confirm_wake_ownership`), and lifecycle operations
+        // resolve their owner through `cluster::resolve_owner`, which still
+        // fails closed. Recovery would read the same store, so it is skipped.
+        Err(error) if cluster::is_fleet_outage(&error) => {
+            if serve_during_outage && serving_without_fleet(state, id) {
+                tracing::debug!(vm = %id, %error, "fleet store unavailable; serving a VM this node runs");
+                Ok(cluster::Owner::Local)
+            } else {
+                Err(error)
+            }
+        }
         Err(OrchError::Unavailable(_)) => {
             recover_hibernated_on_stale_owner(state, id, identity).await?;
             Ok(cluster::Owner::Local)
         }
         Err(error) => Err(error),
     }
+}
+
+/// Whether `id` is a running VM whose VMM this process supervises, the only
+/// VM ingress may reach while the fleet store is unavailable.
+pub(crate) fn serving_without_fleet(state: &AppState, id: Uuid) -> bool {
+    state.supervisor.is_running(id)
+        && matches!(vm_get(state, id), Ok(vm) if vm.status == VmStatus::Running)
 }
 
 type ActivationGateMap =
@@ -3954,6 +4049,27 @@ async fn resume_hibernated_local(
     wake_hibernated_local(state, current, tenant, allow_degraded_artifact, activation).await
 }
 
+/// In fleet mode, start a hibernated VM only once the fleet store confirms
+/// this node still owns it. A node that missed heartbeats can lose its
+/// hibernated VMs to another node; starting one here as well would run it
+/// twice. With the store out of reach the wake fails closed (503).
+async fn confirm_wake_ownership(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    let Some(fleet) = state.fleet.as_ref() else {
+        return Ok(());
+    };
+    const CONTEXT: &str = "confirm ownership before wake";
+    match cluster::fleet_lookup(CONTEXT, fleet.get_vm_host(id))
+        .await?
+        .map_err(|error| cluster::fleet_error(CONTEXT, error))?
+    {
+        Some(host) if host == state.config.host_id => Ok(()),
+        Some(host) => Err(OrchError::Conflict(format!(
+            "VM {id} is now owned by node {host}; send the request to that node"
+        ))),
+        None => Err(OrchError::NotFound(format!("vm {id} not found"))),
+    }
+}
+
 async fn wake_hibernated_local(
     state: &AppState,
     current: VmRecord,
@@ -3962,6 +4078,7 @@ async fn wake_hibernated_local(
     activation: OwnedActivationGuard,
 ) -> Result<VmRecord, OrchError> {
     crate::api::ensure_vm_ancestry_owner(tenant, &current)?;
+    confirm_wake_ownership(state, current.id).await?;
     let worker_state = state.clone();
     let owner_key = tenant.to_owned();
     run_supervised_lifecycle(state, current.id, move |task| async move {
@@ -4805,9 +4922,10 @@ async fn snapshot_local_locked(
                 let _ = store.delete_snapshot(&record.path);
             }
             drop(bundle);
-            return Err(OrchError::Internal(format!(
-                "publish opaque snapshot locator: {error}"
-            )));
+            return Err(crate::cluster::fleet_error(
+                "publish opaque snapshot locator",
+                error,
+            ));
         }
         if let Some(artifact) = artifact.as_ref() {
             if let Err(error) = fleet.insert_artifact(artifact).await {
@@ -4818,9 +4936,10 @@ async fn snapshot_local_locked(
                     let _ = store.delete_snapshot(&record.path);
                 }
                 drop(bundle);
-                return Err(OrchError::Internal(format!(
-                    "publish immutable artifact: {error}"
-                )));
+                return Err(crate::cluster::fleet_error(
+                    "publish immutable artifact",
+                    error,
+                ));
             }
             let primary_replica = tarit_types::ArtifactReplicaRecord {
                 artifact_id: artifact.artifact_id,
@@ -4847,9 +4966,10 @@ async fn snapshot_local_locked(
                     let _ = store.delete_snapshot(&record.path);
                 }
                 drop(bundle);
-                return Err(OrchError::Internal(format!(
-                    "publish primary artifact replica: {error}"
-                )));
+                return Err(crate::cluster::fleet_error(
+                    "publish primary artifact replica",
+                    error,
+                ));
             }
         }
     }
@@ -4935,15 +5055,17 @@ async fn verify_snapshot_artifact_ready(
     }
     verify_artifact_boot_metadata(state, snapshot, &local)?;
     if let Some(fleet) = state.fleet.as_ref() {
-        let global = fleet
-            .get_artifact(owner_key, snapshot.snapshot_id)
-            .await
-            .map_err(|error| match error {
-                tarit_fleet::FleetError::NotFound => OrchError::Unavailable(
-                    "snapshot artifact is absent from the fleet index".into(),
-                ),
-                error => OrchError::Internal(format!("read fleet artifact: {error}")),
-            })?;
+        let global = crate::cluster::fleet_lookup(
+            "fleet get_artifact",
+            fleet.get_artifact(owner_key, snapshot.snapshot_id),
+        )
+        .await?
+        .map_err(|error| match error {
+            tarit_fleet::FleetError::NotFound => {
+                OrchError::Unavailable("snapshot artifact is absent from the fleet index".into())
+            }
+            error => crate::cluster::fleet_error("read fleet artifact", error),
+        })?;
         if global.status != ArtifactStatus::Available
             || (!allow_degraded_fleet
                 && global.replication_state != ArtifactReplicationState::Ready)
@@ -5089,9 +5211,7 @@ pub async fn localize_branch_artifact(
                         .upsert_artifact_replica(&replica)
                         .await
                         .map_err(|error| {
-                            OrchError::Internal(format!(
-                                "repair fleet replica publication: {error}"
-                            ))
+                            crate::cluster::fleet_error("repair fleet replica publication", error)
                         })?;
                 if require_replication_ready && replication_state != ArtifactReplicationState::Ready
                 {
@@ -5107,10 +5227,12 @@ pub async fn localize_branch_artifact(
         .fleet
         .as_ref()
         .ok_or_else(|| OrchError::NotFound("artifact is not available on this node".into()))?;
-    let mut replicas = fleet
-        .list_artifact_replicas(&identity.tenant, artifact.artifact_id)
-        .await
-        .map_err(|error| OrchError::Internal(format!("list fleet replicas: {error}")))?;
+    let mut replicas = crate::cluster::fleet_lookup(
+        "fleet list_artifact_replicas",
+        fleet.list_artifact_replicas(&identity.tenant, artifact.artifact_id),
+    )
+    .await?
+    .map_err(|error| crate::cluster::fleet_error("list fleet replicas", error))?;
     replicas.retain(|replica| {
         replica.status == tarit_types::ArtifactReplicaStatus::Available
             && replica.verified_at.is_some()
@@ -5547,7 +5669,7 @@ pub async fn localize_branch_artifact(
     let state_value = fleet
         .upsert_artifact_replica(&replica)
         .await
-        .map_err(|error| OrchError::Internal(format!("publish fleet replica: {error}")))?;
+        .map_err(|error| crate::cluster::fleet_error("publish fleet replica", error))?;
     if require_replication_ready && state_value != ArtifactReplicationState::Ready {
         return Err(OrchError::Unavailable(
             "artifact replica was verified but the failure-domain policy is not yet satisfied"
@@ -6218,11 +6340,13 @@ pub(crate) async fn ensure_no_data_volumes(
         return Ok(());
     };
     let attached = if let Some(fleet) = &state.fleet {
-        fleet
-            .list_vm_volume_attachments(owner_key, vm.id)
-            .await
-            .map_err(crate::api::volume_fleet_err)?
-            .len()
+        crate::cluster::fleet_lookup(
+            "fleet list_vm_volume_attachments",
+            fleet.list_vm_volume_attachments(owner_key, vm.id),
+        )
+        .await?
+        .map_err(crate::api::volume_fleet_err)?
+        .len()
     } else {
         state
             .store
@@ -8493,6 +8617,38 @@ mod tests {
     }
 
     #[test]
+    fn a_vm_whose_vmm_died_stays_owned_until_delete_withdraws_it() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes);
+        let id = insert_running_vm(&state);
+        // Unexpected exit: the failed record is published, not withdrawn, so a
+        // fleet claim fault blocks it and a fleet clear fault does not.
+        start_terminal_transition(&state, id, VmStatus::Error, false).unwrap();
+        inject_lifecycle_fault(&state, LifecycleFault::FleetClear);
+        inject_lifecycle_fault(&state, LifecycleFault::FleetClaim);
+        test_runtime().block_on(async {
+            assert!(finish_terminal_transition(&state, id).await.is_err());
+            assert!(matches!(
+                lifecycle_state(&state, id).unwrap(),
+                Some(LifecycleState::Terminal {
+                    phase: TerminalPhase::PublishFailedOwnership,
+                    ..
+                })
+            ));
+            finish_terminal_transition(&state, id).await.unwrap();
+        });
+        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Error);
+        // DELETE of the failed VM withdraws ownership: the pending clear fault
+        // now fails it once.
+        start_terminal_transition(&state, id, VmStatus::Stopped, false).unwrap();
+        test_runtime().block_on(async {
+            assert!(finish_terminal_transition(&state, id).await.is_err());
+            finish_terminal_transition(&state, id).await.unwrap();
+        });
+        assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
+    }
+
+    #[test]
     fn stopped_record_persists_directly_after_store_writer_stops() {
         let (state, writes) = test_state_with_durable_writer();
         drop(writes);
@@ -9830,6 +9986,69 @@ mod tests {
         for kept in [running, recent, terminating] {
             vm_get(&state, kept).unwrap();
         }
+    }
+
+    #[test]
+    fn only_a_running_vm_this_node_supervises_is_served_without_the_fleet() {
+        let (state, _writes) = test_state_with_durable_writer();
+        assert!(!serving_without_fleet(&state, Uuid::new_v4()), "unknown VM");
+
+        let id = insert_running_vm(&state);
+        assert!(
+            !serving_without_fleet(&state, id),
+            "a Running record without a supervised VMM is not proof of ownership"
+        );
+        state
+            .supervisor
+            .install_test_control_runtime(id, "unused.sock".into());
+        assert!(serving_without_fleet(&state, id));
+
+        for status in [
+            VmStatus::Paused,
+            VmStatus::Suspended,
+            VmStatus::Hibernated,
+            VmStatus::Creating,
+        ] {
+            state.vm_cache.write().unwrap().get_mut(&id).unwrap().status = status;
+            assert!(
+                !serving_without_fleet(&state, id),
+                "{status:?} would need a lifecycle change"
+            );
+        }
+    }
+
+    #[test]
+    fn disconnected_sessions_use_only_the_supervised_incarnations_environment() {
+        let (mut state, _writes) = test_state_with_durable_writer();
+        let id = insert_running_vm(&state);
+        let vm = vm_get(&state, id).unwrap();
+        state.store.lock().unwrap().insert_vm(&vm).unwrap();
+        let env = std::collections::BTreeMap::from([("MODE".into(), "local".into())]);
+        let runtime = test_runtime();
+        runtime
+            .block_on(crate::vm_env::set(&state, &vm, &env))
+            .unwrap();
+        state.fleet = Some(cluster::unreachable_fleet());
+        let read = |vm: &VmRecord| runtime.block_on(crate::vm_env::of_vm(&state, vm));
+        assert!(matches!(read(&vm), Err(OrchError::Unavailable(_))));
+        state
+            .supervisor
+            .install_test_control_runtime(id, "unused.sock".into());
+        assert_eq!(read(&vm).unwrap(), env);
+        let mut other = vm.clone();
+        other.owner_key = Some("other".into());
+        assert!(matches!(read(&other), Err(OrchError::NotFound(_))));
+        let mut previous = vm;
+        previous.created_at -= time::SignedDuration::seconds(1);
+        assert!(matches!(read(&previous), Err(OrchError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_wake_without_a_fleet_needs_no_ownership_check() {
+        let (state, _writes) = test_state_with_durable_writer();
+        test_runtime()
+            .block_on(confirm_wake_ownership(&state, Uuid::new_v4()))
+            .expect("single-node wakes are owned locally");
     }
 
     fn insert_running_vm(state: &AppState) -> Uuid {

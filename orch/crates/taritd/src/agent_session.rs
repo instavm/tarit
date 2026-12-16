@@ -226,6 +226,7 @@ impl AgentSession {
         stream.set_nonblocking(true).map_err(stream_error)?;
         let stream = tokio::net::UnixStream::from_std(stream).map_err(stream_error)?;
         let mut session = Self::from_stream(stream, Some(guard));
+        crate::api::ensure_command_requested()?;
         session
             .writer
             .send(FRAME_OPEN, &payload)

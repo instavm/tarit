@@ -179,6 +179,9 @@ pub(crate) enum TerminalPhase {
     PersistRecordOnly,
     ClearFleetOwnershipAndRelease,
     ClearFleetOwnershipOnly,
+    /// A VM whose VMM died stays owned by this host as failed until DELETE,
+    /// so the fleet keeps routing GET and DELETE to it.
+    PublishFailedOwnership,
     CommitCacheAndRelease,
     CommitCacheOnly,
     ReleaseReservation,
@@ -421,6 +424,26 @@ impl ApiTrafficLimits {
     }
 }
 
+tokio::task_local! {
+    // Only the HTTP handler observes disconnects. An accepted async job
+    // runs in its own task and must outlive the response.
+    static COMMAND_CALLER: tokio::sync::oneshot::Sender<()>;
+}
+
+/// A queued command can still be abandoned safely before dispatch. Once
+/// submitted, let it finish so persistence and cleanup run to completion.
+pub(crate) fn ensure_command_requested() -> Result<(), OrchError> {
+    if COMMAND_CALLER
+        .try_with(|caller| caller.is_closed())
+        .unwrap_or(false)
+    {
+        return Err(OrchError::Unavailable(
+            "command cancelled before dispatch".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn enforce_api_traffic(
     State(limits): State<ApiTrafficLimits>,
     request: Request,
@@ -458,10 +481,11 @@ pub(crate) async fn enforce_api_traffic(
     // otherwise keep running while their persistence and rollback logic is
     // dropped. On timeout the task runs to completion (holding its
     // concurrency permit) and only the response is abandoned.
+    let (caller, _waiting) = tokio::sync::oneshot::channel();
     let mut handler = tokio::spawn(async move {
         let _permit = permit;
         let _tenant_permit = tenant_permit;
-        next.run(request).await
+        COMMAND_CALLER.scope(caller, next.run(request)).await
     });
     match tokio::time::timeout(limits.timeout, &mut handler).await {
         Ok(Ok(response)) => response,
@@ -540,7 +564,10 @@ impl IntoResponse for ApiError {
             StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let code = err.code().map(str::to_owned);
         let mut response = (status, Json(ErrorBody { error, code })).into_response();
-        if let Some(retry_after_secs) = err.retry_after_secs() {
+        let retry_after_secs = err.retry_after_secs().or_else(|| {
+            cluster::is_fleet_outage(&err).then_some(cluster::FLEET_OUTAGE_RETRY_AFTER_SECS)
+        });
+        if let Some(retry_after_secs) = retry_after_secs {
             if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
             }
@@ -580,12 +607,14 @@ enum ShareApiError {
     Forbidden,
     OwnerUnavailable,
     ServiceUnavailable,
+    FleetUnavailable,
     AuditUnavailable,
 }
 
 impl ShareApiError {
     fn from_service(error: OrchError) -> Self {
         match error {
+            error if cluster::is_fleet_outage(&error) => Self::FleetUnavailable,
             OrchError::BadRequest(error) | OrchError::Unprocessable(error) => {
                 tracing::debug!(%error, "share request rejected");
                 Self::BadRequest
@@ -636,19 +665,26 @@ impl IntoResponse for ShareApiError {
             Self::Conflict => (StatusCode::CONFLICT, "share conflict"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             Self::OwnerUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"),
-            Self::ServiceUnavailable => {
+            Self::ServiceUnavailable | Self::FleetUnavailable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "share service unavailable")
             }
             Self::AuditUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "share audit unavailable"),
         };
-        (
+        let mut response = (
             status,
             Json(ErrorBody {
                 error: error.into(),
                 code: None,
             }),
         )
-            .into_response()
+            .into_response();
+        if matches!(self, Self::FleetUnavailable) {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(cluster::FLEET_OUTAGE_RETRY_AFTER_SECS),
+            );
+        }
+        response
     }
 }
 
@@ -1526,16 +1562,17 @@ pub(crate) fn volume_fleet_err(error: tarit_fleet::FleetError) -> OrchError {
     match error {
         tarit_fleet::FleetError::NotFound => OrchError::NotFound("volume not found".into()),
         tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
-        other => OrchError::Internal(format!("fleet volume operation: {other}")),
+        other => crate::cluster::fleet_error("fleet volume operation", other),
     }
 }
 
 async fn read_volume(state: &AppState, owner: &str, id: Uuid) -> Result<VolumeRecord, OrchError> {
     let found = match &state.fleet {
-        Some(fleet) => fleet
-            .get_volume(owner, id)
-            .await
-            .map_err(volume_fleet_err)?,
+        Some(fleet) => {
+            crate::cluster::fleet_lookup("fleet get_volume", fleet.get_volume(owner, id))
+                .await?
+                .map_err(volume_fleet_err)?
+        }
         None => state
             .store
             .lock()
@@ -1588,9 +1625,8 @@ async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
         ))
     };
     if let Some(fleet) = &state.fleet {
-        let current = fleet
-            .get_volume(owner, id)
-            .await
+        let current = crate::cluster::fleet_lookup("fleet get_volume", fleet.get_volume(owner, id))
+            .await?
             .map_err(volume_fleet_err)?;
         if current.status != VolumeStatus::Available {
             return Err(busy());
@@ -1644,9 +1680,8 @@ async fn release_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
         VolumeStatus::Available,
     )?;
     if let Some(fleet) = &state.fleet {
-        let current = fleet
-            .get_volume(owner, id)
-            .await
+        let current = crate::cluster::fleet_lookup("fleet get_volume", fleet.get_volume(owner, id))
+            .await?
             .map_err(volume_fleet_err)?;
         if current.status == VolumeStatus::Copying {
             fleet
@@ -1700,10 +1735,12 @@ pub(crate) async fn release_unfinished_copies(state: &AppState) {
 /// A volume can be copied only while no VM has it attached.
 async fn ensure_unattached(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
     let attachments = match &state.fleet {
-        Some(fleet) => fleet
-            .volume_attachment_count(owner, id)
-            .await
-            .map_err(volume_fleet_err)?,
+        Some(fleet) => crate::cluster::fleet_lookup(
+            "fleet volume_attachment_count",
+            fleet.volume_attachment_count(owner, id),
+        )
+        .await?
+        .map_err(volume_fleet_err)?,
         None => state
             .store
             .lock()
@@ -1808,10 +1845,18 @@ async fn create_volume(
         updated_at: now,
     };
     let (fleet_persisted, existed) = if let Some(fleet) = &state.fleet {
-        let existed = fleet.get_volume(&identity.tenant, id).await.is_ok();
-        let persisted = fleet
-            .insert_volume(&desired)
-            .await
+        // Only a missing row means the volume is new; a store that cannot be
+        // read must not turn into "absent".
+        let existed =
+            match cluster::fleet_lookup("fleet get_volume", fleet.get_volume(&identity.tenant, id))
+                .await?
+            {
+                Ok(_) => true,
+                Err(tarit_fleet::FleetError::NotFound) => false,
+                Err(error) => return Err(volume_fleet_err(error).into()),
+            };
+        let persisted = cluster::fleet_lookup("fleet insert_volume", fleet.insert_volume(&desired))
+            .await?
             .map_err(volume_fleet_err)?;
         (Some(persisted), existed)
     } else {
@@ -1859,8 +1904,9 @@ async fn create_volume(
             let authoritative = if persisted.status == VolumeStatus::Available {
                 persisted
             } else if let Some(fleet) = &state.fleet {
-                fleet
-                    .transition_volume(
+                cluster::fleet_lookup(
+                    "fleet transition_volume",
+                    fleet.transition_volume(
                         &identity.tenant,
                         id,
                         VolumeTransition {
@@ -1870,9 +1916,10 @@ async fn create_volume(
                             last_error: None,
                             updated_at: Timestamp::now(),
                         },
-                    )
-                    .await
-                    .map_err(volume_fleet_err)?
+                    ),
+                )
+                .await?
+                .map_err(volume_fleet_err)?
             } else {
                 state
                     .store
@@ -1915,8 +1962,9 @@ async fn create_volume(
             let safe_error = error.to_string();
             if persisted.status != VolumeStatus::Error {
                 if let Some(fleet) = &state.fleet {
-                    if let Err(transition_error) = fleet
-                        .transition_volume(
+                    let transition = cluster::fleet_lookup(
+                        "fleet transition_volume",
+                        fleet.transition_volume(
                             &identity.tenant,
                             id,
                             VolumeTransition {
@@ -1926,9 +1974,11 @@ async fn create_volume(
                                 last_error: Some(&safe_error),
                                 updated_at: Timestamp::now(),
                             },
-                        )
-                        .await
-                    {
+                        ),
+                    )
+                    .await
+                    .and_then(|result| result.map_err(volume_fleet_err));
+                    if let Err(transition_error) = transition {
                         tracing::error!(volume_id = %id, %transition_error,
                             "failed to persist fleet volume provider error");
                     }
@@ -1977,9 +2027,8 @@ async fn list_volumes(
     Extension(identity): Extension<ApiIdentity>,
 ) -> Result<Json<Vec<PublicVolumeRecord>>, ApiError> {
     let records = if let Some(fleet) = &state.fleet {
-        fleet
-            .list_volumes(&identity.tenant)
-            .await
+        crate::cluster::fleet_lookup("fleet list_volumes", fleet.list_volumes(&identity.tenant))
+            .await?
             .map_err(volume_fleet_err)?
     } else {
         state
@@ -1998,9 +2047,8 @@ async fn get_volume(
     Path(id): Path<Uuid>,
 ) -> Result<Json<PublicVolumeRecord>, ApiError> {
     let record = if let Some(fleet) = &state.fleet {
-        fleet
-            .get_volume(&identity.tenant, id)
-            .await
+        crate::cluster::fleet_lookup("fleet get_volume", fleet.get_volume(&identity.tenant, id))
+            .await?
             .map_err(volume_fleet_err)?
     } else {
         state
@@ -2019,10 +2067,12 @@ async fn delete_volume(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     if let Some(fleet) = &state.fleet {
-        let current = fleet
-            .get_volume(&identity.tenant, id)
-            .await
-            .map_err(volume_fleet_err)?;
+        let current = crate::cluster::fleet_lookup(
+            "fleet get_volume",
+            fleet.get_volume(&identity.tenant, id),
+        )
+        .await?
+        .map_err(volume_fleet_err)?;
         if current
             .host_id
             .as_deref()
@@ -2050,9 +2100,8 @@ pub(crate) async fn delete_volume_local(
     id: Uuid,
 ) -> Result<StatusCode, ApiError> {
     let current = if let Some(fleet) = &state.fleet {
-        fleet
-            .get_volume(&identity.tenant, id)
-            .await
+        crate::cluster::fleet_lookup("fleet get_volume", fleet.get_volume(&identity.tenant, id))
+            .await?
             .map_err(volume_fleet_err)?
     } else {
         state
@@ -2063,10 +2112,12 @@ pub(crate) async fn delete_volume_local(
             .map_err(store_err)?
     };
     let attachment_count = if let Some(fleet) = &state.fleet {
-        fleet
-            .volume_attachment_count(&identity.tenant, id)
-            .await
-            .map_err(volume_fleet_err)?
+        crate::cluster::fleet_lookup(
+            "fleet volume_attachment_count",
+            fleet.volume_attachment_count(&identity.tenant, id),
+        )
+        .await?
+        .map_err(volume_fleet_err)?
     } else {
         state
             .store
@@ -2266,7 +2317,9 @@ async fn create_vm(
                 audit_action::CREATE,
                 None,
                 audit_outcome::ERROR,
-                Some(e.0.to_string()),
+                // The tenant reads this record; the full cause is logged
+                // when the error response is built.
+                Some(public_operation_error(&e.0)),
             );
         }
     }
@@ -2714,10 +2767,12 @@ async fn requested_volume_host(
                 requested.volume_id
             )));
         }
-        let volume = fleet
-            .get_volume(&identity.tenant, requested.volume_id)
-            .await
-            .map_err(volume_fleet_err)?;
+        let volume = crate::cluster::fleet_lookup(
+            "fleet get_volume",
+            fleet.get_volume(&identity.tenant, requested.volume_id),
+        )
+        .await?
+        .map_err(volume_fleet_err)?;
         if let Some(host) = crate::volume_provider::placement_target(&state.config, &volume)? {
             if target.as_ref().is_some_and(|current| current != &host) {
                 return Err(OrchError::Conflict(
@@ -2920,10 +2975,12 @@ async fn resolve_snapshot_locator_for(
         return Ok((snapshot.host_id, snapshot.path));
     }
     if let Some(fleet) = state.fleet.as_ref() {
-        if let Some(snapshot) = fleet
-            .get_snapshot_location(snapshot_id)
-            .await
-            .map_err(|error| OrchError::Internal(format!("fleet snapshot lookup: {error}")))?
+        if let Some(snapshot) = crate::cluster::fleet_lookup(
+            "fleet get_snapshot_location",
+            fleet.get_snapshot_location(snapshot_id),
+        )
+        .await?
+        .map_err(|error| crate::cluster::fleet_error("fleet snapshot lookup", error))?
         {
             if snapshot.owner_key != tenant {
                 return Err(OrchError::NotFound("snapshot not found".into()).into());
@@ -3049,9 +3106,7 @@ pub(crate) async fn reserve_vm_quota(
                 )))
             }
             Err(tarit_fleet::FleetError::Conflict(message)) => Err(OrchError::Conflict(message)),
-            Err(error) => Err(OrchError::Internal(format!(
-                "reserve fleet tenant quota: {error}"
-            ))),
+            Err(error) => Err(cluster::fleet_error("reserve fleet tenant quota", error)),
         };
     }
     let outcome = state
@@ -3083,7 +3138,7 @@ pub(crate) async fn release_vm_quota(
         fleet
             .release_vm_quota(&identity.tenant, id)
             .await
-            .map_err(|error| OrchError::Internal(format!("release fleet tenant quota: {error}")))
+            .map_err(|error| cluster::fleet_error("release fleet tenant quota", error))
     } else {
         state
             .store
@@ -3097,10 +3152,12 @@ pub(crate) async fn release_vm_quota(
 #[cfg(test)]
 async fn tenant_active_vm_count(state: &AppState, tenant: &str) -> Result<usize, OrchError> {
     if let Some(fleet) = &state.fleet {
-        return fleet
-            .count_active_vms_for_owner(tenant)
-            .await
-            .map_err(|e| OrchError::Internal(format!("fleet tenant quota count: {e}")));
+        return crate::cluster::fleet_lookup(
+            "fleet count_active_vms_for_owner",
+            fleet.count_active_vms_for_owner(tenant),
+        )
+        .await?
+        .map_err(|e| crate::cluster::fleet_error("fleet tenant quota count", e));
     }
     Ok(tenant_active_vm_count_local(state, tenant))
 }
@@ -3141,10 +3198,9 @@ async fn list_vms(
     let mut labels = crate::labels::all_visible(&state, &identity).await?;
     if let Some(fleet) = &state.fleet {
         let owner_filter = (!identity.is_admin()).then_some(identity.tenant.as_str());
-        let vms = fleet
-            .list_vms(owner_filter)
-            .await
-            .map_err(|error| OrchError::Internal(format!("fleet VM list: {error}")))?;
+        let vms = crate::cluster::fleet_lookup("fleet list_vms", fleet.list_vms(owner_filter))
+            .await?
+            .map_err(|error| crate::cluster::fleet_error("fleet VM list", error))?;
         return Ok(Json(
             vms.into_iter()
                 .filter(|vm| vm.status != VmStatus::Stopped)
@@ -3502,6 +3558,7 @@ async fn resume_vm(
 ) -> Result<Json<PublicVmRecord>, ApiError> {
     let owner = cluster::resolve_owner(&state, id).await;
     let vm = match owner {
+        Err(error) if cluster::is_fleet_outage(&error) => return Err(error.into()),
         Err(OrchError::Unavailable(_)) => {
             ops::recover_hibernated_on_stale_owner(&state, id, &identity).await?
         }
@@ -3582,10 +3639,12 @@ async fn get_fork_operation(
     child_vm_id: Uuid,
 ) -> Result<Option<ForkOperationRecord>, OrchError> {
     if let Some(fleet) = &state.fleet {
-        return fleet
-            .get_fork_operation(child_vm_id)
-            .await
-            .map_err(|error| OrchError::Internal(format!("fork operation lookup: {error}")));
+        return crate::cluster::fleet_lookup(
+            "fleet get_fork_operation",
+            fleet.get_fork_operation(child_vm_id),
+        )
+        .await?
+        .map_err(|error| cluster::fleet_error("fork operation lookup", error));
     }
     state
         .store
@@ -3643,7 +3702,7 @@ async fn commit_fork_operation(
                 Timestamp::now(),
             )
             .await
-            .map_err(|error| OrchError::Internal(format!("commit fork operation: {error}")));
+            .map_err(|error| cluster::fleet_error("commit fork operation", error));
     }
     state
         .store
@@ -3697,9 +3756,7 @@ async fn claim_fork_operation(
                 )))
             }
             Err(tarit_fleet::FleetError::Conflict(message)) => Err(OrchError::Conflict(message)),
-            Err(error) => Err(OrchError::Internal(format!(
-                "claim fleet fork operation: {error}"
-            ))),
+            Err(error) => Err(cluster::fleet_error("claim fleet fork operation", error)),
         };
     }
     match state
@@ -4019,18 +4076,14 @@ async fn fork_vm(
             let fleet = state.fleet.as_ref().ok_or_else(|| {
                 OrchError::Unavailable("cross-node fork requires durable fleet storage".into())
             })?;
-            let artifact = fleet
-                .get_artifact(&identity.tenant, snapshot.snapshot_id)
-                .await
+            let artifact = crate::cluster::fleet_lookup("fleet get_artifact", fleet.get_artifact(&identity.tenant, snapshot.snapshot_id)).await?
                 .map_err(branch_fleet_err)?;
             let snapshot_path =
                 ops::localize_branch_artifact(&state, &artifact, &identity, false).await?;
             fork_phase_failpoint(child_id, "after_localize").await;
             ops::bind_localized_snapshot_to_fork(&state, &snapshot_path, child_id)?;
             fork_phase_failpoint(child_id, "after_bind").await;
-            let replicated = fleet
-                .get_artifact(&identity.tenant, snapshot.snapshot_id)
-                .await
+            let replicated = crate::cluster::fleet_lookup("fleet get_artifact", fleet.get_artifact(&identity.tenant, snapshot.snapshot_id)).await?
                 .map_err(branch_fleet_err)?;
             if replicated.status != tarit_types::ArtifactStatus::Available
                 || replicated.replication_state != tarit_types::ArtifactReplicationState::Ready
@@ -4381,7 +4434,7 @@ async fn execute_async_impl(
                     audit_action::EXEC,
                     Some(vm_id),
                     audit_outcome::ERROR,
-                    Some(e.to_string()),
+                    Some(public_operation_error(&e)),
                 );
                 if let Err(persist_error) = update_exec_status(
                     &state2,
@@ -4427,6 +4480,7 @@ async fn execute_impl(
     let gate_deadline = ops::exec_gate_deadline(&state.config, req.timeout_ms);
     let owner = ops::resolve_owner_for_activation(state, req.vm_id, identity).await?;
     let vm = authorize_vm_action(state, &owner, req.vm_id, identity).await?;
+    ensure_command_requested()?;
     let now = Timestamp::now();
     let exec_id = Uuid::new_v4();
     let vm_id = req.vm_id;
@@ -4538,10 +4592,9 @@ async fn get_execution(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ExecutionRecord>, ApiError> {
     if let Some(fleet) = &state.fleet {
-        let global = fleet
-            .get_execution(id)
-            .await
-            .map_err(|error| OrchError::Internal(format!("fleet execution lookup: {error}")))?
+        let global = crate::cluster::fleet_lookup("fleet get_execution", fleet.get_execution(id))
+            .await?
+            .map_err(|error| crate::cluster::fleet_error("fleet execution lookup", error))?
             .ok_or_else(|| OrchError::NotFound(format!("execution {id} not found")))?;
         if !identity.is_admin() && global.owner_key != identity.tenant {
             return Err(OrchError::Forbidden("execution belongs to another tenant".into()).into());
@@ -4707,7 +4760,12 @@ async fn create_branch(
     };
     let (status, branch) = if let Some(fleet) = state.fleet.as_ref() {
         ensure_artifact_replication_ready(&state, &identity, proposed.head_artifact_id).await?;
-        let existed = match fleet.get_branch(&identity.tenant, branch_id).await {
+        let existed = match crate::cluster::fleet_lookup(
+            "fleet get_branch",
+            fleet.get_branch(&identity.tenant, branch_id),
+        )
+        .await?
+        {
             Ok(_) => true,
             Err(tarit_fleet::FleetError::NotFound) => false,
             Err(error) => return Err(branch_fleet_err(error).into()),
@@ -4762,10 +4820,12 @@ pub(crate) async fn ensure_artifact_replication_ready(
     let Some(fleet) = state.fleet.as_ref() else {
         return Ok(());
     };
-    let artifact = fleet
-        .get_artifact(&identity.tenant, artifact_id)
-        .await
-        .map_err(branch_fleet_err)?;
+    let artifact = crate::cluster::fleet_lookup(
+        "fleet get_artifact",
+        fleet.get_artifact(&identity.tenant, artifact_id),
+    )
+    .await?
+    .map_err(branch_fleet_err)?;
     if artifact.status == tarit_types::ArtifactStatus::Available
         && artifact.replication_state == tarit_types::ArtifactReplicationState::Ready
     {
@@ -4785,10 +4845,12 @@ pub(crate) async fn ensure_artifact_replication_ready(
         .map_err(|error| OrchError::Internal(format!("artifact localization join: {error}")))?;
         match result {
             Ok(()) => {
-                let refreshed = fleet
-                    .get_artifact(&tenant, artifact_id)
-                    .await
-                    .map_err(branch_fleet_err)?;
+                let refreshed = crate::cluster::fleet_lookup(
+                    "fleet get_artifact",
+                    fleet.get_artifact(&tenant, artifact_id),
+                )
+                .await?
+                .map_err(branch_fleet_err)?;
                 if refreshed.status == tarit_types::ArtifactStatus::Available
                     && refreshed.replication_state == tarit_types::ArtifactReplicationState::Ready
                 {
@@ -4814,9 +4876,8 @@ async fn list_branches(
     Extension(identity): Extension<ApiIdentity>,
 ) -> Result<Json<Vec<BranchRecord>>, ApiError> {
     let branches = if let Some(fleet) = state.fleet.as_ref() {
-        fleet
-            .list_branches(&identity.tenant)
-            .await
+        crate::cluster::fleet_lookup("fleet list_branches", fleet.list_branches(&identity.tenant))
+            .await?
             .map_err(branch_fleet_err)?
     } else {
         state
@@ -4835,9 +4896,8 @@ async fn get_branch(
     Path(id): Path<Uuid>,
 ) -> Result<Json<BranchRecord>, ApiError> {
     let branch = if let Some(fleet) = state.fleet.as_ref() {
-        fleet
-            .get_branch(&identity.tenant, id)
-            .await
+        crate::cluster::fleet_lookup("fleet get_branch", fleet.get_branch(&identity.tenant, id))
+            .await?
             .map_err(branch_fleet_err)?
     } else {
         state
@@ -4964,10 +5024,12 @@ pub(crate) async fn list_tenant_snapshots(
     let mut unavailable_hosts = 0;
     if let Some(fleet) = state.fleet.as_ref() {
         use futures_util::{stream, StreamExt};
-        let hosts = fleet
-            .snapshot_hosts(&identity.tenant)
-            .await
-            .map_err(|error| OrchError::Unavailable(format!("fleet snapshot hosts: {error}")))?;
+        let hosts = crate::cluster::fleet_lookup(
+            "fleet snapshot_hosts",
+            fleet.snapshot_hosts(&identity.tenant),
+        )
+        .await?
+        .map_err(|error| cluster::fleet_error("fleet snapshot hosts", error))?;
         let results = stream::iter(
             hosts
                 .into_iter()
@@ -5099,14 +5161,18 @@ async fn restore_branch(
     Json(request): Json<RestoreBranchRequest>,
 ) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
     let (branch, artifact) = if let Some(fleet) = state.fleet.as_ref() {
-        let branch = fleet
-            .get_branch(&identity.tenant, branch_id)
-            .await
-            .map_err(branch_fleet_err)?;
-        let artifact = fleet
-            .get_artifact(&identity.tenant, branch.head_artifact_id)
-            .await
-            .map_err(branch_fleet_err)?;
+        let branch = crate::cluster::fleet_lookup(
+            "fleet get_branch",
+            fleet.get_branch(&identity.tenant, branch_id),
+        )
+        .await?
+        .map_err(branch_fleet_err)?;
+        let artifact = crate::cluster::fleet_lookup(
+            "fleet get_artifact",
+            fleet.get_artifact(&identity.tenant, branch.head_artifact_id),
+        )
+        .await?
+        .map_err(branch_fleet_err)?;
         (branch, artifact)
     } else {
         let store = state
@@ -5172,7 +5238,7 @@ fn branch_fleet_err(error: tarit_fleet::FleetError) -> OrchError {
             OrchError::NotFound("branch or artifact not found".into())
         }
         tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
-        error => OrchError::Internal(format!("branch store: {error}")),
+        error => cluster::fleet_error("branch store", error),
     }
 }
 
@@ -5184,10 +5250,9 @@ async fn cluster_status(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_admin(&identity)?;
     let (now, hosts) = if let Some(fleet) = &state.fleet {
-        fleet
-            .list_hosts_with_clock()
-            .await
-            .map_err(|e| OrchError::Internal(format!("fleet list_hosts: {e}")))?
+        crate::cluster::fleet_lookup("fleet list_hosts_with_clock", fleet.list_hosts_with_clock())
+            .await?
+            .map_err(|e| crate::cluster::fleet_error("fleet list_hosts", e))?
     } else {
         let store = state
             .store
@@ -5338,10 +5403,12 @@ async fn usage_stats(
         per_vm,
     };
     let out = match state.fleet.as_ref() {
-        Some(fleet) => fleet
-            .usage_summary(filter, from, to)
-            .await
-            .map_err(|e| OrchError::Internal(format!("usage summary: {e}")))?,
+        Some(fleet) => crate::cluster::fleet_lookup(
+            "fleet usage_summary",
+            fleet.usage_summary(filter, from, to),
+        )
+        .await?
+        .map_err(|e| cluster::fleet_error("usage summary", e))?,
         // A single host without a fleet store keeps its events in the local
         // outbox, which is then the source of truth.
         None => state
@@ -5376,10 +5443,12 @@ async fn audit_log(
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     let out = match state.fleet.as_ref() {
-        Some(fleet) => fleet
-            .list_audit(key_filter, q.vm_id, limit)
-            .await
-            .map_err(|e| OrchError::Internal(format!("audit list: {e}")))?,
+        Some(fleet) => crate::cluster::fleet_lookup(
+            "fleet list_audit",
+            fleet.list_audit(key_filter, q.vm_id, limit),
+        )
+        .await?
+        .map_err(|e| cluster::fleet_error("audit list", e))?,
         None => state
             .store
             .lock()
@@ -5484,18 +5553,22 @@ async fn persist_exec(
         .vm_created_at
         .map(Timestamp::to_microsecond_precision);
     let rec = &normalized;
+    // Execution records are polled through any node, so the global write is
+    // part of the request: without the fleet store this answers 503 instead
+    // of running a command whose record other nodes could not see.
     if let Some(fleet) = &state.fleet {
-        fleet
-            .upsert_execution(
+        const CONTEXT: &str = "persist global execution state";
+        cluster::fleet_lookup(
+            CONTEXT,
+            fleet.upsert_execution(
                 rec,
                 &identity.tenant,
                 &identity.api_key_id,
                 &state.config.host_id,
-            )
-            .await
-            .map_err(|error| {
-                OrchError::Internal(format!("persist global execution state: {error}"))
-            })?;
+            ),
+        )
+        .await?
+        .map_err(|error| cluster::fleet_error(CONTEXT, error))?;
     }
     // A bounded cache may evict even an in-flight record. Acknowledge SQLite
     // before publishing it so polling and later status updates can always fall
@@ -5565,6 +5638,69 @@ pub(crate) mod tests {
     use tower::ServiceExt;
 
     pub(crate) static API_POSTGRES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_fleet_outage_answer_says_when_to_retry() {
+        let outage = cluster::fleet_error(
+            "fleet get_vm_host",
+            test_runtime().block_on(cluster::refused_fleet_error()),
+        );
+        let response = ApiError::from(outage).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(header::RETRY_AFTER).unwrap(),
+            &cluster::FLEET_OUTAGE_RETRY_AFTER_SECS.to_string()
+        );
+
+        // Another 503 makes no promise about when it ends.
+        let response = ApiError::from(OrchError::Unavailable(
+            "owner host node-b is not registered".into(),
+        ))
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().get(header::RETRY_AFTER).is_none());
+
+        let response = ApiError::from(OrchError::Overloaded {
+            message: "busy".into(),
+            retry_after_secs: 2,
+        })
+        .into_response();
+        assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "2");
+    }
+
+    #[test]
+    fn a_branch_store_outage_is_503_and_rejections_keep_their_status() {
+        let outage = branch_fleet_err(test_runtime().block_on(cluster::refused_fleet_error()));
+        assert_eq!(outage.http_status(), 503, "{outage}");
+        assert!(cluster::is_fleet_outage(&outage), "{outage}");
+        assert_eq!(
+            branch_fleet_err(tarit_fleet::FleetError::NotFound).http_status(),
+            404
+        );
+        assert_eq!(
+            branch_fleet_err(tarit_fleet::FleetError::Conflict("moved".into())).http_status(),
+            409
+        );
+        assert_eq!(
+            branch_fleet_err(tarit_fleet::FleetError::Config("bad".into())).http_status(),
+            500
+        );
+    }
+
+    #[test]
+    fn a_volume_store_outage_is_503_and_rejections_keep_their_status() {
+        let outage = volume_fleet_err(test_runtime().block_on(cluster::refused_fleet_error()));
+        assert_eq!(outage.http_status(), 503, "{outage}");
+        assert!(cluster::is_fleet_outage(&outage), "{outage}");
+        assert_eq!(
+            volume_fleet_err(tarit_fleet::FleetError::NotFound).http_status(),
+            404
+        );
+        assert_eq!(
+            volume_fleet_err(tarit_fleet::FleetError::Conflict("busy".into())).http_status(),
+            409
+        );
+    }
 
     #[test]
     fn admin_can_read_egress_policy_across_tenants() {
@@ -7111,6 +7247,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn volume_create_answers_503_and_writes_nothing_when_the_fleet_store_is_unreachable() {
+        let mut state = test_state();
+        state.fleet = Some(cluster::unreachable_fleet());
+        let app = router(state.clone());
+        let runtime = test_runtime();
+        let id = Uuid::new_v4();
+        let response = runtime.block_on(request_json(
+            app,
+            "POST",
+            "/v1/volumes",
+            "tenant-a-key",
+            serde_json::json!({
+                "id": id,
+                "name": format!("workspace-{}", id.simple()),
+                "size_bytes": 4 * 1024 * 1024,
+                "provider": "local_block",
+            }),
+        ));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+        assert!(matches!(
+            state.store.lock().unwrap().get_volume("tenant-a", id),
+            Err(tarit_store::StoreError::NotFound)
+        ));
+    }
+
+    #[test]
     fn volume_api_is_idempotent_tenant_scoped_private_and_physically_deletes() {
         let state = test_state();
         let app = router(state.clone());
@@ -8504,6 +8667,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_create_audits_the_public_error_not_the_internal_cause() {
+        let (mut state, mut writes) = test_state_with_audit();
+        state.fleet = Some(cluster::unreachable_fleet());
+        let app = router(state);
+        let rt = test_runtime();
+
+        let response = rt.block_on(request_json(
+            app,
+            "POST",
+            "/v1/vms",
+            "tenant-a-key",
+            serde_json::json!({"memory_mib": 256, "vcpus": 1}),
+        ));
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let audit = std::iter::from_fn(|| writes.try_recv().ok())
+            .find_map(|write| match write {
+                StoreWrite::Audit(event) if event.action == audit_action::CREATE => Some(event),
+                _ => None,
+            })
+            .expect("the failed create must emit an audit event");
+        assert_eq!(audit.outcome, audit_outcome::ERROR);
+        assert_eq!(audit.detail.as_deref(), Some("service unavailable"));
+        drop(rt);
+    }
+
+    #[test]
     fn shutdown_rejects_vm_create_before_cluster_placement() {
         let (mut state, mut writes) = test_state_with_audit();
         state.config.admission_timeout_ms = 60_000;
@@ -8751,6 +8941,26 @@ pub(crate) mod tests {
             .unwrap()
             .contains("guest_port=8080"));
         drop(rt);
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_caller_cannot_dispatch_a_queued_command() {
+        let (caller, waiting) = tokio::sync::oneshot::channel();
+        COMMAND_CALLER
+            .scope(caller, async {
+                assert!(ensure_command_requested().is_ok());
+                drop(waiting);
+                assert!(matches!(
+                    ensure_command_requested(),
+                    Err(OrchError::Unavailable(_))
+                ));
+                // Detached async jobs have already been accepted.
+                assert!(tokio::spawn(async { ensure_command_requested() })
+                    .await
+                    .unwrap()
+                    .is_ok());
+            })
+            .await;
     }
 
     #[test]

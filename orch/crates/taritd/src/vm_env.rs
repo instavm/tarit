@@ -70,19 +70,35 @@ pub(crate) async fn of_vm(state: &AppState, vm: &VmRecord) -> Result<Env, OrchEr
     let Some(owner) = vm.owner_key.as_deref() else {
         return Ok(Env::new());
     };
-    lookup(state, owner, vm.id).await
+    match lookup(state, owner, vm.id).await {
+        Err(error)
+            if crate::cluster::is_fleet_outage(&error)
+                && crate::ops::serving_without_fleet(state, vm.id) =>
+        {
+            crate::ops::ensure_authorised_incarnation(state, vm)?;
+            local_env(state, owner, vm.id)
+        }
+        result => result,
+    }
 }
 
 async fn lookup(state: &AppState, owner: &str, id: Uuid) -> Result<Env, OrchError> {
     if let Some(fleet) = &state.fleet {
-        let env = fleet
-            .get_vm_env(owner, id)
-            .await
-            .map_err(|error| OrchError::Internal(format!("fleet env: {error}")))?;
+        let env = crate::cluster::fleet_lookup_within(
+            std::time::Duration::from_millis(500),
+            "fleet VM environment",
+            fleet.get_vm_env(owner, id),
+        )
+        .await?
+        .map_err(|error| crate::cluster::fleet_error("fleet VM environment", error))?;
         if let Some(env) = env {
             return Ok(env);
         }
     }
+    local_env(state, owner, id)
+}
+
+fn local_env(state: &AppState, owner: &str, id: Uuid) -> Result<Env, OrchError> {
     state
         .store
         .lock()
@@ -204,13 +220,12 @@ pub(crate) async fn set(state: &AppState, vm: &VmRecord, env: &Env) -> Result<()
             error => OrchError::Internal(format!("store: {error}")),
         })?;
     if let Some(fleet) = &state.fleet {
-        fleet
-            .set_vm_env(owner, id, env)
-            .await
+        crate::cluster::fleet_lookup("fleet set_vm_env", fleet.set_vm_env(owner, id, env))
+            .await?
             .map_err(|error| match error {
                 tarit_fleet::FleetError::NotFound => gone(),
                 tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
-                other => OrchError::Internal(format!("fleet env: {other}")),
+                other => crate::cluster::fleet_error("fleet VM environment", other),
             })?;
     }
     Ok(())

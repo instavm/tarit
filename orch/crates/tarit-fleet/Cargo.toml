@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Global fleet store sync via Postgres (tokio-postgres, MIT/Apache-2.0)"
 
+[features]
+# `PostgresFleet::unmigrated`, for other crates' tests of an unreachable store.
+test-util = []
+
 [dependencies]
 time.workspace = true
 deadpool-postgres = { workspace = true }
