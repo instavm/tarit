@@ -1104,9 +1104,11 @@ reflinks when available and otherwise copy data extents. Publication syncs
 the staged file and containing directory. For rollback an atomic rename
 replaces the destination. Use a stable destination ID for create retries.
 
-VMs with persistent disks boot cold and can hibernate and resume. A local
-disk pins the VM to its host. Live VM snapshots, live forks and RAM rollback
-reject attached volumes. Disk checkpoints are independent of hibernation.
+VMs with persistent roots boot cold. On a single node they can also
+hibernate and resume. A local disk pins the VM to its host. Fleet recovery
+from a replicated RAM snapshot requires an admitted image. Use a disk
+checkpoint for a cold boot from a persistent root. Live VM snapshots,
+live forks and RAM rollback reject attached volumes.
 
 Status codes: `200`, `201`, `204`, `400` (invalid name or size), `401`, `404`
 (unknown, or another tenant's), `409` (id or name already used, the volume is

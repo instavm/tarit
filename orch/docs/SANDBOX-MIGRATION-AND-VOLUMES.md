@@ -125,7 +125,8 @@ does not receive provider paths, cloud credentials, or `/dev/kvm`.
 
 1. Create records desired attachment and obtains the writer/placement fence.
 2. Provider preparation completes and is verified before VMM publication.
-3. A block device is attached after the root disk so guest names remain stable;
+3. A writable boot volume mounted at `/` replaces the image root at `/dev/vda`.
+   Additional block devices start at `/dev/vdb` so guest names remain stable;
    filesystem mounts occur through the authenticated guest agent after network
    policy is installed and before readiness succeeds.
 4. Hibernate flushes/fences external writable volumes before the coherent VM
@@ -136,13 +137,13 @@ does not receive provider paths, cloud credentials, or `/dev/kvm`.
    only then commits terminal attachment state. Failures remain retryable and do
    not permit a second writer.
 
-Fork does not clone an external writable volume implicitly. The current runtime
-rejects ordinary snapshot/fork restore when external data disks are present
-rather than sharing a writable backing object accidentally. The eventual public
-operation must choose `none`, `read_only`, or `clone`; `clone` is accepted only
-when the provider advertises an atomic snapshot/clone operation and returns a
-new volume identity. Hibernate is different: it retains the same logical volume
-attachment and replaces the VMM's inherited descriptor on same-host resume.
+Live fork and RAM snapshots reject attached disks. To fork a VM with
+volumes, quiesce and sync the guest, pause it, and take a
+[disk checkpoint](API.md#persistent-root-and-disk-checkpoints) of each
+volume before resuming. Clone the checkpoints into new writable volumes
+and boot a new VM. Each checkpoint is independent. There is no atomic
+multi-disk transaction. Same-host hibernation retains the logical attachments
+and supplies fresh descriptors on resume.
 
 ## Acceptance gates
 

@@ -212,6 +212,36 @@ plaintext fallback. The gate serializes host-network ownership with the fixed
 `/run/lock/tarit-e2e-shares.lock` lock and uses a private `PGPASSFILE` for its
 bounded PostgreSQL cleanup queries.
 
+### Disk checkpoints and peer routing
+
+Set `TARIT_URL` to a disposable taritd origin and `TARIT_API_KEY` to a
+tenant key. The guest image needs the agent, `blkid`, `mkfs.ext4` and
+`mount`. Set `TARIT_DISK_IMAGE` to select a named image instead of the
+configured default. Run from the repository root:
+
+```sh
+python3 orch/tests/disk_checkpoint.py
+# With a configured NFS block provider:
+TARIT_DISK_PROVIDER=nfs_v4_1_block python3 orch/tests/disk_checkpoint.py
+```
+
+The test writes to the root, a mounted data disk and tmpfs. It checks
+which writes survive a cold fork, verifies isolation and hibernation, and
+checks that rollback rejects an attached disk or a stale revision.
+
+For peer routing, set `TARIT_PEER_URL` to the second worker's origin and
+`TARIT_OTHER_API_KEY` to another tenant's unprivileged key. Both workers
+must accept the first key. Allow room for three 256 MiB guests and three
+local disks.
+
+```sh
+uv run --with httpx --with 'websockets>=15' python orch/tests/fleet_sessions.py
+```
+
+Two processes on one host exercise forwarding and ownership changes.
+Independent host loss and storage partitions require separate failure
+domains.
+
 ### Fleet chaos test
 
 `tests/fleet_chaos.py` runs several taritd nodes on one KVM host against one
