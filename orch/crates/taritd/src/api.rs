@@ -6217,9 +6217,9 @@ pub(crate) mod tests {
     }
 
     /// Stands in front of a real owner's peer router. With `detach` set it
-    /// answers the caller at once with 502 and passes the request on to the
-    /// owner only when `go` is notified: a connection lost after the owner
-    /// accepted the request.
+    /// answers a multi-fork at once with 502 and passes it on to the owner
+    /// only when `go` is notified: a connection lost after the owner accepted
+    /// the request.
     #[derive(Default)]
     struct OwnerDoor {
         detach: std::sync::atomic::AtomicBool,
@@ -6247,8 +6247,9 @@ pub(crate) mod tests {
     const VOLUME_ATTACHMENTS_TABLE: &str = "fleet_vm_volume_attachments";
 
     impl ForwardedForkFleet {
-        async fn start(url: &str) -> Self {
-            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(url).await.unwrap());
+        /// The two workers. Built outside the test's runtime, which must not
+        /// drop the peer HTTP client; the test keeps them until it ends.
+        fn states() -> (AppState, AppState) {
             let tenant = format!("fq-{}", Uuid::new_v4().simple());
             let other = format!("{tenant}-other");
             let keys = |limits: std::ops::RangeInclusive<usize>| {
@@ -6272,18 +6273,27 @@ pub(crate) mod tests {
                 )
                 .unwrap(),
             );
-            front.fleet = Some(Arc::clone(&fleet));
             let mut owner = test_state();
             owner.config.host_id = format!("fq-owner-{}", Uuid::new_v4());
             owner.config.host_session_id = Uuid::new_v4();
             owner.config.api_keys = keys(1..=4);
+            insert_vm(&owner, Uuid::new_v4(), &tenant, VmStatus::Running);
+            insert_vm(&owner, Uuid::new_v4(), &other, VmStatus::Running);
+            (front, owner)
+        }
+
+        async fn start(url: &str, (mut front, mut owner): (AppState, AppState)) -> Self {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
             owner.fleet = Some(Arc::clone(&fleet));
-            let source_id = Uuid::new_v4();
-            insert_vm(&owner, source_id, &tenant, VmStatus::Running);
-            let foreign_id = Uuid::new_v4();
-            insert_vm(&owner, foreign_id, &other, VmStatus::Running);
-            let source = owner.store.lock().unwrap().get_vm(source_id).unwrap();
-            let foreign = owner.store.lock().unwrap().get_vm(foreign_id).unwrap();
+            let vms = owner.store.lock().unwrap().list_vms().unwrap();
+            let source = vms
+                .iter()
+                .find(|vm| !vm.owner_key.as_deref().unwrap().ends_with("-other"))
+                .unwrap()
+                .clone();
+            let foreign = vms.iter().find(|vm| vm.id != source.id).unwrap().clone();
+            let tenant = source.owner_key.clone().unwrap();
 
             let door = Arc::new(OwnerDoor::default());
             let app = crate::internal::internal_router(owner.clone()).layer(
@@ -6292,7 +6302,9 @@ pub(crate) mod tests {
                     move |request: Request<Body>, next: axum::middleware::Next| {
                         let door = Arc::clone(&door);
                         async move {
-                            if !door.detach.load(Ordering::SeqCst) {
+                            if !door.detach.load(Ordering::SeqCst)
+                                || !request.uri().path().ends_with("/fork-many")
+                            {
                                 return next.run(request).await;
                             }
                             let later = Arc::clone(&door);
@@ -6455,8 +6467,9 @@ pub(crate) mod tests {
         let _guard = API_POSTGRES_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let states = ForwardedForkFleet::states();
         test_runtime().block_on(async {
-            let fleet = Arc::new(ForwardedForkFleet::start(&url).await);
+            let fleet = Arc::new(ForwardedForkFleet::start(&url, states.clone()).await);
             // Stop the owner after it reserved the children: its next step,
             // the source's volume check, reads the locked table.
             let release = fleet
@@ -6501,8 +6514,9 @@ pub(crate) mod tests {
         let _guard = API_POSTGRES_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let states = ForwardedForkFleet::states();
         test_runtime().block_on(async {
-            let fleet = ForwardedForkFleet::start(&url).await;
+            let fleet = ForwardedForkFleet::start(&url, states.clone()).await;
             let source = fleet.source.id;
             // Limit 2, one VM, two children. What the owner answers to the
             // same request sent to it directly:
@@ -6571,8 +6585,9 @@ pub(crate) mod tests {
         let _guard = API_POSTGRES_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let states = ForwardedForkFleet::states();
         test_runtime().block_on(async {
-            let fleet = ForwardedForkFleet::start(&url).await;
+            let fleet = ForwardedForkFleet::start(&url, states.clone()).await;
             fleet.door.detach.store(true, Ordering::SeqCst);
             let lost = fleet.fork(3, fleet.source.id).await;
             assert!(lost.is_err(), "the caller lost the owner: {lost:?}");
