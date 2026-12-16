@@ -2082,17 +2082,21 @@ async fn create_volume_routed(
     if let Some(row) = settled_volume(&state, &identity.tenant, &request).await? {
         let local = match row.host_id.as_deref() {
             Some(host) if state.fleet.is_some() && host != state.config.host_id => {
-                if let Ok(Some(target)) = cluster::peer_rpc(&state, host).await {
-                    return forward_disk_operation(
-                        &state,
-                        &target,
-                        &identity,
-                        "/v1/volumes",
-                        &request,
-                    )
-                    .await;
+                // Only an owner that advertises the sandbox routes is
+                // contacted; otherwise the request is routed as before.
+                match cluster::peer_rpc(&state, host).await {
+                    Ok(Some(target)) if target.serves_sandbox_routes => {
+                        return forward_disk_operation(
+                            &state,
+                            &target,
+                            &identity,
+                            "/v1/volumes",
+                            &request,
+                        )
+                        .await;
+                    }
+                    _ => false,
                 }
-                false
             }
             Some(_) => true,
             None => crate::volume_provider::open(&state.config, &row.provider).is_ok(),
@@ -6940,6 +6944,7 @@ pub(crate) mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         let exec_and_files = released_conflict(
             "this VM runs on another node, and exec and file requests are not forwarded \
@@ -7188,6 +7193,7 @@ pub(crate) mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         let (source, target) = (disk("source"), disk("target"));
         // The requests v0.2.0 has no peer route for, each with the id of the
@@ -7361,6 +7367,202 @@ pub(crate) mod tests {
                     .unwrap();
                 fleet
                     .delete_volume_metadata("tenant-a", disk.id, 2)
+                    .await
+                    .unwrap();
+            }
+            host.healthy = false;
+            fleet.upsert_host(&host).await.unwrap();
+            server.abort();
+        });
+    }
+
+    /// A retry of a finished copy whose disk lives on a worker that does not
+    /// advertise the sandbox routes (v0.2.0) never reaches that worker: it
+    /// gets the answer the same request gets for a disk that was never made.
+    /// An advertising owner still receives it.
+    #[test]
+    fn a_settled_replay_for_an_owner_without_the_sandbox_routes_is_routed_as_before() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut front = test_state();
+        let owner_host = format!("v020-settled-owner-{}", Uuid::new_v4());
+        let vm_id = Uuid::new_v4();
+        let scratch = test_state();
+        insert_vm(&scratch, vm_id, "tenant-a", VmStatus::Paused);
+        let mut vm = scratch.store.lock().unwrap().get_vm(vm_id).unwrap();
+        vm.host_id = owner_host.clone();
+        let now = Timestamp::now();
+        let disk = |snapshot: bool, init_fingerprint: Option<String>| VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: format!("settled-{}", Uuid::new_v4().simple()),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: MIN_BLOCK_VOLUME_BYTES,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: !snapshot,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: Some(owner_host.clone()),
+            region: Some("local".into()),
+            zone: Some("local".into()),
+            generation: 1,
+            revision: 2,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            init_fingerprint,
+        };
+        let source = disk(false, None);
+        let s = source.id;
+        // Finished copies held by the owner, each with the request that
+        // made it: a copy, a snapshot, a disk checkpoint and a boot disk.
+        let shapes = [
+            (
+                false,
+                format!("v1;kind=volume;source={s};vm=;snapshot=0"),
+                serde_json::json!({"source_volume_id": s}),
+            ),
+            (
+                true,
+                format!("v1;kind=volume;source={s};vm=;snapshot=1"),
+                serde_json::json!({"source_volume_id": s, "snapshot": true}),
+            ),
+            (
+                true,
+                format!("v1;kind=vm_disk;source={s};vm={vm_id};snapshot=1"),
+                serde_json::json!({"source_volume_id": s, "source_vm_id": vm_id, "snapshot": true}),
+            ),
+            (
+                false,
+                "v1;kind=image;source=@default;vm=;snapshot=0".to_owned(),
+                serde_json::json!({"source_image": "@default"}),
+            ),
+        ];
+        let settled: Vec<_> = shapes
+            .iter()
+            .map(|(snapshot, fingerprint, _)| disk(*snapshot, Some(fingerprint.clone())))
+            .collect();
+        let body = |id: Uuid, name: &str, shape: &serde_json::Value| {
+            let mut body = serde_json::json!({"id": id, "name": name});
+            body.as_object_mut()
+                .unwrap()
+                .extend(shape.as_object().unwrap().clone());
+            body
+        };
+        let on_host = released_conflict(&format!(
+            "volume {s} is on host {owner_host}; send the copy to that host"
+        ));
+        let checkpoint = released_conflict(
+            "this VM runs on another node, and a disk checkpoint is not forwarded \
+             between nodes yet; send the request to the node that owns it",
+        );
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (peer, calls) = recording_peer(vm.clone());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, peer).await.unwrap();
+            });
+            let mut host = tarit_fleet::host_record_from_capacity(
+                &owner_host,
+                Uuid::new_v4(),
+                None,
+                Some(format!("http://{addr}")),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host_as_v0_2_0(&host).await.unwrap();
+            fleet.upsert_vm(&vm).await.unwrap();
+            for volume in std::iter::once(&source).chain(&settled) {
+                fleet.insert_volume(volume).await.unwrap();
+            }
+            let app = router(front.clone());
+            let send = |body: serde_json::Value| {
+                let app = app.clone();
+                async move {
+                    pinned(
+                        request_raw(
+                            app,
+                            "POST",
+                            "/v1/volumes",
+                            Some("tenant-a-key"),
+                            &body.to_string(),
+                        )
+                        .await,
+                    )
+                    .await
+                }
+            };
+
+            let mut answers = Vec::new();
+            for (row, (_, _, shape)) in settled.iter().zip(&shapes) {
+                let replay = send(body(row.id, &row.name, shape)).await;
+                // The same request for a disk that was never made.
+                let fresh = Uuid::new_v4();
+                let never_made = send(body(fresh, &row.name, shape)).await;
+                assert_eq!(replay, never_made, "{shape}");
+                assert!(fleet.get_volume("tenant-a", fresh).await.is_err());
+                answers.push(replay);
+            }
+            assert_eq!(
+                *calls.lock().unwrap(),
+                Vec::<String>::new(),
+                "reached the old owner"
+            );
+            assert_eq!(answers[0], on_host);
+            assert_eq!(answers[1], on_host);
+            assert_eq!(answers[2], checkpoint);
+            assert_eq!(
+                answers[3].0,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{:?}",
+                answers[3]
+            );
+            for row in &settled {
+                assert_eq!(&fleet.get_volume("tenant-a", row.id).await.unwrap(), row);
+            }
+
+            // An owner of this release receives every replay.
+            fleet.upsert_host(&host).await.unwrap();
+            for (row, (_, _, shape)) in settled.iter().zip(&shapes) {
+                send(body(row.id, &row.name, shape)).await;
+            }
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec!["POST /internal/sandbox/v1/volumes".to_string(); 4]
+            );
+
+            fleet.delete_vm(&vm).await.unwrap();
+            for volume in std::iter::once(&source).chain(&settled) {
+                fleet
+                    .begin_volume_delete(
+                        "tenant-a",
+                        volume.id,
+                        VolumeStatus::Available,
+                        2,
+                        Timestamp::now(),
+                    )
+                    .await
+                    .unwrap();
+                fleet
+                    .delete_volume_metadata("tenant-a", volume.id, 3)
                     .await
                     .unwrap();
             }
