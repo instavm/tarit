@@ -1202,6 +1202,15 @@ function volumeInfo(body: Volume): VolumeInfo {
   };
 }
 
+/** The 32 hex digits of a UUID in any spelling the server parses as one
+ * (hyphenated, 32 digits, `{hyphenated}`, `urn:uuid:hyphenated`). */
+function uuidDigits(value: string): string | undefined {
+  const hyphenated = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+  const match = new RegExp(`^(?:([0-9a-fA-F]{32})|(${hyphenated})|\\{(${hyphenated})\\}|urn:uuid:(${hyphenated}))$`).exec(value);
+  const digits = match?.slice(1).find((group) => group !== undefined);
+  return digits?.replaceAll("-", "").toLowerCase();
+}
+
 function volumePath(id: string): string {
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) {
     throw new TypeError("expected a volume UUID");
@@ -1218,7 +1227,8 @@ export class Volumes {
   }
 
   async create(name: string, options: CreateVolumeOptions): Promise<VolumeInfo> {
-    if (options.id !== undefined && options.id.toLowerCase() === options.sourceVolumeId?.toLowerCase()) {
+    const id = options.id === undefined ? undefined : uuidDigits(options.id);
+    if (id !== undefined && id === uuidDigits(options.sourceVolumeId ?? "")) {
       throw new TypeError("a clone needs an id other than its source's");
     }
     const response = await send(this.link, "POST", "/v1/volumes", {

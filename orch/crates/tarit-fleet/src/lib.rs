@@ -2335,7 +2335,11 @@ impl PostgresFleet {
         }
         // The lazy-restore binding is acquired before fleet VM publication, so
         // failed boots must release it even when no fleet_vms row was reached.
-        release_vm_artifact_ref_tx(&tx, &vm).await?;
+        // A binding an earlier VM with this id left (its worker died before
+        // publication) is not this VM's: it stays, and the delete goes on.
+        if !release_own_vm_artifact_ref_tx(&tx, &vm).await? {
+            tracing::warn!(vm = %vm.id, "left an artifact reference an earlier VM with this id holds");
+        }
         if let Some(row) = tx
             .query_opt(
                 "DELETE FROM fleet_hibernations WHERE vm_id = $1 RETURNING artifact_id, owner_key",
@@ -4247,6 +4251,20 @@ async fn release_vm_artifact_ref_tx(
     tx: &tokio_postgres::Transaction<'_>,
     vm: &VmRecord,
 ) -> Result<(), FleetError> {
+    if release_own_vm_artifact_ref_tx(tx, vm).await? {
+        return Ok(());
+    }
+    Err(FleetError::Conflict(
+        "refusing stale VM artifact reference release".into(),
+    ))
+}
+
+/// Release `vm`'s artifact binding, if any. Answers `false`, changing
+/// nothing, when the binding belongs to another incarnation of the id.
+async fn release_own_vm_artifact_ref_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    vm: &VmRecord,
+) -> Result<bool, FleetError> {
     let Some(row) = tx
         .query_opt(
             "SELECT owner_key, artifact_id, vm_created_at
@@ -4255,15 +4273,13 @@ async fn release_vm_artifact_ref_tx(
         )
         .await?
     else {
-        return Ok(());
+        return Ok(true);
     };
     let owner_key: String = row.get(0);
     let artifact_id: Uuid = row.get(1);
     let created_at: Timestamp = row.get(2);
     if vm.owner_key.as_deref() != Some(owner_key.as_str()) || vm.created_at != created_at {
-        return Err(FleetError::Conflict(
-            "refusing stale VM artifact reference release".into(),
-        ));
+        return Ok(false);
     }
     tx.execute(
         "DELETE FROM fleet_vm_artifact_refs
@@ -4285,7 +4301,7 @@ async fn release_vm_artifact_ref_tx(
         ));
     }
     delete_unreferenced_artifact_chain_tx(tx, &owner_key, artifact_id).await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn delete_unreferenced_artifact_chain_tx(

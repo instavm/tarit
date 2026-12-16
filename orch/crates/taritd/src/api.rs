@@ -205,6 +205,8 @@ impl LifecycleState {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LifecycleFault {
+    /// The next release of a crashed VM's fleet volume attachments fails.
+    FleetVolumeUnbind,
     SQLite,
     FleetClaim,
     FleetClear,
