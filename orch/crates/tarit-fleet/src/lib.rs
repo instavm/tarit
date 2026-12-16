@@ -2421,23 +2421,35 @@ impl PostgresFleet {
         if inserted == 1 {
             return Ok(volume.clone());
         }
+        // Only the caller's own rows are read, the one with this id first.
+        // An id held by another tenant answers as a conflict, without
+        // reading that row.
         let row = client
             .query_opt(
                 &format!(
                     "SELECT {VOLUME_COLUMNS} FROM fleet_volumes
-                     WHERE id = $1 OR (owner_key = $2 AND name = $3)"
+                     WHERE owner_key = $2 AND (id = $1 OR name = $3)
+                     ORDER BY id = $1 DESC LIMIT 1"
                 ),
                 &[&volume.id, &volume.owner_key, &volume.name],
             )
-            .await?
-            .ok_or(FleetError::NotFound)?;
-        let existing = row_to_volume(&row)?;
-        if same_immutable_volume(&existing, volume) {
-            Ok(existing)
-        } else {
-            Err(FleetError::Conflict(
+            .await?;
+        let existing = match row {
+            Some(row) => Some(row_to_volume(&row)?),
+            None if client
+                .query_opt("SELECT 1 FROM fleet_volumes WHERE id = $1", &[&volume.id])
+                .await?
+                .is_none() =>
+            {
+                return Err(FleetError::NotFound)
+            }
+            None => None,
+        };
+        match existing {
+            Some(existing) if same_immutable_volume(&existing, volume) => Ok(existing),
+            _ => Err(FleetError::Conflict(
                 "volume id or name already exists with different immutable properties".into(),
-            ))
+            )),
         }
     }
 

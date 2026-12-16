@@ -5090,7 +5090,9 @@ fn row_to_volume(row: &rusqlite::Row<'_>) -> Result<VolumeRecord, rusqlite::Erro
         last_error: row.get(17)?,
         created_at: parse_ts(&created_at)?,
         updated_at: parse_ts(&updated_at)?,
-        init_fingerprint: row.get(20)?,
+        // Anything but text, which SQLite does not prevent, reads as a row
+        // without a fingerprint rather than failing the whole row.
+        init_fingerprint: row.get_ref(20)?.as_str().ok().map(str::to_owned),
     })
 }
 
@@ -7419,6 +7421,71 @@ mod tests {
             store.get_volume("tenant-a", volume.id),
             Err(StoreError::NotFound)
         ));
+    }
+
+    /// SQLite lets any value into the nullable TEXT column. A value that is
+    /// not text reads as a row without a fingerprint, so the volume stays
+    /// readable, listable and replayable.
+    #[test]
+    fn a_volume_fingerprint_that_is_not_text_reads_as_unmarked() {
+        let store = Store::open(":memory:").unwrap();
+        let now = Timestamp::now();
+        let volume = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: "odd".into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: Some("host-a".into()),
+            region: Some("local".into()),
+            zone: Some("local".into()),
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            init_fingerprint: Some("v1;kind=blank;source=;vm=;snapshot=0".into()),
+        };
+        store.insert_volume(&volume).unwrap();
+        let unmarked = VolumeRecord {
+            init_fingerprint: None,
+            ..volume.clone()
+        };
+        for stored in ["X'FF'", "X'7631'", "42", "4.5", "CAST(X'FF' AS TEXT)"] {
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE volumes SET init_fingerprint = {stored} WHERE id = ?1"),
+                    params![volume.id.to_string()],
+                )
+                .unwrap();
+            let expected = match stored {
+                "42" | "4.5" => VolumeRecord {
+                    init_fingerprint: Some(stored.into()),
+                    ..volume.clone()
+                },
+                _ => unmarked.clone(),
+            };
+            assert_eq!(store.get_volume("tenant-a", volume.id).unwrap(), expected);
+            assert_eq!(
+                store.get_volume_by_name("tenant-a", "odd").unwrap(),
+                expected
+            );
+            assert_eq!(
+                store.list_volumes("tenant-a").unwrap(),
+                vec![expected.clone()]
+            );
+            assert_eq!(store.insert_volume(&volume).unwrap(), expected, "{stored}");
+        }
     }
 
     /// `init_fingerprint` is an added nullable column: a database from
