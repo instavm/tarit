@@ -839,7 +839,9 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                     // creation timestamp are this record's. A binding an
                     // earlier VM with this id left (its worker died between
                     // the reference and publication) answers Conflict and
-                    // stays for its own cleanup. An outage keeps the phase
+                    // stays: only a release carrying that earlier record
+                    // frees it, and nothing holds one once the worker that
+                    // took it is gone. An outage keeps the phase
                     // retryable: nothing later releases the reference before
                     // `Complete` must retire a fork child's snapshot.
                     match fleet.release_vm_artifact_ref(&record).await {
