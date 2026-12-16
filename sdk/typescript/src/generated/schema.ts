@@ -2057,21 +2057,27 @@ export interface components {
         };
         CreateVolumeRequest: {
             /**
+             * Format: uint64
+             * @description Required for a blank volume. Defaults to the source size for copies. Local block volumes are limited to 1 TiB. The NFS limit is set by TARIT_SHARED_BLOCK_MAX_BYTES (1 TiB by default).
+             */
+            size_bytes?: number;
+            /**
              * Format: uuid
              * @description Optional client-selected identity for idempotent replay.
              */
             id?: string;
             name: string;
             /**
-             * Format: uint64
-             * @description Required for a blank volume. Defaults to the source size for copies. Local block volumes are limited to 1 TiB. The NFS limit is set by TARIT_SHARED_BLOCK_MAX_BYTES (1 TiB by default).
-             */
-            size_bytes?: number;
-            /**
              * @default local_block
              * @enum {string}
              */
             provider: "local_block" | "nfs_v4_1_block";
+            /**
+             * Format: uuid
+             * @description Clone a same-tenant volume on the same provider. Fleet requests follow the disk owner. The source must be detached unless source_vm_id identifies its paused VM.
+             *     A supplied size must match. Clone the result again before boot to keep a recovery point.
+             */
+            source_volume_id?: string;
             /**
              * @description With source_volume_id, make a read-only recovery volume. Defaults to false. It can be cloned, read or
              *     deleted. It cannot be attached for writing or used as a rollback destination.
@@ -2090,12 +2096,6 @@ export interface components {
              *     consistency. Repeat for each disk before resuming. The result is an independent volume.
              */
             source_vm_id?: string;
-            /**
-             * Format: uuid
-             * @description Clone a same-tenant volume on the same provider. Fleet requests follow the disk owner. The source must be detached unless source_vm_id identifies its paused VM.
-             *     A supplied size must match. Clone the result again before boot to keep a recovery point.
-             */
-            source_volume_id?: string;
         };
         RestoreRequest: {
             /** @description Grow guest-visible RAM to this total within the snapshot reserved maximum. Requires a live hotplug-ready snapshot; shrinking is rejected. */

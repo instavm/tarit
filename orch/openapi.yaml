@@ -711,7 +711,16 @@ components:
       type: object
       additionalProperties: false
       required: [name]
+      # Generated Python clients take fields by position in this order:
+      # required first, then the rest as listed. Keep the v0.2.0 order
+      # (name, size_bytes, id, provider, source_volume_id) and add new
+      # fields at the end.
       properties:
+        size_bytes:
+          type: integer
+          format: uint64
+          minimum: 1048576
+          description: Required for a blank volume. Defaults to the source size for copies. Local block volumes are limited to 1 TiB. The NFS limit is set by TARIT_SHARED_BLOCK_MAX_BYTES (1 TiB by default).
         id:
           type: string
           format: uuid
@@ -721,15 +730,16 @@ components:
           minLength: 1
           maxLength: 128
           pattern: "^[A-Za-z0-9._-]+$"
-        size_bytes:
-          type: integer
-          format: uint64
-          minimum: 1048576
-          description: Required for a blank volume. Defaults to the source size for copies. Local block volumes are limited to 1 TiB. The NFS limit is set by TARIT_SHARED_BLOCK_MAX_BYTES (1 TiB by default).
         provider:
           type: string
           enum: [local_block, nfs_v4_1_block]
           default: local_block
+        source_volume_id:
+          type: string
+          format: uuid
+          description: |
+            Clone a same-tenant volume on the same provider. Fleet requests follow the disk owner. The source must be detached unless source_vm_id identifies its paused VM.
+            A supplied size must match. Clone the result again before boot to keep a recovery point.
         snapshot:
           type: boolean
           description: |
@@ -748,12 +758,6 @@ components:
             With source_volume_id, take a disk-only checkpoint of this paused VM's attached volume
             through any fleet node. The VM stays paused. Sync in the guest before pausing for application
             consistency. Repeat for each disk before resuming. The result is an independent volume.
-        source_volume_id:
-          type: string
-          format: uuid
-          description: |
-            Clone a same-tenant volume on the same provider. Fleet requests follow the disk owner. The source must be detached unless source_vm_id identifies its paused VM.
-            A supplied size must match. Clone the result again before boot to keep a recovery point.
     RestoreRequest:
       type: object
       required: [snapshot_id]
