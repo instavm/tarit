@@ -288,7 +288,9 @@ vmm suspend [--socket <PATH>]
 vmm resume [--socket <PATH>]
 ```
 
-### `vmm update-egress` (`egress`): Update egress policy on a live VM
+### `vmm update-egress` (`egress`): Validate egress rules for a live VM
+
+The VMM reports `"enforced": false`. Apply the rules on the host or through taritd.
 
 ```text
 vmm update-egress --allow <RULE>... [--allow-existing] [--socket <PATH>]
@@ -312,10 +314,12 @@ vmm pull <IMAGE_REF> --output <PATH> [--size <MIB>] [--auth <PATH>] [--agent <PA
 ```
 
 ```sh
-vmm pull docker://ubuntu:22.04 --output ubuntu.ext4 --size 1024
-vmm pull ghcr.io/owner/repo:tag --output app.ext4 --auth ~/.docker/auth.json \
+sudo vmm pull docker://ubuntu:22.04 --output ubuntu.ext4 --size 1024
+sudo vmm pull ghcr.io/owner/repo:tag --output app.ext4 --auth ~/.docker/auth.json \
   --agent guest/agent/vmm-agent
 ```
+
+Registry pulls need permission to restore file ownership with `umoci`. For rootless conversion, use a local `docker-daemon:` or `podman:` source with `debugfs` available.
 
 With `--agent`, the pull path installs the guest exec agent at
 `/usr/sbin/vmm-agent` and atomically points `/sbin/init` at it. This intentionally

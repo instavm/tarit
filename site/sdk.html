@@ -25,63 +25,87 @@
 <h1>SDKs</h1>
 <p class="lead">Python and TypeScript clients for the <a href="taritd.html">taritd</a> HTTP API.</p>
 
-<p>Both are generated from <a href="https://github.com/instavm/tarit/blob/main/orch/openapi.yaml"><code>orch/openapi.yaml</code></a>,
-so every route is available. A small handwritten layer on top adds commands with
-a deadline, fork with a retry-safe child id, and PTY sessions. The packages are
-not on PyPI or npm yet; install them from the repository.</p>
+<p>Use <code>Sandbox</code> to run commands, transfer files and manage one VM.
+Use <code>TaritClient</code> for the generated HTTP client, background executions
+and PTY sessions. Install the SDKs from the repository and set
+<code>TARIT_URL</code> and <code>TARIT_API_KEY</code> for your
+<a href="taritd.html#run">running node</a>.</p>
 
 <h2 id="python">Python</h2>
-<p>Python 3.11 or later.</p>
-<pre><code>pip install ./sdk/python</code></pre>
-<pre><code>import os
-from tarit_sdk.high_level import TaritClient
-from tarit_sdk.api.default import create_vm, delete_vm
-from tarit_sdk.models import CreateVmRequest
+<p>With Python 3.11 or later, run these commands from the repository root.</p>
+<pre><code>python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install ./sdk/python</code></pre>
+<p>The child edits its private copy. Reading the parent’s file wakes the VM
+and returns the original contents. Each <code>with</code> block deletes the VM
+it created.</p>
+<pre><code>from tarit_sdk.sandbox import Sandbox
 
-with TaritClient("http://127.0.0.1:8080", os.environ["TARIT_API_KEY"]) as tarit:
-    vm = create_vm.sync(client=tarit.raw, body=CreateVmRequest(memory_mib=256, vcpus=1))
-
-    result = tarit.execute(vm.id, "python3 -c 'print(6 * 7)'")
-    print(result.exit_code, result.stdout)
-
-    child = tarit.fork(vm.id).vm          # a running copy of vm
-
-    for each in (child, vm):
-        delete_vm.sync_detailed(each.id, client=tarit.raw)
-</code></pre>
-<p><code>AsyncTaritClient</code> has the same methods for asyncio.
-<code>tarit.raw</code> is the generated client; the generated operations are in
-<code>tarit_sdk.api.default</code> and the models in <code>tarit_sdk.models</code>.</p>
+with Sandbox.create(memory_mib=256, vcpus=1) as vm:
+    vm.files.write("/work/note", "original", parents=True)
+    print(vm.run("cat /work/note", check=True).stdout)
+    saved = vm.checkpoint("before-edit")
+    try:
+        vm.files.write("/work/note", "edited")
+        vm.rollback(saved)
+        with vm.fork() as child:
+            child.files.write("/work/note", "child")
+        vm.hibernate()
+        assert vm.files.read_text("/work/note") == "original"
+    finally:
+        vm.delete_checkpoint(saved)</code></pre>
+<p>Use <code>Sandbox.connect(id)</code> to reopen an existing VM. Leaving that
+context closes the client connection and keeps the VM running.
+<code>AsyncSandbox</code> provides the same operations for asyncio.</p>
 
 <h2 id="typescript">TypeScript</h2>
-<p>Node.js 20 or later, or any runtime with <code>fetch</code>.</p>
-<pre><code>npm --prefix sdk/typescript ci &amp;&amp; npm --prefix sdk/typescript run build
-npm install ./sdk/typescript</code></pre>
-<pre><code>import { TaritClient } from "@tarit/sdk";
+<p>Use Node.js 20 or later. Build the SDK in the checkout, then install the
+package in your application.</p>
+<pre><code>npm --prefix sdk/typescript ci
+npm --prefix sdk/typescript run build
+# From your application directory
+npm install /path/to/tarit/sdk/typescript</code></pre>
+<p>Run the example in an ES module. Use <code>finally</code> to delete each VM even
+when a command or assertion fails.</p>
+<pre><code>import { Sandbox } from "@tarit/sdk";
 
-const tarit = new TaritClient({
-  baseUrl: "http://127.0.0.1:8080",
-  apiKey: process.env.TARIT_API_KEY!,
-});
+const vm = await Sandbox.create({ memoryMib: 256, vcpus: 1 });
+try {
+  await vm.files.write("/work/note", "original", { parents: true });
+  console.log((await vm.run("cat /work/note", { check: true })).stdout);
+  const saved = await vm.checkpoint("before-edit");
+  try {
+    await vm.files.write("/work/note", "edited");
+    await vm.rollback(saved);
+    const child = await vm.fork();
+    try {
+      await child.files.write("/work/note", "child");
+    } finally {
+      await child.delete();
+    }
+    await vm.hibernate();
+    console.log(await vm.files.readText("/work/note")); // original
+  } finally {
+    await vm.deleteCheckpoint(saved);
+  }
+} finally {
+  await vm.delete();
+}</code></pre>
 
-const { data: vm } = await tarit.raw.POST("/v1/vms", { body: { memory_mib: 256, vcpus: 1 } });
-const result = await tarit.execute(vm!.id, "uname -a");
-const { vm: child } = await tarit.fork(vm!.id);
+<h2 id="volumes">Persistent storage</h2>
+<p>Files on the root disk belong to the sandbox. To keep files after deleting
+it, create a disk with <code>Volumes</code> and pass it to
+<code>Sandbox.create</code> in <code>volumes</code>. A second VM can mount the
+same disk after the first VM releases it. See the
+<a href="https://github.com/instavm/tarit/blob/main/sdk/README.md#persistent-disks">Python and TypeScript mount examples</a>.</p>
 
-for (const id of [child.id, vm!.id]) {
-  await tarit.raw.DELETE("/v1/vms/{id}", { params: { path: { id } } });
-}
-</code></pre>
-<p><code>tarit.raw</code> is an <a href="https://openapi-ts.dev/openapi-fetch/">openapi-fetch</a>
-client typed from the spec.</p>
-
-<h2 id="methods">Handwritten methods</h2>
+<h2 id="methods">TaritClient methods</h2>
 <div class="table-wrap"><table>
   <tr><th>Python</th><th>TypeScript</th><th>What it does</th></tr>
   <tr><td><code>execute(vm_id, command, timeout_ms=)</code></td><td><code>execute(vmId, command, options)</code></td><td>Submit a command and poll until it ends or the deadline passes.</td></tr>
-  <tr><td><code>wait_execution(id)</code></td><td><code>waitExecution(id)</code></td><td>Resume waiting for a command after a deadline.</td></tr>
-  <tr><td><code>fork(vm_id, child_id=)</code></td><td><code>fork(vmId, options)</code></td><td>Fork a running VM. Retries with the same child id, so a retry never makes two children.</td></tr>
-  <tr><td><code>open_pty(vm_id, shell=)</code></td><td><code>openPty(vmId, options)</code></td><td>Open a terminal: <code>write</code>, <code>read</code>, <code>resize</code>, <code>close</code>.</td></tr>
+  <tr><td><code>wait_execution(id)</code></td><td><code>waitExecution(id)</code></td><td>Resume waiting with the execution ID.</td></tr>
+  <tr><td><code>fork(vm_id, child_id=)</code></td><td><code>fork(vmId, options)</code></td><td>Retry a fork with the same child ID to avoid creating another VM.</td></tr>
+  <tr><td><code>open_pty(vm_id, shell=)</code></td><td><code>openPty(vmId, options)</code></td><td>Open a terminal with methods for <code>write</code>, <code>read</code>, <code>resize</code>, <code>close</code>.</td></tr>
 </table></div>
 
 <h2 id="deadlines">Deadlines</h2>

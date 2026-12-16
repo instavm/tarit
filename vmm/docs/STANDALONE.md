@@ -21,13 +21,15 @@ See [BUILD-AND-API.md](BUILD-AND-API.md) for the full CLI reference.
 Build the binary on the Linux host:
 
 ```sh
+make vmm
+sudo make guest
 cd vmm
-cargo build --release -p vmm --features boot
-sudo target/release/vmm kernel install
 ```
 
-The install command downloads the kernel version pinned in the binary and
-verifies its SHA-256. Interactive `run` and `create` commands offer the same
+Pass `--kernel ../guest-assets/vmlinux` to use the resulting kernel.
+For a published release, `sudo target/release/vmm kernel install` downloads just
+the pinned binary and verifies its SHA-256. Only `make guest` falls back to
+building from source when the download is unavailable. Interactive `run` and `create` commands offer the same
 install when `--kernel` is omitted. Automation never prompts.
 
 ## One-shot boot with `vmm run`
@@ -260,7 +262,7 @@ sudo target/release/vmm restore --snapshot /path/to/snapshot.snap
 
 ```sh
 mkdir -p images
-target/release/vmm pull docker://alpine:3.20 \
+sudo target/release/vmm pull docker://alpine:3.20 \
   --output images/alpine.ext4 \
   --size 1024 \
   --agent guest/agent/vmm-agent
@@ -271,7 +273,7 @@ sudo target/release/vmm run --kernel ../guest-assets/vmlinux \
   --cmdline "root=/dev/vda console=ttyS0 reboot=k panic=1 nokaslr"
 ```
 
-Any image a local Docker or Podman can run converts the same way with the `docker-daemon:` or `podman:` source. The engine pulls the image if needed (using its own registry logins) and exports the flattened root filesystem; `skopeo` and `umoci` are not needed. A `docker://` reference uses the same path automatically when `skopeo` or `umoci` is missing. This works without root: ownership, setuid/setgid bits and device nodes are written into the ext4 image with `debugfs` after `mke2fs`.
+Registry pulls use `umoci`, which needs permission to set file ownership. For rootless conversion, use the `docker-daemon:` or `podman:` source. The engine pulls the image if needed (using its own registry logins) and exports the flattened root filesystem; `skopeo` and `umoci` are not needed. A `docker://` reference uses the same path automatically when `skopeo` or `umoci` is missing. This works without root: ownership, setuid/setgid bits and device nodes are written into the ext4 image with `debugfs` after `mke2fs`.
 
 ```sh
 target/release/vmm pull docker-daemon:python:3.12-slim \
@@ -327,4 +329,4 @@ sudo target/release/vmm serve \
   --cpuset 0-1
 ```
 
-Live egress updates are enforced only inside a per-VM network namespace (`serve --jail --netns`), where the default-drop chain affects that VM alone. Without it, `update-egress` validates the policy and answers `"enforced": false`, and the CLI prints a warning: guest traffic is then unrestricted unless you enforce the policy on the host.
+The standalone `update-egress` command validates rules and returns `"enforced": false`. A jail or network namespace does not install firewall rules. Enforce egress with a host firewall or use taritd’s egress API.

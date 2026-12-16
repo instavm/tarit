@@ -80,6 +80,7 @@ pre {
   line-height: 1.45;
   border-radius: 4px;
 }
+:not(pre) > code { overflow-wrap: anywhere; }
 pre code { background: none; padding: 0; }
 
 .table-wrap { overflow-x: auto; margin: 0 0 1rem; }

@@ -105,7 +105,8 @@ sudo vmm --socket /tmp/vm.sock exec "uname -a"
 sudo vmm --socket /tmp/vm.sock stop                  # skip this if continuing to Layer 2
 ```
 
-For a kernel-only install, run `sudo vmm kernel install`. Interactive
+For a published kernel binary, run `sudo vmm kernel install`. If the download
+returns 404, use `sudo make guest` and pass `--kernel guest-assets/vmlinux`. Interactive
 `vmm run` and `vmm create` commands offer to install that pinned kernel when
 `--kernel` is omitted. Non-interactive commands require `--kernel` or a prior
 install.
