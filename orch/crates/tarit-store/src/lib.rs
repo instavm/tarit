@@ -4397,6 +4397,17 @@ impl Store {
                     "volume is already attached read-write or device index is occupied",
                 )
             })?;
+            // A writer can change the contents, so a revision read before
+            // this grant must no longer authorize a rollback over them.
+            if attachment.mode == VolumeAttachmentMode::ReadWrite {
+                tx.execute(
+                    "UPDATE volumes SET revision = revision + 1, updated_at = ?2 WHERE id = ?1",
+                    params![
+                        attachment.volume_id.to_string(),
+                        attachment.created_at.to_rfc3339()
+                    ],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -7454,6 +7465,8 @@ mod tests {
         }
         store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
         store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
+        // Granting the writer advanced the revision once; the replay did not.
+        assert_eq!(store.get_volume("tenant-a", volume.id).unwrap().revision, 2);
         assert_eq!(
             store
                 .list_vm_volume_attachments("tenant-a", first_vm)
@@ -7479,13 +7492,13 @@ mod tests {
             Err(StoreError::Conflict(_))
         ));
         assert!(matches!(
-            store.begin_volume_delete("tenant-a", volume.id, VolumeStatus::Available, 1, now),
+            store.begin_volume_delete("tenant-a", volume.id, VolumeStatus::Available, 2, now),
             Err(StoreError::Conflict(_))
         ));
 
         store.unbind_vm_volumes("tenant-a", first_vm).unwrap();
         let deleting = store
-            .begin_volume_delete("tenant-a", volume.id, VolumeStatus::Available, 1, now)
+            .begin_volume_delete("tenant-a", volume.id, VolumeStatus::Available, 2, now)
             .unwrap();
         assert_eq!(deleting.status, VolumeStatus::Deleting);
     }

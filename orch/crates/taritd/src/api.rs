@@ -7915,6 +7915,159 @@ pub(crate) mod tests {
         assert_eq!(read(), before);
     }
 
+    /// A rollback prepared before a VM used the destination disk must not
+    /// discard what that VM wrote: granting a writable attachment advances
+    /// the disk's revision, so the old `expected_revision` is stale.
+    fn stale_rollback_after_a_writable_attachment_is_refused(
+        state: AppState,
+        runtime: tokio::runtime::Runtime,
+    ) {
+        let app = router(state.clone());
+        let identity = state.config.api_keys.resolve("tenant-a-key").unwrap();
+        let create = |id: Uuid| {
+            let response = runtime.block_on(request_json(
+                app.clone(),
+                "POST",
+                "/v1/volumes",
+                "tenant-a-key",
+                serde_json::json!({
+                    "id": id,
+                    "name": format!("rollback-{}", id.simple()),
+                    "size_bytes": 4 * 1024 * 1024,
+                }),
+            ));
+            assert_eq!(response.status(), StatusCode::CREATED);
+        };
+        let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
+        create(source);
+        create(target);
+        let read = |id: Uuid| {
+            runtime
+                .block_on(read_volume(&state, "tenant-a", id))
+                .unwrap()
+        };
+        let rollback = |expected_revision: u64| {
+            runtime.block_on(rollback_volume(
+                State(state.clone()),
+                Extension(identity.clone()),
+                Path(target),
+                Json(RollbackVolumeRequest {
+                    source_volume_id: source,
+                    expected_revision,
+                }),
+            ))
+        };
+        let stale = read(target).revision;
+
+        // A VM boots with the disk writable, writes and is deleted.
+        let vm_id = Uuid::new_v4();
+        insert_vm(&state, vm_id, "tenant-a", VmStatus::Running);
+        let vm = state.store.lock().unwrap().get_vm(vm_id).unwrap();
+        let attachment = tarit_types::VmVolumeAttachmentRecord {
+            vm_id,
+            volume_id: target,
+            device_index: 0,
+            owner_key: "tenant-a".into(),
+            mode: tarit_types::VolumeAttachmentMode::ReadWrite,
+            volume_generation: read(target).generation,
+            created_at: Timestamp::now(),
+        };
+        let mut granted = Vec::new();
+        for _ in 0..2 {
+            // The second bind is a replay and grants nothing new.
+            if let Some(fleet) = &state.fleet {
+                runtime.block_on(fleet.upsert_vm(&vm)).unwrap();
+                runtime
+                    .block_on(fleet.bind_vm_volumes(std::slice::from_ref(&attachment)))
+                    .unwrap();
+            }
+            state
+                .store
+                .lock()
+                .unwrap()
+                .bind_vm_volumes(std::slice::from_ref(&attachment))
+                .unwrap();
+            granted.push(read(target).revision);
+        }
+        let path = state
+            .config
+            .images_dir
+            .join("volumes")
+            .join(format!("{target}.block"));
+        let written = b"written by the VM after the revision was read";
+        {
+            use std::io::{Seek, Write};
+            let mut disk = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            disk.seek(std::io::SeekFrom::Start(0)).unwrap();
+            disk.write_all(written).unwrap();
+            disk.sync_all().unwrap();
+        }
+        if let Some(fleet) = &state.fleet {
+            runtime
+                .block_on(fleet.unbind_vm_volumes("tenant-a", vm_id))
+                .unwrap();
+            runtime.block_on(fleet.delete_vm(&vm)).unwrap();
+        }
+        state
+            .store
+            .lock()
+            .unwrap()
+            .unbind_vm_volumes("tenant-a", vm_id)
+            .unwrap();
+
+        let refused = rollback(stale)
+            .err()
+            .expect("a stale rollback must be refused");
+        let (status, body) = runtime.block_on(snapshot_error_response(refused));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("stale rollback revision"), "{body}");
+        assert!(std::fs::read(&path).unwrap().starts_with(written));
+        assert_eq!(granted, [stale + 1, stale + 1]);
+
+        let fresh = read(target).revision;
+        let rolled_back = rollback(fresh).unwrap_or_else(|error| panic!("{}", error.0));
+        assert_eq!(rolled_back.0.id, target);
+        assert!(!std::fs::read(&path).unwrap().starts_with(written));
+        for id in [source, target] {
+            let deleted = runtime.block_on(request_json(
+                app.clone(),
+                "DELETE",
+                &format!("/v1/volumes/{id}"),
+                "tenant-a-key",
+                serde_json::json!({}),
+            ));
+            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        }
+    }
+
+    #[test]
+    fn stale_volume_rollback_is_refused_after_a_writable_attachment() {
+        stale_rollback_after_a_writable_attachment_is_refused(test_state(), test_runtime());
+    }
+
+    #[test]
+    fn stale_fleet_volume_rollback_is_refused_after_a_writable_attachment() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut state = test_state();
+        let runtime = test_runtime();
+        state.fleet = Some(Arc::new(
+            runtime
+                .block_on(tarit_fleet::PostgresFleet::connect(&url))
+                .unwrap(),
+        ));
+        stale_rollback_after_a_writable_attachment_is_refused(state, runtime);
+    }
+
     #[test]
     fn volume_api_is_idempotent_tenant_scoped_private_and_physically_deletes() {
         let state = test_state();

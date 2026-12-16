@@ -2700,6 +2700,15 @@ impl PostgresFleet {
                 ],
             )
             .await?;
+            // A writer can change the contents, so a revision read before
+            // this grant must no longer authorize a rollback over them.
+            if attachment.mode == VolumeAttachmentMode::ReadWrite {
+                tx.execute(
+                    "UPDATE fleet_volumes SET revision = revision + 1, updated_at = $2 WHERE id = $1",
+                    &[&attachment.volume_id, &attachment.created_at],
+                )
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -5688,6 +5697,8 @@ mod tests {
             let writer = attachment(vm_a.id, 0, VolumeAttachmentMode::ReadWrite);
             fleet.bind_vm_volumes(std::slice::from_ref(&writer)).await?;
             fleet.bind_vm_volumes(std::slice::from_ref(&writer)).await?;
+            // Granting the writer advanced the revision once; the replay did not.
+            assert_eq!(fleet.get_volume(&owner, volume.id).await?.revision, 3);
             let listed = fleet.list_vm_volume_attachments(&owner, vm_a.id).await?;
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].vm_id, writer.vm_id);
@@ -5709,7 +5720,7 @@ mod tests {
                         &owner,
                         volume.id,
                         VolumeStatus::Available,
-                        2,
+                        3,
                         Timestamp::now()
                     )
                     .await,
@@ -5722,6 +5733,8 @@ mod tests {
             fleet.bind_vm_volumes(&[reader_b]).await?;
             fleet.bind_vm_volumes(&[reader_c]).await?;
             assert_eq!(fleet.volume_attachment_count(&owner, volume.id).await?, 2);
+            // Readers cannot change the contents.
+            assert_eq!(fleet.get_volume(&owner, volume.id).await?.revision, 3);
             fleet.delete_vm(&vm_b).await?;
             fleet.delete_vm(&vm_c).await?;
             assert_eq!(fleet.volume_attachment_count(&owner, volume.id).await?, 0);
@@ -5731,13 +5744,13 @@ mod tests {
                     &owner,
                     volume.id,
                     VolumeStatus::Available,
-                    2,
+                    3,
                     Timestamp::now(),
                 )
                 .await?;
             assert_eq!(deleting.status, VolumeStatus::Deleting);
-            assert_eq!(deleting.revision, 3);
-            fleet.delete_volume_metadata(&owner, volume.id, 3).await?;
+            assert_eq!(deleting.revision, 4);
+            fleet.delete_volume_metadata(&owner, volume.id, 4).await?;
             assert!(matches!(
                 fleet.get_volume(&owner, volume.id).await,
                 Err(FleetError::NotFound)
