@@ -1982,21 +1982,22 @@ fn ensure_same_volume_init(row: &VolumeRecord, init: Option<&str>) -> Result<(),
 /// The caller's finished volume that this sourced request created before,
 /// read from the authoritative store. A different recorded source is a
 /// conflict; anything uncertain, including an unreadable store, is `None`.
+/// Blank creates are compared only after today's checks, at the insert.
 async fn settled_volume(
     state: &AppState,
     owner: &str,
     request: &CreateVolumeRequest,
 ) -> Result<Option<VolumeRecord>, OrchError> {
-    let (Some(id), Some(init)) = (request.id, volume_init_fingerprint(request)) else {
+    let sourced = request.source_image.is_some() || request.source_volume_id.is_some();
+    let (true, Some(id), Some(init)) = (sourced, request.id, volume_init_fingerprint(request))
+    else {
         return Ok(None);
     };
     let Ok(row) = read_volume(state, owner, id).await else {
         return Ok(None);
     };
     ensure_same_volume_init(&row, Some(&init))?;
-    let sourced = request.source_image.is_some() || request.source_volume_id.is_some();
-    Ok((sourced
-        && row.status == VolumeStatus::Available
+    Ok((row.status == VolumeStatus::Available
         && row.init_fingerprint.as_deref() == Some(init.as_str()))
     .then_some(row))
 }
@@ -8684,6 +8685,13 @@ pub(crate) mod tests {
         assert_eq!(post(v0_2_0_clone.clone()).0, StatusCode::CREATED);
         assert_eq!(post(v0_2_0_clone).0, StatusCode::OK);
         assert_eq!(
+            post(serde_json::json!({"id": clone, "name": format!("clone-{}", clone.simple())})),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"bad request: a blank volume needs size_bytes"}"#.to_owned()
+            )
+        );
+        assert_eq!(
             post(serde_json::json!({
                 "id": clone, "name": format!("clone-{}", clone.simple()), "size_bytes": size,
             })),
@@ -8811,6 +8819,23 @@ pub(crate) mod tests {
                 .unwrap()
         };
         assert_eq!(read(), seeded);
+
+        // The same holds for a boot disk whose image this worker cannot
+        // open any more.
+        let boot = Uuid::new_v4();
+        let image = "v1;kind=image;source=@default;vm=;snapshot=0".to_owned();
+        let boot_disk = seed_volume(&state, runtime, boot, false, Some(&host), Some(image));
+        let boot_body =
+            serde_json::json!({"id": boot, "name": boot_disk.name, "source_image": "@default"});
+        let (status, answer) = post("tenant-a-key", boot_body);
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            post(
+                "tenant-a-key",
+                serde_json::json!({"id": boot, "name": boot_disk.name, "source_image": "ubuntu"})
+            ),
+            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
+        );
 
         // Another tenant using the same id gets what an unknown id gets.
         let unused = Uuid::new_v4();
