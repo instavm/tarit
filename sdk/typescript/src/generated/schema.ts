@@ -2705,7 +2705,7 @@ export interface operations {
                     "application/json": components["schemas"]["Volume"];
                 };
             };
-            /** @description Invalid name or size */
+            /** @description Invalid name or size, or a clone whose id is its source's */
             400: {
                 headers: {
                     [name: string]: unknown;

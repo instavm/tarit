@@ -115,6 +115,16 @@ test("a volume clone of itself is refused before sending", async () => {
     disks.create("work", { sizeBytes: 67108864, id: childA, sourceVolumeId: childA.toUpperCase() }),
     TypeError,
   );
+  // Every spelling the server reads as the same UUID.
+  const simple = childA.replaceAll("-", "");
+  for (const [id, source] of [
+    [childA, simple],
+    [simple.toUpperCase(), childA],
+    [`{${childA.toUpperCase()}}`, simple],
+    [simple, `urn:uuid:${childA}`],
+  ] as [string, string][]) {
+    await assert.rejects(disks.create("work", { sizeBytes: 67108864, id, sourceVolumeId: source }), TypeError);
+  }
   assert.equal(fake.requests.length, 0);
 });
 
