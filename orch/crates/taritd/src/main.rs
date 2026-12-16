@@ -169,6 +169,131 @@ fn persist_startup_vm_observation(
         .with_context(|| format!("{context}: {}", vm.id))
 }
 
+/// Mark each VM that could not be re-adopted failed (or Hibernated when an
+/// interrupted hibernation can resume it) and persist that observation.
+/// Returns the tenant and id of each failed VM whose disks were released.
+fn fence_unadoptable_vms(
+    store: &Store,
+    supervisor: &VmmSupervisor,
+    persisted_vms: &mut [tarit_types::VmRecord],
+    persisted_hibernations: &[tarit_store::HibernationRecord],
+    failures: &[supervisor::ReadoptWarning],
+) -> anyhow::Result<Vec<(String, Uuid)>> {
+    let mut released = Vec::new();
+    for failure in failures {
+        let vm = match persisted_vms.iter_mut().find(|vm| vm.id == failure.id) {
+            Some(vm) => vm,
+            None => {
+                anyhow::bail!(
+                    "startup reconciliation lost persisted VM {} while fencing: {}",
+                    failure.id,
+                    failure.reason
+                );
+            }
+        };
+        let recoverable_hibernation = persisted_hibernations
+            .iter()
+            .find(|hibernation| hibernation.vm_id == vm.id);
+        vm.status = if recoverable_hibernation.is_some() {
+            VmStatus::Hibernated
+        } else {
+            VmStatus::Error
+        };
+        // N+1 may have reached the fleet before the previous process
+        // crashed with SQLite still at N. Fence the terminal observation
+        // at N+2 and publish this exact record to every store.
+        vm.revision = match vm.revision.checked_add(2) {
+            Some(revision) => revision,
+            None => {
+                anyhow::bail!(
+                    "startup reconciliation exhausted VM {} revision while fencing: {}",
+                    failure.id,
+                    failure.reason
+                );
+            }
+        };
+        vm.updated_at = tarit_types::Timestamp::now();
+        if recoverable_hibernation.is_some() {
+            vm.runtime_layout = None;
+            vm.socket_path = None;
+            vm.pid = None;
+            tracing::warn!(vm = %failure.id, reason = %failure.reason,
+                "startup reconciliation recovered an interrupted hibernation");
+        } else {
+            tracing::warn!(vm = %failure.id, reason = %failure.reason,
+                "startup reconciliation fenced an unrecoverable VM record");
+        }
+        let confirmed_end = supervisor
+            .runtime_stopped_at(vm.id)
+            .context("recover confirmed runtime death boundary")?;
+        // An unadoptable runtime without a death journal has an unknown
+        // crash tail. Do not charge downtime up to startup observation.
+        let end = match confirmed_end {
+            Some(end) => Some(end),
+            None => store
+                .get_billing_watermark(vm.id)
+                .context("read unconfirmed runtime usage tail")?,
+        };
+        if let Some(end) = end {
+            store
+                .freeze_billing_end(vm.id, end)
+                .context("freeze recovered runtime usage before terminal publication")?;
+        }
+        persist_startup_vm_observation(
+            store,
+            vm,
+            if recoverable_hibernation.is_some() {
+                "persist recovered interrupted hibernation"
+            } else {
+                "persist terminal status for startup-reconciled VM"
+            },
+        )?;
+        // A journaled death means this process, or the one before it, killed
+        // or reaped the VMM, so nothing reads its disks any more. Without one
+        // the VMM may still hold them; a resumable hibernation reads them.
+        if let (Some(_), None, Some(owner_key)) = (
+            confirmed_end,
+            recoverable_hibernation,
+            vm.owner_key.as_deref(),
+        ) {
+            match store.unbind_vm_volumes(owner_key, vm.id) {
+                Ok(()) => released.push((owner_key.to_string(), vm.id)),
+                Err(error) => tracing::warn!(vm = %vm.id, %error,
+                    "startup reconciliation kept a dead VM's volume attachments"),
+            }
+        }
+        supervisor
+            .clear_runtime_stopped(vm.id)
+            .context("retire finalized runtime death boundary")?;
+    }
+    Ok(released)
+}
+
+/// Release in the fleet store the disks of a VM whose death startup
+/// confirmed, once this host's published row for that VM is the record
+/// SQLite holds. On any doubt or error the attachments stay, as before.
+async fn release_dead_vm_fleet_volumes(
+    fleet: &PostgresFleet,
+    vm: &tarit_types::VmRecord,
+    owner_key: &str,
+) {
+    match fleet.get_vm(vm.id).await {
+        Ok(row)
+            if row.host_id == vm.host_id
+                && row.revision == vm.revision
+                && row.status == VmStatus::Error
+                && row.owner_key.as_deref() == Some(owner_key) =>
+        {
+            if let Err(error) = fleet.unbind_vm_volumes(owner_key, vm.id).await {
+                tracing::warn!(vm = %vm.id, %error,
+                    "startup reconciliation kept a dead VM's fleet volume attachments");
+            }
+        }
+        result => tracing::warn!(vm = %vm.id, held = result.is_ok(),
+            "startup reconciliation kept fleet volume attachments of a VM it does not hold"),
+    }
+}
+
 /// Why a VM this node recorded as Hibernated is no longer its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StaleHibernation {
@@ -495,7 +620,7 @@ async fn run_server(
     // an uncontrollable VM as running. Persisting that terminal state is
     // mandatory: if it fails, startup aborts rather than serve stale durable
     // Running/Paused/Suspended records for VMs that no longer exist.
-    {
+    let released_disks = {
         let volumes = readopt_volume_configs(&config, &store, &persisted_vms);
         let failures = supervisor
             .readopt_running_vms(&mut persisted_vms, &volumes)
@@ -505,78 +630,13 @@ async fn run_server(
             .iter()
             .map(|failure| failure.id)
             .collect::<Vec<_>>();
-        for failure in &failures {
-            let vm = match persisted_vms.iter_mut().find(|vm| vm.id == failure.id) {
-                Some(vm) => vm,
-                None => {
-                    anyhow::bail!(
-                        "startup reconciliation lost persisted VM {} while fencing: {}",
-                        failure.id,
-                        failure.reason
-                    );
-                }
-            };
-            let recoverable_hibernation = persisted_hibernations
-                .iter()
-                .find(|hibernation| hibernation.vm_id == vm.id);
-            vm.status = if recoverable_hibernation.is_some() {
-                VmStatus::Hibernated
-            } else {
-                VmStatus::Error
-            };
-            // N+1 may have reached the fleet before the previous process
-            // crashed with SQLite still at N. Fence the terminal observation
-            // at N+2 and publish this exact record to every store.
-            vm.revision = match vm.revision.checked_add(2) {
-                Some(revision) => revision,
-                None => {
-                    anyhow::bail!(
-                        "startup reconciliation exhausted VM {} revision while fencing: {}",
-                        failure.id,
-                        failure.reason
-                    );
-                }
-            };
-            vm.updated_at = tarit_types::Timestamp::now();
-            if recoverable_hibernation.is_some() {
-                vm.runtime_layout = None;
-                vm.socket_path = None;
-                vm.pid = None;
-                tracing::warn!(vm = %failure.id, reason = %failure.reason,
-                    "startup reconciliation recovered an interrupted hibernation");
-            } else {
-                tracing::warn!(vm = %failure.id, reason = %failure.reason,
-                    "startup reconciliation fenced an unrecoverable VM record");
-            }
-            let confirmed_end = supervisor
-                .runtime_stopped_at(vm.id)
-                .context("recover confirmed runtime death boundary")?;
-            // An unadoptable runtime without a death journal has an unknown
-            // crash tail. Do not charge downtime up to startup observation.
-            let end = match confirmed_end {
-                Some(end) => Some(end),
-                None => store
-                    .get_billing_watermark(vm.id)
-                    .context("read unconfirmed runtime usage tail")?,
-            };
-            if let Some(end) = end {
-                store
-                    .freeze_billing_end(vm.id, end)
-                    .context("freeze recovered runtime usage before terminal publication")?;
-            }
-            persist_startup_vm_observation(
-                &store,
-                vm,
-                if recoverable_hibernation.is_some() {
-                    "persist recovered interrupted hibernation"
-                } else {
-                    "persist terminal status for startup-reconciled VM"
-                },
-            )?;
-            supervisor
-                .clear_runtime_stopped(vm.id)
-                .context("retire finalized runtime death boundary")?;
-        }
+        let released_disks = fence_unadoptable_vms(
+            &store,
+            &supervisor,
+            &mut persisted_vms,
+            &persisted_hibernations,
+            &failures,
+        )?;
         for vm in &persisted_vms {
             if vm.host_id == config.host_id
                 && matches!(
@@ -618,7 +678,8 @@ async fn run_server(
                 aborted_fleet_hibernations.push((hibernation.owner_key.clone(), hibernation.vm_id));
             }
         }
-    }
+        released_disks
+    };
     // Only sweep after every durable Creating/live record and every owned
     // unpersisted jail/cgroup runtime has been adopted or confirmed dead.
     // Otherwise GC could remove a live jail or free its UID/GID lease.
@@ -790,6 +851,13 @@ async fn run_server(
                         format!("publish restart-reconciled VM {} to fleet", vm.id)
                     })
                 }
+            }
+        }
+        // Every failed VM above was just published by this host. Its disks
+        // follow the SQLite release made when its death was confirmed.
+        for (owner_key, id) in &released_disks {
+            if let Some(vm) = persisted_vms.iter().find(|vm| vm.id == *id) {
+                release_dead_vm_fleet_volumes(&fleet, vm, owner_key).await;
             }
         }
         if !stale_hibernations.is_empty() {
@@ -2465,6 +2533,442 @@ mod tests {
         // A VM whose attachment cannot be confirmed is still re-adopted, with
         // limits on its rootfs and overlay only.
         assert!(!readopt_volume_configs(&wrong_host, &store, &[moved]).contains_key(&id));
+    }
+
+    /// A VM persisted as running whose VMM could not be re-adopted at
+    /// startup, holding a read-write disk, beside a second VM of the same
+    /// tenant that may take the disk and another tenant's attached disk.
+    struct UnadoptableVm {
+        root: PathBuf,
+        state: AppState,
+        vm: tarit_types::VmRecord,
+        replacement: tarit_types::VmRecord,
+        volume: tarit_types::VolumeRecord,
+        other_tenant: (String, Uuid, Uuid),
+    }
+
+    fn test_volume(config: &Config, owner_key: &str) -> tarit_types::VolumeRecord {
+        let now = tarit_types::Timestamp::now();
+        tarit_types::VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: owner_key.into(),
+            name: format!("disk-{}", Uuid::new_v4()),
+            provider: "local_block".into(),
+            storage_class: tarit_types::VolumeStorageClass::Block,
+            size_bytes: 4194304,
+            status: tarit_types::VolumeStatus::Available,
+            capabilities: tarit_types::VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: false,
+                clones: false,
+            },
+            host_id: Some(config.host_id.clone()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn writer(
+        vm: &tarit_types::VmRecord,
+        volume: &tarit_types::VolumeRecord,
+    ) -> tarit_types::VmVolumeAttachmentRecord {
+        tarit_types::VmVolumeAttachmentRecord {
+            vm_id: vm.id,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: volume.owner_key.clone(),
+            mode: tarit_types::VolumeAttachmentMode::ReadWrite,
+            volume_generation: volume.generation,
+            created_at: tarit_types::Timestamp::now(),
+        }
+    }
+
+    fn unadoptable_vm() -> UnadoptableVm {
+        let root = std::env::temp_dir().join(format!("tarit-dead-{}", Uuid::new_v4().simple()));
+        let mut config = test_config();
+        config.host_id = format!("startup-host-{}", Uuid::new_v4());
+        config.socket_dir = root.join("sockets");
+        let mut state = test_state();
+        state.supervisor = Arc::new(VmmSupervisor::new(config.clone()));
+        state.config = config.clone();
+        let owner = format!("tenant-{}", Uuid::new_v4());
+        let id = Uuid::new_v4();
+        // No PID: re-adoption cannot pin a process and fences the record.
+        let mut vm = legacy_active_record(&config, id, config.socket_dir.join("vm.sock"), None);
+        vm.owner_key = Some(owner.clone());
+        vm.runtime_layout = Some(state.supervisor.runtime_layout_for_config(
+            id,
+            &supervisor::VmSpawnConfig {
+                boot_memory_mib: None,
+                target_memory_mib: None,
+                memory_mib: vm.memory_mib,
+                vcpus: vm.vcpus,
+                kernel_path: PathBuf::from(&vm.kernel_path),
+                rootfs_path: vm.rootfs_path.as_ref().map(PathBuf::from),
+                cmdline: vm.cmdline.clone(),
+                read_only: vm.rootfs_read_only,
+                egress_allowlist: Vec::new(),
+                egress_allow_existing: false,
+                data_volumes: Vec::new(),
+            },
+        ));
+        let mut replacement = vm.clone();
+        replacement.id = Uuid::new_v4();
+        replacement.runtime_layout = None;
+        let volume = test_volume(&config, &owner);
+        let other_owner = format!("tenant-{}", Uuid::new_v4());
+        let mut other_vm = replacement.clone();
+        other_vm.id = Uuid::new_v4();
+        other_vm.owner_key = Some(other_owner.clone());
+        let other_volume = test_volume(&config, &other_owner);
+        {
+            let store = state.store.lock().unwrap();
+            for record in [&vm, &replacement, &other_vm] {
+                store.insert_vm(record).unwrap();
+            }
+            store.insert_volume(&volume).unwrap();
+            store.insert_volume(&other_volume).unwrap();
+            store.bind_vm_volumes(&[writer(&vm, &volume)]).unwrap();
+            store
+                .bind_vm_volumes(&[writer(&other_vm, &other_volume)])
+                .unwrap();
+        }
+        UnadoptableVm {
+            root,
+            state,
+            vm,
+            replacement,
+            volume,
+            other_tenant: (other_owner, other_vm.id, other_volume.id),
+        }
+    }
+
+    impl UnadoptableVm {
+        fn attachments(&self) -> u64 {
+            self.state
+                .store
+                .lock()
+                .unwrap()
+                .volume_attachment_count(&self.volume.owner_key, self.volume.id)
+                .unwrap()
+        }
+
+        fn other_tenant_attached(&self) -> bool {
+            let (owner, vm_id, volume_id) = &self.other_tenant;
+            let attached = self
+                .state
+                .store
+                .lock()
+                .unwrap()
+                .list_vm_volume_attachments(owner, *vm_id)
+                .unwrap();
+            attached.len() == 1 && attached[0].volume_id == *volume_id
+        }
+
+        /// The startup sequence: re-adopt, then fence what failed.
+        async fn restart(
+            &self,
+            hibernations: &[tarit_store::HibernationRecord],
+        ) -> (tarit_types::VmRecord, Vec<(String, Uuid)>) {
+            let mut records = vec![self.state.store.lock().unwrap().get_vm(self.vm.id).unwrap()];
+            let failures = self
+                .state
+                .supervisor
+                .readopt_running_vms(&mut records, &HashMap::new())
+                .await
+                .unwrap();
+            let released = fence_unadoptable_vms(
+                &self.state.store.lock().unwrap(),
+                &self.state.supervisor,
+                &mut records,
+                hibernations,
+                &failures,
+            )
+            .unwrap();
+            (records.remove(0), released)
+        }
+    }
+
+    impl Drop for UnadoptableVm {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Runs startup steps outside any ambient runtime: the test state's peer
+    /// client owns a blocking runtime that must not drop inside one.
+    fn on_runtime<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn startup_releases_the_disks_of_a_vm_whose_death_is_confirmed() {
+        let fixture = unadoptable_vm();
+        on_runtime(async {
+            let id = fixture.vm.id;
+            // The previous process confirmed the VMM dead before it crashed.
+            fixture.state.supervisor.record_runtime_stopped(id).unwrap();
+
+            let (failed, released) = fixture.restart(&[]).await;
+
+            assert_eq!(failed.status, VmStatus::Error);
+            assert_eq!(failed.revision, fixture.vm.revision + 2);
+            let stored = fixture.state.store.lock().unwrap().get_vm(id).unwrap();
+            assert_eq!(
+                (stored.status, stored.revision),
+                (VmStatus::Error, failed.revision)
+            );
+            assert_eq!(released, vec![(fixture.volume.owner_key.clone(), id)]);
+            assert_eq!(fixture.attachments(), 0, "the dead VM still holds its disk");
+            assert!(fixture.other_tenant_attached());
+            assert_eq!(
+                fixture.state.supervisor.runtime_stopped_at(id).unwrap(),
+                None
+            );
+            // Another VM of the same tenant may take the disk read-write.
+            fixture
+                .state
+                .store
+                .lock()
+                .unwrap()
+                .bind_vm_volumes(&[writer(&fixture.replacement, &fixture.volume)])
+                .unwrap();
+
+            // A second restart finds nothing to release.
+            let (again, released) = fixture.restart(&[]).await;
+            assert_eq!(again.status, VmStatus::Error);
+            assert!(released.is_empty());
+            assert_eq!(fixture.attachments(), 1);
+
+            // DELETE of the failed VM succeeds and leaves the new attachment.
+            fixture
+                .state
+                .vm_cache
+                .write()
+                .unwrap()
+                .insert(id, again.clone());
+            ops::stop_local(&fixture.state, id).await.unwrap();
+            assert_eq!(
+                fixture
+                    .state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get_vm(id)
+                    .unwrap()
+                    .status,
+                VmStatus::Stopped
+            );
+            let attached = fixture
+                .state
+                .store
+                .lock()
+                .unwrap()
+                .list_vm_volume_attachments(&fixture.volume.owner_key, fixture.replacement.id)
+                .unwrap();
+            assert_eq!(attached.len(), 1);
+            assert!(fixture.other_tenant_attached());
+        });
+    }
+
+    #[test]
+    fn startup_keeps_the_disks_of_a_vm_without_a_confirmed_death() {
+        let fixture = unadoptable_vm();
+
+        let (failed, released) = on_runtime(fixture.restart(&[]));
+
+        assert_eq!(failed.status, VmStatus::Error);
+        assert!(released.is_empty());
+        assert_eq!(fixture.attachments(), 1);
+        assert!(fixture.other_tenant_attached());
+    }
+
+    #[test]
+    fn startup_keeps_the_disks_of_a_recovered_hibernation() {
+        let fixture = unadoptable_vm();
+        let id = fixture.vm.id;
+        fixture.state.supervisor.record_runtime_stopped(id).unwrap();
+        let now = tarit_types::Timestamp::now();
+        let hibernation = tarit_store::HibernationRecord {
+            vm_id: id,
+            owner_key: fixture.volume.owner_key.clone(),
+            snapshot_path: "/snapshots/unused".into(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let (recovered, released) = on_runtime(fixture.restart(&[hibernation]));
+
+        assert_eq!(recovered.status, VmStatus::Hibernated);
+        assert!(released.is_empty());
+        assert_eq!(fixture.attachments(), 1, "a wake reads these attachments");
+    }
+
+    #[test]
+    fn startup_keeps_the_disks_of_a_vm_that_was_not_fenced() {
+        // A re-adopted VM is not among the failures. Re-adoption itself needs
+        // a live Linux VMM; this checks the release follows failures only.
+        let fixture = unadoptable_vm();
+        let id = fixture.vm.id;
+        fixture.state.supervisor.record_runtime_stopped(id).unwrap();
+        let mut records = vec![fixture.vm.clone()];
+
+        let released = fence_unadoptable_vms(
+            &fixture.state.store.lock().unwrap(),
+            &fixture.state.supervisor,
+            &mut records,
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        assert!(released.is_empty());
+        assert_eq!(records[0], fixture.vm);
+        assert_eq!(fixture.attachments(), 1);
+    }
+
+    #[test]
+    fn startup_releases_fleet_disks_only_for_this_hosts_dead_vm() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let fixture = unadoptable_vm();
+        on_runtime(async {
+            let fleet = PostgresFleet::connect(&url).await.unwrap();
+            let owner = fixture.volume.owner_key.clone();
+            let id = fixture.vm.id;
+            let (other_owner, other_vm_id, other_volume_id) = fixture.other_tenant.clone();
+            let mut other_vm = fixture.replacement.clone();
+            other_vm.id = other_vm_id;
+            other_vm.owner_key = Some(other_owner.clone());
+            let mut other_volume = test_volume(&fixture.state.config, &other_owner);
+            other_volume.id = other_volume_id;
+            fleet.insert_volume(&fixture.volume).await.unwrap();
+            fleet.insert_volume(&other_volume).await.unwrap();
+            for record in [&fixture.vm, &fixture.replacement, &other_vm] {
+                fleet.upsert_vm(record).await.unwrap();
+            }
+            fleet
+                .bind_vm_volumes(&[writer(&fixture.vm, &fixture.volume)])
+                .await
+                .unwrap();
+            fleet
+                .bind_vm_volumes(&[writer(&other_vm, &other_volume)])
+                .await
+                .unwrap();
+            fixture.state.supervisor.record_runtime_stopped(id).unwrap();
+
+            let (failed, released) = fixture.restart(&[]).await;
+            // Startup publishes the fenced record, then releases its disks.
+            fleet.upsert_vm(&failed).await.unwrap();
+            for (owner_key, vm_id) in &released {
+                assert_eq!(*vm_id, id);
+                release_dead_vm_fleet_volumes(&fleet, &failed, owner_key).await;
+            }
+
+            assert_eq!(fleet.get_vm(id).await.unwrap().status, VmStatus::Error);
+            assert_eq!(
+                fleet
+                    .volume_attachment_count(&owner, fixture.volume.id)
+                    .await
+                    .unwrap(),
+                0,
+                "the fleet store still holds the dead VM's disk"
+            );
+            assert_eq!(fixture.attachments(), 0);
+            let other = fleet
+                .list_vm_volume_attachments(&other_owner, other_vm_id)
+                .await
+                .unwrap();
+            assert_eq!(other.len(), 1);
+            fleet
+                .bind_vm_volumes(&[writer(&fixture.replacement, &fixture.volume)])
+                .await
+                .unwrap_or_else(|error| panic!("replacement attach: {error}"));
+            // Idempotent: a repeat finds nothing and leaves the new owner.
+            release_dead_vm_fleet_volumes(&fleet, &failed, &owner).await;
+            assert_eq!(
+                fleet
+                    .list_vm_volume_attachments(&owner, fixture.replacement.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            // A row this host no longer holds keeps its attachments.
+            let mut moved = other_vm.clone();
+            moved.host_id = format!("other-host-{}", Uuid::new_v4());
+            moved.id = Uuid::new_v4();
+            let moved_volume = test_volume(&fixture.state.config, &other_owner);
+            fleet.insert_volume(&moved_volume).await.unwrap();
+            fleet.upsert_vm(&moved).await.unwrap();
+            fleet
+                .bind_vm_volumes(&[writer(&moved, &moved_volume)])
+                .await
+                .unwrap();
+            // That host failed it too: only the host differs from this copy.
+            moved.status = VmStatus::Error;
+            moved.revision += 2;
+            fleet.upsert_vm(&moved).await.unwrap();
+            let mut local_copy = moved.clone();
+            local_copy.host_id = fixture.state.config.host_id.clone();
+            release_dead_vm_fleet_volumes(&fleet, &local_copy, &other_owner).await;
+            assert_eq!(
+                fleet
+                    .volume_attachment_count(&other_owner, moved_volume.id)
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // DELETE of the failed VM withdraws its row.
+            fleet.delete_vm(&failed).await.unwrap();
+            assert!(matches!(
+                fleet.get_vm(id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+            for record in [&fixture.replacement, &other_vm, &moved] {
+                fleet.delete_vm(record).await.unwrap();
+            }
+            for volume in [&fixture.volume, &other_volume, &moved_volume] {
+                fleet
+                    .begin_volume_delete(
+                        &volume.owner_key,
+                        volume.id,
+                        tarit_types::VolumeStatus::Available,
+                        volume.revision,
+                        tarit_types::Timestamp::now(),
+                    )
+                    .await
+                    .unwrap();
+                fleet
+                    .delete_volume_metadata(&volume.owner_key, volume.id, volume.revision + 1)
+                    .await
+                    .unwrap();
+            }
+        });
     }
 
     #[test]
