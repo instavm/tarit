@@ -4567,10 +4567,10 @@ async fn execute_impl(
         }
     };
     if let Err(error) = persist_exec(state, &rec, identity).await {
-        // A completed record is built only from the guest's own result, so the
-        // command ran: answer with it rather than an error that invites a
-        // retry. Any other record keeps its error.
-        if !matches!(rec.status, ExecutionStatus::Completed) {
+        // A record with an exit the guest reported shows the command ran to
+        // its end: answer with it rather than an error that invites a retry.
+        // Any other record, a timeout included, keeps its error.
+        if !guest_reported_exit(&rec) {
             return Err(error.into());
         }
         state.metrics.inc_execution_record_unsaved();
@@ -4608,6 +4608,20 @@ async fn execute_impl(
         );
     }
     Ok(Json(rec))
+}
+
+/// Exit code the VMM answers for a command it stopped waiting for at its
+/// timeout, with the output so far (vsock and serial exec alike). The guest
+/// agent never reports it: an exit there is the command's status, 128 plus
+/// the signal that ended it, or 127.
+const HOST_TIMEOUT_EXIT_CODE: i32 = -1;
+
+/// Whether `rec` carries an exit the guest itself reported.
+fn guest_reported_exit(rec: &ExecutionRecord) -> bool {
+    matches!(rec.status, ExecutionStatus::Completed)
+        && rec
+            .exit_code
+            .is_some_and(|code| code != HOST_TIMEOUT_EXIT_CODE)
 }
 
 async fn get_execution(
@@ -6641,8 +6655,24 @@ pub(crate) mod tests {
         state
             .supervisor
             .install_test_control_runtime(vm, socket.clone());
+        // Accept within a deadline: a request rejected before dispatch never
+        // connects, and the test must then fail rather than wait forever.
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -6656,7 +6686,7 @@ pub(crate) mod tests {
                 .write_all(&(response.len() as u32).to_be_bytes())
                 .unwrap();
             stream.write_all(&response).unwrap();
-            (listener, request)
+            Some((listener, request))
         });
         let response = request_json(
             router(state.clone()),
@@ -6672,9 +6702,15 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .to_vec();
-        let (listener, request) = server.join().unwrap();
-        // Nothing else reached the VM: no second connection is waiting.
-        listener.set_nonblocking(true).unwrap();
+        let Some((listener, request)) = server.join().unwrap() else {
+            std::fs::remove_file(&socket).unwrap();
+            panic!(
+                "no exec reached the VM's control socket; answered {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        };
+        // Nothing else reached the VM: no second connection is waiting (the
+        // listener is still non-blocking).
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
@@ -6730,6 +6766,43 @@ pub(crate) mod tests {
         assert_eq!(exec.usage, 1);
         assert_eq!(exec.exec_audits, [audit_outcome::OK]);
         assert_eq!(exec.unsaved, 1);
+    }
+
+    #[test]
+    fn a_timed_out_command_with_an_unsaved_record_keeps_its_outage_answer() {
+        // The VMM answers a command it stopped waiting for at its timeout
+        // with exit code -1 and the output so far; the guest never confirmed
+        // an exit, so it answers exactly as before.
+        let exec = execute_with_unsaved_record(tarit_vmm_client::ApiResponse::Exec {
+            exit_code: -1,
+            stdout: "started\n".into(),
+            stderr: String::new(),
+            duration_ms: 1000,
+        });
+        assert_eq!(exec.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            exec.headers.get(header::RETRY_AFTER).unwrap(),
+            &cluster::FLEET_OUTAGE_RETRY_AFTER_SECS.to_string()
+        );
+        assert_eq!(exec.body, br#"{"error":"service unavailable"}"#);
+        assert_eq!(exec.usage, 0);
+        assert!(exec.exec_audits.is_empty());
+        assert_eq!(exec.unsaved, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "no exec reached the VM's control socket")]
+    fn the_fake_control_socket_fails_a_request_rejected_before_dispatch() {
+        let (state, mut writes) = test_state_with_audit();
+        let vm = Uuid::new_v4();
+        // Another tenant's VM: the request is refused before any exec.
+        insert_vm(&state, vm, "tenant-b", VmStatus::Running);
+        test_runtime().block_on(execute_through_fake_socket(
+            &state,
+            &mut writes,
+            vm,
+            tarit_vmm_client::ApiResponse::Ok,
+        ));
     }
 
     #[test]
