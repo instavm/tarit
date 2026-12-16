@@ -145,6 +145,7 @@ impl LocalImageConfig {
 }
 
 pub struct BuildImageOptions {
+    pub systemd: bool,
     pub oci_ref: String,
     pub size_mib: u64,
     pub image_ref: ImageRef,
@@ -227,6 +228,7 @@ fn build_image_inner(
         .arg(temp_path)
         .arg("--agent")
         .arg(&opts.vmm_agent)
+        .args(opts.systemd.then_some("--systemd"))
         .arg("--size")
         .arg(opts.size_mib.to_string())
         .arg(&resolved.pinned_ref)

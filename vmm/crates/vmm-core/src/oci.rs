@@ -180,6 +180,41 @@ pub fn pull_and_convert_with_agent(
     size_mb: u64,
     agent_path: Option<&Path>,
 ) -> Result<OciPullResult, OciError> {
+    pull_with_agent_mode(
+        image,
+        output_path,
+        size_mb,
+        agent_path.map(AgentInstall::Init),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum AgentInstall<'a> {
+    Init(&'a Path),
+    Systemd(&'a Path),
+}
+
+impl AgentInstall<'_> {
+    fn install(self, root: &Path) -> Result<bool, OciError> {
+        match self {
+            Self::Init(path) => inject_agent_init(root, path).map(|()| true),
+            #[cfg(unix)]
+            Self::Systemd(path) => inject_agent_unix(root, path, true).map(|()| false),
+            #[cfg(not(unix))]
+            Self::Systemd(_) => Err(OciError::UnsafePath(
+                "systemd injection requires Unix".into(),
+            )),
+        }
+    }
+}
+
+/// Select whether the guest agent owns PID 1 or runs under the image's systemd.
+pub fn pull_with_agent_mode(
+    image: &OciImageRef,
+    output_path: &Path,
+    size_mb: u64,
+    agent_path: Option<AgentInstall<'_>>,
+) -> Result<OciPullResult, OciError> {
     let start = std::time::Instant::now();
 
     // Reject invalid or overflowing budgets before invoking network tools or
@@ -267,12 +302,9 @@ pub fn pull_and_convert_with_agent(
         .arg(&rootfs_dir);
     run_command(umoci, "umoci unpack")?;
 
-    // Step 2b: Inject the exec agent as init so the (initless) image can boot.
+    // Step 2b: Install the agent as init or as a systemd service.
     let agent_init = match agent_path {
-        Some(agent) => {
-            inject_agent_init(&rootfs_dir.join("rootfs"), agent)?;
-            true
-        }
+        Some(agent) => agent.install(&rootfs_dir.join("rootfs"))?,
         None => false,
     };
 
@@ -406,7 +438,7 @@ fn convert_engine_image(
     name: &str,
     output_path: &Path,
     size_mb: u64,
-    agent_path: Option<&Path>,
+    agent_path: Option<AgentInstall<'_>>,
     limits: OciResourceLimits,
     start: std::time::Instant,
 ) -> Result<OciPullResult, OciError> {
@@ -482,10 +514,7 @@ fn convert_engine_image(
     }
 
     let agent_init = match agent_path {
-        Some(agent) => {
-            inject_agent_init(&rootfs, agent)?;
-            true
-        }
+        Some(agent) => agent.install(&rootfs)?,
         None => false,
     };
 
@@ -1379,7 +1408,7 @@ fn publish_disk_image(staged: &Path, destination: &Path) -> Result<(), OciError>
 fn inject_agent_init(rootfs: &Path, agent: &Path) -> Result<(), OciError> {
     #[cfg(unix)]
     {
-        inject_agent_init_unix(rootfs, agent)
+        inject_agent_unix(rootfs, agent, false)
     }
     #[cfg(not(unix))]
     {
@@ -1391,7 +1420,7 @@ fn inject_agent_init(rootfs: &Path, agent: &Path) -> Result<(), OciError> {
 }
 
 #[cfg(unix)]
-fn inject_agent_init_unix(rootfs: &Path, agent: &Path) -> Result<(), OciError> {
+fn inject_agent_unix(rootfs: &Path, agent: &Path, systemd: bool) -> Result<(), OciError> {
     let mut root_options = OpenOptions::new();
     root_options
         .read(true)
@@ -1427,6 +1456,9 @@ fn inject_agent_init_unix(rootfs: &Path, agent: &Path) -> Result<(), OciError> {
         }
     };
     install_agent_at(&usr_sbin, agent)?;
+    if systemd {
+        return install_systemd_unit(&root);
+    }
 
     let init_dir = match entry_kind_at(&root, "sbin")? {
         None => open_or_create_directory_at(&root, "sbin")?,
@@ -1653,29 +1685,63 @@ fn install_agent_at(destination_dir: &File, agent: &Path) -> Result<(), OciError
 }
 
 #[cfg(unix)]
+fn install_systemd_unit(root: &File) -> Result<(), OciError> {
+    // Never follow directories or open a pre-existing image-controlled leaf
+    // for writing. The unpacked image is private until conversion succeeds.
+    let etc = open_or_create_directory_at(root, "etc")?;
+    let systemd = open_or_create_directory_at(&etc, "systemd")?;
+    let units = open_or_create_directory_at(&systemd, "system")?;
+    let wants = open_or_create_directory_at(&units, "multi-user.target.wants")?;
+    let name = c_name("vmm-agent.service")?;
+    // SAFETY: the parent is held open and the leaf is a fixed C string.
+    let fd = unsafe {
+        libc::openat(
+            units.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: openat returned a fresh descriptor.
+    let mut unit = unsafe { File::from_raw_fd(fd) };
+    unit.write_all(b"[Unit]\nDescription=Tarit guest agent\nConflicts=serial-getty@ttyS0.service\nAfter=local-fs.target\n\n[Service]\nExecStart=/usr/sbin/vmm-agent\nRestart=always\nRestartSec=1\n\n[Install]\nWantedBy=multi-user.target\n")?;
+    unit.sync_all()?;
+    replace_link_at(&wants, "vmm-agent.service", "../vmm-agent.service")?;
+    replace_link_at(&units, "serial-getty@ttyS0.service", "/dev/null")
+}
+
+#[cfg(unix)]
 fn ensure_init_link_at(sbin_dir: &File) -> Result<(), OciError> {
+    replace_link_at(sbin_dir, "init", "/usr/sbin/vmm-agent")
+}
+
+#[cfg(unix)]
+fn replace_link_at(directory: &File, leaf: &str, target: &str) -> Result<(), OciError> {
     static INIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let target = c_name("/usr/sbin/vmm-agent")?;
-    let init = c_name("init")?;
+    let target = c_name(target)?;
+    let init = c_name(leaf)?;
     let sequence = INIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let temporary_name = format!(".tarit-init-{}-{sequence}.tmp", std::process::id());
     let temporary = c_name(&temporary_name)?;
     // SAFETY: target and leaf name are valid for symlinkat and the held fd
-    // confines creation to the image's /sbin directory. O_EXCL-like behavior
+    // confines creation to the image directory. O_EXCL-like behavior
     // from symlinkat prevents an image-controlled temporary leaf from being
     // followed or overwritten.
-    if unsafe { libc::symlinkat(target.as_ptr(), sbin_dir.as_raw_fd(), temporary.as_ptr()) } < 0 {
+    if unsafe { libc::symlinkat(target.as_ptr(), directory.as_raw_fd(), temporary.as_ptr()) } < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    // SAFETY: both names are leaf components relative to the held /sbin fd.
+    // SAFETY: both names are leaf components relative to the held directory fd.
     // renameat atomically replaces a regular file or symlink without following
-    // it. A hostile directory at /sbin/init is rejected by the kernel.
+    // it. A hostile directory at the destination is rejected by the kernel.
     if unsafe {
         libc::renameat(
-            sbin_dir.as_raw_fd(),
+            directory.as_raw_fd(),
             temporary.as_ptr(),
-            sbin_dir.as_raw_fd(),
+            directory.as_raw_fd(),
             init.as_ptr(),
         )
     } < 0
@@ -1683,12 +1749,12 @@ fn ensure_init_link_at(sbin_dir: &File) -> Result<(), OciError> {
         let error = std::io::Error::last_os_error();
         // SAFETY: this is the exact private leaf just created above.
         unsafe {
-            libc::unlinkat(sbin_dir.as_raw_fd(), temporary.as_ptr(), 0);
+            libc::unlinkat(directory.as_raw_fd(), temporary.as_ptr(), 0);
         }
         return Err(error.into());
     }
     #[cfg(target_os = "linux")]
-    sbin_dir.sync_all()?;
+    directory.sync_all()?;
     Ok(())
 }
 
@@ -3156,6 +3222,31 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_install_preserves_init_and_rejects_symlink_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("sbin")).unwrap();
+        let init = root.join("sbin/init");
+        std::os::unix::fs::symlink("/lib/systemd/systemd", &init).unwrap();
+        let agent = test_agent(temp.path());
+        let mode = AgentInstall::Systemd(&agent);
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("etc")).unwrap();
+        assert!(mode.install(&root).is_err());
+        assert!(!outside.path().join("systemd").exists());
+        std::fs::remove_file(root.join("etc")).unwrap();
+        assert!(!mode.install(&root).unwrap());
+        assert_eq!(
+            std::fs::read_link(init).unwrap(),
+            Path::new("/lib/systemd/systemd")
+        );
+        assert!(root
+            .join("etc/systemd/system/multi-user.target.wants/vmm-agent.service")
+            .is_file());
     }
 
     #[cfg(unix)]

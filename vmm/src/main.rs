@@ -680,6 +680,9 @@ enum Cmd {
         /// node:20 (which has no init system) boots straight to the exec agent.
         #[arg(long, value_name = "PATH")]
         agent: Option<String>,
+        /// Keep the image's init and install the agent as a systemd service.
+        #[arg(long, requires = "agent")]
+        systemd: bool,
     },
 
     /// Install and verify Tarit's pinned guest kernel.
@@ -894,7 +897,8 @@ fn main() -> Result<()> {
             size,
             auth,
             agent,
-        } => pull_oci(image, output, size, auth, agent),
+            systemd,
+        } => pull_oci(image, output, size, auth, agent, systemd),
         Cmd::Kernel { command } => match command {
             KernelCommand::Install { output, force } => {
                 kernel_install::install(output, force).map(|_| ())
@@ -1966,17 +1970,25 @@ fn pull_oci(
     size: u64,
     auth: Option<String>,
     agent: Option<String>,
+    systemd: bool,
 ) -> Result<()> {
     let oci_ref = vmm_core::oci::OciImageRef {
         reference: image,
         auth_file: auth,
     };
     let agent_path = agent.as_ref().map(std::path::PathBuf::from);
-    let result = vmm_core::oci::pull_and_convert_with_agent(
+    use vmm_core::oci::AgentInstall;
+    let result = vmm_core::oci::pull_with_agent_mode(
         &oci_ref,
         std::path::Path::new(&output),
         size,
-        agent_path.as_deref(),
+        agent_path.as_deref().map(|path| {
+            if systemd {
+                AgentInstall::Systemd(path)
+            } else {
+                AgentInstall::Init(path)
+            }
+        }),
     )
     .map_err(|e| anyhow::anyhow!("oci pull: {e}"))?;
     println!(
