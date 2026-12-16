@@ -1905,11 +1905,201 @@ async fn forward_disk_operation(
         .await
 }
 
+/// What a create request initialises its volume from:
+/// `v1;kind=<blank|image|volume|vm_disk>;source=<image label, "@default" or
+/// volume id>;vm=<VM id>;snapshot=<0|1>`. Derived from the request alone, so
+/// a retry still matches after its source changed or went away. `None` for
+/// a request that today's checks refuse.
+fn volume_init_fingerprint(request: &CreateVolumeRequest) -> Option<String> {
+    if validate_volume_name(&request.name).is_err()
+        || (request.snapshot && request.source_volume_id.is_none())
+        || (request.id.is_some() && request.source_volume_id == request.id)
+    {
+        return None;
+    }
+    let image = |raw: &str| match raw {
+        "@default" => Some(raw.to_owned()),
+        _ => crate::image::parse_image_ref(raw)
+            .ok()
+            .map(|image| image.label()),
+    };
+    let (kind, source, vm) = match (
+        request.source_image.as_deref(),
+        request.source_volume_id,
+        request.source_vm_id,
+    ) {
+        (None, None, None) => ("blank", String::new(), String::new()),
+        (Some(raw), None, None) => ("image", image(raw)?, String::new()),
+        (None, Some(volume), None) => ("volume", volume.to_string(), String::new()),
+        (None, Some(volume), Some(vm)) => ("vm_disk", volume.to_string(), vm.to_string()),
+        _ => return None,
+    };
+    let snapshot = u8::from(request.snapshot);
+    Some(format!(
+        "v1;kind={kind};source={source};vm={vm};snapshot={snapshot}"
+    ))
+}
+
+/// A stored fingerprint is evidence only in exactly the form written above;
+/// anything else is treated as a row recorded before fingerprints.
+fn definite_volume_init(stored: Option<&str>) -> Option<&str> {
+    let stored = stored?;
+    let (kind, rest) = stored.strip_prefix("v1;kind=")?.split_once(";source=")?;
+    let (source, rest) = rest.split_once(";vm=")?;
+    let (vm, snapshot) = rest.split_once(";snapshot=")?;
+    let uuid = |raw: &str| Uuid::parse_str(raw).ok();
+    let request = CreateVolumeRequest {
+        id: None,
+        name: "fingerprint".into(),
+        size_bytes: None,
+        provider: String::new(),
+        snapshot: snapshot == "1",
+        source_image: (kind == "image").then(|| source.to_owned()),
+        source_volume_id: match kind {
+            "volume" | "vm_disk" => Some(uuid(source)?),
+            _ => None,
+        },
+        source_vm_id: if kind == "vm_disk" {
+            Some(uuid(vm)?)
+        } else {
+            None
+        },
+    };
+    (volume_init_fingerprint(&request)? == stored).then_some(stored)
+}
+
+/// Refuse a request whose fingerprint differs from the one its existing row
+/// recorded. Rows without a definite fingerprint are never refused here.
+fn ensure_same_volume_init(row: &VolumeRecord, init: Option<&str>) -> Result<(), OrchError> {
+    match (definite_volume_init(row.init_fingerprint.as_deref()), init) {
+        (Some(stored), Some(init)) if stored != init => Err(OrchError::Conflict(
+            "volume id or name already exists with different immutable properties".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The caller's finished volume that this sourced request created before,
+/// read from the authoritative store. A different recorded source is a
+/// conflict; anything uncertain, including an unreadable store, is `None`.
+async fn settled_volume(
+    state: &AppState,
+    owner: &str,
+    request: &CreateVolumeRequest,
+) -> Result<Option<VolumeRecord>, OrchError> {
+    let (Some(id), Some(init)) = (request.id, volume_init_fingerprint(request)) else {
+        return Ok(None);
+    };
+    let Ok(row) = read_volume(state, owner, id).await else {
+        return Ok(None);
+    };
+    ensure_same_volume_init(&row, Some(&init))?;
+    let sourced = request.source_image.is_some() || request.source_volume_id.is_some();
+    Ok((sourced
+        && row.status == VolumeStatus::Available
+        && row.init_fingerprint.as_deref() == Some(init.as_str()))
+    .then_some(row))
+}
+
+fn volume_capabilities(
+    provider: tarit_volume::VolumeCapabilities,
+    snapshot: bool,
+) -> VolumeCapabilities {
+    VolumeCapabilities {
+        read_only_many: provider.read_only_many,
+        read_write_once: !snapshot && provider.read_write_once,
+        read_write_many: !snapshot && provider.read_write_many,
+        snapshots: provider.snapshots,
+        clones: provider.clones,
+    }
+}
+
+/// Answer a retry of a finished sourced create without consulting its
+/// source: the request describes the same volume, its backing is present
+/// (the check every replay makes), and a fresh read still shows the same
+/// `available` row. It writes nothing; on any doubt it returns `None` and
+/// the request takes the full path.
+async fn replay_settled_volume(
+    state: &AppState,
+    identity: &ApiIdentity,
+    request: &CreateVolumeRequest,
+    row: VolumeRecord,
+) -> Option<(StatusCode, Json<PublicVolumeRecord>)> {
+    let size_bytes = request.size_bytes.unwrap_or(row.size_bytes);
+    let provider = crate::volume_provider::open(&state.config, &request.provider).ok()?;
+    let placement = crate::volume_provider::placement(&state.config, &request.provider).ok()?;
+    let capabilities = provider.capabilities();
+    let expected = VolumeRecord {
+        name: request.name.clone(),
+        provider: provider.provider_name().into(),
+        storage_class: VolumeStorageClass::Block,
+        size_bytes,
+        capabilities: volume_capabilities(capabilities, request.snapshot),
+        host_id: placement.host_id,
+        region: placement.region,
+        zone: placement.zone,
+        generation: 1,
+        ..row.clone()
+    };
+    let same = |current: &VolumeRecord| {
+        current.status == VolumeStatus::Available
+            && current.init_fingerprint == row.init_fingerprint
+            && tarit_store::same_immutable_volume(current, &expected)
+    };
+    if !same(&row) {
+        return None;
+    }
+    let id = row.id;
+    tokio::task::spawn_blocking(move || provider.backing_metadata(id, size_bytes))
+        .await
+        .ok()?
+        .ok()?;
+    let current = read_volume(state, &identity.tenant, id).await.ok()?;
+    if !same(&current) {
+        return None;
+    }
+    audit::record(
+        state,
+        identity,
+        audit_action::CREATE_VOLUME,
+        None,
+        audit_outcome::OK,
+        None,
+    );
+    Some((StatusCode::OK, Json(public_volume(current))))
+}
+
 async fn create_volume_routed(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
     Json(request): Json<CreateVolumeRequest>,
 ) -> Result<Response, ApiError> {
+    // A retry of a finished create is answered where its volume is, not
+    // where its source is now. Otherwise, or on any doubt, route by source.
+    if let Some(row) = settled_volume(&state, &identity.tenant, &request).await? {
+        let local = match row.host_id.as_deref() {
+            Some(host) if state.fleet.is_some() && host != state.config.host_id => {
+                if let Ok(Some(target)) = cluster::peer_rpc(&state, host).await {
+                    return forward_disk_operation(
+                        &state,
+                        &target,
+                        &identity,
+                        "/v1/volumes",
+                        &request,
+                    )
+                    .await;
+                }
+                false
+            }
+            Some(_) => true,
+            None => crate::volume_provider::open(&state.config, &row.provider).is_ok(),
+        };
+        if local {
+            if let Some(replayed) = replay_settled_volume(&state, &identity, &request, row).await {
+                return Ok(replayed.into_response());
+            }
+        }
+    }
     let peer = if let Some(vm) = request.source_vm_id {
         match cluster::resolve_owner(&state, vm).await? {
             Owner::Remote(target) => Some(target),
@@ -1956,6 +2146,12 @@ pub(crate) async fn create_volume(
         )
         .into());
     }
+    if let Some(row) = settled_volume(&state, &identity.tenant, &request).await? {
+        if let Some(replayed) = replay_settled_volume(&state, &identity, &request, row).await {
+            return Ok(replayed);
+        }
+    }
+    let init_fingerprint = volume_init_fingerprint(&request);
     let mut size = request.size_bytes;
     let image = if let Some(name) = request.source_image.as_deref() {
         let file = boot_disk_image(&state, name).await?;
@@ -2049,13 +2245,7 @@ pub(crate) async fn create_volume(
         storage_class: VolumeStorageClass::Block,
         size_bytes,
         status: VolumeStatus::Creating,
-        capabilities: VolumeCapabilities {
-            read_only_many: capabilities.read_only_many,
-            read_write_once: !request.snapshot && capabilities.read_write_once,
-            read_write_many: !request.snapshot && capabilities.read_write_many,
-            snapshots: capabilities.snapshots,
-            clones: capabilities.clones,
-        },
+        capabilities: volume_capabilities(capabilities, request.snapshot),
         host_id: placement.host_id,
         region: placement.region,
         zone: placement.zone,
@@ -2064,7 +2254,7 @@ pub(crate) async fn create_volume(
         last_error: None,
         created_at: now,
         updated_at: now,
-        init_fingerprint: None,
+        init_fingerprint,
     };
     let (fleet_persisted, existed) = if let Some(fleet) = &state.fleet {
         // Only a missing row means the volume is new; a store that cannot be
@@ -2080,9 +2270,19 @@ pub(crate) async fn create_volume(
         let persisted = cluster::fleet_lookup("fleet insert_volume", fleet.insert_volume(&desired))
             .await?
             .map_err(volume_fleet_err)?;
+        ensure_same_volume_init(&persisted, desired.init_fingerprint.as_deref())?;
         (Some(persisted), existed)
     } else {
         (None, false)
+    };
+    // The node's copy records what the fleet row records.
+    let local_desired = VolumeRecord {
+        init_fingerprint: fleet_persisted
+            .as_ref()
+            .map_or(desired.init_fingerprint.clone(), |row| {
+                row.init_fingerprint.clone()
+            }),
+        ..desired.clone()
     };
     let (local_persisted, local_existed) = {
         let store = state
@@ -2090,9 +2290,12 @@ pub(crate) async fn create_volume(
             .lock()
             .map_err(|_| OrchError::Internal("store lock".into()))?;
         let existed = store.get_volume(&identity.tenant, id).is_ok();
-        let persisted = store.insert_volume(&desired).map_err(store_err)?;
+        let persisted = store.insert_volume(&local_desired).map_err(store_err)?;
         (persisted, existed)
     };
+    if state.fleet.is_none() {
+        ensure_same_volume_init(&local_persisted, desired.init_fingerprint.as_deref())?;
+    }
     let persisted = fleet_persisted.unwrap_or_else(|| local_persisted.clone());
     let existed = if state.fleet.is_some() {
         existed
@@ -8297,6 +8500,718 @@ pub(crate) mod tests {
         let created = runtime.block_on(response_json(created));
         assert_eq!(created_status, StatusCode::CREATED, "{created}");
         assert_eq!(post(body(clone, Some(source))).status(), StatusCode::OK);
+    }
+
+    const IMMUTABLE_CONFLICT: &str = r#"{"error":"conflict: volume id or name already exists with different immutable properties"}"#;
+
+    /// Post a volume create and return its status and body.
+    fn post_volume(
+        state: &AppState,
+        runtime: &tokio::runtime::Runtime,
+        key: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, String) {
+        let response = runtime.block_on(request_json(
+            router(state.clone()),
+            "POST",
+            "/v1/volumes",
+            key,
+            body,
+        ));
+        let status = response.status();
+        let body = runtime
+            .block_on(to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn volume_backing(state: &AppState, id: Uuid) -> PathBuf {
+        state
+            .config
+            .images_dir
+            .join("volumes")
+            .join(format!("{id}.block"))
+    }
+
+    fn mark_backing(state: &AppState, id: Uuid, marker: &[u8]) {
+        use std::io::Write;
+        let mut disk = std::fs::OpenOptions::new()
+            .write(true)
+            .open(volume_backing(state, id))
+            .unwrap();
+        disk.write_all(marker).unwrap();
+        disk.sync_all().unwrap();
+    }
+
+    /// Record an `available` local volume with its backing, as an earlier
+    /// create (or an older taritd) would have left it.
+    fn seed_volume(
+        state: &AppState,
+        runtime: &tokio::runtime::Runtime,
+        id: Uuid,
+        snapshot: bool,
+        host_id: Option<&str>,
+        init_fingerprint: Option<String>,
+    ) -> VolumeRecord {
+        let provider = crate::volume_provider::open(&state.config, "local_block").unwrap();
+        let capabilities = provider.capabilities();
+        let now = Timestamp::now();
+        let volume = VolumeRecord {
+            id,
+            owner_key: "tenant-a".into(),
+            name: format!("seeded-{}", id.simple()),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: capabilities.read_only_many,
+                read_write_once: !snapshot && capabilities.read_write_once,
+                read_write_many: !snapshot && capabilities.read_write_many,
+                snapshots: capabilities.snapshots,
+                clones: capabilities.clones,
+            },
+            host_id: host_id.map(str::to_owned),
+            region: Some(state.config.region.clone()),
+            zone: Some(state.config.zone.clone()),
+            generation: 1,
+            revision: 2,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            init_fingerprint,
+        };
+        if let Some(fleet) = &state.fleet {
+            runtime.block_on(fleet.insert_volume(&volume)).unwrap();
+        }
+        state.store.lock().unwrap().insert_volume(&volume).unwrap();
+        provider.create(id, volume.size_bytes).unwrap();
+        volume
+    }
+
+    fn fleet_test_state(runtime: &tokio::runtime::Runtime) -> Option<AppState> {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let mut state = test_state();
+        state.fleet = Some(Arc::new(
+            runtime
+                .block_on(tarit_fleet::PostgresFleet::connect(&url?))
+                .unwrap(),
+        ));
+        Some(state)
+    }
+
+    /// Run a volume scenario on a single node, then with a PostgreSQL fleet.
+    fn on_both_stores(scenario: fn(AppState, &tokio::runtime::Runtime)) {
+        let runtime = test_runtime();
+        scenario(test_state(), &runtime);
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = fleet_test_state(&runtime) {
+            scenario(state, &runtime);
+        }
+    }
+
+    /// Reusing a volume's id and name for another source used to answer
+    /// 200 with the original contents.
+    fn reused_volume_id_with_another_source(state: AppState, runtime: &tokio::runtime::Runtime) {
+        let post = |body: serde_json::Value| post_volume(&state, runtime, "tenant-a-key", body);
+        let (source, id) = (Uuid::new_v4(), Uuid::new_v4());
+        let size = 4 * 1024 * 1024;
+        let name = format!("workspace-{}", id.simple());
+        // The shape a v0.2.0 client sends.
+        let blank = serde_json::json!({"id": id, "name": name, "size_bytes": size});
+        let (status, body) = post(serde_json::json!({
+            "id": source, "name": format!("source-{}", source.simple()), "size_bytes": size,
+        }));
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = post(blank.clone());
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(!body.contains("init_fingerprint"), "{body}");
+        let marker = b"written into the blank disk";
+        mark_backing(&state, id, marker);
+        let before = runtime
+            .block_on(read_volume(&state, "tenant-a", id))
+            .unwrap();
+
+        for other in [
+            serde_json::json!({"id": id, "name": name, "source_volume_id": source}),
+            serde_json::json!({"id": id, "name": name, "size_bytes": size, "source_volume_id": source}),
+            serde_json::json!({"id": id, "name": name, "source_image": "@default"}),
+        ] {
+            assert_eq!(
+                post(other),
+                (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
+            );
+        }
+        assert!(std::fs::read(volume_backing(&state, id))
+            .unwrap()
+            .starts_with(marker));
+        let read = |id| {
+            runtime
+                .block_on(read_volume(&state, "tenant-a", id))
+                .unwrap()
+        };
+        assert_eq!(read(id), before);
+        assert_eq!(read(source).status, VolumeStatus::Available);
+
+        // The original request still replays; without a size it is refused
+        // exactly as before.
+        let (status, body) = post(blank);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("init_fingerprint"), "{body}");
+        assert_eq!(
+            post(serde_json::json!({"id": id, "name": name})),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"bad request: a blank volume needs size_bytes"}"#.to_owned()
+            )
+        );
+        assert_eq!(read(id), before);
+
+        // A v0.2.0-shaped clone is created, then replays.
+        let clone = Uuid::new_v4();
+        let v0_2_0_clone = serde_json::json!({
+            "id": clone, "name": format!("clone-{}", clone.simple()),
+            "size_bytes": size, "source_volume_id": source,
+        });
+        assert_eq!(post(v0_2_0_clone.clone()).0, StatusCode::CREATED);
+        assert_eq!(post(v0_2_0_clone).0, StatusCode::OK);
+        assert_eq!(
+            post(serde_json::json!({
+                "id": clone, "name": format!("clone-{}", clone.simple()), "size_bytes": size,
+            })),
+            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_volume_id_reused_for_another_source_is_refused() {
+        on_both_stores(reused_volume_id_with_another_source);
+    }
+
+    /// Rows from before the fingerprint, or with one this version did not
+    /// write, answer every request exactly as before.
+    fn unmarked_volume_rows(state: AppState, runtime: &tokio::runtime::Runtime) {
+        let post = |body: serde_json::Value| post_volume(&state, runtime, "tenant-a-key", body);
+        let source = Uuid::new_v4();
+        let size = 4 * 1024 * 1024;
+        let (status, body) = post(serde_json::json!({
+            "id": source, "name": format!("source-{}", source.simple()), "size_bytes": size,
+        }));
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let host = state.config.host_id.clone();
+        for stored in [
+            None,
+            Some(format!(
+                "v1;kind=volume;source={};vm=;snapshot=0",
+                source.to_string().to_uppercase()
+            )),
+            Some("v1;kind=blank;source=;vm=;snapshot=0;".to_owned()),
+            Some("v1;kind=image;source=ubuntu;vm=;snapshot=0".to_owned()),
+            Some("v2;kind=blank;source=;vm=;snapshot=0".to_owned()),
+        ] {
+            let id = Uuid::new_v4();
+            let seeded = seed_volume(&state, runtime, id, false, Some(&host), stored.clone());
+            let marker = b"written before the replay";
+            mark_backing(&state, id, marker);
+            for body in [
+                serde_json::json!({"id": id, "name": seeded.name, "size_bytes": size}),
+                serde_json::json!({"id": id, "name": seeded.name, "source_volume_id": source}),
+            ] {
+                let (status, answer) = post(body);
+                assert_eq!(status, StatusCode::OK, "{stored:?} {answer}");
+            }
+            let row = runtime
+                .block_on(read_volume(&state, "tenant-a", id))
+                .unwrap();
+            assert_eq!(row, seeded, "{stored:?}");
+            assert!(std::fs::read(volume_backing(&state, id))
+                .unwrap()
+                .starts_with(marker));
+        }
+    }
+
+    #[test]
+    fn unmarked_volume_rows_answer_as_before() {
+        on_both_stores(unmarked_volume_rows);
+    }
+
+    /// A finished disk checkpoint replays after its VM was resumed or
+    /// deleted: the retry is answered from the volume, not the VM.
+    fn finished_checkpoint_replay(state: AppState, runtime: &tokio::runtime::Runtime) {
+        let post = |key: &str, body: serde_json::Value| post_volume(&state, runtime, key, body);
+        let (source, id, vm) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let size = 4 * 1024 * 1024;
+        let (status, body) = post(
+            "tenant-a-key",
+            serde_json::json!({
+                "id": source, "name": format!("source-{}", source.simple()), "size_bytes": size,
+            }),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let host = state.config.host_id.clone();
+        let fingerprint = format!("v1;kind=vm_disk;source={source};vm={vm};snapshot=1");
+        let seeded = seed_volume(&state, runtime, id, true, Some(&host), Some(fingerprint));
+        let checkpoint = |snapshot: bool, size_bytes: Option<u64>| {
+            let mut body = serde_json::json!({
+                "id": id, "name": seeded.name, "provider": "local_block",
+                "snapshot": snapshot, "source_vm_id": vm, "source_volume_id": source,
+            });
+            if let Some(size_bytes) = size_bytes {
+                body["size_bytes"] = size_bytes.into();
+            }
+            body
+        };
+        for body in [checkpoint(true, None), checkpoint(true, Some(size))] {
+            let (status, answer) = post("tenant-a-key", body);
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(answer["id"], id.to_string());
+            assert_eq!(answer["status"], "available");
+            assert_eq!(answer["revision"], seeded.revision);
+            assert!(answer.get("init_fingerprint").is_none());
+        }
+        // The route a worker forwards to answers the same.
+        let identity = state.config.api_keys.resolve("tenant-a-key").unwrap();
+        let forwarded = |body: serde_json::Value| {
+            runtime.block_on(create_volume(
+                State(state.clone()),
+                Extension(identity.clone()),
+                Json(serde_json::from_value(body).unwrap()),
+            ))
+        };
+        let Ok((status, Json(record))) = forwarded(checkpoint(true, None)) else {
+            panic!("the forwarded replay failed");
+        };
+        assert_eq!((status, record.id), (StatusCode::OK, id));
+        let Err(refused) = forwarded(checkpoint(false, None)) else {
+            panic!("the forwarded conflict was accepted");
+        };
+        assert_eq!(
+            runtime.block_on(snapshot_error_response(refused)),
+            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
+        );
+        assert_eq!(
+            post("tenant-a-key", checkpoint(false, None)),
+            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
+        );
+        // A different size is left to the full path, which answers as before.
+        let (status, _) = post("tenant-a-key", checkpoint(true, Some(2 * size)));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let read = || {
+            runtime
+                .block_on(read_volume(&state, "tenant-a", id))
+                .unwrap()
+        };
+        assert_eq!(read(), seeded);
+
+        // Another tenant using the same id gets what an unknown id gets.
+        let unused = Uuid::new_v4();
+        let foreign = |id: Uuid| {
+            post(
+                "tenant-b-key",
+                serde_json::json!({
+                    "id": id, "name": seeded.name, "provider": "local_block",
+                    "snapshot": true, "source_vm_id": vm, "source_volume_id": source,
+                }),
+            )
+        };
+        assert_eq!(foreign(id), foreign(unused));
+        assert_eq!(foreign(id).0, StatusCode::NOT_FOUND);
+
+        // Once the disk is deleted, the retry takes the full path again and
+        // records nothing.
+        let deleted = runtime.block_on(request_json(
+            router(state.clone()),
+            "DELETE",
+            &format!("/v1/volumes/{id}"),
+            "tenant-a-key",
+            serde_json::json!({}),
+        ));
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let (status, _) = post("tenant-a-key", checkpoint(true, None));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(runtime
+            .block_on(read_volume(&state, "tenant-a", id))
+            .is_err());
+        assert!(state
+            .store
+            .lock()
+            .unwrap()
+            .get_volume("tenant-a", id)
+            .is_err());
+        assert!(!volume_backing(&state, id).exists());
+    }
+
+    #[test]
+    fn a_finished_disk_checkpoint_replays_after_its_vm_is_gone() {
+        on_both_stores(finished_checkpoint_replay);
+    }
+
+    /// A finished checkpoint held where this worker cannot serve it keeps
+    /// today's routing by its source, and today's answer.
+    fn unservable_checkpoint_replay(state: AppState, runtime: &tokio::runtime::Runtime) {
+        let (source, vm) = (Uuid::new_v4(), Uuid::new_v4());
+        let (status, body) = post_volume(
+            &state,
+            runtime,
+            "tenant-a-key",
+            serde_json::json!({
+                "id": source, "name": format!("source-{}", source.simple()), "size_bytes": 4 * 1024 * 1024,
+            }),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let fingerprint = format!("v1;kind=vm_disk;source={source};vm={vm};snapshot=1");
+        // Held by an unregistered host, and a shared volume of a provider
+        // this worker does not have.
+        let elsewhere = seed_volume(
+            &state,
+            runtime,
+            Uuid::new_v4(),
+            true,
+            Some("some-other-host"),
+            Some(fingerprint.clone()),
+        );
+        let mut shared = seed_volume(&state, runtime, Uuid::new_v4(), true, None, None);
+        shared.id = Uuid::new_v4();
+        shared.name = format!("shared-{}", shared.id.simple());
+        shared.provider = "nfs_block".into();
+        shared.init_fingerprint = Some(fingerprint);
+        if let Some(fleet) = &state.fleet {
+            runtime.block_on(fleet.insert_volume(&shared)).unwrap();
+        }
+        state.store.lock().unwrap().insert_volume(&shared).unwrap();
+        for row in [elsewhere, shared] {
+            let (status, answer) = post_volume(
+                &state,
+                runtime,
+                "tenant-a-key",
+                serde_json::json!({
+                    "id": row.id, "name": row.name, "provider": row.provider,
+                    "snapshot": true, "source_vm_id": vm, "source_volume_id": source,
+                }),
+            );
+            assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+            assert_eq!(
+                runtime
+                    .block_on(read_volume(&state, "tenant-a", row.id))
+                    .unwrap(),
+                row
+            );
+        }
+    }
+
+    #[test]
+    fn a_finished_checkpoint_this_worker_cannot_serve_is_routed_as_before() {
+        on_both_stores(unservable_checkpoint_replay);
+    }
+
+    /// Another tenant reusing an id sees what it saw before fingerprints,
+    /// whatever the owner's row records.
+    fn foreign_volume_id_reuse(state: AppState, runtime: &tokio::runtime::Runtime) {
+        let size = 4 * 1024 * 1024;
+        let own_source = Uuid::new_v4();
+        let (status, body) = post_volume(
+            &state,
+            runtime,
+            "tenant-b-key",
+            serde_json::json!({
+                "id": own_source, "name": format!("source-{}", own_source.simple()), "size_bytes": size,
+            }),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let marked = Uuid::new_v4();
+        let name = format!("workspace-{}", marked.simple());
+        let (status, body) = post_volume(
+            &state,
+            runtime,
+            "tenant-a-key",
+            serde_json::json!({"id": marked, "name": name, "size_bytes": size}),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let host = state.config.host_id.clone();
+        let legacy = seed_volume(&state, runtime, Uuid::new_v4(), false, Some(&host), None);
+        let expected = if state.fleet.is_some() {
+            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                r#"{"error":"not found: record not found"}"#.to_owned(),
+            )
+        };
+        for (id, name) in [(marked, name), (legacy.id, legacy.name)] {
+            for body in [
+                serde_json::json!({"id": id, "name": name, "size_bytes": size}),
+                serde_json::json!({"id": id, "name": name, "source_volume_id": own_source}),
+                serde_json::json!({"id": id, "name": "other-name", "size_bytes": size}),
+            ] {
+                assert_eq!(post_volume(&state, runtime, "tenant-b-key", body), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn another_tenant_reusing_a_volume_id_sees_what_it_saw_before() {
+        on_both_stores(foreign_volume_id_reuse);
+    }
+
+    #[test]
+    fn volume_init_fingerprint_is_canonical_and_only_its_exact_form_counts() {
+        let (id, source, vm) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let request = |body: serde_json::Value| -> CreateVolumeRequest {
+            let mut fields = serde_json::json!({"id": id, "name": "disk"});
+            fields
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            serde_json::from_value(fields).unwrap()
+        };
+        let image = "v1;kind=image;source=ubuntu:latest;vm=;snapshot=0".to_owned();
+        let cases = [
+            (
+                serde_json::json!({"size_bytes": 4096}),
+                Some("v1;kind=blank;source=;vm=;snapshot=0".to_owned()),
+            ),
+            (
+                serde_json::json!({"source_image": "ubuntu"}),
+                Some(image.clone()),
+            ),
+            (
+                serde_json::json!({"source_image": " ubuntu "}),
+                Some(image.clone()),
+            ),
+            (
+                serde_json::json!({"source_image": "ubuntu:latest"}),
+                Some(image),
+            ),
+            (
+                serde_json::json!({"source_image": "team/Ubuntu:24.04"}),
+                Some("v1;kind=image;source=team/Ubuntu:24.04;vm=;snapshot=0".to_owned()),
+            ),
+            (
+                serde_json::json!({"source_image": "@default"}),
+                Some("v1;kind=image;source=@default;vm=;snapshot=0".to_owned()),
+            ),
+            (
+                serde_json::json!({"source_volume_id": source}),
+                Some(format!("v1;kind=volume;source={source};vm=;snapshot=0")),
+            ),
+            (
+                serde_json::json!({"source_volume_id": source, "snapshot": true}),
+                Some(format!("v1;kind=volume;source={source};vm=;snapshot=1")),
+            ),
+            (
+                serde_json::json!({"source_volume_id": source, "source_vm_id": vm, "snapshot": true}),
+                Some(format!(
+                    "v1;kind=vm_disk;source={source};vm={vm};snapshot=1"
+                )),
+            ),
+            (
+                serde_json::json!({"source_volume_id": source, "source_vm_id": vm}),
+                Some(format!(
+                    "v1;kind=vm_disk;source={source};vm={vm};snapshot=0"
+                )),
+            ),
+            // What today's checks refuse has no fingerprint.
+            (serde_json::json!({"snapshot": true}), None),
+            (
+                serde_json::json!({"source_image": "ubuntu", "snapshot": true}),
+                None,
+            ),
+            (
+                serde_json::json!({"source_image": "ubuntu", "source_volume_id": source}),
+                None,
+            ),
+            (serde_json::json!({"source_vm_id": vm}), None),
+            (serde_json::json!({"source_volume_id": id}), None),
+            (
+                serde_json::json!({"name": "no spaces", "size_bytes": 4096}),
+                None,
+            ),
+            (serde_json::json!({"source_image": "a:b:c"}), None),
+            (serde_json::json!({"source_image": " @default"}), None),
+        ];
+        for (body, expected) in cases {
+            let fingerprint = volume_init_fingerprint(&request(body.clone()));
+            assert_eq!(fingerprint, expected, "{body}");
+            if let Some(fingerprint) = fingerprint {
+                assert_eq!(
+                    definite_volume_init(Some(&fingerprint)),
+                    Some(fingerprint.as_str())
+                );
+            }
+        }
+        for stored in [
+            String::new(),
+            "v1;".into(),
+            "v2;kind=blank;source=;vm=;snapshot=0".into(),
+            "v1;kind=blank;source=;vm=;snapshot=1".into(),
+            "v1;kind=blank;source=;vm=;snapshot=2".into(),
+            "v1;kind=blank;source=x;vm=;snapshot=0".into(),
+            "v1;kind=blank;source=;vm=;snapshot=0;".into(),
+            "v1;kind=other;source=;vm=;snapshot=0".into(),
+            "v1;kind=image;source=ubuntu;vm=;snapshot=0".into(),
+            "v1;kind=image;source=;vm=;snapshot=0".into(),
+            "v1;kind=image;source=ubuntu:latest;vm=;snapshot=1".into(),
+            format!("v1;kind=image;source=ubuntu:latest;vm={vm};snapshot=0"),
+            format!("v1;kind=volume;source={source};vm=;snap"),
+            format!("v1;kind=volume;source={source}"),
+            format!("v1;kind=volume;source={};vm=;snapshot=0", source.simple()),
+            format!(
+                "v1;kind=volume;source={};vm=;snapshot=0",
+                source.to_string().to_uppercase()
+            ),
+            format!("v1;kind=volume;source={source};vm={vm};snapshot=0"),
+            format!("v1;kind=vm_disk;source={source};vm=;snapshot=1"),
+            format!("v1;kind=vm_disk;source=;vm={vm};snapshot=1"),
+            format!("V1;KIND=VOLUME;SOURCE={source};VM=;SNAPSHOT=0"),
+        ] {
+            assert_eq!(definite_volume_init(Some(&stored)), None, "{stored}");
+        }
+        assert_eq!(definite_volume_init(None), None);
+    }
+
+    /// The settled replay only reads: when the row it found is gone by the
+    /// time it would answer, it gives up and records nothing.
+    #[test]
+    fn a_settled_replay_records_nothing_when_its_row_is_gone() {
+        let state = test_state();
+        let runtime = test_runtime();
+        let identity = state.config.api_keys.resolve("tenant-a-key").unwrap();
+        let (id, source, vm) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let host = state.config.host_id.clone();
+        let fingerprint = format!("v1;kind=vm_disk;source={source};vm={vm};snapshot=1");
+        let row = seed_volume(&state, &runtime, id, true, Some(&host), Some(fingerprint));
+        let request: CreateVolumeRequest = serde_json::from_value(serde_json::json!({
+            "id": id, "name": row.name, "snapshot": true,
+            "source_vm_id": vm, "source_volume_id": source,
+        }))
+        .unwrap();
+        let replay = |row: VolumeRecord| {
+            runtime.block_on(replay_settled_volume(&state, &identity, &request, row))
+        };
+        assert_eq!(replay(row.clone()).unwrap().0, StatusCode::OK);
+        {
+            let store = state.store.lock().unwrap();
+            let deleting = store
+                .begin_volume_delete("tenant-a", id, row.status, row.revision, Timestamp::now())
+                .unwrap();
+            store
+                .delete_volume_metadata("tenant-a", id, deleting.revision)
+                .unwrap();
+        }
+        assert!(volume_backing(&state, id).exists());
+        assert!(replay(row.clone()).is_none());
+        assert!(matches!(
+            state.store.lock().unwrap().get_volume("tenant-a", id),
+            Err(tarit_store::StoreError::NotFound)
+        ));
+        // Recorded again but with its backing gone: the full path answers.
+        let again = seed_volume(
+            &state,
+            &runtime,
+            id,
+            true,
+            Some(&host),
+            row.init_fingerprint.clone(),
+        );
+        std::fs::remove_file(volume_backing(&state, id)).unwrap();
+        assert!(replay(again.clone()).is_none());
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_volume("tenant-a", id)
+                .unwrap(),
+            again
+        );
+        assert!(!volume_backing(&state, id).exists());
+    }
+
+    /// A client that sends the same clone twice at once gets one disk,
+    /// created: whichever request loses the source reservation leaves the
+    /// row to the one that holds it.
+    fn assert_a_clone_sent_twice_at_once_is_created(fleet: bool) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = if fleet {
+            match fleet_test_state(&runtime) {
+                Some(state) => state,
+                None => return,
+            }
+        } else {
+            test_state()
+        };
+        let app = router(state.clone());
+        let post = |app: Router, body: serde_json::Value| async move {
+            let response = request_json(app, "POST", "/v1/volumes", "tenant-a-key", body).await;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        };
+        let source = Uuid::new_v4();
+        let (status, body) = runtime.block_on(post(
+            app.clone(),
+            serde_json::json!({
+                "id": source, "name": format!("source-{}", source.simple()), "size_bytes": 4 * 1024 * 1024,
+            }),
+        ));
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        for _ in 0..40 {
+            let id = Uuid::new_v4();
+            let clone = serde_json::json!({
+                "id": id, "name": format!("clone-{}", id.simple()), "source_volume_id": source,
+            });
+            let answers = runtime.block_on(async {
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let tasks = [(); 2].map(|()| {
+                    let (app, barrier, clone) = (app.clone(), Arc::clone(&barrier), clone.clone());
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        post(app, clone).await
+                    })
+                });
+                let mut answers = Vec::new();
+                for task in tasks {
+                    answers.push(task.await.unwrap());
+                }
+                answers
+            });
+            for (status, body) in &answers {
+                assert!(
+                    [StatusCode::CREATED, StatusCode::OK, StatusCode::CONFLICT].contains(status),
+                    "{status} {body}"
+                );
+            }
+            let row = runtime
+                .block_on(read_volume(&state, "tenant-a", id))
+                .unwrap();
+            assert_eq!(row.status, VolumeStatus::Available, "{row:?} {answers:?}");
+        }
+    }
+
+    #[test]
+    fn a_clone_sent_twice_at_once_is_created() {
+        assert_a_clone_sent_twice_at_once_is_created(false);
+    }
+
+    #[test]
+    fn a_fleet_clone_sent_twice_at_once_is_created() {
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_a_clone_sent_twice_at_once_is_created(true);
     }
 
     #[test]
