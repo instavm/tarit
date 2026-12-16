@@ -221,6 +221,7 @@ pub(crate) enum LifecyclePause {
     Cache,
     VolumeReplay,
     VolumeCopy,
+    VolumeCopyCheck,
 }
 
 #[cfg(test)]
@@ -2479,12 +2480,17 @@ async fn create_volume_after(
         }
         _ => {}
     }
-    // With the source held, nothing else can finish this disk, so it can
-    // change only by being deleted or recorded again. A copy goes ahead only
-    // into the disk this request recorded or found.
+    // Just before copying, check that the disk is still the one this request
+    // recorded or found: a disk deleted or recorded again since is left alone.
+    // This is a check at one moment, not a lock; the disk can still change
+    // after it.
     if let Some(source) = detached {
+        #[cfg(test)]
+        ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeCopyCheck).await;
         if let Err(error) = ensure_same_volume_row(&state, &identity.tenant, &persisted).await {
-            release_copy_source(&state, &identity.tenant, source).await?;
+            if let Err(release) = release_copy_source(&state, &identity.tenant, source).await {
+                tracing::error!(volume = %source, error = %release, "volume copy source was not released; a restart releases it");
+            }
             return Err(error.into());
         }
     }
@@ -11375,6 +11381,94 @@ pub(crate) mod tests {
     #[test]
     fn a_copy_into_a_disk_recorded_again_writes_nothing() {
         on_both_stores(copy_into_a_disk_recorded_again);
+    }
+
+    /// A copy that finds its disk changed answers that, even when its
+    /// source cannot be given back: the source is left to a restart.
+    #[test]
+    fn a_stale_copy_keeps_its_answer_when_its_source_cannot_be_released() {
+        let runtime = test_runtime();
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Only the fleet's release can fail: the local one skips a missing row.
+        let Some(state) = fleet_test_state(&runtime) else {
+            return;
+        };
+        let fleet = state.fleet.clone().unwrap();
+        let size = 4 * 1024 * 1024;
+        let source = Uuid::new_v4();
+        let (status, body) = post_volume(
+            &state,
+            &runtime,
+            "tenant-a-key",
+            serde_json::json!({"id": source, "name": format!("source-{}", source.simple()), "size_bytes": size}),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let host = state.config.host_id.clone();
+        let template = seed_volume(&state, &runtime, Uuid::new_v4(), false, Some(&host), None);
+        let id = Uuid::new_v4();
+        let disk = VolumeRecord {
+            id,
+            name: format!("copy-{}", id.simple()),
+            status: VolumeStatus::Creating,
+            revision: 1,
+            init_fingerprint: Some(format!("v1;kind=volume;source={source};vm=;snapshot=0")),
+            ..template
+        };
+        runtime.block_on(fleet.insert_volume(&disk)).unwrap();
+        state.store.lock().unwrap().insert_volume(&disk).unwrap();
+        let pause = ops::pause_lifecycle(&state, LifecyclePause::VolumeCopyCheck);
+        let app = router(state.clone());
+        let copy = serde_json::json!({"id": id, "name": disk.name, "source_volume_id": source});
+        let waiting = runtime.spawn(async move {
+            let response = request_json(app, "POST", "/v1/volumes", "tenant-a-key", copy).await;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        });
+        runtime.block_on(pause.entered.notified());
+        // While the source is held, the disk moves on and the source's row
+        // goes away, so giving the source back fails.
+        let transition = |id, from: VolumeStatus, revision, to| {
+            runtime
+                .block_on(fleet.transition_volume(
+                    "tenant-a",
+                    id,
+                    VolumeTransition {
+                        expected_status: from,
+                        expected_revision: revision,
+                        status: to,
+                        last_error: None,
+                        updated_at: Timestamp::now(),
+                    },
+                ))
+                .unwrap()
+        };
+        transition(id, VolumeStatus::Creating, 1, VolumeStatus::Error);
+        let held = runtime
+            .block_on(fleet.get_volume("tenant-a", source))
+            .unwrap();
+        assert_eq!(held.status, VolumeStatus::Copying);
+        let deleting = transition(
+            source,
+            VolumeStatus::Copying,
+            held.revision,
+            VolumeStatus::Deleting,
+        );
+        runtime
+            .block_on(fleet.delete_volume_metadata("tenant-a", source, deleting.revision))
+            .unwrap();
+        pause.release.notify_one();
+        let answer = runtime.block_on(waiting).unwrap();
+        assert_eq!(
+            answer,
+            (
+                StatusCode::CONFLICT,
+                r#"{"error":"conflict: stale volume transition"}"#.to_owned()
+            )
+        );
+        assert!(!volume_backing(&state, id).exists());
     }
 
     /// The same clone sent twice at once makes one disk: at least one
