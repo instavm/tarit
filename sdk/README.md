@@ -145,19 +145,119 @@ try {
 Use `format` only with a writable mount. It initializes a disk with no detected
 filesystem. For a raw block device omit the mount path and format. The guest
 needs the appropriate mount and filesystem tools. Deleting an attached disk
-returns HTTP 409. To clone a detached local volume, pass its ID as
-`source_volume_id` or `sourceVolumeId` and request the same size. Supply a
+returns HTTP 409. To clone a detached volume, pass its ID as
+`source_volume_id` or `sourceVolumeId`. The copy inherits its size. Supply a
 stable `id` when retrying a create or clone. Use `AsyncVolumes` with
 `AsyncSandbox` in Python asyncio applications.
+
+### Persistent root disks
+
+A volume at `/` keeps files across VM deletion. Quiesce applications, sync
+the guest and pause it for a disk snapshot. A writable clone boots with a
+fresh kernel. Use a live fork to keep processes on a VM without volumes.
+
+These examples delete their disks when finished. Keep the root ID to boot it
+again later. Choose unique names for each run.
+
+```python
+from tarit_sdk.sandbox import Sandbox, Volumes
+
+def boot(disk):
+    return Sandbox.create(memory_mib=256, volumes=[
+        {"volume_id": disk.id, "mode": "read_write", "mount_path": "/"}
+    ])
+
+with Volumes() as disks:
+    cleanup = []
+    try:
+        root = disks.create("root", source_image="@default")
+        cleanup.append(root.id)
+        with boot(root) as vm:
+            vm.files.write("/etc/example", "saved")
+            vm.run("sync", check=True)
+            vm.pause()
+            try:
+                saved = disks.create("saved", source_volume_id=root.id,
+                                     source_vm_id=vm.id, snapshot=True)
+                cleanup.append(saved.id)
+            finally:
+                vm.resume()
+            vm.run("echo changed >/etc/example && sync", check=True)
+            with Sandbox.connect(vm.id) as again:
+                assert again.files.read_text("/etc/example").strip() == "changed"
+
+        branch = disks.create("branch", source_volume_id=saved.id)
+        cleanup.append(branch.id)
+        disks.rollback(root.id, source_volume_id=saved.id,
+                       expected_revision=disks.get(root.id).revision)
+        for disk in (branch, root):
+            with boot(disk) as child:
+                assert child.files.read_text("/etc/example") == "saved"
+    finally:
+        for disk_id in reversed(cleanup):
+            disks.delete(disk_id)
+```
+
+```typescript
+import { Sandbox, Volumes } from "@tarit/sdk";
+
+const disks = new Volumes();
+const cleanup: string[] = [];
+const boot = (id: string) => Sandbox.create({
+  memoryMib: 256, volumes: [{ volumeId: id, mode: "read_write", mountPath: "/" }],
+});
+try {
+  const root = await disks.create("root", { sourceImage: "@default" });
+  cleanup.push(root.id);
+  const vm = await boot(root.id);
+  let saved;
+  try {
+    await vm.files.write("/etc/example", "saved");
+    await vm.run("sync", { check: true });
+    await vm.pause();
+    try {
+      saved = await disks.create("saved", {
+        sourceVolumeId: root.id, sourceVmId: vm.id, snapshot: true,
+      });
+      cleanup.push(saved.id);
+    } finally {
+      await vm.resume();
+    }
+    await vm.run("echo changed >/etc/example && sync", { check: true });
+    const again = await Sandbox.connect(vm.id);
+    if ((await again.files.readText("/etc/example")).trim() !== "changed") throw Error("write failed");
+  } finally {
+    await vm.delete();
+  }
+  const branch = await disks.create("branch", { sourceVolumeId: saved.id });
+  cleanup.push(branch.id);
+  await disks.rollback(root.id, {
+    sourceVolumeId: saved.id, expectedRevision: (await disks.get(root.id)).revision,
+  });
+  for (const id of [branch.id, root.id]) {
+    const child = await boot(id);
+    try {
+      if (await child.files.readText("/etc/example") !== "saved") throw Error("restore failed");
+    } finally {
+      await child.delete();
+    }
+  }
+} finally {
+  for (const id of cleanup.reverse()) await disks.delete(id);
+}
+```
+
+For shared disks specify `provider="nfs_v4_1_block"` in Python or
+`provider: "nfs_v4_1_block"` in TypeScript on each volume create. See the
+[storage requirements](../orch/docs/API.md#persistent-root-and-disk-checkpoints).
 
 ### Sandbox methods
 
 | Python | TypeScript | Does |
 |---|---|---|
 | `Sandbox.create(...)` | `Sandbox.create({...})` | Start a VM. `idle_timeout` / `idleTimeoutSecs` hibernates it when unused; `egress` is what it may reach; `secrets` are added to its HTTPS requests. |
-| `Volumes().create / get / list / delete` | `new Volumes().create / get / list / delete` | Manage disks independently of VMs. Pass `volumes` to `Sandbox.create` to attach them. |
-| `Sandbox.connect(id)` | `Volumes().create / get / list / delete` | `new Volumes().create / get / list / delete` | Manage disks independently of VMs. Pass `volumes` to `Sandbox.create` to attach them. |
-| `Sandbox.connect(id)` | Attach to an existing VM. |
+| `Volumes().create / get / list / rollback / delete` | `new Volumes().create / get / list / rollback / delete` | Manage persistent disks and snapshots. |
+| `Sandbox.connect(id)` | `Sandbox.connect(id)` | Attach to an existing VM. |
 | `Sandbox.restore(checkpoint)` | `Sandbox.restore(checkpoint)` | Start a new VM from a checkpoint. |
 | `run(cmd, env=, cwd=, stdin=, timeout=, check=)` | `run(cmd, {env, cwd, stdin, timeoutMs, check})` | Run and wait. A string runs under `sh -c`; a list is an exact argument vector. |
 | `stream(cmd, ...)` | `stream(cmd, {...})` | Run and iterate over output as it is produced. Close the stream to stop the command. In Python use `contextlib.closing` if you may break early. |

@@ -361,7 +361,7 @@ def _info(body: Mapping[str, Any]) -> SandboxInfo:
 
 
 class VolumeMount(TypedDict):
-    """Attach a persistent disk. Omit mount_path for a raw block device."""
+    """Use mount_path="/" on the first disk to boot it. Omit mount_path for a raw data disk."""
 
     volume_id: UUID | str
     mode: VmVolumeAttachmentRequestMode
@@ -1471,9 +1471,24 @@ class Sandbox:
 
 
 def _volume_body(
-    name: str, size_bytes: int, provider: VolumeProvider, volume_id: UUID | str | None, source: UUID | str | None
+    name: str,
+    size_bytes: int | None,
+    provider: VolumeProvider,
+    volume_id: UUID | str | None,
+    source: UUID | str | None,
+    source_image: str | None,
+    source_vm_id: UUID | str | None,
+    snapshot: bool,
 ) -> dict[str, Any]:
-    request = CreateVolumeRequest(name=name, size_bytes=size_bytes, provider=provider)
+    request = CreateVolumeRequest(name=name, provider=provider)
+    if snapshot:
+        request.snapshot = True
+    if size_bytes is not None:
+        request.size_bytes = size_bytes
+    if source_image is not None:
+        request.source_image = source_image
+    if source_vm_id is not None:
+        request.source_vm_id = UUID(str(source_vm_id))
     if volume_id is not None:
         request.id = UUID(str(volume_id))
     if source is not None:
@@ -1506,15 +1521,27 @@ class Volumes:
         self,
         name: str,
         *,
-        size_bytes: int,
+        size_bytes: int | None = None,
         provider: VolumeProvider = "local_block",
         id: UUID | str | None = None,
         source_volume_id: UUID | str | None = None,
+        source_image: str | None = None,
+        source_vm_id: UUID | str | None = None,
+        snapshot: bool = False,
     ) -> Volume:
-        """Create a disk or clone a detached disk. Reuse the same id to retry a create."""
-        body = _volume_body(name, size_bytes, provider, id, source_volume_id)
+        """Create a blank disk, import an image, or copy a disk. Set snapshot=True for a read-only copy."""
+        body = _volume_body(name, size_bytes, provider, id, source_volume_id, source_image, source_vm_id, snapshot)
         response = self._http.post("/v1/volumes", json=body, timeout=LIFECYCLE_TIMEOUT)
         return Volume.from_dict(_object("create volume", response, 201, 200))
+
+    def rollback(self, volume_id: UUID | str, *, source_volume_id: UUID | str, expected_revision: int) -> Volume:
+        """Replace a detached disk from a detached checkpoint, keeping the destination ID."""
+        response = self._http.post(
+            f"/v1/volumes/{UUID(str(volume_id))}/rollback",
+            json={"source_volume_id": str(UUID(str(source_volume_id))), "expected_revision": expected_revision},
+            timeout=LIFECYCLE_TIMEOUT,
+        )
+        return Volume.from_dict(_object("roll back volume", response))
 
     def get(self, volume_id: UUID | str) -> Volume:
         response = self._http.get(f"/v1/volumes/{UUID(str(volume_id))}")
@@ -2155,15 +2182,27 @@ class AsyncVolumes:
         self,
         name: str,
         *,
-        size_bytes: int,
+        size_bytes: int | None = None,
         provider: VolumeProvider = "local_block",
         id: UUID | str | None = None,
         source_volume_id: UUID | str | None = None,
+        source_image: str | None = None,
+        source_vm_id: UUID | str | None = None,
+        snapshot: bool = False,
     ) -> Volume:
-        """Create a disk or clone a detached disk. Reuse the same id to retry a create."""
-        body = _volume_body(name, size_bytes, provider, id, source_volume_id)
+        """Create a blank disk, import an image, or copy a disk. Set snapshot=True for a read-only copy."""
+        body = _volume_body(name, size_bytes, provider, id, source_volume_id, source_image, source_vm_id, snapshot)
         response = await self._http.post("/v1/volumes", json=body, timeout=LIFECYCLE_TIMEOUT)
         return Volume.from_dict(_object("create volume", response, 201, 200))
+
+    async def rollback(self, volume_id: UUID | str, *, source_volume_id: UUID | str, expected_revision: int) -> Volume:
+        """Replace a detached disk from a detached checkpoint, keeping the destination ID."""
+        response = await self._http.post(
+            f"/v1/volumes/{UUID(str(volume_id))}/rollback",
+            json={"source_volume_id": str(UUID(str(source_volume_id))), "expected_revision": expected_revision},
+            timeout=LIFECYCLE_TIMEOUT,
+        )
+        return Volume.from_dict(_object("roll back volume", response))
 
     async def get(self, volume_id: UUID | str) -> Volume:
         response = await self._http.get(f"/v1/volumes/{UUID(str(volume_id))}")

@@ -27,6 +27,9 @@ class VmVolumeAttachmentRequest:
         mode (VmVolumeAttachmentRequestMode):
         mount_path (str | Unset): Mount the volume at this absolute path in the guest once the VM runs (read-only for a
             `read_only` attachment). The create fails, and leaves no VM, if the mount fails.
+            The exact path / on the first attachment selects a persistent boot disk instead of
+            the ephemeral image overlay. Requires read_write, no format, and no image or rootfs_path.
+            The disk must already contain a bootable filesystem. Signed-image-only nodes refuse this mode.
              Example: /workspace.
         format_ (VmVolumeAttachmentRequestFormat | Unset): With `mount_path`, make this filesystem first when `blkid`
             finds none on the volume, as on
