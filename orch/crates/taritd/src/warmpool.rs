@@ -222,7 +222,7 @@ pub(crate) fn spawn_image_seeder(
 pub(crate) fn spawn_replenisher(
     sup: Arc<VmmSupervisor>,
     config: Config,
-    _scheduler: Arc<Scheduler>,
+    scheduler: Arc<Scheduler>,
     mut shutdown_rx: watch::Receiver<Option<&'static str>>,
 ) -> Option<Replenisher> {
     if !config.warm_pool.enabled {
@@ -241,7 +241,8 @@ pub(crate) fn spawn_replenisher(
 
     // A golden that cannot be built (missing rootfs, unregistered image, full
     // disk) is retried with backoff instead of on every 150 ms round.
-    let mut golden_backoff = HashMap::<VmSpawnConfig, GoldenBackoff>::new();
+    let mut golden_backoff = HashMap::<VmSpawnConfig, RefillBackoff>::new();
+    let mut spawn_backoff = HashMap::<VmSpawnConfig, RefillBackoff>::new();
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let children = Arc::new(BlockingChildren::default());
@@ -321,6 +322,8 @@ pub(crate) fn spawn_replenisher(
                     .map(|class| VmSpawnConfig::from_warm_class(&config, class))
                     .collect::<HashSet<_>>();
                 filling.retain(|spec, _| active.contains(spec));
+                golden_backoff.retain(|spec, _| active.contains(spec));
+                spawn_backoff.retain(|spec, _| active.contains(spec));
                 // Retire what belonged to classes that are gone: their idle
                 // warm VMs and golden snapshots.
                 if sup.has_warm_outside(|spec| active.contains(spec)) {
@@ -360,6 +363,13 @@ pub(crate) fn spawn_replenisher(
                         break 'replenish;
                     }
                     let need = class.refill_round(have, filling.entry(key.clone()).or_default());
+                    if need == 0 {
+                        continue;
+                    }
+                    if spawn_backoff.get(&key).is_some_and(|retry| !retry.due()) {
+                        continue;
+                    }
+                    let need = need.min(scheduler.warm_refill_budget(key.resource_shape()));
                     if need == 0 {
                         continue;
                     }
@@ -453,7 +463,12 @@ pub(crate) fn spawn_replenisher(
                         if need == 0 {
                             continue;
                         }
-                        let to_spawn = need.min(conc);
+                        let to_spawn = need
+                            .min(conc)
+                            .min(scheduler.warm_refill_budget(key.resource_shape()));
+                        if to_spawn == 0 {
+                            continue;
+                        }
                         let mut set = Vec::with_capacity(to_spawn);
                         for _ in 0..to_spawn {
                             if worker_cancelled.load(Ordering::Acquire)
@@ -491,14 +506,25 @@ pub(crate) fn spawn_replenisher(
                             break 'replenish;
                         };
                         did_work |= spawned > 0;
+                        if spawned < to_spawn {
+                            spawn_backoff.entry(key).or_default().failed();
+                        } else {
+                            spawn_backoff.remove(&key);
+                        }
                         continue;
                     }
                     // Keep bounded cold boots in flight while each blocking task
                     // cooperatively observes shutdown before it creates a VM.
                     let mut remaining = need;
                     while remaining > 0 {
-                        let mut set = Vec::with_capacity(remaining.min(conc));
-                        for _ in 0..remaining.min(conc) {
+                        let batch = remaining
+                            .min(conc)
+                            .min(scheduler.warm_refill_budget(key.resource_shape()));
+                        if batch == 0 || sup.creates_waiting_for_capacity() {
+                            break;
+                        }
+                        let mut set = Vec::with_capacity(batch);
+                        for _ in 0..batch {
                             if worker_cancelled.load(Ordering::Acquire)
                                 || shutdown_pending(&shutdown_rx)
                             {
@@ -534,9 +560,11 @@ pub(crate) fn spawn_replenisher(
                             break 'replenish;
                         };
                         did_work |= spawned > 0;
-                        if spawned == 0 {
+                        if spawned < batch {
+                            spawn_backoff.entry(key.clone()).or_default().failed();
                             break;
                         }
+                        spawn_backoff.remove(&key);
                     }
                 }
                 // Idle when full or a round made no progress; under drain, loop immediately so
@@ -593,26 +621,26 @@ fn note_pause(paused: &mut Option<Pause>, reason: String) -> bool {
     true
 }
 
-const GOLDEN_RETRY_FIRST: Duration = Duration::from_secs(1);
-const GOLDEN_RETRY_MAX: Duration = Duration::from_secs(60);
+const REFILL_RETRY_FIRST: Duration = Duration::from_secs(1);
+const REFILL_RETRY_MAX: Duration = Duration::from_secs(60);
 
-/// When a class whose golden failed to build may try again: one second after
+/// When a failed golden build or spawn may try again: one second after
 /// the first failure, doubling up to a minute.
 #[derive(Default)]
-struct GoldenBackoff {
+struct RefillBackoff {
     delay: Option<Duration>,
     next_attempt: Option<std::time::Instant>,
 }
 
-impl GoldenBackoff {
+impl RefillBackoff {
     fn due(&self) -> bool {
         self.next_attempt
             .is_none_or(|at| std::time::Instant::now() >= at)
     }
 
     fn failed(&mut self) -> Duration {
-        let delay = self.delay.map_or(GOLDEN_RETRY_FIRST, |delay| {
-            (delay * 2).min(GOLDEN_RETRY_MAX)
+        let delay = self.delay.map_or(REFILL_RETRY_FIRST, |delay| {
+            (delay * 2).min(REFILL_RETRY_MAX)
         });
         self.delay = Some(delay);
         self.next_attempt = Some(std::time::Instant::now() + delay);
@@ -714,7 +742,7 @@ mod tests {
 
     #[test]
     fn a_failing_golden_backs_off_up_to_a_minute() {
-        let mut backoff = super::GoldenBackoff::default();
+        let mut backoff = super::RefillBackoff::default();
         assert!(backoff.due());
         assert_eq!(backoff.failed(), Duration::from_secs(1));
         assert!(!backoff.due());

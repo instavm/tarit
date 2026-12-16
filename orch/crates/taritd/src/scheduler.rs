@@ -181,6 +181,20 @@ impl Scheduler {
             })
     }
 
+    /// Limit speculative refills across all pool classes. Leave capacity for
+    /// a foreground VM and its restore or fork. The normal reservation still
+    /// checks the ledger atomically if a create races this estimate.
+    pub(crate) fn warm_refill_budget(&self, shape: ResourceShape) -> usize {
+        let used = self.usage();
+        let slots = self.config.max_vms.saturating_sub(used.vm_count);
+        let cpu = self.config.max_vcpus.saturating_sub(used.vcpus) / shape.vcpus.max(1);
+        let ram =
+            self.config.max_memory_mib.saturating_sub(used.memory_mib) / shape.memory_mib.max(1);
+        slots
+            .min(usize::try_from(cpu.min(ram)).unwrap_or(usize::MAX))
+            .saturating_sub(2)
+    }
+
     /// Return actual remaining host capacity. Request-shape arguments remain in
     /// the interface for placement call-site compatibility; unlike the old
     /// implementation, they do not distort usage accounting.
@@ -353,6 +367,23 @@ mod tests {
             share_idle_timeout_secs: 1,
             share_private_forward_headers: None,
         }
+    }
+
+    #[test]
+    fn warm_refill_preserves_create_and_restore_capacity_across_classes() {
+        let scheduler = Scheduler::new(config(6, 8, 4096));
+        let small = ResourceShape::new(1, 256);
+        assert_eq!(scheduler.warm_refill_budget(small), 4);
+        assert_eq!(scheduler.warm_refill_budget(ResourceShape::new(2, 256)), 2);
+        assert_eq!(scheduler.warm_refill_budget(ResourceShape::new(1, 2048)), 0);
+        for _ in 0..4 {
+            scheduler.try_reserve(Uuid::new_v4(), small).unwrap();
+        }
+        assert_eq!(scheduler.warm_refill_budget(small), 0);
+        for _ in 0..2 {
+            scheduler.try_reserve(Uuid::new_v4(), small).unwrap();
+        }
+        assert_eq!(scheduler.warm_refill_budget(small), 0);
     }
 
     #[test]
