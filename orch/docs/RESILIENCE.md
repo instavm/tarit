@@ -284,3 +284,7 @@ coverage:
 - `aarch64` guests are unsupported (KVM VM/vCPU/GIC/PSCI/FDT path pending).
 - Cold boot (create to first exec) is not latency-optimized; sub-100ms today
   comes from restore/warm-pool, not cold boot.
+- If the fleet store fails while a crashed VM is being recorded as failed,
+  and DELETE for that VM arrives before the reconciler retries, DELETE only
+  finishes recording the crash and answers `204`; the failed VM remains until
+  a second DELETE removes it.
