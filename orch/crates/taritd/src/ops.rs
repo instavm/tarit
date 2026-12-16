@@ -9085,18 +9085,21 @@ mod tests {
             );
 
             fleet.delete_vm(&replacement).await.unwrap();
+            // Claim the delete at the disk's current revision, not the one
+            // read before the attachments above.
+            let revision = fleet.get_volume(&owner, volume.id).await.unwrap().revision;
             fleet
                 .begin_volume_delete(
                     &owner,
                     volume.id,
                     tarit_types::VolumeStatus::Available,
-                    volume.revision,
+                    revision,
                     Timestamp::now(),
                 )
                 .await
                 .unwrap();
             fleet
-                .delete_volume_metadata(&owner, volume.id, volume.revision + 1)
+                .delete_volume_metadata(&owner, volume.id, revision + 1)
                 .await
                 .unwrap();
         });
