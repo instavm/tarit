@@ -305,8 +305,9 @@ versions may contain breaking changes.
   through the local store, so they can still be lost if it stays unwritable.
   An exec that failed and a command that timed out answer as before. The
   result is still lost, as a `504`, if the API request deadline passes while
-  the record is being saved (the write can take up to 5 seconds), as for a
-  command that ends just before the deadline.
+  the record is being saved, as for a command that ends just before the
+  deadline: the fleet store write waits up to 5 seconds, and the local store
+  write after it waits for the store lock and up to 5 seconds more.
 
 - A guest FLUSH no longer blocks a pause or snapshot. On a disk backed by
   an NBD device, a FLUSH writes every page the host has buffered for it to
