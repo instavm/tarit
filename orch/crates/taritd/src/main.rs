@@ -497,12 +497,15 @@ fn readopt_vm_volume_configs(
             "attachment {} cannot be recovered on this host",
             volume.id
         );
+        // The attachment row, written by the request that attached this
+        // disk, names its file; this node's volume row may be older.
         volumes.push(supervisor::VmDataVolumeConfig {
             id: volume.id,
             provider: volume.provider,
             size_bytes: volume.size_bytes,
             read_only: attachment.mode == tarit_types::VolumeAttachmentMode::ReadOnly,
             generation: volume.generation,
+            backing_key: attachment.backing_key,
         });
     }
     Ok(volumes)
@@ -762,6 +765,17 @@ async fn run_server(
                 .await
                 .context("postgres fleet")?,
         );
+        let (now, hosts) = fleet
+            .list_hosts_with_clock()
+            .await
+            .context("read fleet hosts")?;
+        if let Some(older) = live_older_host(&hosts, now, &config.host_id) {
+            anyhow::bail!(
+                "host {} is running an older taritd that cannot share this fleet; \
+                 stop every taritd, upgrade them all, then start them",
+                older.host_id
+            );
+        }
         let initial_capacity = scheduler.local_capacity(1, 256);
         let initial_host = tarit_fleet::host_record_from_capacity(
             &config.host_id,
@@ -2204,6 +2218,22 @@ fn spawn_fleet_sync(
     })
 }
 
+/// A live worker from before data volumes named their storage per
+/// incarnation: such a release never advertises the sandbox routes. Checked
+/// once at startup; it cannot see a worker started later.
+fn live_older_host<'a>(
+    hosts: &'a [tarit_store::HostRecord],
+    now: tarit_types::Timestamp,
+    host_id: &str,
+) -> Option<&'a tarit_store::HostRecord> {
+    hosts.iter().find(|host| {
+        host.host_id != host_id
+            && host.healthy
+            && !host.serves_sandbox_routes
+            && tarit_fleet::host_heartbeat_is_fresh(host.last_heartbeat, now)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2221,6 +2251,67 @@ mod tests {
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
+
+    /// A fresh, healthy worker that heartbeats as v0.2.0 does stops startup;
+    /// a stale or unhealthy one, a current one, or this host's own row do not.
+    #[test]
+    fn startup_refuses_beside_a_live_older_worker() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let fleet = PostgresFleet::connect(&url).await.unwrap();
+            let run = Uuid::new_v4().simple().to_string();
+            let host = |name: &str, healthy: bool| {
+                let mut host = tarit_fleet::host_record_from_capacity(
+                    &format!("{name}-{run}"),
+                    Uuid::new_v4(),
+                    None,
+                    None,
+                    0,
+                    1,
+                    256,
+                );
+                host.healthy = healthy;
+                host
+            };
+            let ours = host("starting", true);
+            let current = host("current", true);
+            fleet.upsert_host(&current).await.unwrap();
+            fleet.upsert_host_as_v0_2_0(&ours).await.unwrap();
+            let unhealthy = host("unhealthy-older", false);
+            fleet.upsert_host_as_v0_2_0(&unhealthy).await.unwrap();
+            async fn check(fleet: &PostgresFleet, run: &str, ours: &str) -> Option<String> {
+                let (now, hosts) = fleet.list_hosts_with_clock().await.unwrap();
+                let hosts: Vec<_> = hosts
+                    .into_iter()
+                    .filter(|host| host.host_id.ends_with(run))
+                    .collect();
+                live_older_host(&hosts, now, ours).map(|host| host.host_id.clone())
+            }
+            assert_eq!(check(&fleet, &run, &ours.host_id).await, None);
+            let older = host("older", true);
+            fleet.upsert_host_as_v0_2_0(&older).await.unwrap();
+            assert_eq!(
+                check(&fleet, &run, &ours.host_id).await,
+                Some(older.host_id.clone())
+            );
+            // Once its heartbeat is stale it no longer counts.
+            let (now, mut hosts) = fleet.list_hosts_with_clock().await.unwrap();
+            hosts.retain(|host| host.host_id == older.host_id);
+            hosts[0].last_heartbeat = now - time::SignedDuration::seconds(16);
+            assert!(live_older_host(&hosts, now, &ours.host_id).is_none());
+            // Upgraded, it advertises the routes and stops counting.
+            fleet.upsert_host(&older).await.unwrap();
+            assert_eq!(check(&fleet, &run, &ours.host_id).await, None);
+        });
+    }
 
     #[tokio::test]
     async fn peer_tls_listener_serves_trusted_client_and_rejects_missing_certificate() {
@@ -2493,24 +2584,33 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: Some(Uuid::new_v4()),
         };
         store.insert_volume(&volume).unwrap();
         store.insert_vm(&record).unwrap();
+        let attachment = |backing_key| VmVolumeAttachmentRecord {
+            vm_id: id,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: "tenant-a".into(),
+            mode: VolumeAttachmentMode::ReadOnly,
+            volume_generation: 1,
+            created_at: now,
+            backing_key,
+        };
+        // A node's own row refuses an attachment naming another incarnation;
+        // a fleet worker's copy leaves that to the fleet.
+        for other in [None, Some(Uuid::new_v4())] {
+            assert!(store.bind_vm_volumes(&[attachment(other)], true).is_err());
+        }
         store
-            .bind_vm_volumes(&[VmVolumeAttachmentRecord {
-                vm_id: id,
-                volume_id: volume.id,
-                device_index: 0,
-                owner_key: "tenant-a".into(),
-                mode: VolumeAttachmentMode::ReadOnly,
-                volume_generation: 1,
-                created_at: now,
-            }])
+            .bind_vm_volumes(&[attachment(volume.backing_key)], true)
             .unwrap();
         let configs = readopt_volume_configs(&config, &store, std::slice::from_ref(&record));
         let recovered = &configs[&id];
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].id, volume.id);
+        assert_eq!(recovered[0].backing_key, volume.backing_key);
         assert_eq!(recovered[0].generation, 1);
         assert!(recovered[0].read_only);
         let mut other_tenant = record.clone();
@@ -2563,6 +2663,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: Some(Uuid::new_v4()),
         }
     }
 
@@ -2578,6 +2679,7 @@ mod tests {
             mode: tarit_types::VolumeAttachmentMode::ReadWrite,
             volume_generation: volume.generation,
             created_at: tarit_types::Timestamp::now(),
+            backing_key: volume.backing_key,
         }
     }
 
@@ -2652,9 +2754,11 @@ mod tests {
             }
             store.insert_volume(&volume).unwrap();
             store.insert_volume(&other_volume).unwrap();
-            store.bind_vm_volumes(&[writer(&vm, &volume)]).unwrap();
             store
-                .bind_vm_volumes(&[writer(&other_vm, &other_volume)])
+                .bind_vm_volumes(&[writer(&vm, &volume)], true)
+                .unwrap();
+            store
+                .bind_vm_volumes(&[writer(&other_vm, &other_volume)], true)
                 .unwrap();
         }
         UnadoptableVm {
@@ -2760,7 +2864,7 @@ mod tests {
                 .store
                 .lock()
                 .unwrap()
-                .bind_vm_volumes(&[writer(&fixture.replacement, &fixture.volume)])
+                .bind_vm_volumes(&[writer(&fixture.replacement, &fixture.volume)], true)
                 .unwrap();
 
             // A second restart finds nothing to release.
@@ -3025,12 +3129,18 @@ mod tests {
                         volume.id,
                         tarit_types::VolumeStatus::Available,
                         current.revision,
+                        current.backing_key,
                         tarit_types::Timestamp::now(),
                     )
                     .await
                     .unwrap();
                 fleet
-                    .delete_volume_metadata(&volume.owner_key, volume.id, deleting.revision)
+                    .delete_volume_metadata(
+                        &volume.owner_key,
+                        volume.id,
+                        deleting.revision,
+                        deleting.backing_key,
+                    )
                     .await
                     .unwrap();
             }

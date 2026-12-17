@@ -224,6 +224,9 @@ pub enum ForkOperationClaimOutcome {
 pub struct VolumeTransition<'a> {
     pub expected_status: VolumeStatus,
     pub expected_revision: u64,
+    /// The incarnation the caller holds: a row with another key, or a
+    /// keyed row when this is `None`, does not match.
+    pub expected_backing_key: Option<Uuid>,
     pub status: VolumeStatus,
     pub last_error: Option<&'a str>,
     pub updated_at: Timestamp,
@@ -237,6 +240,32 @@ const UNBOUND_HIBERNATION_SNAPSHOTS_QUERY: &str = "SELECT path, overlay_path, ho
                AND NOT EXISTS (SELECT 1 FROM hibernations h WHERE h.snapshot_path = s.path)";
 
 impl Store {
+    /// Test hook: hand each SQL statement this connection runs to `sink`
+    /// when it finishes, or stop with `None`.
+    #[cfg(feature = "statement-trace")]
+    pub fn trace_statements(
+        &mut self,
+        sink: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    ) -> Result<(), StoreError> {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        let Some(sink) = sink else {
+            self.conn
+                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
+            return Ok(());
+        };
+        self.conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(statement, _) = event {
+                    if let Ok(mut sink) = sink.lock() {
+                        sink.push(statement.sql().into_owned());
+                    }
+                }
+            }),
+        )?;
+        Ok(())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent).ok();
@@ -589,6 +618,8 @@ impl Store {
         ensure_column(&conn, "snapshots", "overlay_path", "TEXT")?;
         ensure_column(&conn, "images", "prewarm", "TEXT")?;
         ensure_column(&conn, "volumes", "init_fingerprint", "TEXT")?;
+        ensure_column(&conn, "volumes", "backing_key", "TEXT")?;
+        ensure_column(&conn, "vm_volume_attachments", "backing_key", "TEXT")?;
         // Before this column, only the operator image builder and peer
         // localization registered images; peer localization always writes
         // `peer-<artifact id>:immutable` under `peer-boot-inputs/`. Carry the
@@ -4081,8 +4112,8 @@ impl Store {
                id, owner_key, name, provider, storage_class, size_bytes, status,
                read_only_many, read_write_once, read_write_many, snapshots, clones,
                host_id, region, zone, generation, revision, last_error, created_at, updated_at,
-               init_fingerprint
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+               init_fingerprint, backing_key
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
              ON CONFLICT DO NOTHING",
             params![
                 volume.id.to_string(),
@@ -4106,6 +4137,7 @@ impl Store {
                 volume.created_at.to_rfc3339(),
                 volume.updated_at.to_rfc3339(),
                 volume.init_fingerprint,
+                volume.backing_key.map(|key| key.to_string()),
             ],
         )?;
         if inserted == 1 {
@@ -4129,7 +4161,7 @@ impl Store {
                 "SELECT id, owner_key, name, provider, storage_class, size_bytes, status,
                         read_only_many, read_write_once, read_write_many, snapshots, clones,
                         host_id, region, zone, generation, revision, last_error, created_at, updated_at,
-                        init_fingerprint
+                        init_fingerprint, backing_key
                  FROM volumes WHERE id = ?1 AND owner_key = ?2",
                 params![id.to_string(), owner_key],
                 row_to_volume,
@@ -4144,7 +4176,7 @@ impl Store {
                 "SELECT id, owner_key, name, provider, storage_class, size_bytes, status,
                         read_only_many, read_write_once, read_write_many, snapshots, clones,
                         host_id, region, zone, generation, revision, last_error, created_at, updated_at,
-                        init_fingerprint
+                        init_fingerprint, backing_key
                  FROM volumes WHERE name = ?1 AND owner_key = ?2",
                 params![name, owner_key],
                 row_to_volume,
@@ -4158,7 +4190,7 @@ impl Store {
             "SELECT id, owner_key, name, provider, storage_class, size_bytes, status,
                     read_only_many, read_write_once, read_write_many, snapshots, clones,
                     host_id, region, zone, generation, revision, last_error, created_at, updated_at,
-                    init_fingerprint
+                    init_fingerprint, backing_key
              FROM volumes WHERE owner_key = ?1 ORDER BY created_at, id",
         )?;
         let volumes = statement
@@ -4177,7 +4209,8 @@ impl Store {
         let changed = self.conn.execute(
             "UPDATE volumes
              SET status = ?5, revision = revision + 1, last_error = ?6, updated_at = ?7
-             WHERE id = ?1 AND owner_key = ?2 AND status = ?3 AND revision = ?4",
+             WHERE id = ?1 AND owner_key = ?2 AND status = ?3 AND revision = ?4
+               AND backing_key IS ?8",
             params![
                 id.to_string(),
                 owner_key,
@@ -4186,6 +4219,7 @@ impl Store {
                 transition.status.as_str(),
                 transition.last_error,
                 transition.updated_at.to_rfc3339(),
+                transition.expected_backing_key.map(|key| key.to_string()),
             ],
         )?;
         if changed != 1 {
@@ -4219,6 +4253,7 @@ impl Store {
         id: Uuid,
         expected_status: VolumeStatus,
         expected_revision: u64,
+        expected_backing_key: Option<Uuid>,
         updated_at: Timestamp,
     ) -> Result<VolumeRecord, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
@@ -4235,7 +4270,8 @@ impl Store {
             .ok_or_else(|| StoreError::Conflict("volume revision exhausted".into()))?;
         let changed = tx.execute(
             "UPDATE volumes SET status = 'deleting', revision = ?1, last_error = NULL,
-             updated_at = ?2 WHERE id = ?3 AND owner_key = ?4 AND status = ?5 AND revision = ?6",
+             updated_at = ?2 WHERE id = ?3 AND owner_key = ?4 AND status = ?5 AND revision = ?6
+             AND backing_key IS ?7",
             params![
                 u64_to_sql_i64(next_revision)?,
                 updated_at.to_rfc3339(),
@@ -4243,6 +4279,7 @@ impl Store {
                 owner_key,
                 expected_status.as_str(),
                 u64_to_sql_i64(expected_revision)?,
+                expected_backing_key.map(|key| key.to_string()),
             ],
         )?;
         if changed != 1 {
@@ -4257,6 +4294,7 @@ impl Store {
         owner_key: &str,
         id: Uuid,
         expected_revision: u64,
+        expected_backing_key: Option<Uuid>,
     ) -> Result<(), StoreError> {
         let attached: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM vm_volume_attachments WHERE volume_id = ?1)",
@@ -4268,11 +4306,13 @@ impl Store {
         }
         let changed = self.conn.execute(
             "DELETE FROM volumes
-             WHERE id = ?1 AND owner_key = ?2 AND status = 'deleting' AND revision = ?3",
+             WHERE id = ?1 AND owner_key = ?2 AND status = 'deleting' AND revision = ?3
+               AND backing_key IS ?4",
             params![
                 id.to_string(),
                 owner_key,
-                u64_to_sql_i64(expected_revision)?
+                u64_to_sql_i64(expected_revision)?,
+                expected_backing_key.map(|key| key.to_string()),
             ],
         )?;
         if changed != 1 {
@@ -4287,9 +4327,13 @@ impl Store {
 
     /// Atomically acquire the desired VM-volume bindings. The transaction is
     /// the durable RWO fence; providers advertising RWX may bind many writers.
+    /// `authoritative` says these volume rows are the node's own (a single
+    /// node), so an attachment must name the incarnation each row records; on
+    /// a fleet worker they are a copy and the fleet's bind is the fence.
     pub fn bind_vm_volumes(
         &self,
         attachments: &[VmVolumeAttachmentRecord],
+        authoritative: bool,
     ) -> Result<(), StoreError> {
         if attachments.len() > 15 {
             return Err(StoreError::Conflict(
@@ -4309,7 +4353,7 @@ impl Store {
             let volume = tx
                 .query_row(
                     "SELECT owner_key, status, generation, read_only_many, read_write_once,
-                            read_write_many
+                            read_write_many, backing_key
                      FROM volumes WHERE id = ?1 AND EXISTS (
                          SELECT 1 FROM vms WHERE id = ?2 AND owner_key = ?3
                      )",
@@ -4326,12 +4370,14 @@ impl Store {
                             row.get::<_, i64>(3)? != 0,
                             row.get::<_, i64>(4)? != 0,
                             row.get::<_, i64>(5)? != 0,
+                            backing_key_col(row, 6)?,
                         ))
                     },
                 )
                 .optional()?
                 .ok_or(StoreError::NotFound)?;
             if volume.0 != attachment.owner_key
+                || (authoritative && volume.6 != attachment.backing_key)
                 || volume.1 != VolumeStatus::Available.as_str()
                 || volume.2 != attachment.volume_generation
                 || (attachment.mode == VolumeAttachmentMode::ReadOnly && !volume.3)
@@ -4344,7 +4390,7 @@ impl Store {
             }
             let existing = tx
                 .query_row(
-                    "SELECT device_index, owner_key, mode, volume_generation
+                    "SELECT device_index, owner_key, mode, volume_generation, backing_key
                      FROM vm_volume_attachments WHERE vm_id = ?1 AND volume_id = ?2",
                     params![
                         attachment.vm_id.to_string(),
@@ -4356,6 +4402,7 @@ impl Store {
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
                             sql_i64_to_u64(row.get(3)?, 3, "invalid attachment generation")?,
+                            backing_key_col(row, 4)?,
                         ))
                     },
                 )
@@ -4367,6 +4414,7 @@ impl Store {
                         attachment.owner_key.clone(),
                         attachment.mode.as_str().to_string(),
                         attachment.volume_generation,
+                        attachment.backing_key,
                     )
                 {
                     return Err(StoreError::Conflict(
@@ -4391,8 +4439,9 @@ impl Store {
             }
             tx.execute(
                 "INSERT INTO vm_volume_attachments
-                 (vm_id, volume_id, device_index, owner_key, mode, volume_generation, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (vm_id, volume_id, device_index, owner_key, mode, volume_generation, created_at,
+                  backing_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     attachment.vm_id.to_string(),
                     attachment.volume_id.to_string(),
@@ -4401,6 +4450,7 @@ impl Store {
                     attachment.mode.as_str(),
                     u64_to_sql_i64(attachment.volume_generation)?,
                     attachment.created_at.to_rfc3339(),
+                    attachment.backing_key.map(|key| key.to_string()),
                 ],
             )
             .map_err(|error| {
@@ -4431,7 +4481,8 @@ impl Store {
         vm_id: Uuid,
     ) -> Result<Vec<VmVolumeAttachmentRecord>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT vm_id, volume_id, device_index, owner_key, mode, volume_generation, created_at
+            "SELECT vm_id, volume_id, device_index, owner_key, mode, volume_generation, created_at,
+                    backing_key
              FROM vm_volume_attachments WHERE vm_id = ?1 AND owner_key = ?2
              ORDER BY device_index",
         )?;
@@ -4449,6 +4500,7 @@ impl Store {
                 })?,
                 volume_generation: sql_i64_to_u64(row.get(5)?, 5, "invalid attachment generation")?,
                 created_at: parse_ts(&row.get::<_, String>(6)?)?,
+                backing_key: backing_key_col(row, 7)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -5093,10 +5145,31 @@ fn row_to_volume(row: &rusqlite::Row<'_>) -> Result<VolumeRecord, rusqlite::Erro
         // Anything but text, which SQLite does not prevent, reads as a row
         // without a fingerprint rather than failing the whole row.
         init_fingerprint: row.get_ref(20)?.as_str().ok().map(str::to_owned),
+        backing_key: backing_key_col(row, 21)?,
     })
 }
 
-fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
+/// NULL is a row recorded before backing keys; anything but a canonical
+/// UUID fails the row, since reading it as NULL would name another file.
+fn backing_key_col(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> Result<Option<Uuid>, rusqlite::Error> {
+    let Some(text) = row.get::<_, Option<String>>(column)? else {
+        return Ok(None);
+    };
+    match Uuid::parse_str(&text) {
+        Ok(key) if key.to_string() == text => Ok(Some(key)),
+        _ => Err(invalid_text_error(
+            column,
+            format!("invalid backing key: {text}"),
+        )),
+    }
+}
+
+/// Whether two records describe the same volume resource; status, revision,
+/// what it was initialised from and its incarnation are not compared.
+pub fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
     left.id == right.id
         && left.owner_key == right.owner_key
         && left.name == right.name
@@ -6728,6 +6801,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         store.insert_volume(&volume).unwrap();
         let copying = store
@@ -6740,6 +6814,7 @@ mod tests {
                     status: VolumeStatus::Copying,
                     last_error: None,
                     updated_at: Timestamp::now(),
+                    expected_backing_key: None,
                 },
             )
             .unwrap();
@@ -6751,9 +6826,10 @@ mod tests {
             mode: VolumeAttachmentMode::ReadWrite,
             volume_generation: copying.generation,
             created_at: Timestamp::now(),
+            backing_key: None,
         };
         assert!(store
-            .bind_vm_volumes(std::slice::from_ref(&attach))
+            .bind_vm_volumes(std::slice::from_ref(&attach), true)
             .is_err());
         assert_eq!(
             store
@@ -6771,7 +6847,7 @@ mod tests {
             store.get_volume("tenant-a", volume.id).unwrap().status,
             VolumeStatus::Available
         );
-        store.bind_vm_volumes(&[attach]).unwrap();
+        store.bind_vm_volumes(&[attach], true).unwrap();
     }
 
     #[test]
@@ -7347,6 +7423,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         assert_eq!(store.insert_volume(&volume).unwrap(), volume);
         assert_eq!(store.insert_volume(&volume).unwrap(), volume);
@@ -7376,6 +7453,7 @@ mod tests {
                     status: VolumeStatus::Available,
                     last_error: None,
                     updated_at: now,
+                    expected_backing_key: None,
                 },
             )
             .unwrap();
@@ -7391,6 +7469,7 @@ mod tests {
                     status: VolumeStatus::Deleting,
                     last_error: None,
                     updated_at: now,
+                    expected_backing_key: None,
                 },
             ),
             Err(StoreError::Conflict(_))
@@ -7405,15 +7484,16 @@ mod tests {
                     status: VolumeStatus::Deleting,
                     last_error: None,
                     updated_at: now,
+                    expected_backing_key: None,
                 },
             )
             .unwrap();
         assert!(matches!(
-            store.delete_volume_metadata("tenant-a", volume.id, 2),
+            store.delete_volume_metadata("tenant-a", volume.id, 2, None),
             Err(StoreError::Conflict(_))
         ));
         store
-            .delete_volume_metadata("tenant-a", volume.id, deleting.revision)
+            .delete_volume_metadata("tenant-a", volume.id, deleting.revision, None)
             .unwrap();
         assert!(matches!(
             store.get_volume("tenant-a", volume.id),
@@ -7452,6 +7532,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: Some("v1;kind=blank;source=;vm=;snapshot=0".into()),
+            backing_key: None,
         };
         store.insert_volume(&volume).unwrap();
         let unmarked = VolumeRecord {
@@ -7484,6 +7565,266 @@ mod tests {
             );
             assert_eq!(store.insert_volume(&volume).unwrap(), expected, "{stored}");
         }
+    }
+
+    /// An attachment replay matches the existing attachment only if it
+    /// names the incarnation that attachment recorded, on a node's own rows
+    /// and on a fleet worker's copy.
+    #[test]
+    fn attachment_replays_name_the_recorded_incarnation() {
+        let store = Store::open(":memory:").unwrap();
+        let now = Timestamp::now();
+        let key = Some(Uuid::new_v4());
+        let volume = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: "disk".into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: Some("host-a".into()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            init_fingerprint: None,
+            backing_key: key,
+        };
+        let vm = Uuid::new_v4();
+        store.insert_vm(&test_vm(vm, "tenant-a")).unwrap();
+        store.insert_volume(&volume).unwrap();
+        let attachment = |backing_key| VmVolumeAttachmentRecord {
+            vm_id: vm,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: "tenant-a".into(),
+            mode: VolumeAttachmentMode::ReadOnly,
+            volume_generation: 1,
+            created_at: now,
+            backing_key,
+        };
+        store.bind_vm_volumes(&[attachment(key)], true).unwrap();
+        store.bind_vm_volumes(&[attachment(key)], true).unwrap();
+        for other in [None, Some(Uuid::new_v4())] {
+            assert!(matches!(
+                store.bind_vm_volumes(&[attachment(other)], false),
+                Err(StoreError::Conflict(_))
+            ));
+        }
+        let replaced = Some(Uuid::new_v4());
+        store
+            .conn
+            .execute(
+                "UPDATE volumes SET backing_key = ?1 WHERE id = ?2",
+                params![replaced.map(|k| k.to_string()), volume.id.to_string()],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.bind_vm_volumes(&[attachment(replaced)], true),
+            Err(StoreError::Conflict(_))
+        ));
+    }
+
+    /// Every change to a volume row names the incarnation it expects: a
+    /// row with another key, or with none, is not changed.
+    #[test]
+    fn volume_changes_require_the_expected_incarnation() {
+        let store = Store::open(":memory:").unwrap();
+        let now = Timestamp::now();
+        let key = Some(Uuid::new_v4());
+        let volume = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: "disk".into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Creating,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: Some("host-a".into()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            init_fingerprint: None,
+            backing_key: key,
+        };
+        store.insert_volume(&volume).unwrap();
+        let publish = |expected_backing_key| VolumeTransition {
+            expected_status: VolumeStatus::Creating,
+            expected_revision: 1,
+            expected_backing_key,
+            status: VolumeStatus::Available,
+            last_error: None,
+            updated_at: now,
+        };
+        let others = [None, Some(Uuid::new_v4())];
+        for other in others {
+            assert!(store
+                .transition_volume("tenant-a", volume.id, publish(other))
+                .is_err());
+        }
+        let available = store
+            .transition_volume("tenant-a", volume.id, publish(key))
+            .unwrap();
+        for other in others {
+            assert!(store
+                .begin_volume_delete(
+                    "tenant-a",
+                    volume.id,
+                    VolumeStatus::Available,
+                    available.revision,
+                    other,
+                    now,
+                )
+                .is_err());
+        }
+        let deleting = store
+            .begin_volume_delete(
+                "tenant-a",
+                volume.id,
+                VolumeStatus::Available,
+                available.revision,
+                key,
+                now,
+            )
+            .unwrap();
+        for other in others {
+            assert!(matches!(
+                store.delete_volume_metadata("tenant-a", volume.id, deleting.revision, other),
+                Err(StoreError::Conflict(_))
+            ));
+        }
+        assert_eq!(store.get_volume("tenant-a", volume.id).unwrap(), deleting);
+        store
+            .delete_volume_metadata("tenant-a", volume.id, deleting.revision, key)
+            .unwrap();
+    }
+
+    /// `backing_key` is an added nullable column on volumes and attachments:
+    /// a key round-trips, a row written without one (as v0.2.0 writes it)
+    /// reads as legacy, reopening migrates nothing twice, and a value that
+    /// is not a canonical UUID fails the row instead of reading as legacy.
+    #[test]
+    fn volume_backing_keys_round_trip_and_fail_closed() {
+        let path = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/store-backing-keys-{}.db", Uuid::new_v4()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = Timestamp::now();
+        let volume = |backing_key: Option<Uuid>| VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: format!("disk-{}", Uuid::new_v4().simple()),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: Some("host-a".into()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            init_fingerprint: None,
+            backing_key,
+        };
+        let (keyed, legacy) = (volume(Some(Uuid::new_v4())), volume(None));
+        let vm = Uuid::new_v4();
+        let attachment = |volume: &VolumeRecord, device_index| VmVolumeAttachmentRecord {
+            vm_id: vm,
+            volume_id: volume.id,
+            device_index,
+            owner_key: "tenant-a".into(),
+            mode: VolumeAttachmentMode::ReadOnly,
+            volume_generation: 1,
+            created_at: now,
+            backing_key: volume.backing_key,
+        };
+        {
+            let store = Store::open(&path).unwrap();
+            store.insert_vm(&test_vm(vm, "tenant-a")).unwrap();
+            assert_eq!(store.insert_volume(&keyed).unwrap(), keyed);
+            assert_eq!(store.insert_volume(&legacy).unwrap(), legacy);
+            store
+                .bind_vm_volumes(&[attachment(&keyed, 0), attachment(&legacy, 1)], true)
+                .unwrap();
+        }
+        // Reopening runs the migration again over the same rows.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.get_volume("tenant-a", keyed.id).unwrap(), keyed);
+        assert_eq!(store.get_volume("tenant-a", legacy.id).unwrap(), legacy);
+        assert_eq!(
+            store.list_vm_volume_attachments("tenant-a", vm).unwrap(),
+            vec![attachment(&keyed, 0), attachment(&legacy, 1)]
+        );
+        let key = keyed.backing_key.unwrap();
+        for bad in [
+            "not-a-key".to_owned(),
+            key.to_string().to_uppercase(),
+            key.simple().to_string(),
+            String::new(),
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE volumes SET backing_key = ?1 WHERE id = ?2",
+                    params![bad, keyed.id.to_string()],
+                )
+                .unwrap();
+            assert!(store.get_volume("tenant-a", keyed.id).is_err(), "{bad:?}");
+            assert!(store.list_volumes("tenant-a").is_err(), "{bad:?}");
+            store
+                .conn
+                .execute(
+                    "UPDATE vm_volume_attachments SET backing_key = ?1 WHERE volume_id = ?2",
+                    params![bad, keyed.id.to_string()],
+                )
+                .unwrap();
+            assert!(
+                store.list_vm_volume_attachments("tenant-a", vm).is_err(),
+                "{bad:?}"
+            );
+        }
+        store
+            .conn
+            .execute(
+                "UPDATE volumes SET backing_key = 7 WHERE id = ?1",
+                params![keyed.id.to_string()],
+            )
+            .unwrap();
+        assert!(store.get_volume("tenant-a", keyed.id).is_err());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// `init_fingerprint` is an added nullable column: a database from
@@ -7575,6 +7916,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: init_fingerprint.map(str::to_owned),
+            backing_key: None,
         };
         let legacy = volume("legacy", None);
         {
@@ -7638,6 +7980,7 @@ mod tests {
                     status: VolumeStatus::Available,
                     last_error: None,
                     updated_at: now,
+                    expected_backing_key: None,
                 },
             )
             .unwrap();
@@ -7743,6 +8086,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let first_vm = Uuid::new_v4();
         let second_vm = Uuid::new_v4();
@@ -7758,6 +8102,7 @@ mod tests {
             mode: VolumeAttachmentMode::ReadWrite,
             volume_generation: 7,
             created_at: now,
+            backing_key: None,
         };
         let foreign_vm = Uuid::new_v4();
         store.insert_vm(&test_vm(foreign_vm, "tenant-b")).unwrap();
@@ -7771,12 +8116,16 @@ mod tests {
                 ..first.clone()
             };
             assert!(matches!(
-                store.bind_vm_volumes(&[binding]),
+                store.bind_vm_volumes(&[binding], true),
                 Err(StoreError::NotFound)
             ));
         }
-        store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
-        store.bind_vm_volumes(std::slice::from_ref(&first)).unwrap();
+        store
+            .bind_vm_volumes(std::slice::from_ref(&first), true)
+            .unwrap();
+        store
+            .bind_vm_volumes(std::slice::from_ref(&first), true)
+            .unwrap();
         // Granting the writer advanced the revision once; the replay did not.
         assert_eq!(store.get_volume("tenant-a", volume.id).unwrap().revision, 2);
         assert_eq!(
@@ -7798,19 +8147,20 @@ mod tests {
             mode: VolumeAttachmentMode::ReadOnly,
             volume_generation: 7,
             created_at: now,
+            backing_key: None,
         };
         assert!(matches!(
-            store.bind_vm_volumes(&[second]),
+            store.bind_vm_volumes(&[second], true),
             Err(StoreError::Conflict(_))
         ));
         assert!(matches!(
-            store.begin_volume_delete("tenant-a", volume.id, VolumeStatus::Available, 2, now),
+            store.begin_volume_delete("tenant-a", volume.id, VolumeStatus::Available, 2, None, now),
             Err(StoreError::Conflict(_))
         ));
 
         store.unbind_vm_volumes("tenant-a", first_vm).unwrap();
         let deleting = store
-            .begin_volume_delete("tenant-a", volume.id, VolumeStatus::Available, 2, now)
+            .begin_volume_delete("tenant-a", volume.id, VolumeStatus::Available, 2, None, now)
             .unwrap();
         assert_eq!(deleting.status, VolumeStatus::Deleting);
     }
@@ -7847,19 +8197,24 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         store.insert_volume(&volume).unwrap();
         for vm_id in [first_vm, second_vm] {
             store
-                .bind_vm_volumes(&[VmVolumeAttachmentRecord {
-                    vm_id,
-                    volume_id: volume.id,
-                    device_index: 0,
-                    owner_key: "tenant-a".into(),
-                    mode: VolumeAttachmentMode::ReadWrite,
-                    volume_generation: 3,
-                    created_at: now,
-                }])
+                .bind_vm_volumes(
+                    &[VmVolumeAttachmentRecord {
+                        vm_id,
+                        volume_id: volume.id,
+                        device_index: 0,
+                        owner_key: "tenant-a".into(),
+                        mode: VolumeAttachmentMode::ReadWrite,
+                        volume_generation: 3,
+                        created_at: now,
+                        backing_key: None,
+                    }],
+                    true,
+                )
                 .unwrap();
         }
         assert_eq!(

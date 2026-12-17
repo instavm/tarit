@@ -465,6 +465,8 @@ impl PostgresFleet {
              -- state existed refuse it.
              ALTER TABLE fleet_volumes ADD COLUMN IF NOT EXISTS copy_host_id TEXT;
              ALTER TABLE fleet_volumes ADD COLUMN IF NOT EXISTS init_fingerprint TEXT;
+             ALTER TABLE fleet_volumes ADD COLUMN IF NOT EXISTS backing_key UUID;
+             ALTER TABLE fleet_vm_volume_attachments ADD COLUMN IF NOT EXISTS backing_key UUID;
              ALTER TABLE fleet_volumes DROP CONSTRAINT IF EXISTS fleet_volumes_status_check;
              ALTER TABLE fleet_volumes ADD CONSTRAINT fleet_volumes_status_check
                CHECK (status IN ('creating','available','copying','deleting','error'));
@@ -2477,9 +2479,9 @@ impl PostgresFleet {
                    id, owner_key, name, provider, storage_class, size_bytes, status,
                    read_only_many, read_write_once, read_write_many, snapshots, clones,
                    host_id, region, zone, generation, revision, last_error, created_at, updated_at,
-                   init_fingerprint
+                   init_fingerprint, backing_key
                  ) VALUES (
-                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
+                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22
                  ) ON CONFLICT DO NOTHING",
                 &[
                     &volume.id,
@@ -2503,6 +2505,7 @@ impl PostgresFleet {
                     &volume.created_at,
                     &volume.updated_at,
                     &volume.init_fingerprint,
+                    &volume.backing_key,
                 ],
             )
             .await?;
@@ -2615,6 +2618,7 @@ impl PostgresFleet {
                      SET status = $5, revision = $6, last_error = $7, updated_at = $8,
                          copy_host_id = CASE WHEN $5 = 'copying' THEN $9::text ELSE NULL END
                      WHERE id = $1 AND owner_key = $2 AND status = $3 AND revision = $4
+                       AND backing_key IS NOT DISTINCT FROM $10
                      RETURNING {VOLUME_COLUMNS}"
                 ),
                 &[
@@ -2627,6 +2631,7 @@ impl PostgresFleet {
                     &transition.last_error,
                     &transition.updated_at,
                     &copy_host,
+                    &transition.expected_backing_key,
                 ],
             )
             .await?;
@@ -2647,13 +2652,14 @@ impl PostgresFleet {
         id: Uuid,
         expected_status: VolumeStatus,
         expected_revision: u64,
+        expected_backing_key: Option<Uuid>,
         updated_at: Timestamp,
     ) -> Result<VolumeRecord, FleetError> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         let row = tx
             .query_opt(
-                "SELECT status, revision FROM fleet_volumes
+                "SELECT status, revision, backing_key FROM fleet_volumes
                  WHERE id = $1 AND owner_key = $2 FOR UPDATE",
                 &[&id, &owner_key],
             )
@@ -2661,6 +2667,7 @@ impl PostgresFleet {
             .ok_or(FleetError::NotFound)?;
         if row.get::<_, String>(0) != expected_status.as_str()
             || row.get::<_, i64>(1) != u64_to_sql_i64(expected_revision)?
+            || row.try_get::<_, Option<Uuid>>(2)? != expected_backing_key
         {
             return Err(FleetError::Conflict("stale volume deletion claim".into()));
         }
@@ -2702,17 +2709,23 @@ impl PostgresFleet {
         owner_key: &str,
         id: Uuid,
         expected_revision: u64,
+        expected_backing_key: Option<Uuid>,
     ) -> Result<(), FleetError> {
         let client = self.pool.get().await?;
         let deleted = client
             .execute(
                 "DELETE FROM fleet_volumes v
                  WHERE v.id = $1 AND v.owner_key = $2 AND v.status = 'deleting'
-                   AND v.revision = $3
+                   AND v.revision = $3 AND v.backing_key IS NOT DISTINCT FROM $4
                    AND NOT EXISTS (
                      SELECT 1 FROM fleet_vm_volume_attachments a WHERE a.volume_id = v.id
                    )",
-                &[&id, &owner_key, &u64_to_sql_i64(expected_revision)?],
+                &[
+                    &id,
+                    &owner_key,
+                    &u64_to_sql_i64(expected_revision)?,
+                    &expected_backing_key,
+                ],
             )
             .await?;
         if deleted == 1 {
@@ -2774,13 +2787,14 @@ impl PostgresFleet {
             let volume = tx
                 .query_opt(
                     "SELECT owner_key, status, generation, read_only_many, read_write_once,
-                            read_write_many
+                            read_write_many, backing_key
                      FROM fleet_volumes WHERE id = $1 FOR UPDATE",
                     &[&attachment.volume_id],
                 )
                 .await?
                 .ok_or(FleetError::NotFound)?;
             if volume.get::<_, String>(0) != attachment.owner_key
+                || volume.try_get::<_, Option<Uuid>>(6)? != attachment.backing_key
                 || volume.get::<_, String>(1) != VolumeStatus::Available.as_str()
                 || volume.get::<_, i64>(2) != u64_to_sql_i64(attachment.volume_generation)?
                 || (attachment.mode == VolumeAttachmentMode::ReadOnly && !volume.get::<_, bool>(3))
@@ -2795,7 +2809,7 @@ impl PostgresFleet {
             }
             if let Some(existing) = tx
                 .query_opt(
-                    "SELECT device_index, owner_key, mode, volume_generation
+                    "SELECT device_index, owner_key, mode, volume_generation, backing_key
                      FROM fleet_vm_volume_attachments WHERE vm_id = $1 AND volume_id = $2",
                     &[&attachment.vm_id, &attachment.volume_id],
                 )
@@ -2805,6 +2819,7 @@ impl PostgresFleet {
                     || existing.get::<_, String>(1) != attachment.owner_key
                     || existing.get::<_, String>(2) != attachment.mode.as_str()
                     || existing.get::<_, i64>(3) != u64_to_sql_i64(attachment.volume_generation)?
+                    || existing.try_get::<_, Option<Uuid>>(4)? != attachment.backing_key
                 {
                     return Err(FleetError::Conflict(
                         "VM volume attachment replay changed immutable properties".into(),
@@ -2831,8 +2846,9 @@ impl PostgresFleet {
             }
             tx.execute(
                 "INSERT INTO fleet_vm_volume_attachments
-                 (vm_id, volume_id, device_index, owner_key, mode, volume_generation, created_at)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                 (vm_id, volume_id, device_index, owner_key, mode, volume_generation, created_at,
+                  backing_key)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
                 &[
                     &attachment.vm_id,
                     &attachment.volume_id,
@@ -2841,6 +2857,7 @@ impl PostgresFleet {
                     &attachment.mode.as_str(),
                     &u64_to_sql_i64(attachment.volume_generation)?,
                     &attachment.created_at,
+                    &attachment.backing_key,
                 ],
             )
             .await?;
@@ -2885,7 +2902,7 @@ impl PostgresFleet {
         let rows = client
             .query(
                 "SELECT vm_id, volume_id, device_index, owner_key, mode,
-                        volume_generation, created_at
+                        volume_generation, created_at, backing_key
                  FROM fleet_vm_volume_attachments
                  WHERE vm_id = $1 AND owner_key = $2
                  ORDER BY device_index",
@@ -2911,6 +2928,7 @@ impl PostgresFleet {
                     mode,
                     volume_generation: generation,
                     created_at: row.get(6),
+                    backing_key: row.try_get(7)?,
                 })
             })
             .collect()
@@ -4133,7 +4151,7 @@ CREATE INDEX IF NOT EXISTS fleet_executions_finished_updated
 const VOLUME_COLUMNS: &str = "id, owner_key, name, provider, storage_class, size_bytes, status,
   read_only_many, read_write_once, read_write_many, snapshots, clones,
   host_id, region, zone, generation, revision, last_error, created_at, updated_at,
-  init_fingerprint";
+  init_fingerprint, backing_key";
 
 fn row_to_volume(row: &tokio_postgres::Row) -> Result<VolumeRecord, FleetError> {
     let storage_class: String = row.get(4);
@@ -4168,6 +4186,7 @@ fn row_to_volume(row: &tokio_postgres::Row) -> Result<VolumeRecord, FleetError> 
         created_at: row.get(18),
         updated_at: row.get(19),
         init_fingerprint: row.get(20),
+        backing_key: row.try_get(21)?,
     })
 }
 
@@ -5268,6 +5287,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         }
     }
 
@@ -5834,6 +5854,7 @@ mod tests {
                     status: VolumeStatus::Copying,
                     last_error: None,
                     updated_at: Timestamp::now(),
+                    expected_backing_key: None,
                 },
                 Some(&host),
             )
@@ -5854,6 +5875,7 @@ mod tests {
                     status: VolumeStatus::Copying,
                     last_error: None,
                     updated_at: Timestamp::now(),
+                    expected_backing_key: None,
                 },
             )
             .await
@@ -5865,6 +5887,184 @@ mod tests {
         assert_eq!(released.status, VolumeStatus::Available);
         assert!(released.revision > copying.revision);
         Ok(())
+    }
+
+    /// `backing_key` is an added nullable column on volumes and attachments:
+    /// a key round-trips through both, a row written without one reads as
+    /// legacy, and connecting again migrates nothing twice. The column is a
+    /// UUID, so PostgreSQL itself refuses anything else.
+    #[tokio::test]
+    async fn fleet_volume_backing_keys_round_trip() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL backing key test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let suffix = Uuid::new_v4();
+        let (owner, host) = (format!("key-owner-{suffix}"), format!("key-host-{suffix}"));
+        let microseconds = |mut volume: VolumeRecord| {
+            volume.created_at = volume.created_at.to_microsecond_precision();
+            volume.updated_at = volume.updated_at.to_microsecond_precision();
+            volume.status = VolumeStatus::Available;
+            volume
+        };
+        let keyed = microseconds(VolumeRecord {
+            backing_key: Some(Uuid::new_v4()),
+            ..test_volume(&owner, &host, Uuid::new_v4())
+        });
+        let legacy = microseconds(test_volume(&owner, &host, Uuid::new_v4()));
+        let vm = test_vm(Uuid::new_v4(), &host, &owner);
+        let now = Timestamp::now().to_microsecond_precision();
+        let attachment = |volume: &VolumeRecord, device_index| VmVolumeAttachmentRecord {
+            vm_id: vm.id,
+            volume_id: volume.id,
+            device_index,
+            owner_key: owner.clone(),
+            mode: VolumeAttachmentMode::ReadOnly,
+            volume_generation: 1,
+            created_at: now,
+            backing_key: volume.backing_key,
+        };
+        let attachments = vec![attachment(&keyed, 0), attachment(&legacy, 1)];
+        let result = async {
+            assert_eq!(fleet.insert_volume(&keyed).await?, keyed);
+            assert_eq!(fleet.insert_volume(&legacy).await?, legacy);
+            fleet.upsert_vm(&vm).await?;
+            // An attachment naming another incarnation is refused.
+            let wrong = [
+                VmVolumeAttachmentRecord {
+                    backing_key: None,
+                    ..attachment(&keyed, 0)
+                },
+                VmVolumeAttachmentRecord {
+                    backing_key: Some(Uuid::new_v4()),
+                    ..attachment(&legacy, 1)
+                },
+            ];
+            for attachment in wrong {
+                assert!(fleet.bind_vm_volumes(&[attachment]).await.is_err());
+            }
+            fleet.bind_vm_volumes(&attachments).await?;
+            let again = PostgresFleet::connect(&database_url).await?;
+            assert_eq!(again.get_volume(&owner, keyed.id).await?, keyed);
+            assert_eq!(again.get_volume(&owner, legacy.id).await?, legacy);
+            assert_eq!(
+                again.list_vm_volume_attachments(&owner, vm.id).await?,
+                attachments
+            );
+            // A replay matches the attachment only if it names the same
+            // incarnation the attachment recorded.
+            let replaced = Some(Uuid::new_v4());
+            fleet
+                .pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE fleet_volumes SET backing_key = $1 WHERE id = $2",
+                    &[&replaced, &keyed.id],
+                )
+                .await?;
+            let replay = VmVolumeAttachmentRecord {
+                backing_key: replaced,
+                ..attachment(&keyed, 0)
+            };
+            assert!(matches!(
+                fleet.bind_vm_volumes(&[replay]).await,
+                Err(FleetError::Conflict(_))
+            ));
+            Ok::<_, FleetError>(())
+        }
+        .await;
+        let _ = fleet.unbind_vm_volumes(&owner, vm.id).await;
+        let _ = fleet.delete_vm(&vm).await;
+        let client = fleet.pool.get().await?;
+        client
+            .execute("DELETE FROM fleet_volumes WHERE owner_key = $1", &[&owner])
+            .await?;
+        result
+    }
+
+    /// Every change to a fleet volume row names the incarnation it expects:
+    /// a row with another key, or with none, is not changed.
+    #[tokio::test]
+    async fn fleet_volume_changes_require_the_expected_incarnation() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL incarnation test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let suffix = Uuid::new_v4();
+        let owner = format!("incarnation-owner-{suffix}");
+        let key = Some(Uuid::new_v4());
+        let volume = VolumeRecord {
+            status: VolumeStatus::Creating,
+            backing_key: key,
+            ..test_volume(&owner, &format!("incarnation-host-{suffix}"), suffix)
+        };
+        let now = Timestamp::now();
+        let publish = |expected_backing_key| VolumeTransition {
+            expected_status: VolumeStatus::Creating,
+            expected_revision: volume.revision,
+            expected_backing_key,
+            status: VolumeStatus::Available,
+            last_error: None,
+            updated_at: now,
+        };
+        let others = [None, Some(Uuid::new_v4())];
+        let result = async {
+            fleet.insert_volume(&volume).await?;
+            for other in others {
+                assert!(fleet
+                    .transition_volume(&owner, volume.id, publish(other))
+                    .await
+                    .is_err());
+            }
+            let available = fleet
+                .transition_volume(&owner, volume.id, publish(key))
+                .await?;
+            for other in others {
+                assert!(fleet
+                    .begin_volume_delete(
+                        &owner,
+                        volume.id,
+                        VolumeStatus::Available,
+                        available.revision,
+                        other,
+                        now,
+                    )
+                    .await
+                    .is_err());
+            }
+            let deleting = fleet
+                .begin_volume_delete(
+                    &owner,
+                    volume.id,
+                    VolumeStatus::Available,
+                    available.revision,
+                    key,
+                    now,
+                )
+                .await?;
+            for other in others {
+                assert!(matches!(
+                    fleet
+                        .delete_volume_metadata(&owner, volume.id, deleting.revision, other)
+                        .await,
+                    Err(FleetError::Conflict(_))
+                ));
+            }
+            fleet
+                .delete_volume_metadata(&owner, volume.id, deleting.revision, key)
+                .await
+        }
+        .await;
+        let client = fleet.pool.get().await?;
+        client
+            .execute("DELETE FROM fleet_volumes WHERE owner_key = $1", &[&owner])
+            .await?;
+        result
     }
 
     /// `init_fingerprint` is an added nullable column: a v0.2.0 table
@@ -6016,6 +6216,7 @@ mod tests {
                         status: VolumeStatus::Available,
                         last_error: None,
                         updated_at: Timestamp::now(),
+                        expected_backing_key: None,
                     },
                 )
                 .await?;
@@ -6179,6 +6380,7 @@ mod tests {
                         status: VolumeStatus::Available,
                         last_error: None,
                         updated_at: Timestamp::now(),
+                        expected_backing_key: None,
                     },
                 )
                 .await?;
@@ -6195,6 +6397,7 @@ mod tests {
                             status: VolumeStatus::Error,
                             last_error: Some("stale"),
                             updated_at: Timestamp::now(),
+                            expected_backing_key: None,
                         },
                     )
                     .await,
@@ -6214,6 +6417,7 @@ mod tests {
                 mode: VolumeAttachmentMode::ReadWrite,
                 volume_generation: 1,
                 created_at: Timestamp::now(),
+                backing_key: None,
             };
             let forward = [
                 rwx_attachment(vm_b.id, rwx_a.id, 0),
@@ -6243,6 +6447,7 @@ mod tests {
                 mode,
                 volume_generation: 1,
                 created_at: Timestamp::now(),
+                backing_key: None,
             };
             let writer = attachment(vm_a.id, 0, VolumeAttachmentMode::ReadWrite);
             fleet.bind_vm_volumes(std::slice::from_ref(&writer)).await?;
@@ -6271,6 +6476,7 @@ mod tests {
                         volume.id,
                         VolumeStatus::Available,
                         3,
+                        None,
                         Timestamp::now()
                     )
                     .await,
@@ -6295,12 +6501,15 @@ mod tests {
                     volume.id,
                     VolumeStatus::Available,
                     3,
+                    None,
                     Timestamp::now(),
                 )
                 .await?;
             assert_eq!(deleting.status, VolumeStatus::Deleting);
             assert_eq!(deleting.revision, 4);
-            fleet.delete_volume_metadata(&owner, volume.id, 4).await?;
+            fleet
+                .delete_volume_metadata(&owner, volume.id, 4, None)
+                .await?;
             assert!(matches!(
                 fleet.get_volume(&owner, volume.id).await,
                 Err(FleetError::NotFound)

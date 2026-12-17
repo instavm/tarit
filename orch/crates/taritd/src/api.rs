@@ -225,6 +225,16 @@ pub(crate) enum LifecyclePause {
     Fleet,
     SQLite,
     Cache,
+    VolumeCopy,
+    VolumeCopyCheck,
+    /// A create past its existence read, before it records the disk.
+    VolumeRecord,
+    /// A create past every check, before the provider writes the disk.
+    VolumeInit,
+    /// A delete past the provider, before it removes the records.
+    VolumeDelete,
+    /// A rollback that has released both disks, before its final read.
+    VolumeRollbackRead,
 }
 
 #[cfg(test)]
@@ -1639,10 +1649,14 @@ async fn read_volume(state: &AppState, owner: &str, id: Uuid) -> Result<VolumeRe
     Ok(found)
 }
 
+/// On a single node `key` is the incarnation the request holds, and a row
+/// with another key is not this disk. On a fleet worker the row is the
+/// node's copy, transitioned as it is.
 fn local_store_transition(
     state: &AppState,
     owner: &str,
     id: Uuid,
+    key: Option<Uuid>,
     from: VolumeStatus,
     to: VolumeStatus,
 ) -> Result<bool, OrchError> {
@@ -1653,7 +1667,7 @@ fn local_store_transition(
     let Ok(current) = store.get_volume(owner, id) else {
         return Ok(false);
     };
-    if current.status != from {
+    if current.status != from || (state.fleet.is_none() && current.backing_key != key) {
         return Ok(false);
     }
     store
@@ -1663,6 +1677,7 @@ fn local_store_transition(
             VolumeTransition {
                 expected_status: from,
                 expected_revision: current.revision,
+                expected_backing_key: current.backing_key,
                 status: to,
                 last_error: None,
                 updated_at: Timestamp::now(),
@@ -1673,8 +1688,14 @@ fn local_store_transition(
 }
 
 /// Mark a copy's source `copying`, in the fleet first when there is one.
-/// Refused unless the source is `available`.
-async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
+/// Refused unless the source is `available` and still the incarnation `key`
+/// the request read.
+async fn reserve_copy_source(
+    state: &AppState,
+    owner: &str,
+    id: Uuid,
+    key: Option<Uuid>,
+) -> Result<(), OrchError> {
     let busy = || {
         OrchError::Conflict(format!(
             "volume {id} is attached or being copied; try again later"
@@ -1684,7 +1705,7 @@ async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
         let current = crate::cluster::fleet_lookup("fleet get_volume", fleet.get_volume(owner, id))
             .await?
             .map_err(volume_fleet_err)?;
-        if current.status != VolumeStatus::Available {
+        if current.status != VolumeStatus::Available || current.backing_key != key {
             return Err(busy());
         }
         fleet
@@ -1694,6 +1715,7 @@ async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
                 VolumeTransition {
                     expected_status: VolumeStatus::Available,
                     expected_revision: current.revision,
+                    expected_backing_key: key,
                     status: VolumeStatus::Copying,
                     last_error: None,
                     updated_at: Timestamp::now(),
@@ -1711,6 +1733,7 @@ async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
             state,
             owner,
             id,
+            key,
             VolumeStatus::Available,
             VolumeStatus::Copying,
         )?;
@@ -1720,6 +1743,7 @@ async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
         state,
         owner,
         id,
+        key,
         VolumeStatus::Available,
         VolumeStatus::Copying,
     )? {
@@ -1728,11 +1752,19 @@ async fn reserve_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
     Ok(())
 }
 
-async fn release_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<(), OrchError> {
+/// Give back a source `reserve_copy_source` took; another incarnation of
+/// the id is left alone.
+async fn release_copy_source(
+    state: &AppState,
+    owner: &str,
+    id: Uuid,
+    key: Option<Uuid>,
+) -> Result<(), OrchError> {
     local_store_transition(
         state,
         owner,
         id,
+        key,
         VolumeStatus::Copying,
         VolumeStatus::Available,
     )?;
@@ -1740,7 +1772,7 @@ async fn release_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
         let current = crate::cluster::fleet_lookup("fleet get_volume", fleet.get_volume(owner, id))
             .await?
             .map_err(volume_fleet_err)?;
-        if current.status == VolumeStatus::Copying {
+        if current.status == VolumeStatus::Copying && current.backing_key == key {
             fleet
                 .transition_volume(
                     owner,
@@ -1748,6 +1780,7 @@ async fn release_copy_source(state: &AppState, owner: &str, id: Uuid) -> Result<
                     VolumeTransition {
                         expected_status: VolumeStatus::Copying,
                         expected_revision: current.revision,
+                        expected_backing_key: key,
                         status: VolumeStatus::Available,
                         last_error: None,
                         updated_at: Timestamp::now(),
@@ -1786,6 +1819,55 @@ pub(crate) async fn release_unfinished_copies(state: &AppState) {
             )
         }
         _ => tracing::warn!("volumes left copying by a stopped taritd could not be released"),
+    }
+}
+
+/// Refuse when the volume row is definitely no longer `recorded`: missing
+/// answers as a transition of a missing row does, any other change as a
+/// stale transition. A store that cannot answer leaves the request to
+/// today's path.
+async fn ensure_same_volume_row(
+    state: &AppState,
+    owner: &str,
+    recorded: &VolumeRecord,
+) -> Result<(), OrchError> {
+    let current = match &state.fleet {
+        Some(fleet) => match cluster::fleet_lookup_within(
+            Duration::from_secs(1),
+            "fleet get_volume",
+            fleet.get_volume(owner, recorded.id),
+        )
+        .await
+        {
+            Ok(Ok(row)) => row,
+            Ok(Err(tarit_fleet::FleetError::NotFound)) => {
+                return Err(volume_fleet_err(tarit_fleet::FleetError::NotFound))
+            }
+            _ => return Ok(()),
+        },
+        None => match state
+            .store
+            .lock()
+            .map(|store| store.get_volume(owner, recorded.id))
+        {
+            Ok(Ok(row)) => row,
+            Ok(Err(tarit_store::StoreError::NotFound)) => {
+                return Err(store_err(tarit_store::StoreError::NotFound))
+            }
+            _ => return Ok(()),
+        },
+    };
+    // PostgreSQL keeps microseconds; the recorded row may carry more.
+    let same = current.status == recorded.status
+        && current.revision == recorded.revision
+        && current.created_at.to_microsecond_precision()
+            == recorded.created_at.to_microsecond_precision()
+        && current.init_fingerprint == recorded.init_fingerprint
+        && current.backing_key == recorded.backing_key;
+    if same {
+        Ok(())
+    } else {
+        Err(OrchError::Conflict("stale volume transition".into()))
     }
 }
 
@@ -1871,10 +1953,11 @@ async fn checkpoint_disk_gate(
             .list_vm_volume_attachments(owner, vm_id)
             .map_err(store_err)?
     };
-    if !attachments
-        .iter()
-        .any(|a| a.volume_id == source.id && a.volume_generation == source.generation)
-    {
+    if !attachments.iter().any(|a| {
+        a.volume_id == source.id
+            && a.volume_generation == source.generation
+            && a.backing_key == source.backing_key
+    }) {
         return Err(OrchError::Conflict(
             "source disk is not attached to the paused VM".into(),
         ));
@@ -2081,6 +2164,7 @@ pub(crate) async fn create_volume(
         None
     };
     let mut checkpoint_gate = None;
+    let mut source_name = None;
     let id = request.id.unwrap_or_else(Uuid::new_v4);
     // The source's own row would answer as an already finished copy.
     if request.source_volume_id == Some(id) {
@@ -2131,10 +2215,12 @@ pub(crate) async fn create_volume(
                     .into());
                 }
             }
+            source_name = Some(crate::volume_provider::backing_name(&source));
             Some(source_id)
         }
         None => None,
     };
+    let source_key = source_name.and_then(|name| name.key);
     let size_bytes =
         size.ok_or_else(|| OrchError::BadRequest("a blank volume needs size_bytes".into()))?;
     if !(MIN_BLOCK_VOLUME_BYTES..=max_size_bytes).contains(&size_bytes) {
@@ -2176,85 +2262,191 @@ pub(crate) async fn create_volume(
         created_at: now,
         updated_at: now,
         init_fingerprint,
+        // A new disk never starts from an existing file: its storage has a
+        // name no earlier disk had.
+        backing_key: Some(Uuid::new_v4()),
     };
-    let (fleet_persisted, existed) = if let Some(fleet) = &state.fleet {
-        // Only a missing row means the volume is new; a store that cannot be
-        // read must not turn into "absent".
-        let existed =
+    // Only a missing row means the volume is new; a store that cannot be
+    // read must not turn into "absent".
+    let fleet_existed = match &state.fleet {
+        Some(fleet) => Some(
             match cluster::fleet_lookup("fleet get_volume", fleet.get_volume(&identity.tenant, id))
                 .await?
             {
                 Ok(_) => true,
                 Err(tarit_fleet::FleetError::NotFound) => false,
                 Err(error) => return Err(volume_fleet_err(error).into()),
+            },
+        ),
+        None => None,
+    };
+    // A copy into a disk that does not exist yet takes its source before
+    // recording the disk, so a copy that loses the source records nothing.
+    // Until the source is released below, every failure releases it.
+    let reserved = source.filter(|_| {
+        checkpoint_gate.is_none()
+            && fleet_existed.map_or_else(
+                || {
+                    state.store.lock().is_ok_and(|store| {
+                        matches!(
+                            store.get_volume(&identity.tenant, id),
+                            Err(tarit_store::StoreError::NotFound)
+                        )
+                    })
+                },
+                |existed| !existed,
+            )
+    });
+    if let Some(source) = reserved {
+        reserve_copy_source(&state, &identity.tenant, source, source_key).await?;
+    }
+    #[cfg(test)]
+    ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeRecord).await;
+    // A copy whose source is not held joins a disk it saw; it never records
+    // one, since nothing would stop its source changing under it.
+    let joins_only = source.is_some() && checkpoint_gate.is_none() && reserved.is_none();
+    let vanished = || OrchError::Conflict(format!("volume {id} changed during the copy"));
+    let recorded = async {
+        if let Some(source) = reserved {
+            ensure_unattached(&state, &identity.tenant, source).await?;
+        }
+        let fleet_persisted = if let Some(fleet) = &state.fleet {
+            let persisted = if joins_only {
+                let row = cluster::fleet_lookup(
+                    "fleet get_volume",
+                    fleet.get_volume(&identity.tenant, id),
+                )
+                .await?
+                .map_err(|error| match error {
+                    tarit_fleet::FleetError::NotFound => vanished(),
+                    error => volume_fleet_err(error),
+                })?;
+                if !tarit_store::same_immutable_volume(&row, &desired) {
+                    return Err(OrchError::Conflict(
+                        "volume id or name already exists with different immutable properties"
+                            .into(),
+                    ));
+                }
+                row
+            } else {
+                cluster::fleet_lookup("fleet insert_volume", fleet.insert_volume(&desired))
+                    .await?
+                    .map_err(volume_fleet_err)?
             };
-        let persisted = cluster::fleet_lookup("fleet insert_volume", fleet.insert_volume(&desired))
-            .await?
-            .map_err(volume_fleet_err)?;
-        ensure_same_volume_init(&persisted, desired.init_fingerprint.as_deref())?;
-        (Some(persisted), existed)
-    } else {
-        (None, false)
-    };
-    // The node's copy records what the fleet row records.
-    let local_desired = VolumeRecord {
-        init_fingerprint: fleet_persisted
-            .as_ref()
-            .map_or(desired.init_fingerprint.clone(), |row| {
-                row.init_fingerprint.clone()
-            }),
-        ..desired.clone()
-    };
-    let (local_persisted, local_existed) = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| OrchError::Internal("store lock".into()))?;
-        let existed = store.get_volume(&identity.tenant, id).is_ok();
-        let persisted = store.insert_volume(&local_desired).map_err(store_err)?;
-        (persisted, existed)
-    };
-    if state.fleet.is_none() {
-        ensure_same_volume_init(&local_persisted, desired.init_fingerprint.as_deref())?;
+            ensure_same_volume_init(&persisted, desired.init_fingerprint.as_deref())?;
+            Some(persisted)
+        } else {
+            None
+        };
+        // The node's copy records what the fleet row records.
+        let local_desired = match &fleet_persisted {
+            Some(row) => VolumeRecord {
+                init_fingerprint: row.init_fingerprint.clone(),
+                backing_key: row.backing_key,
+                ..desired.clone()
+            },
+            None => desired.clone(),
+        };
+        let (local_persisted, local_existed) = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| OrchError::Internal("store lock".into()))?;
+            let existed = store.get_volume(&identity.tenant, id).is_ok();
+            if joins_only && !existed && state.fleet.is_none() {
+                return Err(vanished());
+            }
+            let persisted = store.insert_volume(&local_desired).map_err(store_err)?;
+            (persisted, existed)
+        };
+        if state.fleet.is_none() {
+            ensure_same_volume_init(&local_persisted, desired.init_fingerprint.as_deref())?;
+        }
+        let persisted = fleet_persisted.unwrap_or_else(|| local_persisted.clone());
+        if matches!(
+            persisted.status,
+            VolumeStatus::Copying | VolumeStatus::Deleting
+        ) {
+            return Err(OrchError::Conflict(format!("volume {id} is busy")));
+        }
+        Ok((persisted, local_persisted, local_existed))
     }
-    let persisted = fleet_persisted.unwrap_or_else(|| local_persisted.clone());
-    let existed = if state.fleet.is_some() {
-        existed
-    } else {
-        local_existed
+    .await;
+    let (persisted, local_persisted, local_existed) = match recorded {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            if let Some(source) = reserved {
+                if let Err(error) =
+                    release_copy_source(&state, &identity.tenant, source, source_key).await
+                {
+                    tracing::error!(volume = %source, %error, "volume copy source was not released; a restart releases it");
+                }
+            }
+            return Err(error.into());
+        }
     };
-    if matches!(
-        persisted.status,
-        VolumeStatus::Copying | VolumeStatus::Deleting
-    ) {
-        return Err(OrchError::Conflict(format!("volume {id} is busy")).into());
-    }
+    let existed = fleet_existed.unwrap_or(local_existed);
     let replay = persisted.status == VolumeStatus::Available;
     let size_bytes = persisted.size_bytes;
     // While copying, the source is `copying`: it cannot be attached, so no VM
     // writes to it, and a second copy of it waits for this one to end.
     let detached = source.filter(|_| !replay && checkpoint_gate.is_none());
+    match (reserved, detached) {
+        // The disk was finished by another request meanwhile: a replay.
+        (Some(source), None) => {
+            release_copy_source(&state, &identity.tenant, source, source_key).await?
+        }
+        (None, Some(source)) => {
+            #[cfg(test)]
+            ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeCopy).await;
+            reserve_copy_source(&state, &identity.tenant, source, source_key).await?;
+            if let Err(error) = ensure_unattached(&state, &identity.tenant, source).await {
+                release_copy_source(&state, &identity.tenant, source, source_key).await?;
+                return Err(error.into());
+            }
+        }
+        _ => {}
+    }
+    // Just before copying, check that the disk is still the one this request
+    // recorded or found: a disk deleted or recorded again since is left alone.
+    // This is a check at one moment, not a lock; the disk can still change
+    // after it.
     if let Some(source) = detached {
-        reserve_copy_source(&state, &identity.tenant, source).await?;
-        if let Err(error) = ensure_unattached(&state, &identity.tenant, source).await {
-            release_copy_source(&state, &identity.tenant, source).await?;
+        #[cfg(test)]
+        ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeCopyCheck).await;
+        if let Err(error) = ensure_same_volume_row(&state, &identity.tenant, &persisted).await {
+            if let Err(release) =
+                release_copy_source(&state, &identity.tenant, source, source_key).await
+            {
+                tracing::error!(volume = %source, error = %release, "volume copy source was not released; a restart releases it");
+            }
             return Err(error.into());
         }
     }
+    #[cfg(test)]
+    ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeInit).await;
+    // The disk this request recorded or joined, never one read later.
+    let target = crate::volume_provider::backing_name(&persisted);
+    // A disk an earlier release left unfinished has no storage of its own
+    // to finish; it is marked failed below and its storage is not touched.
+    let legacy_unfinished = !replay && target.key.is_none();
     let provider_result = tokio::task::spawn_blocking(move || {
         // A retry must never replace a missing published disk with blank
         // storage, or seed it again from a potentially changed source.
         if replay {
-            return provider.backing_metadata(id, size_bytes).map(|_| ());
+            return provider.backing_metadata(target, size_bytes).map(|_| ());
         }
-        match source {
+        if legacy_unfinished {
+            return Err(VolumeError::Busy);
+        }
+        match source_name {
             Some(source) if checkpoint_gate.is_some() => {
-                provider.checkpoint_volume(source, id, size_bytes)
+                provider.checkpoint_volume(source, target, size_bytes)
             }
-            Some(source) => provider.clone_volume(source, id, size_bytes),
+            Some(source) => provider.clone_volume(source, target, size_bytes),
             None => match image {
-                Some(file) => provider.import_image(&file, id, size_bytes),
-                None => provider.create(id, size_bytes),
+                Some(file) => provider.import_image(&file, target, size_bytes),
+                None => provider.create(target, size_bytes),
             },
         }
         .map(|_| ())
@@ -2262,7 +2454,8 @@ pub(crate) async fn create_volume(
     .await
     .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")));
     if let Some(source) = detached {
-        if let Err(error) = release_copy_source(&state, &identity.tenant, source).await {
+        if let Err(error) = release_copy_source(&state, &identity.tenant, source, source_key).await
+        {
             tracing::error!(volume = %source, %error, "volume copy source was not released; a restart releases it");
         }
     }
@@ -2280,6 +2473,7 @@ pub(crate) async fn create_volume(
                         VolumeTransition {
                             expected_status: persisted.status,
                             expected_revision: persisted.revision,
+                            expected_backing_key: persisted.backing_key,
                             status: VolumeStatus::Available,
                             last_error: None,
                             updated_at: Timestamp::now(),
@@ -2299,6 +2493,7 @@ pub(crate) async fn create_volume(
                         VolumeTransition {
                             expected_status: persisted.status,
                             expected_revision: persisted.revision,
+                            expected_backing_key: persisted.backing_key,
                             status: VolumeStatus::Available,
                             last_error: None,
                             updated_at: Timestamp::now(),
@@ -2317,6 +2512,7 @@ pub(crate) async fn create_volume(
                         VolumeTransition {
                             expected_status: local_persisted.status,
                             expected_revision: local_persisted.revision,
+                            expected_backing_key: local_persisted.backing_key,
                             status: VolumeStatus::Available,
                             last_error: None,
                             updated_at: Timestamp::now(),
@@ -2331,7 +2527,14 @@ pub(crate) async fn create_volume(
         }
         Err(error) if replay => return Err(volume_provider_error(id, error).into()),
         Err(error) => {
-            let safe_error = error.to_string();
+            let safe_error = if legacy_unfinished {
+                format!(
+                    "volume {id} was left unfinished by an earlier release; \
+                     delete it and create it again"
+                )
+            } else {
+                error.to_string()
+            };
             if persisted.status != VolumeStatus::Error {
                 if let Some(fleet) = &state.fleet {
                     let transition = cluster::fleet_lookup(
@@ -2342,6 +2545,7 @@ pub(crate) async fn create_volume(
                             VolumeTransition {
                                 expected_status: persisted.status,
                                 expected_revision: persisted.revision,
+                                expected_backing_key: persisted.backing_key,
                                 status: VolumeStatus::Error,
                                 last_error: Some(&safe_error),
                                 updated_at: Timestamp::now(),
@@ -2363,8 +2567,9 @@ pub(crate) async fn create_volume(
                         &identity.tenant,
                         id,
                         VolumeTransition {
-                            expected_status: persisted.status,
-                            expected_revision: persisted.revision,
+                            expected_status: local_persisted.status,
+                            expected_revision: local_persisted.revision,
+                            expected_backing_key: local_persisted.backing_key,
                             status: VolumeStatus::Error,
                             last_error: Some(&safe_error),
                             updated_at: Timestamp::now(),
@@ -2374,6 +2579,9 @@ pub(crate) async fn create_volume(
                     tracing::error!(volume_id = %id, %transition_error,
                         "failed to persist volume provider error");
                 }
+            }
+            if legacy_unfinished {
+                return Err(OrchError::Conflict(safe_error).into());
             }
             return Err(volume_provider_error(id, error).into());
         }
@@ -2513,10 +2721,10 @@ pub(crate) async fn rollback_volume(
     }
     ensure_revision_tracks_writes(&state, &target).await?;
     let provider = crate::volume_provider::open(&state.config, &target.provider)?;
-    reserve_copy_source(&state, owner, id).await?;
+    reserve_copy_source(&state, owner, id, target.backing_key).await?;
     let mut held_source = false;
     let result = async {
-        reserve_copy_source(&state, owner, source.id).await?;
+        reserve_copy_source(&state, owner, source.id, source.backing_key).await?;
         held_source = true;
         // Recheck under both reservations. An attachment may have arrived
         // between the initial lookup and the transition to copying.
@@ -2525,22 +2733,27 @@ pub(crate) async fn rollback_volume(
             let claimed = read_volume(&state, owner, disk.id).await?;
             if claimed.status != VolumeStatus::Copying
                 || disk.revision.checked_add(1) != Some(claimed.revision)
+                || claimed.backing_key != disk.backing_key
             {
                 return Err(OrchError::Conflict("volume changed during rollback".into()));
             }
         }
-        tokio::task::spawn_blocking(move || provider.rollback(source.id, id, target.size_bytes))
+        let (from, to) = (
+            crate::volume_provider::backing_name(&source),
+            crate::volume_provider::backing_name(&target),
+        );
+        tokio::task::spawn_blocking(move || provider.rollback(from, to, target.size_bytes))
             .await
             .map_err(|e| OrchError::Internal(format!("rollback worker: {e}")))?
             .map_err(|e| volume_provider_error(id, e))
     }
     .await;
     let released = if held_source {
-        release_copy_source(&state, owner, source.id).await
+        release_copy_source(&state, owner, source.id, source.backing_key).await
     } else {
         Ok(())
     };
-    let target_released = release_copy_source(&state, owner, id).await;
+    let target_released = release_copy_source(&state, owner, id, target.backing_key).await;
     result?;
     released?;
     target_released?;
@@ -2554,7 +2767,15 @@ pub(crate) async fn rollback_volume(
         audit_outcome::OK,
         Some(format!("volume_id={id};source_volume_id={}", source.id)),
     );
-    Ok(Json(public_volume(read_volume(&state, owner, id).await?)))
+    #[cfg(test)]
+    ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeRollbackRead).await;
+    // Answer only with the disk that was rolled back, not one recorded
+    // again under its id since.
+    let current = read_volume(&state, owner, id).await?;
+    if current.backing_key != target.backing_key {
+        return Err(OrchError::Conflict(format!("volume {id} changed during rollback")).into());
+    }
+    Ok(Json(public_volume(current)))
 }
 
 async fn list_volumes(
@@ -2667,9 +2888,14 @@ pub(crate) async fn delete_volume_local(
         ))
         .into());
     }
+    // A disk an earlier release left creating has no request finishing it.
+    let abandoned = current.status == VolumeStatus::Creating && current.backing_key.is_none();
     let deleting = match current.status {
         VolumeStatus::Deleting => current,
-        VolumeStatus::Available | VolumeStatus::Error => {
+        VolumeStatus::Creating if !abandoned => {
+            return Err(OrchError::Conflict(format!("volume {id} is creating")).into())
+        }
+        VolumeStatus::Available | VolumeStatus::Error | VolumeStatus::Creating => {
             if let Some(fleet) = &state.fleet {
                 fleet
                     .begin_volume_delete(
@@ -2677,6 +2903,7 @@ pub(crate) async fn delete_volume_local(
                         id,
                         current.status,
                         current.revision,
+                        current.backing_key,
                         Timestamp::now(),
                     )
                     .await
@@ -2691,13 +2918,11 @@ pub(crate) async fn delete_volume_local(
                         id,
                         current.status,
                         current.revision,
+                        current.backing_key,
                         Timestamp::now(),
                     )
                     .map_err(store_err)?
             }
-        }
-        VolumeStatus::Creating => {
-            return Err(OrchError::Conflict(format!("volume {id} is creating")).into())
         }
         VolumeStatus::Copying => {
             return Err(OrchError::Conflict(format!(
@@ -2706,7 +2931,9 @@ pub(crate) async fn delete_volume_local(
             .into())
         }
     };
-    if state.fleet.is_some() {
+    // The node's own row for the disk this request claimed: later steps
+    // act on it, not on whatever row holds the id by then.
+    let local_deleting = if state.fleet.is_some() {
         let local = {
             let store = state
                 .store
@@ -2720,7 +2947,9 @@ pub(crate) async fn delete_volume_local(
                 Err(error) => return Err(store_err(error).into()),
             }
         };
-        if local.status != VolumeStatus::Deleting {
+        if local.status == VolumeStatus::Deleting {
+            local
+        } else {
             state
                 .store
                 .lock()
@@ -2730,13 +2959,17 @@ pub(crate) async fn delete_volume_local(
                     id,
                     local.status,
                     local.revision,
+                    local.backing_key,
                     Timestamp::now(),
                 )
-                .map_err(store_err)?;
+                .map_err(store_err)?
         }
-    }
+    } else {
+        deleting.clone()
+    };
     let provider = crate::volume_provider::open(&state.config, &deleting.provider)?;
-    let provider_result = tokio::task::spawn_blocking(move || provider.delete(id))
+    let name = crate::volume_provider::backing_name(&deleting);
+    let provider_result = tokio::task::spawn_blocking(move || provider.delete(name))
         .await
         .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")))?;
     if let Err(error) = provider_result {
@@ -2750,6 +2983,7 @@ pub(crate) async fn delete_volume_local(
                         VolumeTransition {
                             expected_status: VolumeStatus::Deleting,
                             expected_revision: deleting.revision,
+                            expected_backing_key: deleting.backing_key,
                             status: VolumeStatus::Error,
                             last_error: Some(&safe_error),
                             updated_at: Timestamp::now(),
@@ -2770,7 +3004,8 @@ pub(crate) async fn delete_volume_local(
                     id,
                     VolumeTransition {
                         expected_status: VolumeStatus::Deleting,
-                        expected_revision: deleting.revision,
+                        expected_revision: local_deleting.revision,
+                        expected_backing_key: local_deleting.backing_key,
                         status: VolumeStatus::Error,
                         last_error: Some(&safe_error),
                         updated_at: Timestamp::now(),
@@ -2783,15 +3018,18 @@ pub(crate) async fn delete_volume_local(
             return Err(volume_provider_error(id, error).into());
         }
     }
-    let local_delete = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| OrchError::Internal("store lock".into()))?;
-        store
-            .get_volume(&identity.tenant, id)
-            .and_then(|local| store.delete_volume_metadata(&identity.tenant, id, local.revision))
-    };
+    #[cfg(test)]
+    ops::wait_lifecycle_pause(state, LifecyclePause::VolumeDelete).await;
+    let local_delete = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock".into()))?
+        .delete_volume_metadata(
+            &identity.tenant,
+            id,
+            local_deleting.revision,
+            local_deleting.backing_key,
+        );
     if let Err(error) = local_delete {
         if !matches!(error, tarit_store::StoreError::NotFound) {
             return Err(store_err(error).into());
@@ -2799,7 +3037,12 @@ pub(crate) async fn delete_volume_local(
     }
     if let Some(fleet) = &state.fleet {
         fleet
-            .delete_volume_metadata(&identity.tenant, id, deleting.revision)
+            .delete_volume_metadata(
+                &identity.tenant,
+                id,
+                deleting.revision,
+                deleting.backing_key,
+            )
             .await
             .map_err(volume_fleet_err)?;
     }
@@ -6219,6 +6462,8 @@ async fn update_exec_status(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod backing;
+
     use super::*;
     use crate::config::{ApiIdentity, ApiKeyRegistry, ApiRole, AutoscaleConfig, WarmPoolConfig};
     use crate::metrics::Metrics;
@@ -7096,6 +7341,7 @@ pub(crate) mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let exec_and_files = released_conflict(
             "this VM runs on another node, and exec and file requests are not forwarded \
@@ -7286,12 +7532,13 @@ pub(crate) mod tests {
                     disk.id,
                     VolumeStatus::Available,
                     1,
+                    None,
                     Timestamp::now(),
                 )
                 .await
                 .unwrap();
             fleet
-                .delete_volume_metadata("tenant-a", disk.id, 2)
+                .delete_volume_metadata("tenant-a", disk.id, 2, None)
                 .await
                 .unwrap();
             host.healthy = false;
@@ -7345,6 +7592,7 @@ pub(crate) mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let (source, target) = (disk("source"), disk("target"));
         // The requests v0.2.0 has no peer route for, each with the id of the
@@ -7512,12 +7760,13 @@ pub(crate) mod tests {
                         disk.id,
                         VolumeStatus::Available,
                         1,
+                        None,
                         Timestamp::now(),
                     )
                     .await
                     .unwrap();
                 fleet
-                    .delete_volume_metadata("tenant-a", disk.id, 2)
+                    .delete_volume_metadata("tenant-a", disk.id, 2, None)
                     .await
                     .unwrap();
             }
@@ -9211,8 +9460,15 @@ pub(crate) mod tests {
         )).status()
         };
         assert_eq!(create(), StatusCode::CREATED);
+        let key = state
+            .store
+            .lock()
+            .unwrap()
+            .get_volume("tenant-a", id)
+            .unwrap()
+            .backing_key;
         runtime
-            .block_on(reserve_copy_source(&state, "tenant-a", id))
+            .block_on(reserve_copy_source(&state, "tenant-a", id, key))
             .unwrap();
         assert_eq!(create(), StatusCode::CONFLICT);
         let read = || {
@@ -9222,14 +9478,10 @@ pub(crate) mod tests {
         };
         assert_eq!(read().status, VolumeStatus::Copying);
         runtime
-            .block_on(release_copy_source(&state, "tenant-a", id))
+            .block_on(release_copy_source(&state, "tenant-a", id, key))
             .unwrap();
         let before = read();
-        let path = state
-            .config
-            .images_dir
-            .join("volumes")
-            .join(format!("{id}.block"));
+        let path = volume_backing(&state, id);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(create(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!path.exists());
@@ -9292,6 +9544,7 @@ pub(crate) mod tests {
             mode: tarit_types::VolumeAttachmentMode::ReadWrite,
             volume_generation: read(target).generation,
             created_at: Timestamp::now(),
+            backing_key: read(target).backing_key,
         };
         let mut granted = Vec::new();
         for _ in 0..2 {
@@ -9306,15 +9559,11 @@ pub(crate) mod tests {
                 .store
                 .lock()
                 .unwrap()
-                .bind_vm_volumes(std::slice::from_ref(&attachment))
+                .bind_vm_volumes(std::slice::from_ref(&attachment), true)
                 .unwrap();
             granted.push(read(target).revision);
         }
-        let path = state
-            .config
-            .images_dir
-            .join("volumes")
-            .join(format!("{target}.block"));
+        let path = volume_backing(&state, target);
         let written = b"written by the VM after the revision was read";
         {
             use std::io::{Seek, Write};
@@ -9471,6 +9720,7 @@ pub(crate) mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let (source, target) = (shared("source"), shared("target"));
         for disk in [&source, &target] {
@@ -9575,11 +9825,17 @@ pub(crate) mod tests {
                     disk.id,
                     VolumeStatus::Available,
                     1,
+                    None,
                     Timestamp::now(),
                 ))
                 .unwrap();
             runtime
-                .block_on(fleet.delete_volume_metadata("tenant-a", disk.id, deleting.revision))
+                .block_on(fleet.delete_volume_metadata(
+                    "tenant-a",
+                    disk.id,
+                    deleting.revision,
+                    None,
+                ))
                 .unwrap();
         }
     }
@@ -9718,11 +9974,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(foreign_delete.status(), StatusCode::NOT_FOUND);
 
-        let private_path = state
-            .config
-            .images_dir
-            .join("volumes")
-            .join(format!("{id}.block"));
+        let private_path = volume_backing(&state, id);
         assert!(private_path.is_file());
         let deleted = runtime.block_on(request_json(
             app.clone(),
@@ -9833,12 +10085,21 @@ pub(crate) mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
+    /// The keyed file holding disk `id`'s storage; without one, the name a
+    /// disk recorded before backing keys has.
     fn volume_backing(state: &AppState, id: Uuid) -> PathBuf {
-        state
-            .config
-            .images_dir
-            .join("volumes")
-            .join(format!("{id}.block"))
+        let dir = state.config.images_dir.join("volumes");
+        let prefix = format!("{id}.");
+        std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .find(|name| {
+                name.strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".block"))
+                    .is_some_and(|key| Uuid::parse_str(key).is_ok())
+            })
+            .map_or_else(|| dir.join(format!("{id}.block")), |name| dir.join(name))
     }
 
     fn mark_backing(state: &AppState, id: Uuid, marker: &[u8]) {
@@ -9889,12 +10150,18 @@ pub(crate) mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint,
+            backing_key: None,
         };
         if let Some(fleet) = &state.fleet {
             runtime.block_on(fleet.insert_volume(&volume)).unwrap();
         }
         state.store.lock().unwrap().insert_volume(&volume).unwrap();
-        provider.create(id, volume.size_bytes).unwrap();
+        provider
+            .create(
+                crate::volume_provider::backing_name(&volume),
+                volume.size_bytes,
+            )
+            .unwrap();
         volume
     }
 
@@ -10264,10 +10531,65 @@ pub(crate) mod tests {
         assert_eq!(definite_volume_init(None), None);
     }
 
-    /// A client that sends the same clone twice at once gets one disk,
-    /// created: whichever request loses the source reservation leaves the
-    /// row to the one that holds it.
-    fn assert_a_clone_sent_twice_at_once_is_created(fleet: bool) {
+    /// Removes the fleet VM and retires the host a PostgreSQL test recorded,
+    /// also when the test panics, so a failure cannot leave a VM that counts
+    /// against another test's quota or a healthy host other tests route to.
+    /// It uses its own connection: the test's runtime may be unwinding.
+    struct FleetLeftovers {
+        url: String,
+        vms: Vec<VmRecord>,
+        hosts: Vec<tarit_store::HostRecord>,
+    }
+
+    impl Drop for FleetLeftovers {
+        fn drop(&mut self) {
+            let (url, vms) = (self.url.clone(), std::mem::take(&mut self.vms));
+            let hosts = std::mem::take(&mut self.hosts);
+            let _ = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let fleet = tarit_fleet::PostgresFleet::unmigrated(&url).unwrap();
+                    for vm in &vms {
+                        if let Some(owner) = &vm.owner_key {
+                            let _ = fleet.unbind_vm_volumes(owner, vm.id).await;
+                        }
+                        let _ = fleet.delete_vm(vm).await;
+                    }
+                    for mut host in hosts {
+                        host.healthy = false;
+                        let _ = fleet.upsert_host(&host).await;
+                    }
+                });
+            })
+            .join();
+        }
+    }
+
+    /// One round of two clones of one source sent at once: the answers and
+    /// the destination rows left behind.
+    type CloneRound = (Vec<(StatusCode, String)>, Vec<Option<VolumeRecord>>);
+
+    const COPY_BUSY: &str = "is attached or being copied; try again later";
+
+    /// The answers a copy gets when another copy holds its source: refused
+    /// at the reservation, or already at the source check.
+    fn lost_the_source(status: StatusCode, body: &str) -> bool {
+        status == StatusCode::CONFLICT
+            && (body.contains(COPY_BUSY) || body.contains("is copying, not available"))
+    }
+
+    /// Rounds of two clones of one source sent at once, into two new disks
+    /// or twice into the same one. After every round the source is
+    /// `available` in every store; at the end it can still be copied,
+    /// attached and deleted, and so can every destination left.
+    fn simultaneous_clones(
+        fleet: bool,
+        same_destination: bool,
+        rounds: usize,
+    ) -> (Vec<CloneRound>, Vec<(Uuid, StatusCode)>) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -10276,38 +10598,62 @@ pub(crate) mod tests {
         let state = if fleet {
             match fleet_test_state(&runtime) {
                 Some(state) => state,
-                None => return,
+                None => return (Vec::new(), Vec::new()),
             }
         } else {
             test_state()
         };
         let app = router(state.clone());
-        let post = |app: Router, body: serde_json::Value| async move {
+        let post = |app: Router, id: Uuid, source: Option<Uuid>| async move {
+            let body = match source {
+                Some(source) => serde_json::json!({
+                    "id": id, "name": format!("clone-{}", id.simple()), "source_volume_id": source,
+                }),
+                None => serde_json::json!({
+                    "id": id, "name": format!("source-{}", id.simple()), "size_bytes": 4 * 1024 * 1024,
+                }),
+            };
             let response = request_json(app, "POST", "/v1/volumes", "tenant-a-key", body).await;
             let status = response.status();
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             (status, String::from_utf8_lossy(&body).into_owned())
         };
+        let source_available = |source: Uuid| {
+            let local = state
+                .store
+                .lock()
+                .unwrap()
+                .get_volume("tenant-a", source)
+                .unwrap();
+            let authoritative = runtime
+                .block_on(read_volume(&state, "tenant-a", source))
+                .unwrap();
+            (local.status, authoritative.status)
+                == (VolumeStatus::Available, VolumeStatus::Available)
+        };
         let source = Uuid::new_v4();
-        let (status, body) = runtime.block_on(post(
-            app.clone(),
-            serde_json::json!({
-                "id": source, "name": format!("source-{}", source.simple()), "size_bytes": 4 * 1024 * 1024,
-            }),
-        ));
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        for _ in 0..40 {
-            let id = Uuid::new_v4();
-            let clone = serde_json::json!({
-                "id": id, "name": format!("clone-{}", id.simple()), "source_volume_id": source,
-            });
+        assert_eq!(
+            runtime.block_on(post(app.clone(), source, None)).0,
+            StatusCode::CREATED
+        );
+        let mut results = Vec::new();
+        for _ in 0..rounds {
+            let first = Uuid::new_v4();
+            let ids = [
+                first,
+                if same_destination {
+                    first
+                } else {
+                    Uuid::new_v4()
+                },
+            ];
             let answers = runtime.block_on(async {
                 let barrier = Arc::new(tokio::sync::Barrier::new(2));
-                let tasks = [(); 2].map(|()| {
-                    let (app, barrier, clone) = (app.clone(), Arc::clone(&barrier), clone.clone());
+                let tasks = ids.map(|id| {
+                    let (app, barrier) = (app.clone(), Arc::clone(&barrier));
                     tokio::spawn(async move {
                         barrier.wait().await;
-                        post(app, clone).await
+                        post(app, id, Some(source)).await
                     })
                 });
                 let mut answers = Vec::new();
@@ -10316,16 +10662,469 @@ pub(crate) mod tests {
                 }
                 answers
             });
-            for (status, body) in &answers {
-                assert!(
-                    [StatusCode::CREATED, StatusCode::OK, StatusCode::CONFLICT].contains(status),
-                    "{status} {body}"
-                );
+            let rows: Vec<_> = ids
+                .iter()
+                .map(|id| runtime.block_on(read_volume(&state, "tenant-a", *id)).ok())
+                .collect();
+            assert!(
+                source_available(source),
+                "the source stayed reserved: {answers:?}"
+            );
+            results.push((answers, rows));
+        }
+        // The source still copies, attaches and deletes.
+        let copy = Uuid::new_v4();
+        assert_eq!(
+            runtime.block_on(post(app.clone(), copy, Some(source))).0,
+            StatusCode::CREATED
+        );
+        let vm_id = Uuid::new_v4();
+        insert_vm(&state, vm_id, "tenant-a", VmStatus::Running);
+        let vm = state.store.lock().unwrap().get_vm(vm_id).unwrap();
+        let attachment = tarit_types::VmVolumeAttachmentRecord {
+            vm_id,
+            volume_id: source,
+            device_index: 0,
+            owner_key: "tenant-a".into(),
+            mode: tarit_types::VolumeAttachmentMode::ReadWrite,
+            volume_generation: 1,
+            created_at: Timestamp::now(),
+            backing_key: state
+                .store
+                .lock()
+                .unwrap()
+                .get_volume("tenant-a", source)
+                .unwrap()
+                .backing_key,
+        };
+        if let Some(fleet) = &state.fleet {
+            let _leftovers = FleetLeftovers {
+                url: std::env::var("TARIT_TEST_DATABASE_URL").unwrap(),
+                vms: vec![vm.clone()],
+                hosts: Vec::new(),
+            };
+            runtime.block_on(fleet.upsert_vm(&vm)).unwrap();
+            runtime
+                .block_on(fleet.bind_vm_volumes(std::slice::from_ref(&attachment)))
+                .unwrap();
+            runtime
+                .block_on(fleet.unbind_vm_volumes("tenant-a", vm_id))
+                .unwrap();
+            runtime.block_on(fleet.delete_vm(&vm)).unwrap();
+        }
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .bind_vm_volumes(std::slice::from_ref(&attachment), true)
+                .unwrap();
+            store.unbind_vm_volumes("tenant-a", vm_id).unwrap();
+        }
+        let delete = |id: Uuid| {
+            runtime
+                .block_on(request_json(
+                    app.clone(),
+                    "DELETE",
+                    &format!("/v1/volumes/{id}"),
+                    "tenant-a-key",
+                    serde_json::json!({}),
+                ))
+                .status()
+        };
+        let left: std::collections::BTreeSet<Uuid> = results
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().flatten().map(|row| row.id))
+            .chain([copy, source])
+            .collect();
+        let undeletable: Vec<_> = left
+            .iter()
+            .filter_map(|id| {
+                let status = delete(*id);
+                (status != StatusCode::NO_CONTENT).then_some((*id, status))
+            })
+            .collect();
+        println!(
+            "fleet={fleet} same_destination={same_destination}: {} of {} disks could not be deleted",
+            undeletable.len(),
+            left.len()
+        );
+        (results, undeletable)
+    }
+
+    /// Per-outcome counts over the rounds, printed for the record.
+    fn clone_round_counts(label: &str, rounds: &[CloneRound]) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for (answers, rows) in rounds {
+            let mut statuses: Vec<_> = answers.iter().map(|(status, _)| status.as_u16()).collect();
+            statuses.sort_unstable();
+            *counts.entry(format!("answers {statuses:?}")).or_default() += 1;
+            if answers.iter().any(|(_, body)| body.contains(COPY_BUSY)) {
+                *counts.entry("a reservation refused".into()).or_default() += 1;
             }
+            let mut seen = std::collections::BTreeSet::new();
+            for row in rows.iter().flatten().filter(|row| seen.insert(row.id)) {
+                *counts
+                    .entry(format!("row {}", row.status.as_str()))
+                    .or_default() += 1;
+            }
+        }
+        println!("{label} ({} rounds): {counts:?}", rounds.len());
+        counts
+    }
+
+    /// Two different copies of one source at once: the one that loses the
+    /// source records nothing and says to try again; no `creating` row is
+    /// left behind that DELETE refuses.
+    fn assert_simultaneous_clones_leave_no_stranded_disk(fleet: bool) {
+        let (rounds, undeletable) = simultaneous_clones(fleet, false, 200);
+        if rounds.is_empty() {
+            return;
+        }
+        let counts = clone_round_counts(&format!("different, fleet={fleet}"), &rounds);
+        assert!(undeletable.is_empty(), "{undeletable:?}");
+        assert!(
+            counts.contains_key("a reservation refused"),
+            "no round refused a source reservation, so nothing was tested"
+        );
+        for (answers, rows) in &rounds {
+            for ((status, body), row) in answers.iter().zip(rows) {
+                if lost_the_source(*status, body) {
+                    assert!(row.is_none(), "{body} {row:?}");
+                } else {
+                    assert_eq!(*status, StatusCode::CREATED, "{body}");
+                    let row = row.as_ref().unwrap();
+                    assert_eq!(row.status, VolumeStatus::Available, "{row:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_clones_of_one_source_leave_no_stranded_disk() {
+        assert_simultaneous_clones_leave_no_stranded_disk(false);
+    }
+
+    #[test]
+    fn simultaneous_fleet_clones_of_one_source_leave_no_stranded_disk() {
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_simultaneous_clones_leave_no_stranded_disk(true);
+    }
+
+    /// A copy into a new disk that is refused after it took its source (here
+    /// its name is taken) gives the source back and records nothing.
+    fn refused_copy_releases_its_source(state: AppState, runtime: &tokio::runtime::Runtime) {
+        let post = |body: serde_json::Value| post_volume(&state, runtime, "tenant-a-key", body);
+        let size = 4 * 1024 * 1024;
+        let (source, taken) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, name) in [(source, "source"), (taken, "taken")] {
+            let (status, body) = post(serde_json::json!({
+                "id": id, "name": format!("{name}-{}", id.simple()), "size_bytes": size,
+            }));
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+        let copy = Uuid::new_v4();
+        assert_eq!(
+            post(serde_json::json!({
+                "id": copy, "name": format!("taken-{}", taken.simple()), "source_volume_id": source,
+            })),
+            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
+        );
+        assert!(runtime
+            .block_on(read_volume(&state, "tenant-a", copy))
+            .is_err());
+        let source_row = runtime
+            .block_on(read_volume(&state, "tenant-a", source))
+            .unwrap();
+        assert_eq!(source_row.status, VolumeStatus::Available);
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .get_volume("tenant-a", source)
+                .unwrap()
+                .status,
+            VolumeStatus::Available
+        );
+        let (status, body) = post(serde_json::json!({
+            "id": copy, "name": format!("copy-{}", copy.simple()), "source_volume_id": source,
+        }));
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    #[test]
+    fn a_refused_copy_gives_its_source_back() {
+        on_both_stores(refused_copy_releases_its_source);
+    }
+
+    /// A copy that waited for its source while its disk was finished by
+    /// another request and then deleted, or deleted and recorded again,
+    /// writes nothing: no file is left where a later disk with that id would
+    /// find it, and a disk recorded again is left to its own request.
+    fn copy_into_a_changed_disk(
+        state: AppState,
+        runtime: &tokio::runtime::Runtime,
+        recorded_again: bool,
+    ) {
+        let size = 4 * 1024 * 1024;
+        let host = state.config.host_id.clone();
+        let make = |key: &str, marker: &[u8]| {
+            let id = Uuid::new_v4();
+            let (status, body) = post_volume(
+                &state,
+                runtime,
+                key,
+                serde_json::json!({"id": id, "name": format!("source-{}", id.simple()), "size_bytes": size}),
+            );
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            mark_backing(&state, id, marker);
+            id
+        };
+        let first = make("tenant-a-key", b"contents of the first source");
+        // The disk as an earlier identical request recorded it.
+        let template = seed_volume(&state, runtime, Uuid::new_v4(), false, Some(&host), None);
+        let id = Uuid::new_v4();
+        let disk = VolumeRecord {
+            id,
+            name: format!("copy-{}", id.simple()),
+            status: VolumeStatus::Creating,
+            revision: 1,
+            init_fingerprint: Some(format!("v1;kind=volume;source={first};vm=;snapshot=0")),
+            backing_key: Some(Uuid::new_v4()),
+            ..template
+        };
+        if let Some(fleet) = &state.fleet {
+            runtime.block_on(fleet.insert_volume(&disk)).unwrap();
+        }
+        state.store.lock().unwrap().insert_volume(&disk).unwrap();
+        let copy = serde_json::json!({"id": id, "name": disk.name, "source_volume_id": first});
+        // This request waits before it takes the source.
+        let pause = ops::pause_lifecycle(&state, LifecyclePause::VolumeCopy);
+        let app = router(state.clone());
+        let body = copy.clone();
+        let waiting = runtime.spawn(async move {
+            let response = request_json(app, "POST", "/v1/volumes", "tenant-a-key", body).await;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        });
+        runtime.block_on(pause.entered.notified());
+        state
+            .lifecycle_pauses
+            .lock()
+            .unwrap()
+            .remove(&LifecyclePause::VolumeCopy);
+        let (status, body) = post_volume(&state, runtime, "tenant-a-key", copy);
+        assert!(
+            [StatusCode::OK, StatusCode::CREATED].contains(&status),
+            "{body}"
+        );
+        let deleted = runtime.block_on(request_json(
+            router(state.clone()),
+            "DELETE",
+            &format!("/v1/volumes/{id}"),
+            "tenant-a-key",
+            serde_json::json!({}),
+        ));
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let again = recorded_again.then(|| {
+            let other = make("tenant-a-key", b"contents of another source");
+            let now = Timestamp::now().to_microsecond_precision();
+            let again = VolumeRecord {
+                init_fingerprint: Some(format!("v1;kind=volume;source={other};vm=;snapshot=0")),
+                created_at: now,
+                updated_at: now,
+                ..disk.clone()
+            };
+            if let Some(fleet) = &state.fleet {
+                runtime.block_on(fleet.insert_volume(&again)).unwrap();
+            }
+            state.store.lock().unwrap().insert_volume(&again).unwrap();
+            again
+        });
+        pause.release.notify_one();
+        let answer = runtime.block_on(waiting).unwrap();
+        assert!(!volume_backing(&state, id).exists(), "{answer:?}");
+        if let Some(again) = again {
+            assert_eq!(
+                answer,
+                (
+                    StatusCode::CONFLICT,
+                    r#"{"error":"conflict: stale volume transition"}"#.to_owned()
+                )
+            );
             let row = runtime
                 .block_on(read_volume(&state, "tenant-a", id))
                 .unwrap();
-            assert_eq!(row.status, VolumeStatus::Available, "{row:?} {answers:?}");
+            assert_eq!(row, again);
+            return;
+        }
+        assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.1);
+        // Another tenant's disk with this id holds its own source's bytes.
+        let theirs = make("tenant-b-key", b"contents of tenant-b's source");
+        let (status, body) = post_volume(
+            &state,
+            runtime,
+            "tenant-b-key",
+            serde_json::json!({"id": id, "name": format!("copy-{}", id.simple()), "source_volume_id": theirs}),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(std::fs::read(volume_backing(&state, id))
+            .unwrap()
+            .starts_with(b"contents of tenant-b's source"));
+    }
+
+    fn copy_into_a_deleted_disk(state: AppState, runtime: &tokio::runtime::Runtime) {
+        copy_into_a_changed_disk(state, runtime, false);
+    }
+
+    fn copy_into_a_disk_recorded_again(state: AppState, runtime: &tokio::runtime::Runtime) {
+        copy_into_a_changed_disk(state, runtime, true);
+    }
+
+    #[test]
+    fn a_copy_into_a_deleted_disk_writes_nothing() {
+        on_both_stores(copy_into_a_deleted_disk);
+    }
+
+    #[test]
+    fn a_copy_into_a_disk_recorded_again_writes_nothing() {
+        on_both_stores(copy_into_a_disk_recorded_again);
+    }
+
+    /// A copy that finds its disk changed answers that, even when its
+    /// source cannot be given back: the source is left to a restart.
+    #[test]
+    fn a_stale_copy_keeps_its_answer_when_its_source_cannot_be_released() {
+        let runtime = test_runtime();
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Only the fleet's release can fail: the local one skips a missing row.
+        let Some(state) = fleet_test_state(&runtime) else {
+            return;
+        };
+        let fleet = state.fleet.clone().unwrap();
+        let size = 4 * 1024 * 1024;
+        let source = Uuid::new_v4();
+        let (status, body) = post_volume(
+            &state,
+            &runtime,
+            "tenant-a-key",
+            serde_json::json!({"id": source, "name": format!("source-{}", source.simple()), "size_bytes": size}),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let host = state.config.host_id.clone();
+        let template = seed_volume(&state, &runtime, Uuid::new_v4(), false, Some(&host), None);
+        let id = Uuid::new_v4();
+        let disk = VolumeRecord {
+            id,
+            name: format!("copy-{}", id.simple()),
+            status: VolumeStatus::Creating,
+            revision: 1,
+            init_fingerprint: Some(format!("v1;kind=volume;source={source};vm=;snapshot=0")),
+            backing_key: Some(Uuid::new_v4()),
+            ..template
+        };
+        runtime.block_on(fleet.insert_volume(&disk)).unwrap();
+        state.store.lock().unwrap().insert_volume(&disk).unwrap();
+        let pause = ops::pause_lifecycle(&state, LifecyclePause::VolumeCopyCheck);
+        let app = router(state.clone());
+        let copy = serde_json::json!({"id": id, "name": disk.name, "source_volume_id": source});
+        let waiting = runtime.spawn(async move {
+            let response = request_json(app, "POST", "/v1/volumes", "tenant-a-key", copy).await;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        });
+        runtime.block_on(pause.entered.notified());
+        // While the source is held, the disk moves on and the source's row
+        // goes away, so giving the source back fails.
+        let transition = |id, from: VolumeStatus, revision, to| {
+            runtime
+                .block_on(
+                    fleet.transition_volume(
+                        "tenant-a",
+                        id,
+                        VolumeTransition {
+                            expected_status: from,
+                            expected_revision: revision,
+                            status: to,
+                            last_error: None,
+                            updated_at: Timestamp::now(),
+                            expected_backing_key: runtime
+                                .block_on(fleet.get_volume("tenant-a", id))
+                                .unwrap()
+                                .backing_key,
+                        },
+                    ),
+                )
+                .unwrap()
+        };
+        transition(id, VolumeStatus::Creating, 1, VolumeStatus::Error);
+        let held = runtime
+            .block_on(fleet.get_volume("tenant-a", source))
+            .unwrap();
+        assert_eq!(held.status, VolumeStatus::Copying);
+        let deleting = transition(
+            source,
+            VolumeStatus::Copying,
+            held.revision,
+            VolumeStatus::Deleting,
+        );
+        runtime
+            .block_on(fleet.delete_volume_metadata(
+                "tenant-a",
+                source,
+                deleting.revision,
+                deleting.backing_key,
+            ))
+            .unwrap();
+        pause.release.notify_one();
+        let answer = runtime.block_on(waiting).unwrap();
+        assert_eq!(
+            answer,
+            (
+                StatusCode::CONFLICT,
+                r#"{"error":"conflict: stale volume transition"}"#.to_owned()
+            )
+        );
+        assert!(!volume_backing(&state, id).exists());
+    }
+
+    /// The same clone sent twice at once makes one disk: at least one
+    /// caller is told it exists, the other at worst to try again, and the
+    /// disk ends `available` with this source recorded.
+    fn assert_a_clone_sent_twice_at_once_is_created(fleet: bool) {
+        let (rounds, undeletable) = simultaneous_clones(fleet, true, 200);
+        if rounds.is_empty() {
+            return;
+        }
+        clone_round_counts(&format!("identical, fleet={fleet}"), &rounds);
+        assert!(undeletable.is_empty(), "{undeletable:?}");
+        for (answers, rows) in &rounds {
+            assert!(
+                answers
+                    .iter()
+                    .any(|(status, _)| [StatusCode::CREATED, StatusCode::OK].contains(status)),
+                "{answers:?}"
+            );
+            for (status, body) in answers {
+                assert!(
+                    [StatusCode::CREATED, StatusCode::OK].contains(status)
+                        || lost_the_source(*status, body),
+                    "{status} {body}"
+                );
+            }
+            let row = rows[0].as_ref().expect("the clone exists");
+            assert_eq!(row.status, VolumeStatus::Available, "{row:?}");
+            assert!(
+                row.init_fingerprint
+                    .as_deref()
+                    .is_some_and(|init| init.starts_with("v1;kind=volume;")),
+                "{row:?}"
+            );
         }
     }
 

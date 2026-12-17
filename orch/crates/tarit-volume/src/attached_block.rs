@@ -1,6 +1,6 @@
 use crate::{
-    AccessMode, BlockVolumeProvider, PlacementConstraint, PreparedBlockAttachment, ProviderVolume,
-    StorageClass, VolumeCapabilities, VolumeError, MIN_BLOCK_VOLUME_BYTES,
+    AccessMode, BackingName, BlockVolumeProvider, PlacementConstraint, PreparedBlockAttachment,
+    ProviderVolume, StorageClass, VolumeCapabilities, VolumeError, MIN_BLOCK_VOLUME_BYTES,
 };
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -190,14 +190,18 @@ impl BlockVolumeProvider for AttachedBlockProvider {
         }
     }
 
-    fn create(&self, _volume_id: Uuid, _size_bytes: u64) -> Result<ProviderVolume, VolumeError> {
+    fn create(
+        &self,
+        _volume: BackingName,
+        _size_bytes: u64,
+    ) -> Result<ProviderVolume, VolumeError> {
         Err(VolumeError::Unsupported(format!(
             "{} creation requires its cloud control-plane reconciler",
             self.provider_name()
         )))
     }
 
-    fn delete(&self, _volume_id: Uuid) -> Result<(), VolumeError> {
+    fn delete(&self, _volume: BackingName) -> Result<(), VolumeError> {
         Err(VolumeError::Unsupported(format!(
             "{} deletion requires its cloud control-plane reconciler",
             self.provider_name()
@@ -206,11 +210,12 @@ impl BlockVolumeProvider for AttachedBlockProvider {
 
     fn prepare(
         &self,
-        volume_id: Uuid,
+        volume: BackingName,
         size_bytes: u64,
         mode: AccessMode,
         generation: u64,
     ) -> Result<PreparedBlockAttachment, VolumeError> {
+        let volume_id = volume.id;
         if mode == AccessMode::ReadWriteMany {
             return Err(VolumeError::Unsupported(
                 "shared writable block requires explicit provider fencing and reservations".into(),
@@ -453,15 +458,30 @@ mod tests {
             .register(registration)
             .expect("idempotent registration");
         assert!(matches!(
-            provider.prepare(id, size_bytes, AccessMode::ReadWriteOnce, 8),
+            provider.prepare(
+                BackingName::legacy(id),
+                size_bytes,
+                AccessMode::ReadWriteOnce,
+                8
+            ),
             Err(VolumeError::IdentityMismatch)
         ));
         assert!(matches!(
-            provider.prepare(id, size_bytes, AccessMode::ReadWriteMany, 9),
+            provider.prepare(
+                BackingName::legacy(id),
+                size_bytes,
+                AccessMode::ReadWriteMany,
+                9
+            ),
             Err(VolumeError::Unsupported(_))
         ));
         let attachment = provider
-            .prepare(id, size_bytes, AccessMode::ReadWriteOnce, 9)
+            .prepare(
+                BackingName::legacy(id),
+                size_bytes,
+                AccessMode::ReadWriteOnce,
+                9,
+            )
             .expect("prepare exact device");
         attachment
             .file
@@ -479,7 +499,12 @@ mod tests {
         ));
         provider.unregister(id, 9).unwrap();
         assert!(matches!(
-            provider.prepare(id, size_bytes, AccessMode::ReadOnlyMany, 9),
+            provider.prepare(
+                BackingName::legacy(id),
+                size_bytes,
+                AccessMode::ReadOnlyMany,
+                9
+            ),
             Err(VolumeError::NotFound)
         ));
     }

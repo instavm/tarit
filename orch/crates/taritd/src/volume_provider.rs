@@ -48,6 +48,15 @@ pub(crate) fn placement(
     })
 }
 
+/// The storage a volume row names. Taken only from a row in hand, never
+/// from an id alone.
+pub(crate) fn backing_name(volume: &VolumeRecord) -> tarit_volume::BackingName {
+    tarit_volume::BackingName {
+        id: volume.id,
+        key: volume.backing_key,
+    }
+}
+
 pub(crate) fn placement_target(
     config: &Config,
     volume: &VolumeRecord,
