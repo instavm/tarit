@@ -8,7 +8,99 @@ and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until 1.0, minor
 versions may contain breaking changes.
 
-## [Unreleased] (0.2.0 candidate)
+## [Unreleased]
+
+## [0.2.1] - 2026-12-17
+
+### Security
+
+- A new data volume now always starts from its own storage: each disk
+  incarnation gets its own backing file, so a new disk never starts from an
+  existing file. Upgrade by stopping every node, upgrading all of them, then
+  starting them; a node refuses to start beside a running v0.2.0 node. A disk
+  v0.2.0 left unfinished must be deleted and created again. (#278)
+
+### Upgrading from 0.2.0
+
+- Stop every taritd node, upgrade all of them, then start them. This release
+  does not support a rolling upgrade from 0.2.0, and there is no downgrade.
+  A 0.2.1 node refuses to start while it sees a live 0.2.0 node.
+- Each volume and VM volume attachment now records a random `backing_key`.
+  New volumes are stored as `{id}.{backing_key}.block`. Volumes created
+  before the upgrade have no key, keep `{id}.block` and keep working. The new
+  columns are nullable and are added at startup; existing rows are not
+  rewritten.
+- A volume that 0.2.0 left unfinished cannot be created again under the same
+  id: the create answers `409` asking you to delete it and create it again.
+  `DELETE` removes it.
+
+### Added
+
+- The Python and TypeScript SDKs can create, clone and mount persistent
+  volumes. (#272)
+- VMs can boot from a local or NFSv4.1 persistent volume. The API and both
+  SDKs support read-only disk checkpoints, writable clones and
+  revision-checked rollback, and a cold fork boots a fresh kernel from a
+  clone. (#273)
+- Workers forward commands, files, PTYs and checkpoint requests to the worker
+  that owns the VM (#273). A worker forwards them only to an owner whose
+  `fleet_hosts` row advertises those routes for its current boot session, and
+  otherwise answers as 0.2.0 did (#275).
+
+### Changed
+
+- When PostgreSQL is unreachable, taritd keeps existing local VM sessions
+  running. Requests that need an ownership check answer `503` with
+  `Retry-After`. Failed VMs stay visible until they are deleted, and warm pool
+  refill reserves capacity for incoming requests. (#272)
+- A volume records what it was initialised from. Reusing a volume id for a
+  different source answers `409`, and an identical retry of a finished create
+  is answered from the stored volume. Volumes created before this release
+  behave as before. (#276)
+
+### Fixed
+
+- `POST /v1/execute` returns a completed command's result when its execution
+  record cannot be saved. If the fleet store or the local store failed after
+  the command had run, the request answered with an error (`500`, or `503`
+  with `Retry-After`), so a client that retried ran the command again, and
+  the command was neither metered nor audited. It now answers `200` with the
+  completed record, queues its usage and audit events, logs the execution ID
+  and counts it in `taritd_execution_records_unsaved_total`;
+  `GET /v1/executions/{id}` may answer `404` for that ID. Those events go
+  through the local store, so they can still be lost if it stays unwritable.
+  An exec that failed and a command that timed out answer as before. The
+  result is still lost, as a `504`, if the API request deadline passes while
+  the record is being saved, as for a command that ends just before the
+  deadline: the fleet store write waits up to 5 seconds, and the local store
+  write after it waits for the store lock and up to 5 seconds more. (#274)
+- A VM that fails re-adoption at taritd startup releases its volume
+  attachments when taritd holds a confirmed record of its death, so the disk
+  can be attached to a replacement VM, copied or deleted. (#277)
+- A copy into a new volume reserves its source first and records nothing if
+  it loses, instead of leaving a volume in `creating` that `DELETE` refuses.
+  A copy only writes into a volume that is still the one it recorded. (#278)
+- Two identical clones into one new volume sent at the same moment no longer
+  answer one caller `409 {"error":"conflict: stale volume transition"}` when
+  its request succeeded through the other: it gets `201` if it recorded the
+  volume and `200` if it joined it. (#280)
+
+### CI
+
+- The KVM workflow's startup timing ceilings have failed on the CI machine
+  since 2026-12-14. Resume -> first exec (p99 ceiling 250 ms) went from a
+  median of about 75 ms (run on b1fdd0ef at 07:54 UTC) to about 285 ms (runs
+  from 10:31 UTC on). Suspend -> resume -> first exec contains that step: its
+  p99 went from 275 ms to 541-560 ms and reached 604 ms (ceiling 600 ms) on
+  27abc9de. Only CI files changed between b1fdd0ef and 778459d9 and no VMM or
+  orchestrator code, so this release treats both as a change in the CI
+  machine's timing; they do not block the release. The lifecycle success rate
+  stays 100/100, and the KVM functional steps pass.
+- A manual `Release soak` workflow runs the persistent-volume gate on both
+  volume providers, the peer artifact replication gate and a lifecycle soak
+  on the KVM runner.
+
+## [0.2.0] - 2026-12-13
 
 ### Added
 
@@ -293,21 +385,6 @@ versions may contain breaking changes.
   binaries to verify rolling snapshot-format upgrades.
 
 ### Fixed
-
-- `POST /v1/execute` returns a completed command's result when its execution
-  record cannot be saved. If the fleet store or the local store failed after
-  the command had run, the request answered with an error (`500`, or `503`
-  with `Retry-After`), so a client that retried ran the command again, and
-  the command was neither metered nor audited. It now answers `200` with the
-  completed record, queues its usage and audit events, logs the execution ID
-  and counts it in `taritd_execution_records_unsaved_total`;
-  `GET /v1/executions/{id}` may answer `404` for that ID. Those events go
-  through the local store, so they can still be lost if it stays unwritable.
-  An exec that failed and a command that timed out answer as before. The
-  result is still lost, as a `504`, if the API request deadline passes while
-  the record is being saved, as for a command that ends just before the
-  deadline: the fleet store write waits up to 5 seconds, and the local store
-  write after it waits for the store lock and up to 5 seconds more.
 
 - A guest FLUSH no longer blocks a pause or snapshot. On a disk backed by
   an NBD device, a FLUSH writes every page the host has buffered for it to
