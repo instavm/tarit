@@ -5905,6 +5905,20 @@ mod tests {
             assert_eq!(fleet.insert_volume(&keyed).await?, keyed);
             assert_eq!(fleet.insert_volume(&legacy).await?, legacy);
             fleet.upsert_vm(&vm).await?;
+            // An attachment naming another incarnation is refused.
+            let wrong = [
+                VmVolumeAttachmentRecord {
+                    backing_key: None,
+                    ..attachment(&keyed, 0)
+                },
+                VmVolumeAttachmentRecord {
+                    backing_key: Some(Uuid::new_v4()),
+                    ..attachment(&legacy, 1)
+                },
+            ];
+            for attachment in wrong {
+                assert!(fleet.bind_vm_volumes(&[attachment]).await.is_err());
+            }
             fleet.bind_vm_volumes(&attachments).await?;
             let again = PostgresFleet::connect(&database_url).await?;
             assert_eq!(again.get_volume(&owner, keyed.id).await?, keyed);
@@ -5918,6 +5932,88 @@ mod tests {
         .await;
         let _ = fleet.unbind_vm_volumes(&owner, vm.id).await;
         let _ = fleet.delete_vm(&vm).await;
+        let client = fleet.pool.get().await?;
+        client
+            .execute("DELETE FROM fleet_volumes WHERE owner_key = $1", &[&owner])
+            .await?;
+        result
+    }
+
+    /// Every change to a fleet volume row names the incarnation it expects:
+    /// a row with another key, or with none, is not changed.
+    #[tokio::test]
+    async fn fleet_volume_changes_require_the_expected_incarnation() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL incarnation test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let suffix = Uuid::new_v4();
+        let owner = format!("incarnation-owner-{suffix}");
+        let key = Some(Uuid::new_v4());
+        let volume = VolumeRecord {
+            status: VolumeStatus::Creating,
+            backing_key: key,
+            ..test_volume(&owner, &format!("incarnation-host-{suffix}"), suffix)
+        };
+        let now = Timestamp::now();
+        let publish = |expected_backing_key| VolumeTransition {
+            expected_status: VolumeStatus::Creating,
+            expected_revision: volume.revision,
+            expected_backing_key,
+            status: VolumeStatus::Available,
+            last_error: None,
+            updated_at: now,
+        };
+        let others = [None, Some(Uuid::new_v4())];
+        let result = async {
+            fleet.insert_volume(&volume).await?;
+            for other in others {
+                assert!(fleet
+                    .transition_volume(&owner, volume.id, publish(other))
+                    .await
+                    .is_err());
+            }
+            let available = fleet
+                .transition_volume(&owner, volume.id, publish(key))
+                .await?;
+            for other in others {
+                assert!(fleet
+                    .begin_volume_delete(
+                        &owner,
+                        volume.id,
+                        VolumeStatus::Available,
+                        available.revision,
+                        other,
+                        now,
+                    )
+                    .await
+                    .is_err());
+            }
+            let deleting = fleet
+                .begin_volume_delete(
+                    &owner,
+                    volume.id,
+                    VolumeStatus::Available,
+                    available.revision,
+                    key,
+                    now,
+                )
+                .await?;
+            for other in others {
+                assert!(matches!(
+                    fleet
+                        .delete_volume_metadata(&owner, volume.id, deleting.revision, other)
+                        .await,
+                    Err(FleetError::Conflict(_))
+                ));
+            }
+            fleet
+                .delete_volume_metadata(&owner, volume.id, deleting.revision, key)
+                .await
+        }
+        .await;
         let client = fleet.pool.get().await?;
         client
             .execute("DELETE FROM fleet_volumes WHERE owner_key = $1", &[&owner])

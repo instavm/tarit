@@ -7565,6 +7565,91 @@ mod tests {
         }
     }
 
+    /// Every change to a volume row names the incarnation it expects: a
+    /// row with another key, or with none, is not changed.
+    #[test]
+    fn volume_changes_require_the_expected_incarnation() {
+        let store = Store::open(":memory:").unwrap();
+        let now = Timestamp::now();
+        let key = Some(Uuid::new_v4());
+        let volume = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: "disk".into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Creating,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: Some("host-a".into()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            init_fingerprint: None,
+            backing_key: key,
+        };
+        store.insert_volume(&volume).unwrap();
+        let publish = |expected_backing_key| VolumeTransition {
+            expected_status: VolumeStatus::Creating,
+            expected_revision: 1,
+            expected_backing_key,
+            status: VolumeStatus::Available,
+            last_error: None,
+            updated_at: now,
+        };
+        let others = [None, Some(Uuid::new_v4())];
+        for other in others {
+            assert!(store
+                .transition_volume("tenant-a", volume.id, publish(other))
+                .is_err());
+        }
+        let available = store
+            .transition_volume("tenant-a", volume.id, publish(key))
+            .unwrap();
+        for other in others {
+            assert!(store
+                .begin_volume_delete(
+                    "tenant-a",
+                    volume.id,
+                    VolumeStatus::Available,
+                    available.revision,
+                    other,
+                    now,
+                )
+                .is_err());
+        }
+        let deleting = store
+            .begin_volume_delete(
+                "tenant-a",
+                volume.id,
+                VolumeStatus::Available,
+                available.revision,
+                key,
+                now,
+            )
+            .unwrap();
+        for other in others {
+            assert!(matches!(
+                store.delete_volume_metadata("tenant-a", volume.id, deleting.revision, other),
+                Err(StoreError::Conflict(_))
+            ));
+        }
+        assert_eq!(store.get_volume("tenant-a", volume.id).unwrap(), deleting);
+        store
+            .delete_volume_metadata("tenant-a", volume.id, deleting.revision, key)
+            .unwrap();
+    }
+
     /// `backing_key` is an added nullable column on volumes and attachments:
     /// a key round-trips, a row written without one (as v0.2.0 writes it)
     /// reads as legacy, reopening migrates nothing twice, and a value that

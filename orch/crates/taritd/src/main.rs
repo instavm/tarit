@@ -2528,29 +2528,33 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
-            backing_key: None,
+            backing_key: Some(Uuid::new_v4()),
         };
         store.insert_volume(&volume).unwrap();
         store.insert_vm(&record).unwrap();
+        let attachment = |backing_key| VmVolumeAttachmentRecord {
+            vm_id: id,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: "tenant-a".into(),
+            mode: VolumeAttachmentMode::ReadOnly,
+            volume_generation: 1,
+            created_at: now,
+            backing_key,
+        };
+        // A node's own row refuses an attachment naming another incarnation;
+        // a fleet worker's copy leaves that to the fleet.
+        for other in [None, Some(Uuid::new_v4())] {
+            assert!(store.bind_vm_volumes(&[attachment(other)], true).is_err());
+        }
         store
-            .bind_vm_volumes(
-                &[VmVolumeAttachmentRecord {
-                    vm_id: id,
-                    volume_id: volume.id,
-                    device_index: 0,
-                    owner_key: "tenant-a".into(),
-                    mode: VolumeAttachmentMode::ReadOnly,
-                    volume_generation: 1,
-                    created_at: now,
-                    backing_key: None,
-                }],
-                true,
-            )
+            .bind_vm_volumes(&[attachment(volume.backing_key)], true)
             .unwrap();
         let configs = readopt_volume_configs(&config, &store, std::slice::from_ref(&record));
         let recovered = &configs[&id];
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].id, volume.id);
+        assert_eq!(recovered[0].backing_key, volume.backing_key);
         assert_eq!(recovered[0].generation, 1);
         assert!(recovered[0].read_only);
         let mut other_tenant = record.clone();

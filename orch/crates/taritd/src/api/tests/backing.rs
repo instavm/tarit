@@ -1180,11 +1180,8 @@ fn unfinished_legacy_disks_are_refused(state: AppState, runtime: &tokio::runtime
         .unwrap();
     let body = serde_json::json!({"id": unfinished.id, "name": unfinished.name, "size_bytes": unfinished.size_bytes});
     let (status, answer) = post_volume(&state, runtime, "tenant-a-key", body.clone());
-    assert!(
-        status.is_client_error() || status.is_server_error(),
-        "{status} {answer}"
-    );
-    assert!(answer.contains("delete"), "{answer}");
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer.contains("delete it and create it again"), "{answer}");
     assert!(std::fs::read(volume_backing(&state, unfinished.id))
         .unwrap()
         .starts_with(b"a file at the unfinished disk's name"));

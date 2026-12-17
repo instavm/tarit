@@ -853,7 +853,11 @@ api_json POST "http://127.0.0.1:$B_CONTROL/v1/vms/$VOLUME_VM/hibernate" '{}' | \
   python3 -c 'import json,sys; row=json.load(sys.stdin); assert row.get("status") == "hibernated", row'
 PGPASSWORD="$DB_PASSWORD" psql "$DATABASE_URL" -qAtc \
   "select count(*) from fleet_vm_volume_attachments where vm_id='$VOLUME_VM' and volume_id='$VOLUME_ID' and mode='read_write'" | grep -qx 1
-[ -f "$NFS_EXPORT/.tarit-block-volumes/$VOLUME_ID.block" ]
+# A disk's file carries the backing key its row records.
+VOLUME_KEY=$(PGPASSWORD="$DB_PASSWORD" psql "$DATABASE_URL" -qAtc \
+  "select backing_key from fleet_volumes where id='$VOLUME_ID'")
+[ -n "$VOLUME_KEY" ]
+[ -f "$NFS_EXPORT/.tarit-block-volumes/$VOLUME_ID.$VOLUME_KEY.block" ]
 if findmnt -rn -t nfs4 -o TARGET | grep -Fq "$DIR/"; then
   echo 'FAIL: shared provider left a live NFS mount before owner loss' >&2
   exit 1
@@ -908,7 +912,7 @@ sqlite3 "$DIR/node-b/store.db" \
 api_json DELETE "http://127.0.0.1:$B_CONTROL/v1/vms/$VOLUME_VM" >/dev/null
 VOLUME_VM=""
 api_json DELETE "http://127.0.0.1:$B_CONTROL/v1/volumes/$VOLUME_ID" >/dev/null
-[ ! -e "$NFS_EXPORT/.tarit-block-volumes/$VOLUME_ID.block" ]
+[ ! -e "$NFS_EXPORT/.tarit-block-volumes/$VOLUME_ID.$VOLUME_KEY.block" ]
 VOLUME_ID=""
 api_json DELETE "http://127.0.0.1:$B_CONTROL/v1/vms/$SOURCE_VM" >/dev/null
 SOURCE_VM=""

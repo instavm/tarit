@@ -2429,10 +2429,7 @@ pub(crate) async fn create_volume(
             return provider.backing_metadata(target, size_bytes).map(|_| ());
         }
         if legacy_unfinished {
-            return Err(VolumeError::Unsupported(format!(
-                "volume {id} was left unfinished by an earlier release; \
-                 delete it and create it again"
-            )));
+            return Err(VolumeError::Busy);
         }
         match source_name {
             Some(source) if checkpoint_gate.is_some() => {
@@ -2522,7 +2519,14 @@ pub(crate) async fn create_volume(
         }
         Err(error) if replay => return Err(volume_provider_error(id, error).into()),
         Err(error) => {
-            let safe_error = error.to_string();
+            let safe_error = if legacy_unfinished {
+                format!(
+                    "volume {id} was left unfinished by an earlier release; \
+                     delete it and create it again"
+                )
+            } else {
+                error.to_string()
+            };
             if persisted.status != VolumeStatus::Error {
                 if let Some(fleet) = &state.fleet {
                     let transition = cluster::fleet_lookup(
