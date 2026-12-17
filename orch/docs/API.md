@@ -1040,8 +1040,9 @@ what the provider allows; the values above are an example. Host identity,
 device paths and provider locators are never returned.
 
 A volume that v0.2.0 left `creating` or `error` is not finished by a later
-create with its `id`: that create answers `409` asking you to delete the volume
-and create it again. A create is checked in order, so when its
+create with its `id`: an otherwise valid create of that `id` answers `409`
+asking you to delete the volume and create it again. A create is bound to the
+volume it records or joins. A create is checked in order, so when its
 `source_volume_id` or `source_vm_id` no longer exists it answers `404` for that
 first. Either way, `DELETE /v1/volumes/{id}` removes such a volume.
 

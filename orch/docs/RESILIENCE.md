@@ -318,7 +318,7 @@ coverage:
   record only to choose the node that holds it; that node reads the record
   again and acts on what it finds. If the same tenant deletes a volume and
   creates a new one with the same `id` while a request for the old one is on
-  its way, the request acts on the new volume, as v0.2.0 does. Each volume's
+  its way, the request may act on the new volume, as v0.2.0 does. Each volume's
   storage stays its own, and another tenant's volumes are never affected. To
   avoid it, do not reuse a volume `id` while requests for the old volume may
   still be in flight.
