@@ -2226,6 +2226,7 @@ pub(crate) async fn create_volume(
         created_at: now,
         updated_at: now,
         init_fingerprint,
+        backing_key: None,
     };
     // Only a missing row means the volume is new; a store that cannot be
     // read must not turn into "absent".
@@ -7178,6 +7179,7 @@ pub(crate) mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let exec_and_files = released_conflict(
             "this VM runs on another node, and exec and file requests are not forwarded \
@@ -7427,6 +7429,7 @@ pub(crate) mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let (source, target) = (disk("source"), disk("target"));
         // The requests v0.2.0 has no peer route for, each with the id of the
@@ -9073,6 +9076,7 @@ pub(crate) mod tests {
             mode: tarit_types::VolumeAttachmentMode::ReadWrite,
             volume_generation: read(target).generation,
             created_at: Timestamp::now(),
+            backing_key: None,
         };
         let mut granted = Vec::new();
         for _ in 0..2 {
@@ -9252,6 +9256,7 @@ pub(crate) mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let (source, target) = (shared("source"), shared("target"));
         for disk in [&source, &target] {
@@ -9670,6 +9675,7 @@ pub(crate) mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint,
+            backing_key: None,
         };
         if let Some(fleet) = &state.fleet {
             runtime.block_on(fleet.insert_volume(&volume)).unwrap();
@@ -10203,6 +10209,7 @@ pub(crate) mod tests {
             mode: tarit_types::VolumeAttachmentMode::ReadWrite,
             volume_generation: 1,
             created_at: Timestamp::now(),
+            backing_key: None,
         };
         if let Some(fleet) = &state.fleet {
             let _leftovers = FleetLeftovers {

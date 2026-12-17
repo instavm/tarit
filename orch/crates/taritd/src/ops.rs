@@ -2578,6 +2578,7 @@ pub(crate) async fn bind_requested_vm_volumes(
             mode: requested.mode,
             volume_generation: volume.generation,
             created_at: Timestamp::now(),
+            backing_key: None,
         };
         bindings.push(record);
         spawn.push(VmDataVolumeConfig {
@@ -9043,6 +9044,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let writer = |vm_id| VmVolumeAttachmentRecord {
             vm_id,
@@ -9052,6 +9054,7 @@ mod tests {
             mode: VolumeAttachmentMode::ReadWrite,
             volume_generation: volume.generation,
             created_at: now,
+            backing_key: None,
         };
         {
             let store = state.store.lock().unwrap();
@@ -9502,6 +9505,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let writer = VmVolumeAttachmentRecord {
             vm_id: failed.id,
@@ -9511,6 +9515,7 @@ mod tests {
             mode: VolumeAttachmentMode::ReadWrite,
             volume_generation: volume.generation,
             created_at: now,
+            backing_key: None,
         };
         {
             let store = state.store.lock().unwrap();
@@ -11306,6 +11311,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         {
             let record = state.vm_cache.read().unwrap()[&id].clone();
@@ -11321,6 +11327,7 @@ mod tests {
                     mode: tarit_types::VolumeAttachmentMode::ReadWrite,
                     volume_generation: 1,
                     created_at: now,
+                    backing_key: None,
                 }])
                 .unwrap();
         }
@@ -11763,6 +11770,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         {
             let store = state.store.lock().unwrap();
@@ -11778,6 +11786,7 @@ mod tests {
                     mode: VolumeAttachmentMode::ReadWrite,
                     volume_generation: volume.generation,
                     created_at: now,
+                    backing_key: None,
                 }])
                 .unwrap();
         }

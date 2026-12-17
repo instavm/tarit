@@ -465,6 +465,8 @@ impl PostgresFleet {
              -- state existed refuse it.
              ALTER TABLE fleet_volumes ADD COLUMN IF NOT EXISTS copy_host_id TEXT;
              ALTER TABLE fleet_volumes ADD COLUMN IF NOT EXISTS init_fingerprint TEXT;
+             ALTER TABLE fleet_volumes ADD COLUMN IF NOT EXISTS backing_key UUID;
+             ALTER TABLE fleet_vm_volume_attachments ADD COLUMN IF NOT EXISTS backing_key UUID;
              ALTER TABLE fleet_volumes DROP CONSTRAINT IF EXISTS fleet_volumes_status_check;
              ALTER TABLE fleet_volumes ADD CONSTRAINT fleet_volumes_status_check
                CHECK (status IN ('creating','available','copying','deleting','error'));
@@ -2477,9 +2479,9 @@ impl PostgresFleet {
                    id, owner_key, name, provider, storage_class, size_bytes, status,
                    read_only_many, read_write_once, read_write_many, snapshots, clones,
                    host_id, region, zone, generation, revision, last_error, created_at, updated_at,
-                   init_fingerprint
+                   init_fingerprint, backing_key
                  ) VALUES (
-                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
+                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22
                  ) ON CONFLICT DO NOTHING",
                 &[
                     &volume.id,
@@ -2503,6 +2505,7 @@ impl PostgresFleet {
                     &volume.created_at,
                     &volume.updated_at,
                     &volume.init_fingerprint,
+                    &volume.backing_key,
                 ],
             )
             .await?;
@@ -2831,8 +2834,9 @@ impl PostgresFleet {
             }
             tx.execute(
                 "INSERT INTO fleet_vm_volume_attachments
-                 (vm_id, volume_id, device_index, owner_key, mode, volume_generation, created_at)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                 (vm_id, volume_id, device_index, owner_key, mode, volume_generation, created_at,
+                  backing_key)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
                 &[
                     &attachment.vm_id,
                     &attachment.volume_id,
@@ -2841,6 +2845,7 @@ impl PostgresFleet {
                     &attachment.mode.as_str(),
                     &u64_to_sql_i64(attachment.volume_generation)?,
                     &attachment.created_at,
+                    &attachment.backing_key,
                 ],
             )
             .await?;
@@ -2885,7 +2890,7 @@ impl PostgresFleet {
         let rows = client
             .query(
                 "SELECT vm_id, volume_id, device_index, owner_key, mode,
-                        volume_generation, created_at
+                        volume_generation, created_at, backing_key
                  FROM fleet_vm_volume_attachments
                  WHERE vm_id = $1 AND owner_key = $2
                  ORDER BY device_index",
@@ -2911,6 +2916,7 @@ impl PostgresFleet {
                     mode,
                     volume_generation: generation,
                     created_at: row.get(6),
+                    backing_key: row.try_get(7)?,
                 })
             })
             .collect()
@@ -4108,7 +4114,7 @@ CREATE INDEX IF NOT EXISTS fleet_executions_finished_updated
 const VOLUME_COLUMNS: &str = "id, owner_key, name, provider, storage_class, size_bytes, status,
   read_only_many, read_write_once, read_write_many, snapshots, clones,
   host_id, region, zone, generation, revision, last_error, created_at, updated_at,
-  init_fingerprint";
+  init_fingerprint, backing_key";
 
 fn row_to_volume(row: &tokio_postgres::Row) -> Result<VolumeRecord, FleetError> {
     let storage_class: String = row.get(4);
@@ -4143,6 +4149,7 @@ fn row_to_volume(row: &tokio_postgres::Row) -> Result<VolumeRecord, FleetError> 
         created_at: row.get(18),
         updated_at: row.get(19),
         init_fingerprint: row.get(20),
+        backing_key: row.try_get(21)?,
     })
 }
 
@@ -5243,6 +5250,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         }
     }
 
@@ -5842,6 +5850,68 @@ mod tests {
         Ok(())
     }
 
+    /// `backing_key` is an added nullable column on volumes and attachments:
+    /// a key round-trips through both, a row written without one reads as
+    /// legacy, and connecting again migrates nothing twice. The column is a
+    /// UUID, so PostgreSQL itself refuses anything else.
+    #[tokio::test]
+    async fn fleet_volume_backing_keys_round_trip() -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!("skipping PostgreSQL backing key test: TARIT_TEST_DATABASE_URL is absent");
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let suffix = Uuid::new_v4();
+        let (owner, host) = (format!("key-owner-{suffix}"), format!("key-host-{suffix}"));
+        let microseconds = |mut volume: VolumeRecord| {
+            volume.created_at = volume.created_at.to_microsecond_precision();
+            volume.updated_at = volume.updated_at.to_microsecond_precision();
+            volume.status = VolumeStatus::Available;
+            volume
+        };
+        let keyed = microseconds(VolumeRecord {
+            backing_key: Some(Uuid::new_v4()),
+            ..test_volume(&owner, &host, Uuid::new_v4())
+        });
+        let legacy = microseconds(test_volume(&owner, &host, Uuid::new_v4()));
+        let vm = test_vm(Uuid::new_v4(), &host, &owner);
+        let now = Timestamp::now().to_microsecond_precision();
+        let attachment = |volume: &VolumeRecord, device_index| VmVolumeAttachmentRecord {
+            vm_id: vm.id,
+            volume_id: volume.id,
+            device_index,
+            owner_key: owner.clone(),
+            mode: VolumeAttachmentMode::ReadOnly,
+            volume_generation: 1,
+            created_at: now,
+            backing_key: volume.backing_key,
+        };
+        let attachments = vec![attachment(&keyed, 0), attachment(&legacy, 1)];
+        let result = async {
+            assert_eq!(fleet.insert_volume(&keyed).await?, keyed);
+            assert_eq!(fleet.insert_volume(&legacy).await?, legacy);
+            fleet.upsert_vm(&vm).await?;
+            fleet.bind_vm_volumes(&attachments).await?;
+            let again = PostgresFleet::connect(&database_url).await?;
+            assert_eq!(again.get_volume(&owner, keyed.id).await?, keyed);
+            assert_eq!(again.get_volume(&owner, legacy.id).await?, legacy);
+            assert_eq!(
+                again.list_vm_volume_attachments(&owner, vm.id).await?,
+                attachments
+            );
+            Ok::<_, FleetError>(())
+        }
+        .await;
+        let _ = fleet.unbind_vm_volumes(&owner, vm.id).await;
+        let _ = fleet.delete_vm(&vm).await;
+        let client = fleet.pool.get().await?;
+        client
+            .execute("DELETE FROM fleet_volumes WHERE owner_key = $1", &[&owner])
+            .await?;
+        result
+    }
+
     /// `init_fingerprint` is an added nullable column: a v0.2.0 table
     /// migrates with its rows unmarked, and the statements a v0.2.0 taritd
     /// runs on `fleet_volumes` (copied from that release) still work on the
@@ -6189,6 +6259,7 @@ mod tests {
                 mode: VolumeAttachmentMode::ReadWrite,
                 volume_generation: 1,
                 created_at: Timestamp::now(),
+                backing_key: None,
             };
             let forward = [
                 rwx_attachment(vm_b.id, rwx_a.id, 0),
@@ -6218,6 +6289,7 @@ mod tests {
                 mode,
                 volume_generation: 1,
                 created_at: Timestamp::now(),
+                backing_key: None,
             };
             let writer = attachment(vm_a.id, 0, VolumeAttachmentMode::ReadWrite);
             fleet.bind_vm_volumes(std::slice::from_ref(&writer)).await?;

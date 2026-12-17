@@ -2437,6 +2437,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         store.insert_volume(&volume).unwrap();
         store.insert_vm(&record).unwrap();
@@ -2449,6 +2450,7 @@ mod tests {
                 mode: VolumeAttachmentMode::ReadOnly,
                 volume_generation: 1,
                 created_at: now,
+                backing_key: None,
             }])
             .unwrap();
         let configs = readopt_volume_configs(&config, &store, std::slice::from_ref(&record));
