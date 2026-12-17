@@ -9120,6 +9120,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         };
         let writer = VmVolumeAttachmentRecord {
             vm_id: failed.id,
@@ -9229,18 +9230,20 @@ mod tests {
                         .unwrap(),
                     0
                 );
-                fleet
+                // Writable attachments advance the disk's revision.
+                let current = fleet.get_volume(&owner, volume.id).await.unwrap();
+                let deleting = fleet
                     .begin_volume_delete(
                         &owner,
                         volume.id,
                         tarit_types::VolumeStatus::Available,
-                        volume.revision,
+                        current.revision,
                         Timestamp::now(),
                     )
                     .await
                     .unwrap();
                 fleet
-                    .delete_volume_metadata(&owner, volume.id, volume.revision + 1)
+                    .delete_volume_metadata(&owner, volume.id, deleting.revision)
                     .await
                     .unwrap();
             }

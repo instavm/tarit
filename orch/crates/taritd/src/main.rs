@@ -2562,6 +2562,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         }
     }
 
@@ -3013,18 +3014,23 @@ mod tests {
                 fleet.delete_vm(record).await.unwrap();
             }
             for volume in [&fixture.volume, &other_volume, &moved_volume] {
-                fleet
+                // Writable attachments advance the disk's revision.
+                let current = fleet
+                    .get_volume(&volume.owner_key, volume.id)
+                    .await
+                    .unwrap();
+                let deleting = fleet
                     .begin_volume_delete(
                         &volume.owner_key,
                         volume.id,
                         tarit_types::VolumeStatus::Available,
-                        volume.revision,
+                        current.revision,
                         tarit_types::Timestamp::now(),
                     )
                     .await
                     .unwrap();
                 fleet
-                    .delete_volume_metadata(&volume.owner_key, volume.id, volume.revision + 1)
+                    .delete_volume_metadata(&volume.owner_key, volume.id, deleting.revision)
                     .await
                     .unwrap();
             }
