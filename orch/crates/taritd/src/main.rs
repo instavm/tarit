@@ -716,6 +716,17 @@ async fn run_server(
                 .await
                 .context("postgres fleet")?,
         );
+        let (now, hosts) = fleet
+            .list_hosts_with_clock()
+            .await
+            .context("read fleet hosts")?;
+        if let Some(older) = live_older_host(&hosts, now, &config.host_id) {
+            anyhow::bail!(
+                "host {} is running an older taritd that cannot share this fleet; \
+                 stop every taritd, upgrade them all, then start them",
+                older.host_id
+            );
+        }
         let initial_capacity = scheduler.local_capacity(1, 256);
         let initial_host = tarit_fleet::host_record_from_capacity(
             &config.host_id,
@@ -2151,6 +2162,22 @@ fn spawn_fleet_sync(
     })
 }
 
+/// A live worker from before data volumes named their storage per
+/// incarnation: such a release never advertises the sandbox routes. Checked
+/// once at startup; it cannot see a worker started later.
+fn live_older_host<'a>(
+    hosts: &'a [tarit_store::HostRecord],
+    now: tarit_types::Timestamp,
+    host_id: &str,
+) -> Option<&'a tarit_store::HostRecord> {
+    hosts.iter().find(|host| {
+        host.host_id != host_id
+            && host.healthy
+            && !host.serves_sandbox_routes
+            && tarit_fleet::host_heartbeat_is_fresh(host.last_heartbeat, now)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2168,6 +2195,67 @@ mod tests {
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
+
+    /// A fresh, healthy worker that heartbeats as v0.2.0 does stops startup;
+    /// a stale or unhealthy one, a current one, or this host's own row do not.
+    #[test]
+    fn startup_refuses_beside_a_live_older_worker() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let fleet = PostgresFleet::connect(&url).await.unwrap();
+            let run = Uuid::new_v4().simple().to_string();
+            let host = |name: &str, healthy: bool| {
+                let mut host = tarit_fleet::host_record_from_capacity(
+                    &format!("{name}-{run}"),
+                    Uuid::new_v4(),
+                    None,
+                    None,
+                    0,
+                    1,
+                    256,
+                );
+                host.healthy = healthy;
+                host
+            };
+            let ours = host("starting", true);
+            let current = host("current", true);
+            fleet.upsert_host(&current).await.unwrap();
+            fleet.upsert_host_as_v0_2_0(&ours).await.unwrap();
+            let unhealthy = host("unhealthy-older", false);
+            fleet.upsert_host_as_v0_2_0(&unhealthy).await.unwrap();
+            async fn check(fleet: &PostgresFleet, run: &str, ours: &str) -> Option<String> {
+                let (now, hosts) = fleet.list_hosts_with_clock().await.unwrap();
+                let hosts: Vec<_> = hosts
+                    .into_iter()
+                    .filter(|host| host.host_id.ends_with(run))
+                    .collect();
+                live_older_host(&hosts, now, ours).map(|host| host.host_id.clone())
+            }
+            assert_eq!(check(&fleet, &run, &ours.host_id).await, None);
+            let older = host("older", true);
+            fleet.upsert_host_as_v0_2_0(&older).await.unwrap();
+            assert_eq!(
+                check(&fleet, &run, &ours.host_id).await,
+                Some(older.host_id.clone())
+            );
+            // Once its heartbeat is stale it no longer counts.
+            let (now, mut hosts) = fleet.list_hosts_with_clock().await.unwrap();
+            hosts.retain(|host| host.host_id == older.host_id);
+            hosts[0].last_heartbeat = now - time::SignedDuration::seconds(16);
+            assert!(live_older_host(&hosts, now, &ours.host_id).is_none());
+            // Upgraded, it advertises the routes and stops counting.
+            fleet.upsert_host(&older).await.unwrap();
+            assert_eq!(check(&fleet, &run, &ours.host_id).await, None);
+        });
+    }
 
     #[tokio::test]
     async fn peer_tls_listener_serves_trusted_client_and_rejects_missing_certificate() {

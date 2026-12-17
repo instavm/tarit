@@ -434,7 +434,7 @@ Status codes: `200`, `201`, `204`, `400`, `401`, `404`, `500`.
 
 ### PTY sessions and WebSocket attach
 
-PTY sessions live on the VM's owning node. In a fleet, any healthy node forwards session requests and WebSocket connections to the owner, so no load-balancer stickiness is needed. While a fleet is upgraded from v0.2.0, a node does not forward to an owner still running v0.2.0 and answers as v0.2.0 did: `409` for the session routes and `401` for a WebSocket connect (see [Rolling upgrade from v0.2.0](OPERATIONS.md#rolling-upgrade-from-v020)).
+PTY sessions live on the VM's owning node. In a fleet, any healthy node forwards session requests and WebSocket connections to the owner, so no load-balancer stickiness is needed. Nodes are upgraded from v0.2.0 all at once (see [Upgrading from v0.2.0](OPERATIONS.md#upgrading-from-v020)).
 
 `POST /v1/vms/{id}/pty/sessions`
 
@@ -1101,13 +1101,9 @@ Deleting the VM releases its attachments and leaves the volumes.
 
 Use the same provider for every copy and rollback. A fleet peer forwards
 operations on host-local disks to their owner. Both local disks in a rollback
-must reside on that host. During a rolling upgrade, a disk or VM on a node
-still running v0.2.0 is not forwarded to: copies, disk checkpoints and
-rollbacks for it are refused with `409` until that node is upgraded, and a
-rollback of a disk a healthy v0.2.0 node can attach (any shared disk) is refused
-with `409` until every such node is upgraded. A v0.2.0 node's writes do not
-advance a disk's revision, so finish the upgrade before using disk rollback and
-re-read the revision after it completes. For shared storage, configure the same NFS export on
+must reside on that host. A v0.2.0 node's writes do not advance a disk's
+revision, so after [upgrading from v0.2.0](OPERATIONS.md#upgrading-from-v020)
+re-read each disk's revision before using disk rollback. For shared storage, configure the same NFS export on
 each eligible node and pass `"provider":"nfs_v4_1_block"` on every create.
 The operator must provide working locks, stable writes and atomic directory
 operations. A hard NFS mount can block I/O while the server is unreachable.
@@ -1275,7 +1271,7 @@ Status codes:
 | `422` | The image's guest agent predates this endpoint. |
 | `429` | The VM already runs its limit of concurrent commands and file transfers, or a background command would exceed the 256 records the guest keeps. |
 
-Any healthy fleet node can forward exec, file transfers, PTY sessions and terminal WebSockets to the owner. Streaming responses and binary file bodies pass through the peer. An owner still running v0.2.0 during a rolling upgrade is not sent these requests; they get v0.2.0's `409` (the VM runs on another node) until it is upgraded.
+Any healthy fleet node can forward exec, file transfers, PTY sessions and terminal WebSockets to the owner. Streaming responses and binary file bodies pass through the peer.
 
 ### Background commands: `/v1/vms/{id}/exec/{exec_id}`
 
