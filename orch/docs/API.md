@@ -1148,6 +1148,8 @@ Request:
 
 Response `200`: final `ExecutionRecord` with `status: "completed"` (result fields `exit_code`, `stdout`, `stderr`, `duration_ms` set) or `status: "failed"` (`error` set). A command that runs but exits non-zero is still `completed`; check `exit_code`. An exec that could not run at all (for example, guest agent unavailable) returns `200` with `status: "failed"`, not an HTTP error.
 
+A command that exited in the guest returns `200` with its completed record even if the server could not save that record (for example, the fleet store became unavailable while the command ran). Its usage and audit events are queued as usual, through the local store, so they can still be lost if that store stays unwritable; the server logs the execution ID and counts it in `taritd_execution_records_unsaved_total`, and a later `GET /v1/executions/{id}` for that ID may return `404`. A command that timed out (the server stopped waiting at `timeout_ms`) is returned as `200` with `status: "completed"`, `exit_code: -1` and the output so far when its record is saved; only if saving that record also fails does it answer as before (`503` or `500`). On the serial console, and over vsock with a guest agent that does not announce framed exec, the exit code is read from the command's own output stream, so a command that prints a line `VMM_EXEC_EXIT=<n>` ends the wait with that code. If the API request deadline passes while the record is being saved, as for a command that ends just before the deadline, the request answers `504` and the result is lost: the fleet store write waits up to 5 seconds, and the local store write after it waits for the store lock and up to 5 seconds more.
+
 Status codes:
 
 | Status | Meaning |
@@ -1159,6 +1161,7 @@ Status codes:
 | `404` | VM not found. |
 | `409` | VM is not running, or stayed busy with another operation for too long (`"code": "busy"`, see [Busy VM](#busy-vm)). |
 | `500` | Owner resolution, peer, or internal failure. |
+| `503` | The owner or the fleet store is unavailable; a fleet store outage includes `Retry-After` in seconds. Returned before the command starts, or after an exec that failed or a command that timed out whose record could not be saved. A command that exited in the guest is returned as `200` instead. |
 
 ### `POST /v1/execute_async`
 
