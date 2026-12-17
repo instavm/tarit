@@ -950,6 +950,17 @@ pub struct VmDataVolumeConfig {
     pub size_bytes: u64,
     pub read_only: bool,
     pub generation: u64,
+    /// The attached incarnation's key, from the row that attached it.
+    pub backing_key: Option<Uuid>,
+}
+
+impl VmDataVolumeConfig {
+    fn backing_name(&self) -> tarit_volume::BackingName {
+        tarit_volume::BackingName {
+            id: self.id,
+            key: self.backing_key,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -4440,7 +4451,7 @@ impl VmmSupervisor {
                 let provider = crate::volume_provider::open(&self.config, &volume.provider)?;
                 provider
                     .prepare(
-                        volume.id,
+                        volume.backing_name(),
                         volume.size_bytes,
                         if volume.read_only {
                             AccessMode::ReadOnlyMany
@@ -4822,7 +4833,7 @@ impl VmmSupervisor {
         // would conflict with that lock even when the backing is healthy.
         let metadata = volumes.iter().filter_map(|volume| {
             let result = crate::volume_provider::open(&self.config, &volume.provider)
-                .and_then(|provider| provider.backing_metadata(volume.id, volume.size_bytes)
+                .and_then(|provider| provider.backing_metadata(volume.backing_name(), volume.size_bytes)
                     .map_err(|e| OrchError::Internal(e.to_string())));
             match result {
                 Ok(metadata) => Some(Ok(metadata)),
@@ -12941,7 +12952,12 @@ mod tests {
         )
         .unwrap();
         let volume_id = Uuid::new_v4();
-        provider.create(volume_id, 4 * 1024 * 1024).unwrap();
+        provider
+            .create(
+                tarit_volume::BackingName::legacy(volume_id),
+                4 * 1024 * 1024,
+            )
+            .unwrap();
         let supervisor = VmmSupervisor::new(config);
         let mut cfg = spawn_config(false, None);
         cfg.data_volumes.push(VmDataVolumeConfig {
@@ -12950,6 +12966,7 @@ mod tests {
             size_bytes: 4 * 1024 * 1024,
             read_only: false,
             generation: 1,
+            backing_key: None,
         });
 
         let runtime = supervisor
@@ -13106,7 +13123,12 @@ mod tests {
         )
         .unwrap();
         let volume_id = Uuid::new_v4();
-        provider.create(volume_id, 4 * 1024 * 1024).unwrap();
+        provider
+            .create(
+                tarit_volume::BackingName::legacy(volume_id),
+                4 * 1024 * 1024,
+            )
+            .unwrap();
         let supervisor = VmmSupervisor::new(config);
         let id = Uuid::new_v4();
         let mut record = restart_record(&supervisor, id, &supervisor.socket_path_for(id));
@@ -13119,6 +13141,7 @@ mod tests {
             size_bytes: 4 * 1024 * 1024,
             read_only: false,
             generation: 1,
+            backing_key: None,
         };
         assert_eq!(
             supervisor.readopted_cgroup_io_max(&record, &[]).unwrap(),

@@ -162,27 +162,59 @@ pub enum VolumeError {
     Io(#[from] io::Error),
 }
 
+/// The storage of one disk incarnation. A disk recorded with a backing key
+/// lives in `{id}.{key}.block`, a name no earlier disk with the same id can
+/// have used; a disk recorded before keys existed keeps `{id}.block`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BackingName {
+    pub id: Uuid,
+    pub key: Option<Uuid>,
+}
+
+impl BackingName {
+    /// A disk recorded before backing keys existed.
+    pub const fn legacy(id: Uuid) -> Self {
+        Self { id, key: None }
+    }
+
+    pub fn file_name(&self) -> String {
+        match self.key {
+            Some(key) => format!("{}.{key}.block", self.id),
+            None => format!("{}.block", self.id),
+        }
+    }
+}
+
 pub trait BlockVolumeProvider: Send + Sync {
     fn provider_name(&self) -> &'static str;
     fn capabilities(&self) -> VolumeCapabilities;
-    fn create(&self, volume_id: Uuid, size_bytes: u64) -> Result<ProviderVolume, VolumeError>;
-    fn delete(&self, volume_id: Uuid) -> Result<(), VolumeError>;
+    fn create(&self, volume: BackingName, size_bytes: u64) -> Result<ProviderVolume, VolumeError>;
+    fn delete(&self, volume: BackingName) -> Result<(), VolumeError>;
     fn prepare(
         &self,
-        volume_id: Uuid,
+        volume: BackingName,
         size_bytes: u64,
         mode: AccessMode,
         generation: u64,
     ) -> Result<PreparedBlockAttachment, VolumeError>;
     /// Look up the backing device without requesting another attachment.
-    fn backing_metadata(&self, _id: Uuid, _size_bytes: u64) -> Result<fs::Metadata, VolumeError> {
+    fn backing_metadata(
+        &self,
+        _volume: BackingName,
+        _size_bytes: u64,
+    ) -> Result<fs::Metadata, VolumeError> {
         Err(VolumeError::Unsupported(
             "no backing device metadata".into(),
         ))
     }
 
     /// Replace one detached disk atomically, retaining its identity.
-    fn rollback(&self, _source: Uuid, _target: Uuid, _size_bytes: u64) -> Result<(), VolumeError> {
+    fn rollback(
+        &self,
+        _source: BackingName,
+        _target: BackingName,
+        _size_bytes: u64,
+    ) -> Result<(), VolumeError> {
         Err(VolumeError::Unsupported(
             "provider cannot roll back disks".into(),
         ))
@@ -192,7 +224,7 @@ pub trait BlockVolumeProvider: Send + Sync {
     fn import_image(
         &self,
         _image: &File,
-        _target: Uuid,
+        _target: BackingName,
         _size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
         Err(VolumeError::Unsupported(
@@ -203,8 +235,8 @@ pub trait BlockVolumeProvider: Send + Sync {
     /// Copy an attached disk while its owning VM is paused under the operation gate.
     fn checkpoint_volume(
         &self,
-        _source: Uuid,
-        _target: Uuid,
+        _source: BackingName,
+        _target: BackingName,
         _size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
         Err(VolumeError::Unsupported(
@@ -216,8 +248,8 @@ pub trait BlockVolumeProvider: Send + Sync {
     /// nothing writes to `source` meanwhile.
     fn clone_volume(
         &self,
-        _source: Uuid,
-        _target: Uuid,
+        _source: BackingName,
+        _target: BackingName,
         _size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
         Err(VolumeError::Unsupported(format!(
@@ -261,8 +293,8 @@ impl LocalBlockProvider {
         })
     }
 
-    fn path(&self, volume_id: Uuid) -> PathBuf {
-        self.root.join(format!("{volume_id}.block"))
+    fn path(&self, volume: BackingName) -> PathBuf {
+        self.root.join(volume.file_name())
     }
 
     fn validate_size(&self, size_bytes: u64) -> Result<(), VolumeError> {
@@ -317,9 +349,10 @@ impl BlockVolumeProvider for LocalBlockProvider {
         }
     }
 
-    fn create(&self, volume_id: Uuid, size_bytes: u64) -> Result<ProviderVolume, VolumeError> {
+    fn create(&self, volume: BackingName, size_bytes: u64) -> Result<ProviderVolume, VolumeError> {
         self.validate_size(size_bytes)?;
-        let path = self.path(volume_id);
+        let volume_id = volume.id;
+        let path = self.path(volume);
         let mut options = OpenOptions::new();
         options
             .read(true)
@@ -362,8 +395,8 @@ impl BlockVolumeProvider for LocalBlockProvider {
 
     fn clone_volume(
         &self,
-        source: Uuid,
-        target: Uuid,
+        source: BackingName,
+        target: BackingName,
         size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
         let from = self.open_existing(&self.path(source), true, Some(size_bytes))?;
@@ -374,8 +407,8 @@ impl BlockVolumeProvider for LocalBlockProvider {
 
     fn checkpoint_volume(
         &self,
-        source: Uuid,
-        target: Uuid,
+        source: BackingName,
+        target: BackingName,
         size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
         let from = self.open_existing(&self.path(source), true, Some(size_bytes))?;
@@ -385,7 +418,7 @@ impl BlockVolumeProvider for LocalBlockProvider {
     fn import_image(
         &self,
         from: &File,
-        target: Uuid,
+        target: BackingName,
         size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
         let metadata = from.metadata()?;
@@ -395,7 +428,7 @@ impl BlockVolumeProvider for LocalBlockProvider {
         self.validate_size(size_bytes)?;
         let path = self.path(target);
         let done = ProviderVolume {
-            volume_id: target,
+            volume_id: target.id,
             size_bytes,
             constraint: PlacementConstraint::local_host(self.host_id.clone()),
         };
@@ -407,7 +440,7 @@ impl BlockVolumeProvider for LocalBlockProvider {
         }
         // One copy into a destination at a time in this process; the
         // no-replace publish below also settles a race between processes.
-        let _serial = clone_lock(target);
+        let _serial = clone_lock(target.id);
         match self.open_existing(&path, true, Some(size_bytes)) {
             Ok(_) => return Ok(done),
             Err(VolumeError::NotFound) => {}
@@ -416,7 +449,8 @@ impl BlockVolumeProvider for LocalBlockProvider {
 
         // A name of its own, so no other copy can remove or publish it.
         let staging = self.root.join(format!(
-            "{target}.block.cloning-{}",
+            "{}.cloning-{}",
+            target.file_name(),
             Uuid::new_v4().simple()
         ));
         let mut options = OpenOptions::new();
@@ -452,26 +486,37 @@ impl BlockVolumeProvider for LocalBlockProvider {
         Ok(done)
     }
 
-    fn backing_metadata(&self, id: Uuid, size_bytes: u64) -> Result<fs::Metadata, VolumeError> {
+    fn backing_metadata(
+        &self,
+        volume: BackingName,
+        size_bytes: u64,
+    ) -> Result<fs::Metadata, VolumeError> {
         Ok(self
-            .open_existing(&self.path(id), true, Some(size_bytes))?
+            .open_existing(&self.path(volume), true, Some(size_bytes))?
             .metadata()?)
     }
 
-    fn rollback(&self, source: Uuid, target: Uuid, size_bytes: u64) -> Result<(), VolumeError> {
-        if source == target {
+    fn rollback(
+        &self,
+        source: BackingName,
+        target: BackingName,
+        size_bytes: u64,
+    ) -> Result<(), VolumeError> {
+        if source.id == target.id {
             return Err(VolumeError::Conflict);
         }
         self.validate_size(size_bytes)?;
-        let _guard = clone_lock(target);
+        let _guard = clone_lock(target.id);
         let from = self.open_existing(&self.path(source), true, Some(size_bytes))?;
         lock_attachment(&from, true)?;
         let path = self.path(target);
         let current = self.open_existing(&path, false, Some(size_bytes))?;
         lock_attachment(&current, false)?;
-        let staging = self
-            .root
-            .join(format!("{target}.block.rollback-{}", Uuid::new_v4()));
+        let staging = self.root.join(format!(
+            "{}.rollback-{}",
+            target.file_name(),
+            Uuid::new_v4()
+        ));
         let replacement = OpenOptions::new()
             .read(true)
             .write(true)
@@ -494,8 +539,8 @@ impl BlockVolumeProvider for LocalBlockProvider {
         result
     }
 
-    fn delete(&self, volume_id: Uuid) -> Result<(), VolumeError> {
-        let path = self.path(volume_id);
+    fn delete(&self, volume: BackingName) -> Result<(), VolumeError> {
+        let path = self.path(volume);
         let file = self.open_existing(&path, false, None)?;
         lock_attachment(&file, false)?;
         ensure_current_file(&path, &file)?;
@@ -506,12 +551,13 @@ impl BlockVolumeProvider for LocalBlockProvider {
 
     fn prepare(
         &self,
-        volume_id: Uuid,
+        volume: BackingName,
         size_bytes: u64,
         mode: AccessMode,
         generation: u64,
     ) -> Result<PreparedBlockAttachment, VolumeError> {
         self.validate_size(size_bytes)?;
+        let volume_id = volume.id;
         if generation == 0 {
             return Err(VolumeError::Invalid(
                 "attachment generation must be positive".into(),
@@ -523,7 +569,7 @@ impl BlockVolumeProvider for LocalBlockProvider {
             ));
         }
         let read_only = mode == AccessMode::ReadOnlyMany;
-        let path = self.path(volume_id);
+        let path = self.path(volume);
         let file = self.open_existing(&path, read_only, Some(size_bytes))?;
         lock_attachment(&file, read_only)?;
         ensure_current_file(&path, &file)?;
@@ -728,6 +774,92 @@ mod tests {
         root
     }
 
+    /// A keyed disk lives in its own file for every operation; a file at the
+    /// legacy name for the same id is never read, written or removed.
+    #[test]
+    fn keyed_disks_use_only_their_own_file() {
+        let root = test_root("keyed");
+        let provider =
+            LocalBlockProvider::open(&root, "host-a", 8 * MIN_BLOCK_VOLUME_BYTES).unwrap();
+        let size = MIN_BLOCK_VOLUME_BYTES;
+        let other = b"another file at the legacy name";
+        let plant = |id: Uuid| {
+            let path = root.join(format!("{id}.block"));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            file.set_len(size).unwrap();
+            file.write_all(other).unwrap();
+            path
+        };
+        let keyed = |id: Uuid| BackingName {
+            id,
+            key: Some(Uuid::new_v4()),
+        };
+        let starts = |name: BackingName, bytes: &[u8]| {
+            let path = root.join(name.file_name());
+            assert_eq!(
+                path.file_name().unwrap().to_str().unwrap(),
+                format!("{}.{}.block", name.id, name.key.unwrap())
+            );
+            assert!(fs::read(path).unwrap().starts_with(bytes));
+        };
+        let source = keyed(Uuid::new_v4());
+        let source_planted = plant(source.id);
+        provider.create(source, size).unwrap();
+        starts(source, &[0; 31]);
+        OpenOptions::new()
+            .write(true)
+            .open(root.join(source.file_name()))
+            .unwrap()
+            .write_all(b"the keyed source's own contents")
+            .unwrap();
+        let copy = keyed(Uuid::new_v4());
+        let copy_planted = plant(copy.id);
+        provider.clone_volume(source, copy, size).unwrap();
+        starts(copy, b"the keyed source's own contents");
+        let checkpoint = keyed(Uuid::new_v4());
+        let checkpoint_planted = plant(checkpoint.id);
+        provider.checkpoint_volume(source, checkpoint, size).unwrap();
+        starts(checkpoint, b"the keyed source's own contents");
+        let image_file = root.join("image.raw");
+        fs::write(&image_file, vec![7u8; size as usize]).unwrap();
+        let image = keyed(Uuid::new_v4());
+        let image_planted = plant(image.id);
+        provider
+            .import_image(&File::open(&image_file).unwrap(), image, size)
+            .unwrap();
+        starts(image, &[7; 31]);
+        provider.backing_metadata(image, size).unwrap();
+        drop(
+            provider
+                .prepare(copy, size, AccessMode::ReadWriteOnce, 1)
+                .unwrap(),
+        );
+        provider.rollback(image, copy, size).unwrap();
+        starts(copy, &[7; 31]);
+        for name in [source, copy, checkpoint, image] {
+            provider.delete(name).unwrap();
+            assert!(!root.join(name.file_name()).exists());
+        }
+        for planted in [source_planted, copy_planted, checkpoint_planted, image_planted] {
+            assert!(fs::read(&planted).unwrap().starts_with(other));
+        }
+        // A keyed name that was never written is missing, not the legacy file.
+        assert!(matches!(
+            provider.backing_metadata(keyed(Uuid::new_v4()), size),
+            Err(VolumeError::NotFound)
+        ));
+        // Staging files carry the final name.
+        assert!(fs::read_dir(&root)
+            .unwrap()
+            .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains("cloning")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_local_clone_holds_the_source_contents_and_stays_sparse() {
         let root = test_root("clone");
@@ -735,21 +867,27 @@ mod tests {
             LocalBlockProvider::open(&root, "host-a", 64 * MIN_BLOCK_VOLUME_BYTES).unwrap();
         let size = 32 * MIN_BLOCK_VOLUME_BYTES;
         let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
-        provider.create(source, size).unwrap();
+        provider.create(BackingName::legacy(source), size).unwrap();
         {
             let mut file = OpenOptions::new()
                 .write(true)
-                .open(provider.path(source))
+                .open(provider.path(BackingName::legacy(source)))
                 .unwrap();
             file.seek(SeekFrom::Start(5)).unwrap();
             file.write_all(b"head").unwrap();
             file.seek(SeekFrom::Start(size - 4)).unwrap();
             file.write_all(b"tail").unwrap();
         }
-        let cloned = provider.clone_volume(source, target, size).unwrap();
+        let cloned = provider
+            .clone_volume(
+                BackingName::legacy(source),
+                BackingName::legacy(target),
+                size,
+            )
+            .unwrap();
         assert_eq!((cloned.volume_id, cloned.size_bytes), (target, size));
         let mut copy = Vec::new();
-        File::open(provider.path(target))
+        File::open(provider.path(BackingName::legacy(target)))
             .unwrap()
             .read_to_end(&mut copy)
             .unwrap();
@@ -757,13 +895,23 @@ mod tests {
         assert_eq!(&copy[5..9], b"head");
         assert_eq!(&copy[copy.len() - 4..], b"tail");
         assert!(copy[9..copy.len() - 4].iter().all(|byte| *byte == 0));
-        let metadata = fs::metadata(provider.path(target)).unwrap();
+        let metadata = fs::metadata(provider.path(BackingName::legacy(target))).unwrap();
         assert!(metadata.blocks() * 512 < size / 2, "the clone is sparse");
         assert_eq!(metadata.mode() & 0o777, 0o600);
         // A replay finds the clone; a clone of a missing volume fails cleanly.
-        provider.clone_volume(source, target, size).unwrap();
+        provider
+            .clone_volume(
+                BackingName::legacy(source),
+                BackingName::legacy(target),
+                size,
+            )
+            .unwrap();
         assert!(matches!(
-            provider.clone_volume(Uuid::new_v4(), Uuid::new_v4(), size),
+            provider.clone_volume(
+                BackingName::legacy(Uuid::new_v4()),
+                BackingName::legacy(Uuid::new_v4()),
+                size
+            ),
             Err(VolumeError::NotFound)
         ));
         assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
@@ -781,11 +929,11 @@ mod tests {
             LocalBlockProvider::open(&root, "host-a", 64 * MIN_BLOCK_VOLUME_BYTES).unwrap();
         let size = 16 * MIN_BLOCK_VOLUME_BYTES;
         let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
-        provider.create(source, size).unwrap();
+        provider.create(BackingName::legacy(source), size).unwrap();
         {
             let mut file = OpenOptions::new()
                 .write(true)
-                .open(provider.path(source))
+                .open(provider.path(BackingName::legacy(source)))
                 .unwrap();
             for block in 0..16u64 {
                 file.seek(SeekFrom::Start(block * MIN_BLOCK_VOLUME_BYTES))
@@ -795,7 +943,15 @@ mod tests {
         }
         let results = std::thread::scope(|scope| {
             let workers = (0..6)
-                .map(|_| scope.spawn(|| provider.clone_volume(source, target, size)))
+                .map(|_| {
+                    scope.spawn(|| {
+                        provider.clone_volume(
+                            BackingName::legacy(source),
+                            BackingName::legacy(target),
+                            size,
+                        )
+                    })
+                })
                 .collect::<Vec<_>>();
             workers
                 .into_iter()
@@ -804,7 +960,7 @@ mod tests {
         });
         assert!(results.iter().all(Result::is_ok), "{results:?}");
         let mut copy = Vec::new();
-        File::open(provider.path(target))
+        File::open(provider.path(BackingName::legacy(target)))
             .unwrap()
             .read_to_end(&mut copy)
             .unwrap();
@@ -832,33 +988,59 @@ mod tests {
         let provider = LocalBlockProvider::open(&root, "a", size).unwrap();
         let id = Uuid::new_v4();
         let checkpoint = Uuid::new_v4();
-        provider.create(id, size).unwrap();
-        provider.clone_volume(id, checkpoint, size).unwrap();
+        provider.create(BackingName::legacy(id), size).unwrap();
+        provider
+            .clone_volume(
+                BackingName::legacy(id),
+                BackingName::legacy(checkpoint),
+                size,
+            )
+            .unwrap();
         let writer = provider
-            .prepare(id, size, AccessMode::ReadWriteOnce, 1)
+            .prepare(BackingName::legacy(id), size, AccessMode::ReadWriteOnce, 1)
             .unwrap();
         let mut inherited = writer.file.try_clone().unwrap();
         drop(writer);
         inherited.write_all(b"later").unwrap();
         inherited.sync_all().unwrap();
         assert!(matches!(
-            provider.clone_volume(id, Uuid::new_v4(), size),
+            provider.clone_volume(
+                BackingName::legacy(id),
+                BackingName::legacy(Uuid::new_v4()),
+                size
+            ),
             Err(VolumeError::Busy)
         ));
         for mode in [AccessMode::ReadOnlyMany, AccessMode::ReadWriteOnce] {
             assert!(matches!(
-                provider.prepare(id, size, mode, 1),
+                provider.prepare(BackingName::legacy(id), size, mode, 1),
                 Err(VolumeError::Busy)
             ));
         }
-        assert!(matches!(provider.delete(id), Err(VolumeError::Busy)));
         assert!(matches!(
-            provider.rollback(checkpoint, id, size),
+            provider.delete(BackingName::legacy(id)),
+            Err(VolumeError::Busy)
+        ));
+        assert!(matches!(
+            provider.rollback(
+                BackingName::legacy(checkpoint),
+                BackingName::legacy(id),
+                size
+            ),
             Err(VolumeError::Busy)
         ));
         drop(inherited);
-        provider.rollback(checkpoint, id, size).unwrap();
-        assert_eq!(fs::read(provider.path(id)).unwrap(), vec![0; size as usize]);
+        provider
+            .rollback(
+                BackingName::legacy(checkpoint),
+                BackingName::legacy(id),
+                size,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read(provider.path(BackingName::legacy(id))).unwrap(),
+            vec![0; size as usize]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -869,16 +1051,20 @@ mod tests {
             .expect("provider");
         let id = Uuid::new_v4();
         let size = 4 * MIN_BLOCK_VOLUME_BYTES;
-        let first = provider.create(id, size).expect("create");
-        let replay = provider.create(id, size).expect("idempotent replay");
+        let first = provider
+            .create(BackingName::legacy(id), size)
+            .expect("create");
+        let replay = provider
+            .create(BackingName::legacy(id), size)
+            .expect("idempotent replay");
         assert_eq!(first, replay);
         assert_eq!(first.constraint.host_id.as_deref(), Some("host-a"));
-        let metadata = fs::metadata(provider.path(id)).unwrap();
+        let metadata = fs::metadata(provider.path(BackingName::legacy(id))).unwrap();
         assert_eq!(metadata.len(), size);
         assert_eq!(metadata.mode() & 0o777, 0o600);
 
         let mut attachment = provider
-            .prepare(id, size, AccessMode::ReadWriteOnce, 7)
+            .prepare(BackingName::legacy(id), size, AccessMode::ReadWriteOnce, 7)
             .expect("prepare");
         attachment.file.write_all(b"durable-data").unwrap();
         attachment.file.sync_all().unwrap();
@@ -889,8 +1075,8 @@ mod tests {
         assert!(!format!("{attachment:?}").contains(root.to_str().unwrap()));
 
         drop(attachment);
-        provider.delete(id).expect("delete");
-        assert!(!provider.path(id).exists());
+        provider.delete(BackingName::legacy(id)).expect("delete");
+        assert!(!provider.path(BackingName::legacy(id)).exists());
         fs::remove_dir(root).unwrap();
     }
 
@@ -900,20 +1086,32 @@ mod tests {
         let provider = LocalBlockProvider::open(&root, "host-a", 8 * MIN_BLOCK_VOLUME_BYTES)
             .expect("provider");
         let id = Uuid::new_v4();
-        provider.create(id, MIN_BLOCK_VOLUME_BYTES).unwrap();
+        provider
+            .create(BackingName::legacy(id), MIN_BLOCK_VOLUME_BYTES)
+            .unwrap();
         assert!(matches!(
-            provider.create(id, 2 * MIN_BLOCK_VOLUME_BYTES),
+            provider.create(BackingName::legacy(id), 2 * MIN_BLOCK_VOLUME_BYTES),
             Err(VolumeError::Conflict)
         ));
         assert!(matches!(
-            provider.prepare(id, MIN_BLOCK_VOLUME_BYTES, AccessMode::ReadWriteMany, 1),
+            provider.prepare(
+                BackingName::legacy(id),
+                MIN_BLOCK_VOLUME_BYTES,
+                AccessMode::ReadWriteMany,
+                1
+            ),
             Err(VolumeError::Invalid(_))
         ));
         assert!(matches!(
-            provider.prepare(id, MIN_BLOCK_VOLUME_BYTES, AccessMode::ReadWriteOnce, 0),
+            provider.prepare(
+                BackingName::legacy(id),
+                MIN_BLOCK_VOLUME_BYTES,
+                AccessMode::ReadWriteOnce,
+                0
+            ),
             Err(VolumeError::Invalid(_))
         ));
-        provider.delete(id).unwrap();
+        provider.delete(BackingName::legacy(id)).unwrap();
         fs::remove_dir(root).unwrap();
     }
 
@@ -929,30 +1127,30 @@ mod tests {
             .join(format!("outside-{}", Uuid::new_v4()));
         fs::write(&outside, vec![0; MIN_BLOCK_VOLUME_BYTES as usize]).unwrap();
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
-        symlink(&outside, provider.path(symlink_id)).unwrap();
+        symlink(&outside, provider.path(BackingName::legacy(symlink_id))).unwrap();
         assert!(matches!(
             provider.prepare(
-                symlink_id,
+                BackingName::legacy(symlink_id),
                 MIN_BLOCK_VOLUME_BYTES,
                 AccessMode::ReadOnlyMany,
                 1
             ),
             Err(VolumeError::UnsafeObject)
         ));
-        fs::remove_file(provider.path(symlink_id)).unwrap();
+        fs::remove_file(provider.path(BackingName::legacy(symlink_id))).unwrap();
 
         let hardlink_id = Uuid::new_v4();
-        fs::hard_link(&outside, provider.path(hardlink_id)).unwrap();
+        fs::hard_link(&outside, provider.path(BackingName::legacy(hardlink_id))).unwrap();
         assert!(matches!(
             provider.prepare(
-                hardlink_id,
+                BackingName::legacy(hardlink_id),
                 MIN_BLOCK_VOLUME_BYTES,
                 AccessMode::ReadOnlyMany,
                 1
             ),
             Err(VolumeError::UnsafeObject)
         ));
-        fs::remove_file(provider.path(hardlink_id)).unwrap();
+        fs::remove_file(provider.path(BackingName::legacy(hardlink_id))).unwrap();
         fs::remove_file(outside).unwrap();
         fs::remove_dir(root).unwrap();
     }

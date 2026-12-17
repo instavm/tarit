@@ -2578,7 +2578,7 @@ pub(crate) async fn bind_requested_vm_volumes(
             mode: requested.mode,
             volume_generation: volume.generation,
             created_at: Timestamp::now(),
-            backing_key: None,
+            backing_key: volume.backing_key,
         };
         bindings.push(record);
         spawn.push(VmDataVolumeConfig {
@@ -2587,6 +2587,7 @@ pub(crate) async fn bind_requested_vm_volumes(
             size_bytes: volume.size_bytes,
             read_only,
             generation: volume.generation,
+            backing_key: volume.backing_key,
         });
     }
     if let Some(fleet) = &state.fleet {
@@ -2676,6 +2677,7 @@ async fn attached_volume_spawn_config(
             size_bytes: volume.size_bytes,
             read_only: attachment.mode == VolumeAttachmentMode::ReadOnly,
             generation: volume.generation,
+            backing_key: volume.backing_key,
         });
     }
     if state.fleet.is_some() {

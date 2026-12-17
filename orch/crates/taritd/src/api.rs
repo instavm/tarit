@@ -2131,6 +2131,7 @@ pub(crate) async fn create_volume(
         None
     };
     let mut checkpoint_gate = None;
+    let mut source_name = None;
     let id = request.id.unwrap_or_else(Uuid::new_v4);
     // The source's own row would answer as an already finished copy.
     if request.source_volume_id == Some(id) {
@@ -2181,6 +2182,7 @@ pub(crate) async fn create_volume(
                     .into());
                 }
             }
+            source_name = Some(crate::volume_provider::backing_name(&source));
             Some(source_id)
         }
         None => None,
@@ -2356,20 +2358,22 @@ pub(crate) async fn create_volume(
     }
     #[cfg(test)]
     ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeInit).await;
+    // The disk this request recorded or joined, never one read later.
+    let target = crate::volume_provider::backing_name(&persisted);
     let provider_result = tokio::task::spawn_blocking(move || {
         // A retry must never replace a missing published disk with blank
         // storage, or seed it again from a potentially changed source.
         if replay {
-            return provider.backing_metadata(id, size_bytes).map(|_| ());
+            return provider.backing_metadata(target, size_bytes).map(|_| ());
         }
-        match source {
+        match source_name {
             Some(source) if checkpoint_gate.is_some() => {
-                provider.checkpoint_volume(source, id, size_bytes)
+                provider.checkpoint_volume(source, target, size_bytes)
             }
-            Some(source) => provider.clone_volume(source, id, size_bytes),
+            Some(source) => provider.clone_volume(source, target, size_bytes),
             None => match image {
-                Some(file) => provider.import_image(&file, id, size_bytes),
-                None => provider.create(id, size_bytes),
+                Some(file) => provider.import_image(&file, target, size_bytes),
+                None => provider.create(target, size_bytes),
             },
         }
         .map(|_| ())
@@ -2644,7 +2648,11 @@ pub(crate) async fn rollback_volume(
                 return Err(OrchError::Conflict("volume changed during rollback".into()));
             }
         }
-        tokio::task::spawn_blocking(move || provider.rollback(source.id, id, target.size_bytes))
+        let (from, to) = (
+            crate::volume_provider::backing_name(&source),
+            crate::volume_provider::backing_name(&target),
+        );
+        tokio::task::spawn_blocking(move || provider.rollback(from, to, target.size_bytes))
             .await
             .map_err(|e| OrchError::Internal(format!("rollback worker: {e}")))?
             .map_err(|e| volume_provider_error(id, e))
@@ -2851,7 +2859,8 @@ pub(crate) async fn delete_volume_local(
         }
     }
     let provider = crate::volume_provider::open(&state.config, &deleting.provider)?;
-    let provider_result = tokio::task::spawn_blocking(move || provider.delete(id))
+    let name = crate::volume_provider::backing_name(&deleting);
+    let provider_result = tokio::task::spawn_blocking(move || provider.delete(name))
         .await
         .map_err(|error| OrchError::Internal(format!("volume provider join: {error}")))?;
     if let Err(error) = provider_result {
@@ -9681,7 +9690,12 @@ pub(crate) mod tests {
             runtime.block_on(fleet.insert_volume(&volume)).unwrap();
         }
         state.store.lock().unwrap().insert_volume(&volume).unwrap();
-        provider.create(id, volume.size_bytes).unwrap();
+        provider
+            .create(
+                crate::volume_provider::backing_name(&volume),
+                volume.size_bytes,
+            )
+            .unwrap();
         volume
     }
 

@@ -450,7 +450,11 @@ fn fleet_volume_requests_send_no_more_statements_than_the_budget() {
 
 /// The file a disk row's storage is in.
 fn disk_file(state: &AppState, row: &VolumeRecord) -> PathBuf {
-    volume_backing(state, row.id)
+    state
+        .config
+        .images_dir
+        .join("volumes")
+        .join(crate::volume_provider::backing_name(row).file_name())
 }
 
 /// `row` as a later disk with the same id is recorded: its own incarnation.

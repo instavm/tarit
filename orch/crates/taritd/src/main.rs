@@ -384,12 +384,15 @@ fn readopt_vm_volume_configs(
             "attachment {} cannot be recovered on this host",
             volume.id
         );
+        // The attachment row, written by the request that attached this
+        // disk, names its file; this node's volume row may be older.
         volumes.push(supervisor::VmDataVolumeConfig {
             id: volume.id,
             provider: volume.provider,
             size_bytes: volume.size_bytes,
             read_only: attachment.mode == tarit_types::VolumeAttachmentMode::ReadOnly,
             generation: volume.generation,
+            backing_key: attachment.backing_key,
         });
     }
     Ok(volumes)
