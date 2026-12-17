@@ -3867,8 +3867,8 @@ pub async fn resolve_owner_for_activation(
 /// record of its own (exec and files under `/v1/vms/{id}`, PTY, SSH): while
 /// the fleet store is unavailable it still reaches a running VM this node
 /// supervises. `/v1/execute` must not use it: its command runs before its
-/// fleet-wide execution record is written, so it would run commands whose
-/// result no other node can find and then report them as failed. Shares do
+/// fleet-wide execution record is written, so during an outage it would run
+/// commands whose record could not be saved for other nodes to find. Shares do
 /// not use it either: in fleet mode share records, and their revocation, live
 /// only in the store.
 pub async fn resolve_owner_for_session(
@@ -6437,7 +6437,7 @@ fn ensure_vm_status(
 }
 
 #[cfg(test)]
-fn take_lifecycle_fault(state: &AppState, fault: LifecycleFault) -> bool {
+pub(crate) fn take_lifecycle_fault(state: &AppState, fault: LifecycleFault) -> bool {
     let Ok(mut faults) = state.lifecycle_faults.lock() else {
         return false;
     };
