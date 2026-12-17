@@ -221,6 +221,12 @@ pub(crate) enum LifecyclePause {
     Cache,
     VolumeCopy,
     VolumeCopyCheck,
+    /// A create past its existence read, before it records the disk.
+    VolumeRecord,
+    /// A create past every check, before the provider writes the disk.
+    VolumeInit,
+    /// A delete past the provider, before it removes the records.
+    VolumeDelete,
 }
 
 #[cfg(test)]
@@ -2255,6 +2261,8 @@ pub(crate) async fn create_volume(
     if let Some(source) = reserved {
         reserve_copy_source(&state, &identity.tenant, source).await?;
     }
+    #[cfg(test)]
+    ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeRecord).await;
     let recorded = async {
         if let Some(source) = reserved {
             ensure_unattached(&state, &identity.tenant, source).await?;
@@ -2345,6 +2353,8 @@ pub(crate) async fn create_volume(
             return Err(error.into());
         }
     }
+    #[cfg(test)]
+    ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeInit).await;
     let provider_result = tokio::task::spawn_blocking(move || {
         // A retry must never replace a missing published disk with blank
         // storage, or seed it again from a potentially changed source.
@@ -2887,6 +2897,8 @@ pub(crate) async fn delete_volume_local(
             return Err(volume_provider_error(id, error).into());
         }
     }
+    #[cfg(test)]
+    ops::wait_lifecycle_pause(state, LifecyclePause::VolumeDelete).await;
     let local_delete = {
         let store = state
             .store
@@ -6287,6 +6299,8 @@ async fn update_exec_status(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod backing;
+
     use super::*;
     use crate::config::{ApiIdentity, ApiKeyRegistry, ApiRole, AutoscaleConfig, WarmPoolConfig};
     use crate::metrics::Metrics;

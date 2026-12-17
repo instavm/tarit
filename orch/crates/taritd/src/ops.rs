@@ -2511,7 +2511,7 @@ async fn create_local_owned(
     Ok(record)
 }
 
-async fn bind_requested_vm_volumes(
+pub(crate) async fn bind_requested_vm_volumes(
     state: &AppState,
     request: &CreateVmRequest,
     vm_id: Uuid,

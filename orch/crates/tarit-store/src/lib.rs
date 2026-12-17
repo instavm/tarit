@@ -237,6 +237,32 @@ const UNBOUND_HIBERNATION_SNAPSHOTS_QUERY: &str = "SELECT path, overlay_path, ho
                AND NOT EXISTS (SELECT 1 FROM hibernations h WHERE h.snapshot_path = s.path)";
 
 impl Store {
+    /// Test hook: hand each SQL statement this connection runs to `sink`
+    /// when it finishes, or stop with `None`.
+    #[cfg(feature = "statement-trace")]
+    pub fn trace_statements(
+        &mut self,
+        sink: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    ) -> Result<(), StoreError> {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        let Some(sink) = sink else {
+            self.conn
+                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
+            return Ok(());
+        };
+        self.conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(statement, _) = event {
+                    if let Ok(mut sink) = sink.lock() {
+                        sink.push(statement.sql().into_owned());
+                    }
+                }
+            }),
+        )?;
+        Ok(())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent).ok();

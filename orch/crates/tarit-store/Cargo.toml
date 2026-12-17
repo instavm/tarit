@@ -11,5 +11,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 
+[features]
+# Test hook: report each SQL statement a store runs.
+statement-trace = ["rusqlite/trace"]
+
 [dev-dependencies]
 time.workspace = true
