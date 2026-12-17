@@ -10,6 +10,15 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### CI
+
+- The release soak is now a manual run of the KVM workflow with `soak_tag`
+  set to the candidate tag (for example `v0.2.1-rc.1`); the separate
+  `Release soak` workflow is removed. The KVM runner admits only the KVM
+  workflow, so the separate workflow could never get a runner. The soak checks
+  out the tag, refuses a tag whose commit is not on `main`, and is never
+  cancelled by a later push.
+
 ## [0.2.1] - 2026-12-17
 
 ### Security

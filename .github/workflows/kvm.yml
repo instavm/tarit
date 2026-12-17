@@ -2,15 +2,50 @@ name: KVM integration and startup performance
 
 on:
   workflow_dispatch:
+    inputs:
+      soak_tag:
+        description: >-
+          Release candidate tag to soak (for example v0.2.1-rc.1). Empty runs the
+          normal KVM gates on main. The tag must point at a commit on main.
+        required: false
+        type: string
+        default: ""
+      soak_epoch_seconds:
+        description: Lifecycle soak epoch length in seconds
+        required: false
+        type: string
+        default: "1800"
+      soak_epochs:
+        description: Number of lifecycle soak epochs
+        required: false
+        type: string
+        default: "2"
+      soak_chaos_every_epochs:
+        description: Run the runtime crash gate after every N epochs (0 disables)
+        required: false
+        type: string
+        default: "1"
+      soak_ingress_every_epochs:
+        description: Run the ingress wake gate after every N epochs (0 disables)
+        required: false
+        type: string
+        default: "1"
+      soak_volume_every_epochs:
+        description: Run the volume gate after every N epochs (0 disables)
+        required: false
+        type: string
+        default: "1"
   push:
     branches: [main]
 
 permissions:
   contents: read
 
+# A soak (dispatch with soak_tag) has its own group and is never cancelled by a
+# later push; the per-push gate keeps cancelling superseded gate runs.
 concurrency:
-  group: kvm-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: kvm-${{ github.workflow }}-${{ github.ref }}-${{ inputs.soak_tag != '' && 'soak' || 'gate' }}
+  cancel-in-progress: ${{ inputs.soak_tag == '' }}
 
 jobs:
   kvm:
@@ -19,7 +54,7 @@ jobs:
     # to the protected main ref, including manual dispatches. The runner is a
     # one-job (JIT) registration on a VM whose OS disk is replaced before every
     # job, so nothing a job leaves behind reaches the next one.
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.soak_tag == ''
     runs-on: [self-hosted, linux, x64, kvm, tarit-kvm-ephemeral]
     timeout-minutes: 120
     steps:
@@ -234,3 +269,278 @@ jobs:
           name: orchestrator-performance-${{ github.run_id }}
           path: perf-orch
           if-no-files-found: ignore
+
+  soak:
+    name: Release candidate soak
+    # Release candidate qualification (manual dispatch with soak_tag). It lives
+    # in this workflow because the KVM runner group admits only kvm.yml@main.
+    # Same rule as the gate job: only the protected main ref dispatches it, and
+    # the tag it checks out must name a commit already on main.
+    if: github.ref == 'refs/heads/main' && inputs.soak_tag != ''
+    runs-on: [self-hosted, linux, x64, kvm, tarit-kvm-ephemeral]
+    timeout-minutes: 420
+    steps:
+      - name: Validate release tag
+        env:
+          SOAK_TAG: ${{ inputs.soak_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$SOAK_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "soak_tag must look like v1.2.3 or v1.2.3-rc.4"; exit 1; }
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: refs/tags/${{ inputs.soak_tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the tag's commit on main
+        env:
+          SOAK_TAG: ${{ inputs.soak_tag }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          echo "Tag $SOAK_TAG is $(git rev-parse HEAD), on main" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate inputs
+        env:
+          EPOCH_SECONDS: ${{ inputs.soak_epoch_seconds }}
+          EPOCHS: ${{ inputs.soak_epochs }}
+          CHAOS_EVERY: ${{ inputs.soak_chaos_every_epochs }}
+          INGRESS_EVERY: ${{ inputs.soak_ingress_every_epochs }}
+          VOLUME_EVERY: ${{ inputs.soak_volume_every_epochs }}
+        run: |
+          set -euo pipefail
+          [[ "$EPOCH_SECONDS" =~ ^[1-9][0-9]*$ ]] && [ "$EPOCH_SECONDS" -ge 60 ]
+          [[ "$EPOCHS" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CHAOS_EVERY" =~ ^[0-9]+$ ]]
+          [[ "$INGRESS_EVERY" =~ ^[0-9]+$ ]]
+          [[ "$VOLUME_EVERY" =~ ^[0-9]+$ ]]
+          echo "Soaking $(git rev-parse HEAD): $EPOCHS epoch(s) of $EPOCH_SECONDS s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: vmm
+          key: kvm-integration
+
+      - name: Verify runner capabilities
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
+          sudo -n true
+          findmnt -n -o FSTYPE /mnt/reflink | grep -qx xfs
+          echo "/tmp: $(findmnt -n -o SOURCE,FSTYPE --target "${TMPDIR:-/tmp}")"
+          df -h /mnt/reflink "${TMPDIR:-/tmp}"
+          nproc
+          free -m
+
+      - name: Build release VMM
+        working-directory: vmm
+        run: cargo build --release --locked -p vmm --features boot
+
+      - name: Build guest assets
+        env:
+          OUT_DIR: /tmp/guest-assets
+          VMM: ${{ github.workspace }}/vmm/target/release/vmm
+        run: |
+          set -euo pipefail
+          sudo -E env "PATH=$PATH" bash scripts/setup-guest.sh
+          sudo install -m 0644 /tmp/guest-assets/vmlinux /tmp/vmlinux.microvm
+          sudo install -m 0644 /tmp/guest-assets/rootfs.ext4 /tmp/vsock-rootfs.ext4
+          test -r /tmp/vmlinux.microvm && test -r /tmp/vsock-rootfs.ext4
+          test -x vmm/guest/agent/vmm-agent
+
+      - name: Build release orchestrator
+        working-directory: orch
+        run: cargo build --release --locked -p taritd
+
+      # The NFS provider and the peer gate need packages the runner image
+      # does not carry. A missing prerequisite is recorded, the gates that need
+      # it are reported as not runnable here, and the final step fails.
+      - name: Prepare NFS, PostgreSQL and btrfs prerequisites
+        id: prereq
+        run: |
+          set -uo pipefail
+          nfs=yes; peer=yes; nfs_reason=""; peer_reason=""
+          if ! sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq ||
+              ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+                nfs-kernel-server nfs-common postgresql btrfs-progs sqlite3 >/dev/null; then
+            nfs=no; nfs_reason="apt-get could not install nfs-kernel-server"
+            peer=no; peer_reason="apt-get could not install the peer gate packages"
+          fi
+          if [ "$nfs" = yes ]; then
+            if ! sudo modprobe nfsd; then
+              nfs=no; nfs_reason="the nfsd kernel module is not available"
+            elif ! systemctl cat nfs-kernel-server.service >/dev/null 2>&1 &&
+                ! systemctl cat nfs-server.service >/dev/null 2>&1; then
+              nfs=no; nfs_reason="no NFS server systemd unit"
+            fi
+          fi
+          if [ "$nfs" = no ] && [ "$peer" = yes ]; then
+            peer=no; peer_reason="$nfs_reason (the peer gate uses the NFS volume provider)"
+          fi
+          if [ "$peer" = yes ]; then
+            for tool in skopeo umoci psql createdb sqlite3 openssl exportfs mount.nfs4 mkfs.btrfs; do
+              command -v "$tool" >/dev/null || { peer=no; peer_reason="missing $tool"; break; }
+            done
+          fi
+          if [ "$peer" = yes ]; then
+            sudo systemctl start postgresql
+            if ! sudo -u postgres psql -qAtc 'select 1' >/dev/null; then
+              peer=no; peer_reason="local PostgreSQL did not start"
+            fi
+          fi
+          if [ "$peer" = yes ]; then
+            if ! { sudo modprobe btrfs &&
+                sudo truncate -s 40G /mnt/reflink/tarit-peer-btrfs.img &&
+                sudo mkfs.btrfs -q -f /mnt/reflink/tarit-peer-btrfs.img &&
+                sudo install -d -m 0755 /mnt/peer &&
+                sudo mount -o loop,noatime /mnt/reflink/tarit-peer-btrfs.img /mnt/peer &&
+                test "$(stat -f -c %T /mnt/peer)" = btrfs; }; then
+              peer=no; peer_reason="could not mount a btrfs scratch filesystem"
+            fi
+          fi
+          {
+            echo "nfs=$nfs"
+            echo "nfs_reason=$nfs_reason"
+            echo "peer=$peer"
+            echo "peer_reason=$peer_reason"
+          } >> "$GITHUB_OUTPUT"
+          echo "NFS provider runnable: $nfs ${nfs_reason}"
+          echo "Peer gate runnable: $peer ${peer_reason}"
+          exit 0
+
+      - name: Persistent volume gate (local_block)
+        id: volume_local
+        continue-on-error: true
+        env:
+          TARIT_KERNEL: /tmp/vmlinux.microvm
+          TARIT_ROOTFS: /tmp/vsock-rootfs.ext4
+          TARIT_VMM_BIN: ${{ github.workspace }}/vmm/target/release/vmm
+          TARITD_BIN: ${{ github.workspace }}/orch/target/release/taritd
+          TARIT_EXPECT_OS_ID: ubuntu
+          TARIT_VOLUME_PROVIDER: local_block
+          TARIT_TEST_SOCKET_ROOT: /mnt/reflink
+        run: |
+          set -o pipefail
+          mkdir -p soak-logs
+          sudo -E env "PATH=$PATH" timeout 1800 bash orch/tests/e2e_persistent_volume_hibernate.sh \
+            2>&1 | tee soak-logs/volume-local_block.log
+          grep -q '^VOLUME_E2E_PASS provider=local_block' soak-logs/volume-local_block.log
+
+      - name: Persistent volume gate (nfs_v4_1_block)
+        id: volume_nfs
+        if: steps.prereq.outputs.nfs == 'yes'
+        continue-on-error: true
+        env:
+          TARIT_KERNEL: /tmp/vmlinux.microvm
+          TARIT_ROOTFS: /tmp/vsock-rootfs.ext4
+          TARIT_VMM_BIN: ${{ github.workspace }}/vmm/target/release/vmm
+          TARITD_BIN: ${{ github.workspace }}/orch/target/release/taritd
+          TARIT_EXPECT_OS_ID: ubuntu
+          TARIT_VOLUME_PROVIDER: nfs_v4_1_block
+          TARIT_TEST_SOCKET_ROOT: /mnt/reflink
+        run: |
+          set -o pipefail
+          mkdir -p soak-logs
+          sudo -E env "PATH=$PATH" timeout 1800 bash orch/tests/e2e_persistent_volume_hibernate.sh \
+            2>&1 | tee soak-logs/volume-nfs_v4_1_block.log
+          grep -q '^VOLUME_E2E_PASS provider=nfs_v4_1_block' soak-logs/volume-nfs_v4_1_block.log
+
+      - name: Peer artifact replication gate (three nodes on this host)
+        id: peer
+        if: steps.prereq.outputs.peer == 'yes'
+        continue-on-error: true
+        env:
+          TARITD_BIN: ${{ github.workspace }}/orch/target/release/taritd
+          VMM_BIN: ${{ github.workspace }}/vmm/target/release/vmm
+          KERNEL: /tmp/vmlinux.microvm
+          AGENT: ${{ github.workspace }}/vmm/guest/agent/vmm-agent
+          PEER_TMPDIR: /mnt/peer
+        # TMPDIR is passed explicitly: the C library drops it from the
+        # environment of a setuid program such as sudo.
+        run: |
+          set -o pipefail
+          export TARIT_SOURCE_REVISION="$(git rev-parse HEAD)"
+          mkdir -p soak-logs
+          sudo -E env "PATH=$PATH" "TMPDIR=$PEER_TMPDIR" timeout 3600 bash orch/tests/e2e_peer_artifact_replication.sh \
+            2>&1 | tee soak-logs/peer-artifact-replication.log
+          grep -q '^PASS source=' soak-logs/peer-artifact-replication.log
+
+      - name: Lifecycle soak (continuous_mixed_oci_soak.sh)
+        id: lifecycle
+        continue-on-error: true
+        env:
+          TARITD_BIN: ${{ github.workspace }}/orch/target/release/taritd
+          TARIT_VMM_BIN: ${{ github.workspace }}/vmm/target/release/vmm
+          TARIT_TEST_SOCKET_ROOT: /mnt/reflink
+          TARIT_CONTINUOUS_RUN_ROOT: /mnt/reflink/tarit-continuous-soak
+          TARIT_CONTINUOUS_CASES: ubuntu22|/tmp/vmlinux.microvm|/tmp/vsock-rootfs.ext4
+          TARIT_CONTINUOUS_EPOCH_SECONDS: ${{ inputs.soak_epoch_seconds }}
+          TARIT_CONTINUOUS_MAX_EPOCHS: ${{ inputs.soak_epochs }}
+          TARIT_CONTINUOUS_CHAOS_EVERY_EPOCHS: ${{ inputs.soak_chaos_every_epochs }}
+          TARIT_CONTINUOUS_INGRESS_EVERY_EPOCHS: ${{ inputs.soak_ingress_every_epochs }}
+          TARIT_CONTINUOUS_VOLUME_EVERY_EPOCHS: ${{ inputs.soak_volume_every_epochs }}
+        run: |
+          set -o pipefail
+          mkdir -p soak-logs
+          sudo -E env "PATH=$PATH" bash orch/tests/continuous_mixed_oci_soak.sh \
+            2>&1 | tee soak-logs/lifecycle-soak.log
+          grep -q '^CONTINUOUS_SOAK_COMPLETE epochs=' soak-logs/lifecycle-soak.log
+
+      - name: Collect soak logs
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p soak-logs
+          if sudo test -d /mnt/reflink/tarit-continuous-soak; then
+            sudo cp -a /mnt/reflink/tarit-continuous-soak soak-logs/continuous-soak
+          fi
+          sudo chown -R "$(id -u):$(id -g)" soak-logs
+
+      - name: Upload soak logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-soak-${{ github.run_id }}
+          path: soak-logs
+          if-no-files-found: ignore
+
+      - name: Release soak verdict
+        if: always()
+        env:
+          VOLUME_LOCAL: ${{ steps.volume_local.outcome }}
+          VOLUME_NFS: ${{ steps.volume_nfs.outcome }}
+          PEER: ${{ steps.peer.outcome }}
+          LIFECYCLE: ${{ steps.lifecycle.outcome }}
+          NFS_RUNNABLE: ${{ steps.prereq.outputs.nfs }}
+          NFS_REASON: ${{ steps.prereq.outputs.nfs_reason }}
+          PEER_RUNNABLE: ${{ steps.prereq.outputs.peer }}
+          PEER_REASON: ${{ steps.prereq.outputs.peer_reason }}
+        run: |
+          set -uo pipefail
+          failed=0
+          report() {
+            local gate=$1 outcome=$2 runnable=$3 reason=$4 line
+            if [ "$runnable" != yes ]; then
+              line="NOT RUNNABLE HERE: $gate (${reason:-prerequisite step did not run})"
+              failed=1
+            elif [ "$outcome" = success ]; then
+              line="PASS: $gate"
+            else
+              line="FAIL: $gate (${outcome:-did not run})"
+              failed=1
+            fi
+            echo "$line"
+            echo "- $line" >> "$GITHUB_STEP_SUMMARY"
+          }
+          echo "### Release soak of $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          report "persistent volume gate, local_block" "$VOLUME_LOCAL" yes ""
+          report "persistent volume gate, nfs_v4_1_block" "$VOLUME_NFS" "$NFS_RUNNABLE" "$NFS_REASON"
+          report "peer artifact replication gate" "$PEER" "$PEER_RUNNABLE" "$PEER_REASON"
+          report "lifecycle soak" "$LIFECYCLE" yes ""
+          exit "$failed"
