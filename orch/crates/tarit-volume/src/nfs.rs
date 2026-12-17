@@ -1055,9 +1055,7 @@ mod tests {
             .expect("start NFS restart controller");
 
         let provider = disposable_nfs_provider(endpoint);
-        let spec = provider
-            .prepare(BackingName::legacy(Uuid::new_v4()), 11, false)
-            .unwrap();
+        let spec = provider.prepare(Uuid::new_v4(), 11, false).unwrap();
         let mounter = SystemNfsMounter::open(mount_root).unwrap();
         let attachment = mounter.mount(&spec, Duration::from_secs(20)).unwrap();
         assert!(!format!("{attachment:?}").contains(&spec.source));
