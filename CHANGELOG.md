@@ -87,12 +87,15 @@ versions may contain breaking changes.
 
 ### CI
 
-- The KVM workflow's resume -> first exec gate (p99 ceiling 250 ms) has failed
-  on the CI machine since 2026-12-14. Its median went from about 75 ms (run on
-  b1fdd0ef at 07:54 UTC) to about 285 ms (runs from 10:31 UTC on). Only CI
-  files changed between b1fdd0ef and 778459d9 and no VMM or orchestrator code,
-  so this release treats it as a change in the CI machine's timing; it does
-  not block the release. The other KVM steps pass.
+- The KVM workflow's startup timing ceilings have failed on the CI machine
+  since 2026-12-14. Resume -> first exec (p99 ceiling 250 ms) went from a
+  median of about 75 ms (run on b1fdd0ef at 07:54 UTC) to about 285 ms (runs
+  from 10:31 UTC on). Suspend -> resume -> first exec contains that step: its
+  p99 went from 275 ms to 541-560 ms and reached 604 ms (ceiling 600 ms) on
+  27abc9de. Only CI files changed between b1fdd0ef and 778459d9 and no VMM or
+  orchestrator code, so this release treats both as a change in the CI
+  machine's timing; they do not block the release. The lifecycle success rate
+  stays 100/100, and the KVM functional steps pass.
 - A manual `Release soak` workflow runs the persistent-volume gate on both
   volume providers, the peer artifact replication gate and a lifecycle soak
   on the KVM runner.
