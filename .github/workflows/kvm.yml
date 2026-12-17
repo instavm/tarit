@@ -471,6 +471,23 @@ jobs:
             2>&1 | tee soak-logs/peer-artifact-replication.log
           grep -q '^PASS source=' soak-logs/peer-artifact-replication.log
 
+      # The lifecycle soak's guest commands call busybox (setsid and dd in the
+      # driver, httpd in the ingress gate), and the CI guest image is Ubuntu
+      # without it. The soak gets a copy of that image with Ubuntu's static
+      # busybox added; every other gate keeps the image as built.
+      - name: Prepare the lifecycle soak guest image
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq busybox-static
+          test -x /bin/busybox
+          sudo install -m 0644 /tmp/vsock-rootfs.ext4 /tmp/soak-rootfs.ext4
+          sudo mkdir -p /mnt/soak-rootfs
+          sudo mount -o loop,rw /tmp/soak-rootfs.ext4 /mnt/soak-rootfs
+          sudo install -D -m 0755 /bin/busybox /mnt/soak-rootfs/usr/bin/busybox
+          sudo umount /mnt/soak-rootfs
+          sudo rmdir /mnt/soak-rootfs
+          sudo e2fsck -pf /tmp/soak-rootfs.ext4 >/dev/null
+
       - name: Lifecycle soak (continuous_mixed_oci_soak.sh)
         id: lifecycle
         continue-on-error: true
@@ -479,7 +496,7 @@ jobs:
           TARIT_VMM_BIN: ${{ github.workspace }}/vmm/target/release/vmm
           TARIT_TEST_SOCKET_ROOT: /mnt/reflink
           TARIT_CONTINUOUS_RUN_ROOT: /mnt/reflink/tarit-continuous-soak
-          TARIT_CONTINUOUS_CASES: ubuntu22|/tmp/vmlinux.microvm|/tmp/vsock-rootfs.ext4
+          TARIT_CONTINUOUS_CASES: ubuntu22|/tmp/vmlinux.microvm|/tmp/soak-rootfs.ext4
           TARIT_CONTINUOUS_EPOCH_SECONDS: ${{ inputs.soak_epoch_seconds }}
           TARIT_CONTINUOUS_MAX_EPOCHS: ${{ inputs.soak_epochs }}
           TARIT_CONTINUOUS_CHAOS_EVERY_EPOCHS: ${{ inputs.soak_chaos_every_epochs }}
