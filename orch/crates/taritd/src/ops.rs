@@ -9125,6 +9125,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: Some(Uuid::new_v4()),
         };
         let writer = VmVolumeAttachmentRecord {
             vm_id: failed.id,
@@ -9134,13 +9135,14 @@ mod tests {
             mode: VolumeAttachmentMode::ReadWrite,
             volume_generation: volume.generation,
             created_at: now,
+            backing_key: volume.backing_key,
         };
         {
             let store = state.store.lock().unwrap();
             store.insert_vm(&failed).unwrap();
             store.insert_volume(&volume).unwrap();
             store
-                .bind_vm_volumes(std::slice::from_ref(&writer))
+                .bind_vm_volumes(std::slice::from_ref(&writer), true)
                 .unwrap();
         }
         state
@@ -9242,12 +9244,18 @@ mod tests {
                         volume.id,
                         tarit_types::VolumeStatus::Available,
                         current.revision,
+                        current.backing_key,
                         Timestamp::now(),
                     )
                     .await
                     .unwrap();
                 fleet
-                    .delete_volume_metadata(&owner, volume.id, deleting.revision)
+                    .delete_volume_metadata(
+                        &owner,
+                        volume.id,
+                        deleting.revision,
+                        deleting.backing_key,
+                    )
                     .await
                     .unwrap();
             }

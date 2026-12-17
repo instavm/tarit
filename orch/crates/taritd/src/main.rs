@@ -2663,6 +2663,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: Some(Uuid::new_v4()),
         }
     }
 
@@ -2678,6 +2679,7 @@ mod tests {
             mode: tarit_types::VolumeAttachmentMode::ReadWrite,
             volume_generation: volume.generation,
             created_at: tarit_types::Timestamp::now(),
+            backing_key: volume.backing_key,
         }
     }
 
@@ -2752,9 +2754,11 @@ mod tests {
             }
             store.insert_volume(&volume).unwrap();
             store.insert_volume(&other_volume).unwrap();
-            store.bind_vm_volumes(&[writer(&vm, &volume)]).unwrap();
             store
-                .bind_vm_volumes(&[writer(&other_vm, &other_volume)])
+                .bind_vm_volumes(&[writer(&vm, &volume)], true)
+                .unwrap();
+            store
+                .bind_vm_volumes(&[writer(&other_vm, &other_volume)], true)
                 .unwrap();
         }
         UnadoptableVm {
@@ -2860,7 +2864,7 @@ mod tests {
                 .store
                 .lock()
                 .unwrap()
-                .bind_vm_volumes(&[writer(&fixture.replacement, &fixture.volume)])
+                .bind_vm_volumes(&[writer(&fixture.replacement, &fixture.volume)], true)
                 .unwrap();
 
             // A second restart finds nothing to release.
@@ -3125,12 +3129,18 @@ mod tests {
                         volume.id,
                         tarit_types::VolumeStatus::Available,
                         current.revision,
+                        current.backing_key,
                         tarit_types::Timestamp::now(),
                     )
                     .await
                     .unwrap();
                 fleet
-                    .delete_volume_metadata(&volume.owner_key, volume.id, deleting.revision)
+                    .delete_volume_metadata(
+                        &volume.owner_key,
+                        volume.id,
+                        deleting.revision,
+                        deleting.backing_key,
+                    )
                     .await
                     .unwrap();
             }
