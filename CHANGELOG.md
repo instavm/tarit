@@ -80,6 +80,10 @@ versions may contain breaking changes.
 - A copy into a new volume reserves its source first and records nothing if
   it loses, instead of leaving a volume in `creating` that `DELETE` refuses.
   A copy only writes into a volume that is still the one it recorded. (#278)
+- Two identical clones into one new volume sent at the same moment no longer
+  answer one caller `409 {"error":"conflict: stale volume transition"}` when
+  its request succeeded through the other: it gets `201` if it recorded the
+  volume and `200` if it joined it. (#280)
 
 ### CI
 
