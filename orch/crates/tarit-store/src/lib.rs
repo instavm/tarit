@@ -4390,7 +4390,7 @@ impl Store {
             }
             let existing = tx
                 .query_row(
-                    "SELECT device_index, owner_key, mode, volume_generation
+                    "SELECT device_index, owner_key, mode, volume_generation, backing_key
                      FROM vm_volume_attachments WHERE vm_id = ?1 AND volume_id = ?2",
                     params![
                         attachment.vm_id.to_string(),
@@ -4402,6 +4402,7 @@ impl Store {
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
                             sql_i64_to_u64(row.get(3)?, 3, "invalid attachment generation")?,
+                            backing_key_col(row, 4)?,
                         ))
                     },
                 )
@@ -4413,6 +4414,7 @@ impl Store {
                         attachment.owner_key.clone(),
                         attachment.mode.as_str().to_string(),
                         attachment.volume_generation,
+                        attachment.backing_key,
                     )
                 {
                     return Err(StoreError::Conflict(
@@ -7563,6 +7565,75 @@ mod tests {
             );
             assert_eq!(store.insert_volume(&volume).unwrap(), expected, "{stored}");
         }
+    }
+
+    /// An attachment replay matches the existing attachment only if it
+    /// names the incarnation that attachment recorded, on a node's own rows
+    /// and on a fleet worker's copy.
+    #[test]
+    fn attachment_replays_name_the_recorded_incarnation() {
+        let store = Store::open(":memory:").unwrap();
+        let now = Timestamp::now();
+        let key = Some(Uuid::new_v4());
+        let volume = VolumeRecord {
+            id: Uuid::new_v4(),
+            owner_key: "tenant-a".into(),
+            name: "disk".into(),
+            provider: "local_block".into(),
+            storage_class: VolumeStorageClass::Block,
+            size_bytes: 4 * 1024 * 1024,
+            status: VolumeStatus::Available,
+            capabilities: VolumeCapabilities {
+                read_only_many: true,
+                read_write_once: true,
+                read_write_many: false,
+                snapshots: true,
+                clones: true,
+            },
+            host_id: Some("host-a".into()),
+            region: None,
+            zone: None,
+            generation: 1,
+            revision: 1,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            init_fingerprint: None,
+            backing_key: key,
+        };
+        let vm = Uuid::new_v4();
+        store.insert_vm(&test_vm(vm, "tenant-a")).unwrap();
+        store.insert_volume(&volume).unwrap();
+        let attachment = |backing_key| VmVolumeAttachmentRecord {
+            vm_id: vm,
+            volume_id: volume.id,
+            device_index: 0,
+            owner_key: "tenant-a".into(),
+            mode: VolumeAttachmentMode::ReadOnly,
+            volume_generation: 1,
+            created_at: now,
+            backing_key,
+        };
+        store.bind_vm_volumes(&[attachment(key)], true).unwrap();
+        store.bind_vm_volumes(&[attachment(key)], true).unwrap();
+        for other in [None, Some(Uuid::new_v4())] {
+            assert!(matches!(
+                store.bind_vm_volumes(&[attachment(other)], false),
+                Err(StoreError::Conflict(_))
+            ));
+        }
+        let replaced = Some(Uuid::new_v4());
+        store
+            .conn
+            .execute(
+                "UPDATE volumes SET backing_key = ?1 WHERE id = ?2",
+                params![replaced.map(|k| k.to_string()), volume.id.to_string()],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.bind_vm_volumes(&[attachment(replaced)], true),
+            Err(StoreError::Conflict(_))
+        ));
     }
 
     /// Every change to a volume row names the incarnation it expects: a

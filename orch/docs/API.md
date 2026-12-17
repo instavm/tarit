@@ -1039,6 +1039,12 @@ Response `201` (or `200` for an identical replay with the same `id`):
 what the provider allows; the values above are an example. Host identity,
 device paths and provider locators are never returned.
 
+A volume that v0.2.0 left `creating` or `error` is not finished by a later
+create with its `id`: that create answers `409` asking you to delete the volume
+and create it again. A create is checked in order, so when its
+`source_volume_id` or `source_vm_id` no longer exists it answers `404` for that
+first. Either way, `DELETE /v1/volumes/{id}` removes such a volume.
+
 Attach volumes when creating the VM:
 
 ```json

@@ -1206,19 +1206,26 @@ fn unfinished_legacy_disks_are_refused(state: AppState, runtime: &tokio::runtime
         .unwrap()
         .iter()
         .all(|byte| *byte == 0));
-    // An unfinished copy whose source is gone is still deletable.
+    // An unfinished copy whose source is gone answers that first, and is
+    // still deletable.
+    let gone = Uuid::new_v4();
     let stranded = VolumeRecord {
         id: Uuid::new_v4(),
         name: format!("stranded-{}", Uuid::new_v4().simple()),
         status: VolumeStatus::Creating,
         revision: 1,
-        init_fingerprint: Some(format!(
-            "v1;kind=volume;source={};vm=;snapshot=0",
-            Uuid::new_v4()
-        )),
+        init_fingerprint: Some(format!("v1;kind=volume;source={gone};vm=;snapshot=0")),
         ..disk.clone()
     };
     record_row(&state, runtime, &stranded);
+    let (status, answer) = post_volume(
+        &state,
+        runtime,
+        "tenant-a-key",
+        serde_json::json!({"id": stranded.id, "name": stranded.name, "source_volume_id": gone}),
+    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert_eq!(row_of(&state, runtime, stranded.id), Some(stranded.clone()));
     assert_eq!(delete(stranded.id), StatusCode::NO_CONTENT);
     // A disk v0.2.0 left busy answers busy, unchanged.
     for busy in [VolumeStatus::Copying, VolumeStatus::Deleting] {
@@ -1244,4 +1251,52 @@ fn unfinished_legacy_disks_are_refused(state: AppState, runtime: &tokio::runtime
 #[test]
 fn unfinished_legacy_disks_are_refused_on_both_stores() {
     on_both_stores(unfinished_legacy_disks_are_refused);
+}
+
+/// A rollback answers with the disk it rolled back, never with a disk
+/// recorded again under the same id after it.
+fn rollback_answering_after_its_disk_was_replaced(
+    state: AppState,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let source = new_disk(&state, runtime, "tenant-a-key", b"the rollback source");
+    let target = new_disk(&state, runtime, "tenant-a-key", b"the rollback target");
+    let before = row_of(&state, runtime, target).unwrap();
+    let pause = ops::pause_lifecycle(&state, LifecyclePause::VolumeRollbackRead);
+    let delayed = spawn_request(
+        &state,
+        runtime,
+        "POST",
+        format!("/v1/volumes/{target}/rollback"),
+        serde_json::json!({"source_volume_id": source, "expected_revision": before.revision}),
+    );
+    runtime.block_on(pause.entered.notified());
+    state
+        .lifecycle_pauses
+        .lock()
+        .unwrap()
+        .remove(&LifecyclePause::VolumeRollbackRead);
+    remove_rows(&state, runtime, target);
+    let (status, body) = post_volume(
+        &state,
+        runtime,
+        "tenant-a-key",
+        serde_json::json!({"id": target, "name": before.name, "size_bytes": before.size_bytes}),
+    );
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let replacement = row_of(&state, runtime, target).unwrap();
+    assert_ne!(replacement.backing_key, before.backing_key);
+    pause.release.notify_one();
+    let (status, answer) = runtime.block_on(delayed).unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(row_of(&state, runtime, target), Some(replacement.clone()));
+    assert!(std::fs::read(disk_file(&state, &replacement))
+        .unwrap()
+        .iter()
+        .all(|byte| *byte == 0));
+}
+
+#[test]
+fn a_rollback_never_answers_with_a_replaced_disk() {
+    on_both_stores(rollback_answering_after_its_disk_was_replaced);
 }

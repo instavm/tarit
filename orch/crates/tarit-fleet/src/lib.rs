@@ -2809,7 +2809,7 @@ impl PostgresFleet {
             }
             if let Some(existing) = tx
                 .query_opt(
-                    "SELECT device_index, owner_key, mode, volume_generation
+                    "SELECT device_index, owner_key, mode, volume_generation, backing_key
                      FROM fleet_vm_volume_attachments WHERE vm_id = $1 AND volume_id = $2",
                     &[&attachment.vm_id, &attachment.volume_id],
                 )
@@ -2819,6 +2819,7 @@ impl PostgresFleet {
                     || existing.get::<_, String>(1) != attachment.owner_key
                     || existing.get::<_, String>(2) != attachment.mode.as_str()
                     || existing.get::<_, i64>(3) != u64_to_sql_i64(attachment.volume_generation)?
+                    || existing.try_get::<_, Option<Uuid>>(4)? != attachment.backing_key
                 {
                     return Err(FleetError::Conflict(
                         "VM volume attachment replay changed immutable properties".into(),
@@ -5927,6 +5928,26 @@ mod tests {
                 again.list_vm_volume_attachments(&owner, vm.id).await?,
                 attachments
             );
+            // A replay matches the attachment only if it names the same
+            // incarnation the attachment recorded.
+            let replaced = Some(Uuid::new_v4());
+            fleet
+                .pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE fleet_volumes SET backing_key = $1 WHERE id = $2",
+                    &[&replaced, &keyed.id],
+                )
+                .await?;
+            let replay = VmVolumeAttachmentRecord {
+                backing_key: replaced,
+                ..attachment(&keyed, 0)
+            };
+            assert!(matches!(
+                fleet.bind_vm_volumes(&[replay]).await,
+                Err(FleetError::Conflict(_))
+            ));
             Ok::<_, FleetError>(())
         }
         .await;

@@ -227,6 +227,8 @@ pub(crate) enum LifecyclePause {
     VolumeInit,
     /// A delete past the provider, before it removes the records.
     VolumeDelete,
+    /// A rollback that has released both disks, before its final read.
+    VolumeRollbackRead,
 }
 
 #[cfg(test)]
@@ -2759,7 +2761,15 @@ pub(crate) async fn rollback_volume(
         audit_outcome::OK,
         Some(format!("volume_id={id};source_volume_id={}", source.id)),
     );
-    Ok(Json(public_volume(read_volume(&state, owner, id).await?)))
+    #[cfg(test)]
+    ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeRollbackRead).await;
+    // Answer only with the disk that was rolled back, not one recorded
+    // again under its id since.
+    let current = read_volume(&state, owner, id).await?;
+    if current.backing_key != target.backing_key {
+        return Err(OrchError::Conflict(format!("volume {id} changed during rollback")).into());
+    }
+    Ok(Json(public_volume(current)))
 }
 
 async fn list_volumes(

@@ -314,6 +314,14 @@ coverage:
 - `aarch64` guests are unsupported (KVM VM/vCPU/GIC/PSCI/FDT path pending).
 - Cold boot (create to first exec) is not latency-optimized; sub-100ms today
   comes from restore/warm-pool, not cold boot.
+- In a fleet, the node that receives a volume request uses the volume's
+  record only to choose the node that holds it; that node reads the record
+  again and acts on what it finds. If the same tenant deletes a volume and
+  creates a new one with the same `id` while a request for the old one is on
+  its way, the request acts on the new volume, as v0.2.0 does. Each volume's
+  storage stays its own, and another tenant's volumes are never affected. To
+  avoid it, do not reuse a volume `id` while requests for the old volume may
+  still be in flight.
 - If the fleet store fails while a crashed VM is being recorded as failed,
   and DELETE for that VM arrives before the reconciler retries, DELETE only
   finishes recording the crash and answers `204`; the failed VM remains until
