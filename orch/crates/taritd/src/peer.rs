@@ -62,6 +62,17 @@ pub(crate) const RESTORE_REQUIRE_HOOK_PATH: &str = "/internal/v1/restore-require
 pub(crate) const CREATE_WITH_EGRESS_PATH: &str = "/internal/v1/create-configured-egress";
 const STREAMING_PAYLOAD: &str = "STREAMING-UNSIGNED-PAYLOAD";
 
+// File bodies may be larger than the JSON limit. Authenticate the exact
+// destination and caller as for streamed shares. Only this route accepts a
+// streamed sandbox payload, with transport integrity supplied by peer TLS.
+pub(crate) fn is_sandbox_upload(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::PUT
+        && path
+            .strip_prefix("/internal/sandbox/v1/vms/")
+            .and_then(|suffix| suffix.strip_suffix("/files"))
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+}
+
 struct RequestSignature<'a> {
     target: &'a PeerTarget,
     method: &'a str,
@@ -472,6 +483,157 @@ impl PeerClient {
         Ok(url)
     }
 
+    pub(crate) fn fork_many_remote(
+        &self,
+        target: &PeerTarget,
+        id: Uuid,
+        identity: &ApiIdentity,
+        body: &tarit_types::ForkVmRequest,
+    ) -> Result<tarit_types::ForkVmResponse, OrchError> {
+        self.post_json(
+            target,
+            &format!("/internal/sandbox/v1/vms/{id}/fork-many"),
+            body,
+            Some(identity),
+            "fork",
+        )
+    }
+
+    pub(crate) async fn proxy_sandbox_http(
+        &self,
+        target: &PeerTarget,
+        identity: &ApiIdentity,
+        request: Request<Body>,
+        limit: usize,
+    ) -> Result<Response<Body>, crate::api::ApiError> {
+        self.validate_rpc_addr(&target.rpc_addr)?;
+        let (parts, body) = request.into_parts();
+        let path = format!(
+            "/internal/sandbox{}",
+            parts
+                .uri
+                .path_and_query()
+                .ok_or_else(|| OrchError::BadRequest("missing path".into()))?
+        );
+        let url = reqwest::Url::parse(&Self::peer_url(&target.rpc_addr, &path))
+            .map_err(|_| OrchError::BadRequest("invalid peer request path".into()))?;
+        if Self::canonical_path(&url) != path {
+            return Err(OrchError::BadRequest("non-canonical peer request path".into()).into());
+        }
+        let mut headers = HeaderMap::new();
+        for name in [axum::http::header::CONTENT_TYPE, axum::http::header::ACCEPT] {
+            if let Some(value) = parts.headers.get(&name) {
+                headers.insert(name, value.clone());
+            }
+        }
+        let (hash, payload) = if is_sandbox_upload(&parts.method, url.path()) {
+            (
+                STREAMING_PAYLOAD.to_owned(),
+                reqwest::Body::wrap_stream(body.into_data_stream()),
+            )
+        } else {
+            let bytes = match axum::body::to_bytes(body, limit).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return Ok(axum::response::IntoResponse::into_response(
+                        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    ))
+                }
+            };
+            (Self::payload_hash(&bytes), reqwest::Body::from(bytes))
+        };
+        crate::api::ensure_command_requested()?;
+        let signature = self.insert_signed_identity_headers(&mut headers, identity)?;
+        self.insert_request_signature_headers(
+            &mut headers,
+            target,
+            parts.method.as_str(),
+            &path,
+            &hash,
+            &signature,
+        )?;
+        let response = self
+            .stream_http
+            .request(parts.method, url)
+            .headers(headers)
+            .body(payload)
+            .send()
+            .await
+            .map_err(|error| peer_send_error("sandbox", error))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(peer_auth_error().into());
+        }
+        let mut builder = Response::builder().status(response.status());
+        for name in [
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::CACHE_CONTROL,
+            axum::http::header::RETRY_AFTER,
+            axum::http::header::CONTENT_DISPOSITION,
+            axum::http::header::CONTENT_LENGTH,
+        ] {
+            if let Some(value) = response.headers().get(&name) {
+                builder = builder.header(name, value);
+            }
+        }
+        builder
+            .body(Body::from_stream(response.bytes_stream()))
+            .map_err(|e| OrchError::Internal(e.to_string()).into())
+    }
+
+    pub(crate) async fn connect_pty(
+        &self,
+        target: &PeerTarget,
+        vm: Uuid,
+        pty: Uuid,
+        token: &str,
+    ) -> Result<PeerWebSocket, OrchError> {
+        self.validate_rpc_addr(&target.rpc_addr)?;
+        if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(OrchError::Unauthorized);
+        }
+        let path = format!("/internal/v1/pty/{vm}/{pty}?token={token}");
+        let mut url = reqwest::Url::parse(&Self::peer_url(&target.rpc_addr, &path))
+            .map_err(|_| OrchError::Internal("invalid peer PTY address".into()))?;
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        url.set_scheme(scheme)
+            .map_err(|_| OrchError::Internal("invalid PTY scheme".into()))?;
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| OrchError::Internal("invalid PTY handshake".into()))?;
+        self.insert_request_signature_headers(
+            request.headers_mut(),
+            target,
+            "GET",
+            &path,
+            &Self::payload_hash(&[]),
+            "",
+        )?;
+        let connector = self.websocket_tls.clone().map(Connector::Rustls);
+        let (socket, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_async_tls_with_config(request, None, false, connector),
+        )
+        .await
+        .map_err(|_| OrchError::Unavailable("peer PTY timed out".into()))?
+        .map_err(|error| match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                match response.status().as_u16() {
+                    401 | 403 => OrchError::Unauthorized,
+                    404 => OrchError::NotFound("PTY session not found".into()),
+                    409 => OrchError::Conflict("PTY session unavailable".into()),
+                    429 => OrchError::Overloaded {
+                        message: "PTY admission full".into(),
+                        retry_after_secs: 1,
+                    },
+                    _ => OrchError::Unavailable("peer PTY refused the connection".into()),
+                }
+            }
+            _ => OrchError::Unavailable("peer PTY unavailable".into()),
+        })?;
+        Ok(socket)
+    }
+
     /// Forward an already-authorized share request to the trusted VM owner.
     ///
     /// `rpc_addr` is supplied by the fleet ownership resolver, never by the
@@ -715,7 +877,7 @@ impl PeerClient {
             let status = response.status();
             let body = response.text().unwrap_or_default();
             return Err(match status.as_u16() {
-                401 => OrchError::Unauthorized,
+                401 => peer_auth_error(),
                 403 => OrchError::Forbidden("peer artifact denied".into()),
                 404 => OrchError::NotFound("peer artifact not found".into()),
                 409 => OrchError::Conflict("peer artifact conflict".into()),
@@ -798,7 +960,7 @@ impl PeerClient {
         let status = response.status();
         let body = response.text().unwrap_or_default();
         Err(match status.as_u16() {
-            401 => OrchError::Unauthorized,
+            401 => peer_auth_error(),
             403 => OrchError::Forbidden("peer artifact localization denied".into()),
             404 => OrchError::NotFound("peer artifact localization source not found".into()),
             409 => OrchError::Conflict("peer artifact localization conflict".into()),
@@ -846,7 +1008,7 @@ impl PeerClient {
                 return Err(OrchError::Forbidden(format!("peer {what}: {body}")));
             }
             if status.as_u16() == 401 {
-                return Err(OrchError::Unauthorized);
+                return Err(peer_auth_error());
             }
             if status.as_u16() == 503 {
                 return Err(OrchError::Unavailable(format!(
@@ -1387,6 +1549,12 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+// Ingress already authenticated the API key. A worker whose registration
+// expired during a partition can be refused until its next heartbeat.
+fn peer_auth_error() -> OrchError {
+    OrchError::Unavailable("peer rejected the worker session".into())
+}
+
 /// Map a peer call that got no HTTP response. The owner node is unreachable or
 /// stopped answering, which is the same condition as a stale owner, so answer
 /// 503 rather than 500. Without a connection the request never reached the
@@ -1407,6 +1575,36 @@ fn peer_send_error(what: &str, error: reqwest::Error) -> OrchError {
 mod tests {
     use super::*;
     use crate::config::ApiRole;
+
+    #[test]
+    fn peer_session_rejection_does_not_invalidate_the_client_key() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let response = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}"))
+            .send()
+            .unwrap();
+        assert!(matches!(
+            PeerClient::decode::<VmRecord>(response, "get"),
+            Err(OrchError::Unavailable(_))
+        ));
+        server.join().unwrap();
+    }
 
     #[test]
     fn configured_create_does_not_fall_back_to_the_legacy_peer_route() {
@@ -1456,6 +1654,7 @@ mod tests {
             host_id: "node-b".into(),
             boot_session_id: Uuid::new_v4(),
             rpc_addr: format!("http://{address}"),
+            serves_sandbox_routes: true,
         };
         let identity = ApiIdentity {
             api_key_id: "test-key-id".into(),
@@ -1505,6 +1704,7 @@ mod tests {
             host_id: "node-b".into(),
             boot_session_id: Uuid::new_v4(),
             rpc_addr: format!("http://{address}"),
+            serves_sandbox_routes: true,
         };
         let identity = ApiIdentity {
             api_key_id: "key-a".into(),
@@ -1564,6 +1764,7 @@ mod tests {
             host_id: "node-b".into(),
             boot_session_id: Uuid::new_v4(),
             rpc_addr: format!("http://{address}"),
+            serves_sandbox_routes: true,
         };
         let identity = ApiIdentity {
             api_key_id: "key-a".into(),
@@ -1602,6 +1803,7 @@ mod tests {
             host_id: "node-b".into(),
             boot_session_id: Uuid::new_v4(),
             rpc_addr: format!("http://{address}"),
+            serves_sandbox_routes: true,
         };
         let identity = ApiIdentity {
             api_key_id: "key-a".into(),
@@ -1678,6 +1880,7 @@ mod tests {
             host_id: "owner".into(),
             boot_session_id: Uuid::nil(),
             rpc_addr: "https://owner.example".into(),
+            serves_sandbox_routes: true,
         };
         let sanitized = client
             .share_headers(

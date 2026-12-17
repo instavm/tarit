@@ -1,9 +1,9 @@
 //! Mounting a VM's volumes in the guest after the VM starts, so a caller
 //! gets a filesystem at a path instead of a raw block device.
 //!
-//! The guest sees attached volumes as virtio block devices after the root
-//! disk, in the order the create request gave them: the first is
-//! `/dev/vdb`. taritd runs one shell command per mount through the guest
+//! The boot disk is /dev/vda, whether it comes from an image or a volume.
+//! Data disks start at /dev/vdb in request order. taritd runs one shell
+//! command per data mount through the guest
 //! agent; with `format`, a volume on which `blkid` finds no filesystem gets
 //! one first. The mount lives in the guest, so a hibernated VM has it again
 //! when it wakes. A read-only mount of an ext4 volume whose journal still
@@ -50,10 +50,25 @@ pub(crate) fn normalize_mount_path(path: &str) -> Option<String> {
     Some(format!("/{}", parts.join("/")))
 }
 
+pub(crate) fn has_root(volumes: &[VmVolumeAttachmentRequest]) -> bool {
+    volumes.first().and_then(|v| v.mount_path.as_deref()) == Some("/")
+}
+
 /// Check what a create asks to mount before anything is created.
 pub(crate) fn validate(volumes: &[VmVolumeAttachmentRequest]) -> Result<(), OrchError> {
     let mut paths = Vec::new();
-    for volume in volumes {
+    for (index, volume) in volumes.iter().enumerate() {
+        if volume.mount_path.as_deref() == Some("/") {
+            if index != 0
+                || volume.mode != VolumeAttachmentMode::ReadWrite
+                || volume.format.is_some()
+            {
+                return Err(OrchError::BadRequest(
+                    "the boot disk must be first, read_write, and already formatted".into(),
+                ));
+            }
+            continue;
+        }
         if let Some(format) = &volume.format {
             if !FORMATS.contains(&format.as_str()) {
                 return Err(OrchError::BadRequest(format!(
@@ -102,7 +117,12 @@ pub(crate) async fn mount_all(
     vm: &VmRecord,
     volumes: &[VmVolumeAttachmentRequest],
 ) -> Result<(), OrchError> {
-    for (index, volume) in volumes.iter().enumerate() {
+    // The boot disk is already /dev/vda. Data devices still start at /dev/vdb.
+    for (index, volume) in volumes
+        .iter()
+        .skip(usize::from(has_root(volumes)))
+        .enumerate()
+    {
         let Some(path) = volume.mount_path.as_deref() else {
             continue;
         };
@@ -193,9 +213,19 @@ mod tests {
             attachment(ReadOnly, None, None),
         ])
         .is_ok());
+        assert!(validate(&[
+            attachment(ReadWrite, Some("/"), None),
+            attachment(ReadWrite, Some("/data"), None)
+        ])
+        .is_ok());
         for bad in [
             vec![attachment(ReadWrite, Some("relative"), None)],
-            vec![attachment(ReadWrite, Some("/"), None)],
+            vec![attachment(ReadOnly, Some("/"), None)],
+            vec![attachment(ReadWrite, Some("/"), Some("ext4"))],
+            vec![
+                attachment(ReadWrite, None, None),
+                attachment(ReadWrite, Some("/"), None),
+            ],
             vec![attachment(ReadWrite, Some("/."), None)],
             vec![attachment(ReadWrite, Some("///"), None)],
             vec![attachment(ReadWrite, Some("/./."), None)],

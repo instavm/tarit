@@ -40,6 +40,7 @@ fn row_to_host(row: &tokio_postgres::Row) -> HostRecord {
         free_memory_mib: row.get::<_, i64>(6) as u64,
         healthy: row.get(7),
         last_heartbeat: row.get(8),
+        serves_sandbox_routes: row.get(10),
     }
 }
 
@@ -292,6 +293,98 @@ impl PostgresFleet {
         })
     }
 
+    /// The heartbeat of a v0.2.0 worker: its literal statement, which names
+    /// only the columns that release knew. For mixed-version tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn upsert_host_as_v0_2_0(&self, host: &HostRecord) -> Result<(), FleetError> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO fleet_hosts (host_id, boot_session_id, peer_certificate_sha256, rpc_addr, sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat, required_hook_session)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),$9)
+                 ON CONFLICT (host_id) DO UPDATE SET
+                   boot_session_id = EXCLUDED.boot_session_id,
+                   required_hook_session = EXCLUDED.required_hook_session,
+                   peer_certificate_sha256 = EXCLUDED.peer_certificate_sha256,
+                   rpc_addr = EXCLUDED.rpc_addr,
+                   sandbox_count = EXCLUDED.sandbox_count,
+                   free_vcpus = EXCLUDED.free_vcpus,
+                   free_memory_mib = EXCLUDED.free_memory_mib,
+                   healthy = EXCLUDED.healthy,
+                   last_heartbeat = EXCLUDED.last_heartbeat",
+                &[
+                    &host.host_id,
+                    &host.boot_session_id,
+                    &host.peer_certificate_sha256,
+                    &host.rpc_addr,
+                    &(host.sandbox_count as i64),
+                    &(host.free_vcpus as i64),
+                    &(host.free_memory_mib as i64),
+                    &host.healthy,
+                    &None::<Uuid>,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Hold an exclusive lock on `table` until the returned sender fires or
+    /// is dropped, so a test can stop a request at the first statement that
+    /// reads the table. Returns once the lock is held. Only for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn lock_table_for_test(
+        &self,
+        table: &str,
+    ) -> Result<tokio::sync::oneshot::Sender<()>, FleetError> {
+        let mut client = self.pool.get().await?;
+        let sql = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (held, acquired) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let tx = match client.transaction().await {
+                Ok(tx) => tx,
+                Err(error) => return drop(held.send(Err(error))),
+            };
+            if let Err(error) = tx.batch_execute(&sql).await {
+                return drop(held.send(Err(error)));
+            }
+            let _ = held.send(Ok(()));
+            let _ = released.await;
+            let _ = tx.rollback().await;
+        });
+        acquired
+            .await
+            .map_err(|_| FleetError::Config("table lock task ended".into()))??;
+        Ok(release)
+    }
+
+    /// How many sessions wait for a lock on `table`. Only for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn table_lock_waiters_for_test(&self, table: &str) -> Result<i64, FleetError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND relation = $1::text::regclass",
+                &[&table],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    /// Unexpired VM quota reservations a tenant holds. Only for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn count_vm_reservations_for_test(&self, owner_key: &str) -> Result<i64, FleetError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT COUNT(*) FROM tenant_vm_reservations
+                 WHERE owner_key = $1 AND expires_at > NOW()",
+                &[&owner_key],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     pub async fn connect_with_replication_policy(
         database_url: &str,
         min_artifact_replicas: u64,
@@ -370,6 +463,8 @@ impl PostgresFleet {
              ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS vcpus INTEGER;
              -- A volume being copied is 'copying'; databases made before that
              -- state existed refuse it.
+             ALTER TABLE fleet_volumes ADD COLUMN IF NOT EXISTS copy_host_id TEXT;
+             ALTER TABLE fleet_volumes ADD COLUMN IF NOT EXISTS init_fingerprint TEXT;
              ALTER TABLE fleet_volumes DROP CONSTRAINT IF EXISTS fleet_volumes_status_check;
              ALTER TABLE fleet_volumes ADD CONSTRAINT fleet_volumes_status_check
                CHECK (status IN ('creating','available','copying','deleting','error'));
@@ -435,14 +530,18 @@ impl PostgresFleet {
         require_post_fork_hook: bool,
     ) -> Result<(), FleetError> {
         let hook_session = host.boot_session_id.filter(|_| require_post_fork_hook);
+        // Bound to the session like the hook: a v0.2.0 heartbeat replaces
+        // boot_session_id but leaves this column as the last process left it.
+        let routes_session = host.boot_session_id.filter(|_| host.serves_sandbox_routes);
         let client = self.pool.get().await?;
         client
             .execute(
-                "INSERT INTO fleet_hosts (host_id, boot_session_id, peer_certificate_sha256, rpc_addr, sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat, required_hook_session)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),$9)
+                "INSERT INTO fleet_hosts (host_id, boot_session_id, peer_certificate_sha256, rpc_addr, sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat, required_hook_session, sandbox_routes_session)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),$9,$10)
                  ON CONFLICT (host_id) DO UPDATE SET
                    boot_session_id = EXCLUDED.boot_session_id,
                    required_hook_session = EXCLUDED.required_hook_session,
+                   sandbox_routes_session = EXCLUDED.sandbox_routes_session,
                    peer_certificate_sha256 = EXCLUDED.peer_certificate_sha256,
                    rpc_addr = EXCLUDED.rpc_addr,
                    sandbox_count = EXCLUDED.sandbox_count,
@@ -460,6 +559,7 @@ impl PostgresFleet {
                     &(host.free_memory_mib as i64),
                     &host.healthy,
                     &hook_session,
+                    &routes_session,
                 ],
             )
             .await?;
@@ -495,7 +595,7 @@ impl PostgresFleet {
             .query(
                 "SELECT host_id, boot_session_id, peer_certificate_sha256, rpc_addr,
                     sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat,
-                    statement_timestamp()
+                    statement_timestamp(), COALESCE(sandbox_routes_session = boot_session_id, FALSE)
                FROM (SELECT 1) clock LEFT JOIN fleet_hosts ON TRUE ORDER BY host_id",
                 &[],
             )
@@ -1049,7 +1149,7 @@ impl PostgresFleet {
             .query_opt(
                 "SELECT host_id, boot_session_id, peer_certificate_sha256, rpc_addr,
                     sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat,
-                    statement_timestamp()
+                    statement_timestamp(), COALESCE(sandbox_routes_session = boot_session_id, FALSE)
                FROM fleet_hosts WHERE host_id = $1",
                 &[&host_id],
             )
@@ -2376,9 +2476,10 @@ impl PostgresFleet {
                 "INSERT INTO fleet_volumes (
                    id, owner_key, name, provider, storage_class, size_bytes, status,
                    read_only_many, read_write_once, read_write_many, snapshots, clones,
-                   host_id, region, zone, generation, revision, last_error, created_at, updated_at
+                   host_id, region, zone, generation, revision, last_error, created_at, updated_at,
+                   init_fingerprint
                  ) VALUES (
-                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
+                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
                  ) ON CONFLICT DO NOTHING",
                 &[
                     &volume.id,
@@ -2401,29 +2502,42 @@ impl PostgresFleet {
                     &volume.last_error,
                     &volume.created_at,
                     &volume.updated_at,
+                    &volume.init_fingerprint,
                 ],
             )
             .await?;
         if inserted == 1 {
             return Ok(volume.clone());
         }
+        // Only the caller's own rows are read, the one with this id first.
+        // An id held by another tenant answers as a conflict, without
+        // reading that row.
         let row = client
             .query_opt(
                 &format!(
                     "SELECT {VOLUME_COLUMNS} FROM fleet_volumes
-                     WHERE id = $1 OR (owner_key = $2 AND name = $3)"
+                     WHERE owner_key = $2 AND (id = $1 OR name = $3)
+                     ORDER BY id = $1 DESC LIMIT 1"
                 ),
                 &[&volume.id, &volume.owner_key, &volume.name],
             )
-            .await?
-            .ok_or(FleetError::NotFound)?;
-        let existing = row_to_volume(&row)?;
-        if same_immutable_volume(&existing, volume) {
-            Ok(existing)
-        } else {
-            Err(FleetError::Conflict(
+            .await?;
+        let existing = match row {
+            Some(row) => Some(row_to_volume(&row)?),
+            None if client
+                .query_opt("SELECT 1 FROM fleet_volumes WHERE id = $1", &[&volume.id])
+                .await?
+                .is_none() =>
+            {
+                return Err(FleetError::NotFound)
+            }
+            None => None,
+        };
+        match existing {
+            Some(existing) if same_immutable_volume(&existing, volume) => Ok(existing),
+            _ => Err(FleetError::Conflict(
                 "volume id or name already exists with different immutable properties".into(),
-            ))
+            )),
         }
     }
 
@@ -2463,8 +2577,8 @@ impl PostgresFleet {
         let client = self.pool.get().await?;
         Ok(client
             .execute(
-                "UPDATE fleet_volumes SET status = 'available', revision = revision + 1, updated_at = now()
-                  WHERE status = 'copying' AND host_id = $1",
+                "UPDATE fleet_volumes SET status = 'available', copy_host_id = NULL, revision = revision + 1, updated_at = now()
+                  WHERE status = 'copying' AND COALESCE(copy_host_id, host_id) = $1",
                 &[&host_id],
             )
             .await?)
@@ -2476,6 +2590,19 @@ impl PostgresFleet {
         id: Uuid,
         transition: VolumeTransition<'_>,
     ) -> Result<VolumeRecord, FleetError> {
+        self.transition_volume_on_host(owner_key, id, transition, None)
+            .await
+    }
+
+    /// Shared volumes have no placement host. Track the worker holding a copy
+    /// reservation so another worker restarting cannot release it.
+    pub async fn transition_volume_on_host(
+        &self,
+        owner_key: &str,
+        id: Uuid,
+        transition: VolumeTransition<'_>,
+        copy_host: Option<&str>,
+    ) -> Result<VolumeRecord, FleetError> {
         let client = self.pool.get().await?;
         let next_revision = transition
             .expected_revision
@@ -2485,7 +2612,8 @@ impl PostgresFleet {
             .query_opt(
                 &format!(
                     "UPDATE fleet_volumes
-                     SET status = $5, revision = $6, last_error = $7, updated_at = $8
+                     SET status = $5, revision = $6, last_error = $7, updated_at = $8,
+                         copy_host_id = CASE WHEN $5 = 'copying' THEN $9::text ELSE NULL END
                      WHERE id = $1 AND owner_key = $2 AND status = $3 AND revision = $4
                      RETURNING {VOLUME_COLUMNS}"
                 ),
@@ -2498,6 +2626,7 @@ impl PostgresFleet {
                     &u64_to_sql_i64(next_revision)?,
                     &transition.last_error,
                     &transition.updated_at,
+                    &copy_host,
                 ],
             )
             .await?;
@@ -2715,6 +2844,15 @@ impl PostgresFleet {
                 ],
             )
             .await?;
+            // A writer can change the contents, so a revision read before
+            // this grant must no longer authorize a rollback over them.
+            if attachment.mode == VolumeAttachmentMode::ReadWrite {
+                tx.execute(
+                    "UPDATE fleet_volumes SET revision = revision + 1, updated_at = $2 WHERE id = $1",
+                    &[&attachment.volume_id, &attachment.created_at],
+                )
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -3711,6 +3849,9 @@ CREATE TABLE IF NOT EXISTS fleet_hosts (
 );
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS boot_session_id UUID;
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS required_hook_session UUID;
+-- The boot session that serves the owner routes v0.2.0 lacks; NULL for a
+-- v0.2.0 writer, and stale once another process heartbeats for the host.
+ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS sandbox_routes_session UUID;
 ALTER TABLE fleet_hosts ADD COLUMN IF NOT EXISTS peer_certificate_sha256 TEXT;
 -- Operator-owned: set by 'taritd node cordon', never by heartbeats, so a
 -- cordon survives restarts of the node it applies to.
@@ -3991,7 +4132,8 @@ CREATE INDEX IF NOT EXISTS fleet_executions_finished_updated
 
 const VOLUME_COLUMNS: &str = "id, owner_key, name, provider, storage_class, size_bytes, status,
   read_only_many, read_write_once, read_write_many, snapshots, clones,
-  host_id, region, zone, generation, revision, last_error, created_at, updated_at";
+  host_id, region, zone, generation, revision, last_error, created_at, updated_at,
+  init_fingerprint";
 
 fn row_to_volume(row: &tokio_postgres::Row) -> Result<VolumeRecord, FleetError> {
     let storage_class: String = row.get(4);
@@ -4025,6 +4167,7 @@ fn row_to_volume(row: &tokio_postgres::Row) -> Result<VolumeRecord, FleetError> 
         last_error: row.get(17),
         created_at: row.get(18),
         updated_at: row.get(19),
+        init_fingerprint: row.get(20),
     })
 }
 
@@ -4035,7 +4178,7 @@ fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
         && left.provider == right.provider
         && left.storage_class == right.storage_class
         && left.size_bytes == right.size_bytes
-        && left.capabilities == right.capabilities
+        && left.capabilities.same_access_modes(&right.capabilities)
         && left.host_id == right.host_id
         && left.region == right.region
         && left.zone == right.zone
@@ -4552,6 +4695,7 @@ pub fn host_record_from_capacity(
         free_memory_mib,
         healthy: true,
         last_heartbeat: Timestamp::now(),
+        serves_sandbox_routes: true,
     }
 }
 
@@ -4757,6 +4901,110 @@ mod tests {
         assert_eq!(older.to_rfc3339(), "1970-01-01T00:00:00.123400+00:00");
         assert_eq!(bound.to_rfc3339(), "2025-12-31T19:30:00.123456+00:00");
         Ok(())
+    }
+
+    /// The host SELECTs of v0.2.0, verbatim, which a worker still on that
+    /// release runs against the migrated table during a rolling upgrade.
+    const V0_2_0_LIST_HOSTS: &str =
+        "SELECT host_id, boot_session_id, peer_certificate_sha256, rpc_addr,
+                    sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat,
+                    statement_timestamp()
+               FROM (SELECT 1) clock LEFT JOIN fleet_hosts ON TRUE ORDER BY host_id";
+    const V0_2_0_GET_HOST: &str =
+        "SELECT host_id, boot_session_id, peer_certificate_sha256, rpc_addr,
+                    sandbox_count, free_vcpus, free_memory_mib, healthy, last_heartbeat,
+                    statement_timestamp()
+               FROM fleet_hosts WHERE host_id = $1";
+
+    #[tokio::test]
+    async fn sandbox_routes_are_advertised_only_by_the_current_new_process(
+    ) -> Result<(), FleetError> {
+        let Some(url) = postgres_test_database_url() else {
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect_with_replication_policy(&url, 1, 1).await?;
+        let suffix = Uuid::new_v4();
+        let new_id = format!("routes-new-{suffix}");
+        let old_id = format!("routes-old-{suffix}");
+        async fn advertised(fleet: &PostgresFleet, id: String) -> Result<bool, FleetError> {
+            let (_, one) = fleet.get_host_with_clock(&id).await?.unwrap();
+            let (_, all) = fleet.list_hosts_with_clock().await?;
+            let listed = all.into_iter().find(|h| h.host_id == id).unwrap();
+            assert_eq!(one.serves_sandbox_routes, listed.serves_sandbox_routes);
+            Ok(one.serves_sandbox_routes)
+        }
+        let result = async {
+            // A new worker advertises the routes for its own session.
+            let session = Uuid::new_v4();
+            let mut host = host_record_from_capacity(
+                &new_id,
+                session,
+                None,
+                Some("https://new".into()),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host(&host).await?;
+            assert!(advertised(&fleet, new_id.clone()).await?);
+            host.serves_sandbox_routes = false;
+            fleet.upsert_host(&host).await?;
+            assert!(!advertised(&fleet, new_id.clone()).await?);
+            host.serves_sandbox_routes = true;
+            fleet.upsert_host(&host).await?;
+
+            // The same host restarted on v0.2.0: its heartbeat replaces the
+            // session and leaves the column, which then names a dead process.
+            let mut downgraded = host.clone();
+            downgraded.boot_session_id = Some(Uuid::new_v4());
+            fleet.upsert_host_as_v0_2_0(&downgraded).await?;
+            assert!(!advertised(&fleet, new_id.clone()).await?);
+            // Upgraded again, it advertises for its new session.
+            downgraded.boot_session_id = Some(Uuid::new_v4());
+            fleet.upsert_host(&downgraded).await?;
+            assert!(advertised(&fleet, new_id.clone()).await?);
+
+            // A host only ever written by v0.2.0 has NULL in the column.
+            let old = host_record_from_capacity(
+                &old_id,
+                Uuid::new_v4(),
+                None,
+                Some("https://old".into()),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host_as_v0_2_0(&old).await?;
+            fleet.upsert_host_as_v0_2_0(&old).await?;
+            assert!(!advertised(&fleet, old_id.clone()).await?);
+
+            // v0.2.0's own SELECTs still decode both rows.
+            let client = fleet.pool.get().await?;
+            let rows = client.query(V0_2_0_LIST_HOSTS, &[]).await?;
+            for id in [&new_id, &old_id] {
+                let row = rows
+                    .iter()
+                    .find(|row| row.get::<_, Option<String>>(0).as_deref() == Some(id.as_str()))
+                    .unwrap();
+                assert_eq!(row.len(), 10);
+                let _: Timestamp = row.get(9);
+                let one = client.query_one(V0_2_0_GET_HOST, &[id]).await?;
+                assert_eq!(one.len(), 10);
+                assert_eq!(one.get::<_, Option<Uuid>>(1), row.get::<_, Option<Uuid>>(1));
+                assert!(one.get::<_, bool>(7));
+            }
+            Ok::<(), FleetError>(())
+        }
+        .await;
+        let client = fleet.pool.get().await?;
+        client
+            .execute(
+                "DELETE FROM fleet_hosts WHERE host_id = $1 OR host_id = $2",
+                &[&new_id, &old_id],
+            )
+            .await?;
+        result
     }
 
     #[tokio::test]
@@ -5019,6 +5267,7 @@ mod tests {
             last_error: None,
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         }
     }
 
@@ -5571,10 +5820,12 @@ mod tests {
         let owner = format!("copy-owner-{suffix}");
         let host = format!("copy-host-{suffix}");
         let mut volume = test_volume(&owner, &host, suffix);
+        volume.host_id = None;
+        volume.provider = "nfs_v4_1_block".into();
         volume.status = VolumeStatus::Available;
         fleet.insert_volume(&volume).await?;
         let copying = fleet
-            .transition_volume(
+            .transition_volume_on_host(
                 &owner,
                 volume.id,
                 VolumeTransition {
@@ -5584,6 +5835,7 @@ mod tests {
                     last_error: None,
                     updated_at: Timestamp::now(),
                 },
+                Some(&host),
             )
             .await?;
         assert_eq!(copying.status, VolumeStatus::Copying);
@@ -5607,11 +5859,270 @@ mod tests {
             .await
             .is_err());
         // A taritd that stopped mid-copy releases it at startup.
+        assert_eq!(fleet.release_copying_volumes("other-host").await?, 0);
         assert_eq!(fleet.release_copying_volumes(&host).await?, 1);
         let released = fleet.get_volume(&owner, volume.id).await?;
         assert_eq!(released.status, VolumeStatus::Available);
         assert!(released.revision > copying.revision);
         Ok(())
+    }
+
+    /// `init_fingerprint` is an added nullable column: a v0.2.0 table
+    /// migrates with its rows unmarked, and the statements a v0.2.0 taritd
+    /// runs on `fleet_volumes` (copied from that release) still work on the
+    /// new schema without disturbing a marked row.
+    #[tokio::test]
+    async fn fleet_volume_init_fingerprint_is_additive_and_v0_2_0_statements_still_work(
+    ) -> Result<(), FleetError> {
+        const V0_2_0_VOLUME_COLUMNS: &str =
+            "id, owner_key, name, provider, storage_class, size_bytes, status,
+  read_only_many, read_write_once, read_write_many, snapshots, clones,
+  host_id, region, zone, generation, revision, last_error, created_at, updated_at";
+        const V0_2_0_INSERT: &str = "INSERT INTO fleet_volumes (
+                   id, owner_key, name, provider, storage_class, size_bytes, status,
+                   read_only_many, read_write_once, read_write_many, snapshots, clones,
+                   host_id, region, zone, generation, revision, last_error, created_at, updated_at
+                 ) VALUES (
+                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
+                 ) ON CONFLICT DO NOTHING";
+        async fn v0_2_0_insert(
+            client: &tokio_postgres::Client,
+            volume: &VolumeRecord,
+        ) -> Result<u64, FleetError> {
+            Ok(client
+                .execute(
+                    V0_2_0_INSERT,
+                    &[
+                        &volume.id,
+                        &volume.owner_key,
+                        &volume.name,
+                        &volume.provider,
+                        &volume.storage_class.as_str(),
+                        &u64_to_sql_i64(volume.size_bytes)?,
+                        &volume.status.as_str(),
+                        &volume.capabilities.read_only_many,
+                        &volume.capabilities.read_write_once,
+                        &volume.capabilities.read_write_many,
+                        &volume.capabilities.snapshots,
+                        &volume.capabilities.clones,
+                        &volume.host_id,
+                        &volume.region,
+                        &volume.zone,
+                        &u64_to_sql_i64(volume.generation)?,
+                        &u64_to_sql_i64(volume.revision)?,
+                        &volume.last_error,
+                        &volume.created_at,
+                        &volume.updated_at,
+                    ],
+                )
+                .await?)
+        }
+        let Some(database_url) = postgres_test_database_url() else {
+            eprintln!(
+                "skipping PostgreSQL volume fingerprint test: TARIT_TEST_DATABASE_URL is absent"
+            );
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let client = fleet.pool.get().await?;
+        let suffix = Uuid::new_v4();
+        let owner = format!("fingerprint-owner-{suffix}");
+        let host = format!("fingerprint-host-{suffix}");
+        // PostgreSQL rounds timestamps to microseconds.
+        let microseconds = |mut volume: VolumeRecord| {
+            volume.created_at = volume.created_at.to_microsecond_precision();
+            volume.updated_at = volume.updated_at.to_microsecond_precision();
+            volume
+        };
+
+        // A database last migrated by v0.2.0, in a schema of its own.
+        let schema = format!("fingerprint_{}", suffix.simple());
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema};
+                 SET search_path TO {schema};
+                 CREATE TABLE IF NOT EXISTS fleet_volumes (
+  id UUID PRIMARY KEY,
+  owner_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  storage_class TEXT NOT NULL CHECK (storage_class IN ('block','filesystem','object')),
+  size_bytes BIGINT NOT NULL CHECK (size_bytes > 0),
+  status TEXT NOT NULL CHECK (status IN ('creating','available','copying','deleting','error')),
+  read_only_many BOOLEAN NOT NULL,
+  read_write_once BOOLEAN NOT NULL,
+  read_write_many BOOLEAN NOT NULL,
+  snapshots BOOLEAN NOT NULL,
+  clones BOOLEAN NOT NULL,
+  host_id TEXT,
+  region TEXT,
+  zone TEXT,
+  generation BIGINT NOT NULL CHECK (generation > 0),
+  revision BIGINT NOT NULL CHECK (revision > 0),
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  UNIQUE(owner_key, name)
+);"
+            ))
+            .await?;
+        let legacy = microseconds(test_volume(&owner, &host, Uuid::new_v4()));
+        let inserted = v0_2_0_insert(&client, &legacy).await;
+        client.batch_execute("RESET search_path").await?;
+        let separator = if database_url.contains('?') { '&' } else { '?' };
+        let migrated = async {
+            inserted?;
+            let old = PostgresFleet::connect(&format!(
+                "{database_url}{separator}options=-csearch_path%3D{schema}"
+            ))
+            .await?;
+            assert_eq!(old.get_volume(&owner, legacy.id).await?, legacy);
+            Ok::<_, FleetError>(())
+        }
+        .await;
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+        migrated?;
+
+        let blank = "v1;kind=blank;source=;vm=;snapshot=0";
+        let marked = microseconds(VolumeRecord {
+            init_fingerprint: Some(blank.into()),
+            ..test_volume(&owner, &host, Uuid::new_v4())
+        });
+        let written_by_old = microseconds(test_volume(&owner, &host, Uuid::new_v4()));
+        let result = async {
+            assert_eq!(fleet.insert_volume(&marked).await?, marked);
+            assert_eq!(fleet.get_volume(&owner, marked.id).await?, marked);
+            // Only the creating insert writes it: a replay that names
+            // another source neither replaces it nor is refused here.
+            let replay = VolumeRecord {
+                init_fingerprint: Some(format!(
+                    "v1;kind=volume;source={};vm=;snapshot=0",
+                    legacy.id
+                )),
+                ..marked.clone()
+            };
+            assert_eq!(fleet.insert_volume(&replay).await?, marked);
+            assert_eq!(fleet.list_volumes(&owner).await?, vec![marked.clone()]);
+            let available = fleet
+                .transition_volume(
+                    &owner,
+                    marked.id,
+                    VolumeTransition {
+                        expected_status: VolumeStatus::Creating,
+                        expected_revision: 1,
+                        status: VolumeStatus::Available,
+                        last_error: None,
+                        updated_at: Timestamp::now(),
+                    },
+                )
+                .await?;
+            assert_eq!(available.init_fingerprint.as_deref(), Some(blank));
+
+            // What a v0.2.0 taritd does with the same database.
+            assert_eq!(v0_2_0_insert(&client, &written_by_old).await?, 1);
+            assert_eq!(
+                fleet.get_volume(&owner, written_by_old.id).await?,
+                written_by_old
+            );
+            let row = client
+                .query_one(
+                    &format!(
+                        "SELECT {V0_2_0_VOLUME_COLUMNS} FROM fleet_volumes
+                     WHERE id = $1 OR (owner_key = $2 AND name = $3)"
+                    ),
+                    &[&marked.id, &owner, &marked.name],
+                )
+                .await?;
+            assert_eq!(row.len(), 20);
+            assert_eq!(row.get::<_, String>(6), "available");
+            let now = Timestamp::now();
+            let row = client
+                .query_one(
+                    &format!(
+                        "UPDATE fleet_volumes
+                     SET status = $5, revision = $6, last_error = $7, updated_at = $8
+                     WHERE id = $1 AND owner_key = $2 AND status = $3 AND revision = $4
+                     RETURNING {V0_2_0_VOLUME_COLUMNS}"
+                    ),
+                    &[
+                        &marked.id,
+                        &owner,
+                        &"available",
+                        &2_i64,
+                        &"copying",
+                        &3_i64,
+                        &None::<String>,
+                        &now,
+                    ],
+                )
+                .await?;
+            assert_eq!(row.len(), 20);
+            assert_eq!(
+                client
+                    .execute(
+                        "UPDATE fleet_volumes SET status = 'available', revision = revision + 1, updated_at = now()
+                  WHERE status = 'copying' AND host_id = $1",
+                        &[&host],
+                    )
+                    .await?,
+                1
+            );
+            let row = client
+                .query_one(
+                    "SELECT status, revision FROM fleet_volumes
+                 WHERE id = $1 AND owner_key = $2 FOR UPDATE",
+                    &[&marked.id, &owner],
+                )
+                .await?;
+            assert_eq!(
+                (row.get::<_, String>(0), row.get::<_, i64>(1)),
+                ("available".into(), 4)
+            );
+            let row = client
+                .query_one(
+                    &format!(
+                        "UPDATE fleet_volumes
+                     SET status = 'deleting', revision = $3, last_error = NULL, updated_at = $4
+                     WHERE id = $1 AND owner_key = $2 RETURNING {V0_2_0_VOLUME_COLUMNS}"
+                    ),
+                    &[&marked.id, &owner, &5_i64, &now],
+                )
+                .await?;
+            assert_eq!(row.len(), 20);
+            let deleting = fleet.get_volume(&owner, marked.id).await?;
+            assert_eq!(deleting.status, VolumeStatus::Deleting);
+            assert_eq!(deleting.init_fingerprint.as_deref(), Some(blank));
+            assert_eq!(
+                client
+                    .execute(
+                        "DELETE FROM fleet_volumes v
+                 WHERE v.id = $1 AND v.owner_key = $2 AND v.status = 'deleting'
+                   AND v.revision = $3
+                   AND NOT EXISTS (
+                     SELECT 1 FROM fleet_vm_volume_attachments a WHERE a.volume_id = v.id
+                   )",
+                        &[&marked.id, &owner, &5_i64],
+                    )
+                    .await?,
+                1
+            );
+            assert!(matches!(
+                fleet.get_volume(&owner, marked.id).await,
+                Err(FleetError::NotFound)
+            ));
+            Ok::<_, FleetError>(())
+        }
+        .await;
+        client
+            .execute(
+                "DELETE FROM fleet_volumes WHERE id = ANY($1)",
+                &[&vec![marked.id, written_by_old.id]],
+            )
+            .await?;
+        result
     }
 
     #[tokio::test]
@@ -5736,6 +6247,8 @@ mod tests {
             let writer = attachment(vm_a.id, 0, VolumeAttachmentMode::ReadWrite);
             fleet.bind_vm_volumes(std::slice::from_ref(&writer)).await?;
             fleet.bind_vm_volumes(std::slice::from_ref(&writer)).await?;
+            // Granting the writer advanced the revision once; the replay did not.
+            assert_eq!(fleet.get_volume(&owner, volume.id).await?.revision, 3);
             let listed = fleet.list_vm_volume_attachments(&owner, vm_a.id).await?;
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].vm_id, writer.vm_id);
@@ -5757,7 +6270,7 @@ mod tests {
                         &owner,
                         volume.id,
                         VolumeStatus::Available,
-                        2,
+                        3,
                         Timestamp::now()
                     )
                     .await,
@@ -5770,6 +6283,8 @@ mod tests {
             fleet.bind_vm_volumes(&[reader_b]).await?;
             fleet.bind_vm_volumes(&[reader_c]).await?;
             assert_eq!(fleet.volume_attachment_count(&owner, volume.id).await?, 2);
+            // Readers cannot change the contents.
+            assert_eq!(fleet.get_volume(&owner, volume.id).await?.revision, 3);
             fleet.delete_vm(&vm_b).await?;
             fleet.delete_vm(&vm_c).await?;
             assert_eq!(fleet.volume_attachment_count(&owner, volume.id).await?, 0);
@@ -5779,13 +6294,13 @@ mod tests {
                     &owner,
                     volume.id,
                     VolumeStatus::Available,
-                    2,
+                    3,
                     Timestamp::now(),
                 )
                 .await?;
             assert_eq!(deleting.status, VolumeStatus::Deleting);
-            assert_eq!(deleting.revision, 3);
-            fleet.delete_volume_metadata(&owner, volume.id, 3).await?;
+            assert_eq!(deleting.revision, 4);
+            fleet.delete_volume_metadata(&owner, volume.id, 4).await?;
             assert!(matches!(
                 fleet.get_volume(&owner, volume.id).await,
                 Err(FleetError::NotFound)

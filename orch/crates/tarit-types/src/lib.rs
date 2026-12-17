@@ -749,6 +749,16 @@ pub struct VolumeCapabilities {
     pub clones: bool,
 }
 
+impl VolumeCapabilities {
+    /// An upgrade may add copy operations to existing disks. Access modes
+    /// remain part of their identity, including on an idempotent create.
+    pub fn same_access_modes(&self, other: &Self) -> bool {
+        self.read_only_many == other.read_only_many
+            && self.read_write_once == other.read_write_once
+            && self.read_write_many == other.read_write_many
+    }
+}
+
 /// Private durable volume record. Provider locators and credentials are never
 /// fields on the public projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -769,6 +779,10 @@ pub struct VolumeRecord {
     pub last_error: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// What the volume was initialised from, as the request that created it
+    /// said. Written only by the insert that creates the row; `None` on rows
+    /// recorded before it existed.
+    pub init_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -814,11 +828,19 @@ pub struct CreateVolumeRequest {
     /// Optional client-selected identity for idempotent replay.
     pub id: Option<Uuid>,
     pub name: String,
-    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
     #[serde(default = "default_local_block_provider")]
     pub provider: String,
-    /// Start as a copy of this volume of the same tenant, which no VM may
-    /// have attached. `size_bytes` must be its size.
+    /// Preserve this copy as a read-only recovery volume.
+    #[serde(default)]
+    pub snapshot: bool,
+    /// An operator image reference or the configured "@default" root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_image: Option<String>,
+    /// A paused VM holding the source disk during a disk checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_vm_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_volume_id: Option<Uuid>,
 }
@@ -1944,6 +1966,7 @@ mod tests {
             last_error: Some("/private/provider/path".into()),
             created_at: now,
             updated_at: now,
+            init_fingerprint: None,
         });
         let value = serde_json::to_value(public).unwrap();
         for private in ["owner_key", "host_id", "last_error", "private_path"] {

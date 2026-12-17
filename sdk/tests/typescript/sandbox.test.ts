@@ -78,6 +78,25 @@ async function connected(routes: Record<string, Handler>) {
   return { sandbox, ...fake };
 }
 
+test("import a root image, checkpoint a paused VM and roll back by revision", async () => {
+  const disk = { id: childA, name: "root", revision: 1, size_bytes: 67108864, status: "available", provider: "local_block" };
+  const route = `/v1/volumes/${childA}/rollback`;
+  const fake = server({
+    "POST /v1/volumes": () => json(201, disk),
+    [`POST ${route}`]: () => json(200, { ...disk, revision: 3 }),
+  });
+  const disks = new Volumes(fake.options);
+  const root = await disks.create("root", { sourceImage: "@default" });
+  await disks.create("saved", { sourceVmId: vmId, sourceVolumeId: root.id, snapshot: true });
+  assert.deepEqual(fake.bodies("POST", "/v1/volumes"), [
+    { name: "root", source_image: "@default" },
+    { name: "saved", source_vm_id: vmId, source_volume_id: root.id, snapshot: true },
+  ]);
+  const restored = await disks.rollback(root.id, { sourceVolumeId: childB, expectedRevision: root.revision });
+  assert.equal(restored.revision, 3);
+  assert.deepEqual(fake.bodies("POST", route), [{ source_volume_id: childB, expected_revision: 1 }]);
+});
+
 test("clone and mount a volume, propagate busy deletes and accept a missing disk", async () => {
   const disk = { id: childA, name: "work", size_bytes: 67108864, status: "available", provider: "local_block" };
   const fake = server({

@@ -82,7 +82,7 @@ struct ReplayLimits {
 }
 
 #[derive(Clone)]
-struct VerifiedPeerSource(String);
+pub(crate) struct VerifiedPeerSource(String);
 use crate::config::{ApiIdentity, ApiRole};
 use crate::ops;
 
@@ -132,6 +132,40 @@ struct InternalRestoreRequest {
     api_key_id: String,
 }
 
+async fn require_sandbox_identity(request: Request<Body>, next: Next) -> Response {
+    if request.extensions().get::<ApiIdentity>().is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
+}
+
+async fn internal_fork_many(
+    State(state): State<AppState>,
+    Extension(identity): Extension<ApiIdentity>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<tarit_types::ForkVmRequest>,
+) -> Result<(StatusCode, Json<tarit_types::ForkVmResponse>), ApiError> {
+    let count = body.count.unwrap_or(1);
+    if !(1..=tarit_types::MAX_FORK_COUNT).contains(&count) || body.id.is_some() {
+        return Err(tarit_types::OrchError::BadRequest("invalid multi-fork request".into()).into());
+    }
+    // The signed identity carries no VM limit, and the forwarding worker
+    // holds none. This node reserves the children under its own limit for
+    // the signed key, as for a multi-fork sent here directly. A key it does
+    // not have is refused, never taken as unlimited.
+    let mut identity = identity;
+    identity.max_vms = state
+        .config
+        .api_keys
+        .configured_max_vms(&identity)
+        .ok_or_else(|| {
+            tarit_types::OrchError::Unavailable(
+                "the worker running this VM does not have the caller's API key".into(),
+            )
+        })?;
+    crate::checkpoints::fork_many(&state, &identity, id, count, body.keep_snapshot).await
+}
+
 pub fn internal_router(state: AppState) -> Router {
     let traffic_limits = ApiTrafficLimits::new_peer(&state.config);
     let max_body_bytes = state.config.api_max_body_bytes;
@@ -143,6 +177,22 @@ pub fn internal_router(state: AppState) -> Router {
         );
     }
     router
+        .nest(
+            "/internal/sandbox",
+            crate::api::owner_routes()
+                .route("/v1/volumes", post(crate::api::create_volume))
+                .route(
+                    "/v1/volumes/{id}/rollback",
+                    post(crate::api::rollback_volume),
+                )
+                .route("/v1/vms/{id}", axum::routing::delete(crate::api::delete_vm))
+                .route("/v1/vms/{id}/fork-many", post(internal_fork_many))
+                .route_layer(axum::middleware::from_fn(require_sandbox_identity)),
+        )
+        .route(
+            "/internal/v1/pty/{id}/{pty_id}",
+            get(crate::pty::connect_local_ws),
+        )
         .route("/internal/v1/vms", post(internal_create))
         .route(crate::peer::CREATE_WITH_EGRESS_PATH, post(internal_create))
         .route("/internal/v1/snapshots", get(internal_list_snapshots))
@@ -284,13 +334,13 @@ async fn internal_artifact_descriptor(
                 "artifact immutable image admission record is missing".into(),
             )
         })?;
-    crate::image::verify_admitted_image(&image, &state.config.image_admission_policy).map_err(
-        |error| {
+    crate::image::verify_admitted_image_async(&image, &state.config.image_admission_policy)
+        .await
+        .map_err(|error| {
             tarit_types::OrchError::Unavailable(format!(
                 "artifact immutable image failed admission: {error}"
             ))
-        },
-    )?;
+        })?;
     let rootfs_digest = image.rootfs_digest.clone().ok_or_else(|| {
         tarit_types::OrchError::Unavailable("artifact image rootfs digest is missing".into())
     })?;
@@ -643,7 +693,7 @@ async fn verify_peer_signature(
 
     let is_share = request.uri().path().starts_with("/internal/v1/shares/");
     let actual_payload_hash = if claimed_payload_hash == STREAMING_PAYLOAD {
-        if !is_share {
+        if !is_share && !crate::peer::is_sandbox_upload(request.method(), request.uri().path()) {
             return None;
         }
         STREAMING_PAYLOAD.to_string()
@@ -2031,6 +2081,7 @@ mod tests {
             free_memory_mib: 4096,
             healthy: true,
             last_heartbeat: now,
+            serves_sandbox_routes: true,
         };
         assert!(current_peer_source(
             &host,

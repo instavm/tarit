@@ -60,6 +60,21 @@ class CompatibilityTests(unittest.TestCase):
             self.assertIsInstance(result, Volume)
             self.assertEqual(result.provider, "nfs_v4_1_block")
 
+    def test_create_volume_request_keeps_its_released_positional_order(self):
+        # v0.2.0 callers may pass these five fields by position.
+        volume_id, source_id = uuid4(), uuid4()
+        request = CreateVolumeRequest("data", 1048576, volume_id, "nfs_v4_1_block", source_id)
+        self.assertEqual(
+            request.to_dict(),
+            {
+                "name": "data",
+                "size_bytes": 1048576,
+                "id": str(volume_id),
+                "provider": "nfs_v4_1_block",
+                "source_volume_id": str(source_id),
+            },
+        )
+
     def test_generated_exec_reads_buffered_and_streamed_responses(self):
         events = (
             'event: start\ndata: {"pid":7}\n\nevent: exit\ndata: {"exit_code":0,"timed_out":false,"duration_ms":3}\n\n'

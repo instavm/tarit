@@ -986,13 +986,15 @@ impl VmSpawnConfig {
     }
 
     pub fn from_defaults(config: &Config, req: &tarit_types::CreateVmRequest) -> Self {
+        let boot_volume = crate::volume_mounts::has_root(&req.volumes);
         let rootfs_path = match &req.rootfs_path {
+            _ if boot_volume => None,
             Some(s) if s.is_empty() => None,
             Some(s) => Some(PathBuf::from(s)),
             None => Some(config.rootfs.clone()),
         };
         let cmdline = req.cmdline.clone().unwrap_or_else(|| {
-            if rootfs_path.is_some() {
+            if rootfs_path.is_some() || boot_volume {
                 DEFAULT_CMDLINE.to_string()
             } else {
                 "console=ttyS0 panic=1".to_string()
@@ -4681,23 +4683,25 @@ impl VmmSupervisor {
 
     #[cfg(target_os = "linux")]
     fn cgroup_io_max_arg(&self, runtime: &PreparedRuntime) -> Result<Option<String>, OrchError> {
-        self.cgroup_io_max_for_paths_and_files(
+        self.cgroup_io_max_for_backings(
             runtime.host_rootfs.as_deref(),
             runtime.host_overlay.as_deref(),
-            &runtime
-                .data_volumes
-                .iter()
-                .map(|volume| &volume.file)
-                .collect::<Vec<_>>(),
+            runtime.data_volumes.iter().map(|volume| {
+                volume.file.metadata().map_err(|error| {
+                    OrchError::Internal(format!(
+                        "inspect persistent volume for cgroup io.max: {error}"
+                    ))
+                })
+            }),
         )
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn cgroup_io_max_for_paths_and_files(
+    fn cgroup_io_max_for_backings(
         &self,
         rootfs: Option<&Path>,
         overlay: Option<&Path>,
-        data_volumes: &[&File],
+        data_volumes: impl IntoIterator<Item = Result<std::fs::Metadata, OrchError>>,
     ) -> Result<Option<String>, OrchError> {
         use std::collections::BTreeSet;
 
@@ -4736,14 +4740,8 @@ impl VmmSupervisor {
             })?;
             devices.insert(cgroup_device_number(&metadata)?);
         }
-        for volume in data_volumes {
-            devices.insert(cgroup_device_number(&volume.metadata().map_err(
-                |error| {
-                    OrchError::Internal(format!(
-                        "inspect persistent volume for cgroup io.max: {error}"
-                    ))
-                },
-            )?)?);
+        for metadata in data_volumes {
+            devices.insert(cgroup_device_number(&metadata?)?);
         }
         if devices.is_empty() {
             return Ok(None);
@@ -4820,25 +4818,21 @@ impl VmmSupervisor {
                 .unwrap_or_else(|| PathBuf::from(rootfs))
         });
         let overlay = layout.overlay_path.as_deref().map(PathBuf::from);
-        // The VMM already holds these volumes open. If one cannot be opened
-        // again here, keep the VM and limit only the rootfs and overlay.
-        let prepared = if self.config.vm_io_quota.is_configured() {
-            self.prepare_data_volumes(volumes).unwrap_or_else(|error| {
-                tracing::warn!(vm = %record.id, %error,
-                    "re-adopting VM without attached-volume I/O limits");
-                Vec::new()
-            })
-        } else {
-            Vec::new()
-        };
-        self.cgroup_io_max_for_paths_and_files(
-            rootfs.as_deref(),
-            overlay.as_deref(),
-            &prepared
-                .iter()
-                .map(|volume| &volume.file)
-                .collect::<Vec<_>>(),
-        )
+        // The surviving VMM holds the writer lock. Reopening an attachment
+        // would conflict with that lock even when the backing is healthy.
+        let metadata = volumes.iter().filter_map(|volume| {
+            let result = crate::volume_provider::open(&self.config, &volume.provider)
+                .and_then(|provider| provider.backing_metadata(volume.id, volume.size_bytes)
+                    .map_err(|e| OrchError::Internal(e.to_string())));
+            match result {
+                Ok(metadata) => Some(Ok(metadata)),
+                Err(error) => {
+                    tracing::warn!(vm = %record.id, volume = %volume.id, %error, "could not restore volume I/O limit");
+                    None
+                }
+            }
+        });
+        self.cgroup_io_max_for_backings(rootfs.as_deref(), overlay.as_deref(), metadata)
     }
 
     #[cfg(all(not(target_os = "linux"), not(test)))]
@@ -11039,7 +11033,8 @@ fn build_vmm_config(
     data_volumes: &[PreparedBlockAttachment],
 ) -> VmConfig {
     let mut volumes = Vec::new();
-    // Every rootfs is an immutable base with a per-VM sparse CoW overlay. Never
+    // An image root uses a private overlay. A persistent root instead occupies
+    // the first inherited volume slot and has no image path. Never
     // attach a shared base read-write: one unsafe default or request must not let
     // two guests corrupt or observe each other's filesystem writes.
     if let Some(rootfs) = &cfg.rootfs_path {

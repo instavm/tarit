@@ -79,6 +79,7 @@ from .resolved_egress_rule_kind import ResolvedEgressRuleKind
 from .restore_branch_request import RestoreBranchRequest
 from .restore_request import RestoreRequest
 from .rollback_request import RollbackRequest
+from .rollback_volume_request import RollbackVolumeRequest
 from .secret_info import SecretInfo
 from .secret_list import SecretList
 from .set_vm_egress_policy_body import SetVmEgressPolicyBody
@@ -200,6 +201,7 @@ __all__ = (
     "RestoreBranchRequest",
     "RestoreRequest",
     "RollbackRequest",
+    "RollbackVolumeRequest",
     "SecretInfo",
     "SecretList",
     "SetVmEgressPolicyBody",

@@ -11,6 +11,10 @@ class OpenApiContractTests(unittest.TestCase):
     def test_public_router_paths_match_openapi(self):
         api = (ROOT / "orch/crates/taritd/src/api.rs").read_text()
         router = api.split("\npub fn router(", 1)[1].split("\nasync fn not_found(", 1)[0]
+        # Session routes are shared with the signed peer listener. Include
+        # them only after checking that the public router actually merges them.
+        self.assertRegex(router, r"\.merge\(\s*owner_routes\(\)")
+        router += api.split("\npub(crate) fn owner_routes(", 1)[1].split("\n}", 1)[0]
         # Ignore the separate internal and share gateway routers. Require any new
         # declaration to be a literal path so it cannot silently skip this check.
         server_paths = re.findall(r'\.route\(\s*"([^"]+)"', router)
