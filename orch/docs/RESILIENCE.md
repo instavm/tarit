@@ -291,3 +291,8 @@ coverage:
   new one. A VMM left under the old parent is stopped and its VM marked failed,
   and its disk attachments can be released before the VMM child in the old
   cgroup has exited.
+- A crashed VM keeps its disks attached, and DELETE answers `409` with code
+  `busy`, until its exact cgroup is empty and removed. With a PID-namespace
+  jail but no `TARIT_VM_CGROUP_PARENT`, which production does not allow,
+  nothing proves the VMM child gone, so such a VM cannot be deleted while it
+  holds disks.

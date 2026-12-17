@@ -3243,6 +3243,24 @@ pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
             // otherwise two racing deletes both claim the transition.
             return Err(OrchError::NotFound(format!("vm {id} not found")));
         }
+        // A crash leaves attached the disks a process may still write, and
+        // so does DELETE until that process is gone: try again later.
+        if let Ok(VmRecord {
+            status: VmStatus::Error,
+            owner_key: Some(owner_key),
+            ..
+        }) = vm_get(state, id)
+        {
+            let attached = state
+                .store
+                .lock()
+                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+                .list_vm_volume_attachments(&owner_key, id)
+                .map_or(true, |attachments| !attachments.is_empty());
+            if attached && !state.supervisor.disk_writers_exited_now(id) {
+                return Err(OrchError::vm_busy(id));
+            }
+        }
     }
     // The VMM is torn down outside the host-wide terminal gate, so deletes of
     // different VMs stop their VMMs in parallel. This VM's operation gate is
@@ -8968,8 +8986,10 @@ mod tests {
     enum CrashCgroup {
         /// No exact cgroup; the VMM runs behind a PID-namespace launcher.
         LauncherWithout,
-        /// An exact cgroup that teardown could not remove.
+        /// An exact cgroup that teardown could not remove, empty since.
         StillPresent,
+        /// An exact cgroup a process still holds (here, a file in it).
+        Busy,
         /// An exact cgroup teardown removed: every process in it exited.
         Removed,
     }
@@ -9036,9 +9056,12 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        if cgroup == CrashCgroup::StillPresent {
-            std::fs::create_dir_all(root.join("cgroups").join(format!("tarit-{}", failed.id)))
-                .unwrap();
+        let exact_cgroup = root.join("cgroups").join(format!("tarit-{}", failed.id));
+        if matches!(cgroup, CrashCgroup::StillPresent | CrashCgroup::Busy) {
+            std::fs::create_dir_all(&exact_cgroup).unwrap();
+        }
+        if cgroup == CrashCgroup::Busy {
+            std::fs::write(exact_cgroup.join("member"), b"").unwrap();
         }
         let volume = tarit_types::VolumeRecord {
             id: Uuid::new_v4(),
@@ -9134,6 +9157,30 @@ mod tests {
                         .unwrap(),
                 );
             }
+            let fleet_count = || async {
+                match &fleet {
+                    Some(fleet) => Some(
+                        fleet
+                            .volume_attachment_count(&owner, volume.id)
+                            .await
+                            .unwrap(),
+                    ),
+                    None => None,
+                }
+            };
+            if matches!(cgroup, CrashCgroup::LauncherWithout | CrashCgroup::Busy) {
+                // While a process may still write the disk, DELETE answers
+                // busy and keeps the VM and its disk.
+                let busy = stop_local(&state, failed.id).await.unwrap_err();
+                assert_eq!(busy.code(), Some(tarit_types::ERROR_CODE_BUSY), "{busy:?}");
+                assert_eq!(vm_get(&state, failed.id).unwrap().status, VmStatus::Error);
+                assert_eq!((sqlite(&state), fleet_count().await), counts);
+                if cgroup == CrashCgroup::LauncherWithout {
+                    // Nothing can prove this launcher's child gone.
+                    return counts;
+                }
+                std::fs::remove_file(exact_cgroup.join("member")).unwrap();
+            }
             // DELETE works: it deletes the VM and releases the disk in both
             // stores.
             stop_local(&state, failed.id).await.unwrap();
@@ -9171,7 +9218,7 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_behind_a_launcher_without_a_cgroup_leaves_the_disk_for_delete() {
+    fn a_crash_behind_a_launcher_without_a_cgroup_keeps_the_disk() {
         let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::LauncherWithout, false);
         assert_eq!(sqlite, 1);
         assert!(fleet.is_none_or(|count| count == 1));
@@ -9185,8 +9232,15 @@ mod tests {
     }
 
     #[test]
-    fn delete_during_a_pending_crash_that_keeps_the_disk_deletes_and_releases_it() {
-        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::StillPresent, true);
+    fn delete_during_a_pending_crash_waits_for_the_disk_writer_then_deletes() {
+        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::Busy, true);
+        assert_eq!(sqlite, 1);
+        assert!(fleet.is_none_or(|count| count == 1));
+    }
+
+    #[test]
+    fn a_crash_whose_cgroup_a_process_holds_leaves_the_disk_until_it_is_gone() {
+        let (sqlite, fleet) = crash_a_vm_with_a_disk(CrashCgroup::Busy, false);
         assert_eq!(sqlite, 1);
         assert!(fleet.is_none_or(|count| count == 1));
     }

@@ -4908,6 +4908,15 @@ impl VmmSupervisor {
     /// they have closed their files, so it must be gone. Without one, the
     /// tracked process must be the VMM itself: a PID-namespace launcher's
     /// death says nothing about the VMM child it leaves.
+    /// [`Self::disk_writers_exited`], first removing the exact cgroup if it
+    /// has emptied since teardown gave up on it: only an empty one goes.
+    pub(crate) fn disk_writers_exited_now(&self, id: Uuid) -> bool {
+        if let Some(path) = self.exact_vm_cgroup_path(id) {
+            let _ = remove_dir_if_present(&path);
+        }
+        self.disk_writers_exited(id)
+    }
+
     pub(crate) fn disk_writers_exited(&self, id: Uuid) -> bool {
         match self.exact_vm_cgroup_path(id) {
             Some(path) => std::fs::symlink_metadata(path)
