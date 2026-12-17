@@ -507,24 +507,23 @@ jobs:
             chaos=no; reason="orch/tests/fleet_chaos.py is not in this tag"
           fi
           if [ "$chaos" = yes ]; then
-            for tool in python3 psql createdb skopeo umoci; do
+            for tool in python3 psql createdb skopeo umoci openssl; do
               command -v "$tool" >/dev/null || { chaos=no; reason="missing $tool"; break; }
             done
           fi
           if [ "$chaos" = yes ]; then
-            sudo systemctl start postgresql
-            if ! sudo -u postgres psql -qAtc 'select 1' >/dev/null; then
+            if ! sudo systemctl start postgresql || ! sudo -u postgres psql -qAtc 'select 1' >/dev/null; then
               chaos=no; reason="local PostgreSQL did not start"
             fi
           fi
           if [ "$chaos" = yes ]; then
             leftovers=""
-            taps=$(ip -o link show | awk -F': ' '$2 ~ /^insta/ {sub(/@.*/, "", $2); print $2}' | head -5 | tr '\n' ' ')
+            taps=$(ip -o link show | awk -F': ' '$2 ~ /^insta/ {sub(/@.*/, "", $2); print $2}' | tr '\n' ' ' || true)
             [ -z "$taps" ] || leftovers="TAP devices $taps"
             if sudo nft list table ip taritd_nat >/dev/null 2>&1; then
               leftovers="$leftovers nft table ip taritd_nat"
             fi
-            procs=$(ps -eo pid=,args= | awk '{n = $2; sub(/.*\//, "", n)} n == "taritd" || (n == "vmm" && $3 == "serve") {print $1 " " n}' | head -5 | tr '\n' ' ')
+            procs=$(ps -eo pid=,args= | awk '{n = $2; sub(/.*\//, "", n)} n == "taritd" || (n == "vmm" && $3 == "serve") {print $1 " " n}' | tr '\n' ' ' || true)
             [ -z "$procs" ] || leftovers="$leftovers processes $procs"
             if [ -n "$leftovers" ]; then
               chaos=no; reason="an earlier gate left Tarit state on the host:$leftovers"
@@ -561,7 +560,8 @@ jobs:
           TARITD_BIN: ${{ github.workspace }}/orch/target/release/taritd
           VMM_BIN: ${{ github.workspace }}/vmm/target/release/vmm
           AGENT: ${{ github.workspace }}/vmm/guest/agent/vmm-agent
-          CHAOS_WORK_DIR: /mnt/reflink/tarit-fleet-chaos-${{ github.run_id }}-${{ github.run_attempt }}
+          # Short: taritd puts each VM's Unix socket (108-byte limit) under it.
+          CHAOS_WORK_DIR: /mnt/reflink/chaos-${{ github.run_id }}-${{ github.run_attempt }}
         # SIGINT on timeout lets the script's teardown stop its nodes and VMMs
         # and write results.json; SIGKILL follows five minutes later.
         run: |
@@ -635,6 +635,6 @@ jobs:
           # PostgreSQL-outage scenarios) are listed, not counted as passes.
           if [ -f soak-logs/fleet-chaos.log ]; then
             grep -E '^\[ *[0-9.]+\] skip ' soak-logs/fleet-chaos.log | sed -E 's/^\[[^]]*\] skip /  - fleet chaos test skipped /' |
-              tee -a "$GITHUB_STEP_SUMMARY"
+              tee -a "$GITHUB_STEP_SUMMARY" || true
           fi
           exit "$failed"
