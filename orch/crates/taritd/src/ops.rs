@@ -2530,7 +2530,7 @@ async fn create_local_owned(
     Ok(record)
 }
 
-async fn bind_requested_vm_volumes(
+pub(crate) async fn bind_requested_vm_volumes(
     state: &AppState,
     request: &CreateVmRequest,
     vm_id: Uuid,
@@ -2597,6 +2597,7 @@ async fn bind_requested_vm_volumes(
             mode: requested.mode,
             volume_generation: volume.generation,
             created_at: Timestamp::now(),
+            backing_key: volume.backing_key,
         };
         bindings.push(record);
         spawn.push(VmDataVolumeConfig {
@@ -2605,6 +2606,7 @@ async fn bind_requested_vm_volumes(
             size_bytes: volume.size_bytes,
             read_only,
             generation: volume.generation,
+            backing_key: volume.backing_key,
         });
     }
     if let Some(fleet) = &state.fleet {
@@ -2617,7 +2619,7 @@ async fn bind_requested_vm_volumes(
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .bind_vm_volumes(&bindings)
+        .bind_vm_volumes(&bindings, state.fleet.is_none())
         .map_err(crate::api::store_err);
     if let Err(error) = local_result {
         if let Some(fleet) = &state.fleet {
@@ -2671,6 +2673,7 @@ async fn attached_volume_spawn_config(
         };
         let target = crate::volume_provider::placement_target(&state.config, &volume)?;
         if volume.generation != attachment.volume_generation
+            || volume.backing_key != attachment.backing_key
             || target
                 .as_deref()
                 .is_some_and(|host| host != state.config.host_id)
@@ -2694,6 +2697,7 @@ async fn attached_volume_spawn_config(
             size_bytes: volume.size_bytes,
             read_only: attachment.mode == VolumeAttachmentMode::ReadOnly,
             generation: volume.generation,
+            backing_key: volume.backing_key,
         });
     }
     if state.fleet.is_some() {
@@ -2701,7 +2705,7 @@ async fn attached_volume_spawn_config(
             .store
             .lock()
             .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-            .bind_vm_volumes(&attachments)
+            .bind_vm_volumes(&attachments, false)
             .map_err(crate::api::store_err)?;
     }
     Ok(spawn)
@@ -6525,7 +6529,7 @@ fn inject_lifecycle_fault(state: &AppState, fault: LifecycleFault) {
 }
 
 #[cfg(test)]
-async fn wait_lifecycle_pause(state: &AppState, pause: LifecyclePause) {
+pub(crate) async fn wait_lifecycle_pause(state: &AppState, pause: LifecyclePause) {
     let control = state
         .lifecycle_pauses
         .lock()
@@ -6538,7 +6542,7 @@ async fn wait_lifecycle_pause(state: &AppState, pause: LifecyclePause) {
 }
 
 #[cfg(test)]
-fn pause_lifecycle(state: &AppState, pause: LifecyclePause) -> LifecyclePauseControl {
+pub(crate) fn pause_lifecycle(state: &AppState, pause: LifecyclePause) -> LifecyclePauseControl {
     let control = LifecyclePauseControl::default();
     state
         .lifecycle_pauses
@@ -9121,6 +9125,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: Some(Uuid::new_v4()),
         };
         let writer = VmVolumeAttachmentRecord {
             vm_id: failed.id,
@@ -9130,13 +9135,14 @@ mod tests {
             mode: VolumeAttachmentMode::ReadWrite,
             volume_generation: volume.generation,
             created_at: now,
+            backing_key: volume.backing_key,
         };
         {
             let store = state.store.lock().unwrap();
             store.insert_vm(&failed).unwrap();
             store.insert_volume(&volume).unwrap();
             store
-                .bind_vm_volumes(std::slice::from_ref(&writer))
+                .bind_vm_volumes(std::slice::from_ref(&writer), true)
                 .unwrap();
         }
         state
@@ -9238,12 +9244,18 @@ mod tests {
                         volume.id,
                         tarit_types::VolumeStatus::Available,
                         current.revision,
+                        current.backing_key,
                         Timestamp::now(),
                     )
                     .await
                     .unwrap();
                 fleet
-                    .delete_volume_metadata(&owner, volume.id, deleting.revision)
+                    .delete_volume_metadata(
+                        &owner,
+                        volume.id,
+                        deleting.revision,
+                        deleting.backing_key,
+                    )
                     .await
                     .unwrap();
             }
@@ -9358,6 +9370,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let writer = |vm_id| VmVolumeAttachmentRecord {
             vm_id,
@@ -9367,13 +9380,14 @@ mod tests {
             mode: VolumeAttachmentMode::ReadWrite,
             volume_generation: volume.generation,
             created_at: now,
+            backing_key: None,
         };
         {
             let store = state.store.lock().unwrap();
             store.insert_vm(&failed).unwrap();
             store.insert_vm(&replacement).unwrap();
             store.insert_volume(&volume).unwrap();
-            store.bind_vm_volumes(&[writer(failed.id)]).unwrap();
+            store.bind_vm_volumes(&[writer(failed.id)], true).unwrap();
         }
         state
             .vm_cache
@@ -9424,7 +9438,7 @@ mod tests {
                 .store
                 .lock()
                 .unwrap()
-                .bind_vm_volumes(&[writer(replacement.id)])
+                .bind_vm_volumes(&[writer(replacement.id)], true)
                 .unwrap();
 
             // A retried failure transition and the later DELETE of the failed
@@ -9474,12 +9488,13 @@ mod tests {
                     volume.id,
                     tarit_types::VolumeStatus::Available,
                     revision,
+                    None,
                     Timestamp::now(),
                 )
                 .await
                 .unwrap();
             fleet
-                .delete_volume_metadata(&owner, volume.id, revision + 1)
+                .delete_volume_metadata(&owner, volume.id, revision + 1, None)
                 .await
                 .unwrap();
         });
@@ -9817,6 +9832,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         let writer = VmVolumeAttachmentRecord {
             vm_id: failed.id,
@@ -9826,13 +9842,14 @@ mod tests {
             mode: VolumeAttachmentMode::ReadWrite,
             volume_generation: volume.generation,
             created_at: now,
+            backing_key: None,
         };
         {
             let store = state.store.lock().unwrap();
             store.insert_vm(&failed).unwrap();
             store.insert_volume(&volume).unwrap();
             store
-                .bind_vm_volumes(std::slice::from_ref(&writer))
+                .bind_vm_volumes(std::slice::from_ref(&writer), true)
                 .unwrap();
         }
         state
@@ -9899,12 +9916,13 @@ mod tests {
                     volume.id,
                     tarit_types::VolumeStatus::Available,
                     revision,
+                    None,
                     Timestamp::now(),
                 )
                 .await
                 .unwrap();
             fleet
-                .delete_volume_metadata(&owner, volume.id, revision + 1)
+                .delete_volume_metadata(&owner, volume.id, revision + 1, None)
                 .await
                 .unwrap();
         });
@@ -11621,6 +11639,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         {
             let record = state.vm_cache.read().unwrap()[&id].clone();
@@ -11628,15 +11647,19 @@ mod tests {
             store.insert_vm(&record).unwrap();
             store.insert_volume(&volume).unwrap();
             store
-                .bind_vm_volumes(&[tarit_types::VmVolumeAttachmentRecord {
-                    vm_id: id,
-                    volume_id: volume.id,
-                    device_index: 0,
-                    owner_key: "test".into(),
-                    mode: tarit_types::VolumeAttachmentMode::ReadWrite,
-                    volume_generation: 1,
-                    created_at: now,
-                }])
+                .bind_vm_volumes(
+                    &[tarit_types::VmVolumeAttachmentRecord {
+                        vm_id: id,
+                        volume_id: volume.id,
+                        device_index: 0,
+                        owner_key: "test".into(),
+                        mode: tarit_types::VolumeAttachmentMode::ReadWrite,
+                        volume_generation: 1,
+                        created_at: now,
+                        backing_key: None,
+                    }],
+                    true,
+                )
                 .unwrap();
         }
         let runtime = test_runtime();
@@ -12078,6 +12101,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         };
         {
             let store = state.store.lock().unwrap();
@@ -12085,15 +12109,19 @@ mod tests {
             // The attached volume has no backing device, so runtime preparation
             // fails after the wake has reserved scheduler capacity.
             store
-                .bind_vm_volumes(&[VmVolumeAttachmentRecord {
-                    vm_id: id,
-                    volume_id: volume.id,
-                    device_index: 0,
-                    owner_key: "test".into(),
-                    mode: VolumeAttachmentMode::ReadWrite,
-                    volume_generation: volume.generation,
-                    created_at: now,
-                }])
+                .bind_vm_volumes(
+                    &[VmVolumeAttachmentRecord {
+                        vm_id: id,
+                        volume_id: volume.id,
+                        device_index: 0,
+                        owner_key: "test".into(),
+                        mode: VolumeAttachmentMode::ReadWrite,
+                        volume_generation: volume.generation,
+                        created_at: now,
+                        backing_key: None,
+                    }],
+                    true,
+                )
                 .unwrap();
         }
 

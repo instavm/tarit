@@ -293,10 +293,17 @@ assert v["status"] == "available" and v["storage_class"] == "block", v
 for private in ("owner_key", "host_id", "last_error", "private_path"):
     assert private not in v, (private, v)
 '
+# A disk's file carries the backing key its row records.
+VOLUME_KEY=$(python3 - "$DIR/fleet.db" "$VOLUME_ID" <<'PY'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print(db.execute("select backing_key from volumes where id=?", (sys.argv[2],)).fetchone()[0])
+PY
+)
 if [ "$VOLUME_PROVIDER" = local_block ]; then
-  VOLUME_PATH="$DIR/images/volumes/$VOLUME_ID.block"
+  VOLUME_PATH="$DIR/images/volumes/$VOLUME_ID.$VOLUME_KEY.block"
 else
-  VOLUME_PATH="$NFS_EXPORT/.tarit-block-volumes/$VOLUME_ID.block"
+  VOLUME_PATH="$NFS_EXPORT/.tarit-block-volumes/$VOLUME_ID.$VOLUME_KEY.block"
 fi
 [ -f "$VOLUME_PATH" ] || { echo "FAIL: physical volume was not created" >&2; exit 1; }
 [ "$(stat -c '%a' "$VOLUME_PATH")" = 600 ] || { echo "FAIL: volume mode is not 0600" >&2; exit 1; }

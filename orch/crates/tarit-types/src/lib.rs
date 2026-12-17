@@ -783,6 +783,10 @@ pub struct VolumeRecord {
     /// said. Written only by the insert that creates the row; `None` on rows
     /// recorded before it existed.
     pub init_fingerprint: Option<String>,
+    /// Names this incarnation's storage: `{id}.{key}.block`. Set once by the
+    /// insert that creates the row and never changed; `None` on rows
+    /// recorded before it existed, whose storage keeps the name `{id}.block`.
+    pub backing_key: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -891,6 +895,8 @@ pub struct VmVolumeAttachmentRecord {
     pub mode: VolumeAttachmentMode,
     pub volume_generation: u64,
     pub created_at: Timestamp,
+    /// The attached volume's `backing_key` when it was attached.
+    pub backing_key: Option<Uuid>,
 }
 
 fn default_local_block_provider() -> String {
@@ -1967,6 +1973,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             init_fingerprint: None,
+            backing_key: None,
         });
         let value = serde_json::to_value(public).unwrap();
         for private in ["owner_key", "host_id", "last_error", "private_path"] {

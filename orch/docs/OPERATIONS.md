@@ -152,37 +152,35 @@ Cluster startup checks:
 4. Each node has its own socket directory and SQLite DB path.
 5. Kernel, rootfs, and VMM binary paths are valid on every node.
 
-### Rolling upgrade from v0.2.0
+### Upgrading from v0.2.0
 
-Upgrade one node at a time; v0.2.0 and newer nodes run against the same
-database meanwhile. Newer nodes forward to the node that owns the VM or disk
-requests that v0.2.0 does not forward: exec and tracked commands, files, PTY
-sessions and connects, idle policy, a VM's snapshot list and rollback, forks
-with `count` or `keep_snapshot`, `DELETE /v1/vms/{id}?checkpoint=true`, and
-disk copies, checkpoints and rollbacks. v0.2.0 has no peer routes for them, so
-each process records in `fleet_hosts.sandbox_routes_session` (a nullable
-column added on startup) that it serves them. A v0.2.0 node never writes it,
-and a value left by an earlier process of the host does not count.
+Stop, upgrade, start. Data volumes now give each disk its own backing file,
+which v0.2.0 does not know, so no v0.2.0 process may run against the same
+database or the same volume storage as a newer one:
 
-Until the owner is upgraded, a newer node does not contact it for those
-requests and refuses them: `409` ("this VM runs on another node ...", "volume
-... is on host ...; send the copy to that host" or "send rollback to the node
-holding both disks") and `401` for a PTY WebSocket connect, as a v0.2.0 node
-answers for any VM on another node. Nothing is recorded or changed for a
-refused request. When a newer node is full and passes a create to another
-node, it skips v0.2.0 nodes for a create that boots from a disk (`mount_path`
-`/`), which they refuse. Everything else (creates, `/v1/execute`, lifecycle,
-snapshots, restore, shares) is forwarded in both directions as before.
+1. Stop `taritd` on every node that shares the database or the volume
+   storage, and disable anything that would restart the old binary
+   (systemd units, supervisors, autoscaling images).
+2. Install the new binary on every node. Any build between v0.2.0 and this
+   release counts as an older binary too; replace it as well.
+3. Start the nodes. A newer node refuses to start while it sees a healthy
+   v0.2.0 node in `fleet_hosts` with a heartbeat in the last 15 seconds, and
+   names that node. It checks only at startup: a node started later is not
+   seen.
 
-A disk rollback (`POST /v1/volumes/{id}/rollback`) is refused with `409` while
-a healthy v0.2.0 worker that can attach the disk is registered (any v0.2.0 worker
-for a shared disk), because v0.2.0 does not advance a disk's revision when it
-attaches it writable; send rollbacks once every worker is upgraded. The refusal
-covers only workers running now: a disk written by a v0.2.0 worker that has since
-been upgraded or stopped keeps its old revision, and a rollback at that revision
-would discard those writes. Finish the upgrade from v0.2.0 before using disk
-rollback, and re-read each disk's `revision` after the upgrade completes; never
-use a revision read before then.
+There is no downgrade: once a newer node has run, do not start v0.2.0 against
+the same database or volume storage again.
+
+A disk that v0.2.0 left unfinished (`creating` or `error`) is not finished by
+the new release: creating it again answers `409` asking you to delete it and
+create it again, and leaves its storage untouched. `DELETE /v1/volumes/{id}`
+removes it. A disk in `error` may be one whose delete failed; check that you no
+longer need its contents before deleting it.
+
+Disks written by v0.2.0 keep their old revision, because v0.2.0 does not advance
+a disk's revision when it attaches it writable, and a rollback at that revision
+would discard those writes. Re-read each disk's `revision` after the upgrade
+completes before using disk rollback; never use a revision read before then.
 
 ## Load balancer
 

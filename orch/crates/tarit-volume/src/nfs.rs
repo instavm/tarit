@@ -1,7 +1,8 @@
 use crate::{
-    AccessMode, AttachmentTransport, BlockVolumeProvider, DurabilityClass, LifecycleCapabilities,
-    LocalBlockProvider, PlacementConstraint, PreparedBlockAttachment, ProviderProfile,
-    ProviderVolume, StorageClass, VolumeCapabilities, VolumeError, MIN_BLOCK_VOLUME_BYTES,
+    AccessMode, AttachmentTransport, BackingName, BlockVolumeProvider, DurabilityClass,
+    LifecycleCapabilities, LocalBlockProvider, PlacementConstraint, PreparedBlockAttachment,
+    ProviderProfile, ProviderVolume, StorageClass, VolumeCapabilities, VolumeError,
+    MIN_BLOCK_VOLUME_BYTES,
 };
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -654,12 +655,12 @@ impl BlockVolumeProvider for NfsBackedBlockProvider {
         }
     }
 
-    fn create(&self, volume_id: Uuid, size_bytes: u64) -> Result<ProviderVolume, VolumeError> {
-        self.with_mounted_volume(volume_id, 1, false, |provider| {
-            provider.create(volume_id, size_bytes)
+    fn create(&self, volume: BackingName, size_bytes: u64) -> Result<ProviderVolume, VolumeError> {
+        self.with_mounted_volume(volume.id, 1, false, |provider| {
+            provider.create(volume, size_bytes)
         })?;
         Ok(ProviderVolume {
-            volume_id,
+            volume_id: volume.id,
             size_bytes,
             constraint: self.placement_constraint(),
         })
@@ -668,14 +669,14 @@ impl BlockVolumeProvider for NfsBackedBlockProvider {
     fn import_image(
         &self,
         image: &File,
-        target: Uuid,
+        target: BackingName,
         size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
-        self.with_mounted_volume(target, 1, false, |provider| {
+        self.with_mounted_volume(target.id, 1, false, |provider| {
             provider.import_image(image, target, size_bytes)
         })?;
         Ok(ProviderVolume {
-            volume_id: target,
+            volume_id: target.id,
             size_bytes,
             constraint: self.placement_constraint(),
         })
@@ -683,15 +684,15 @@ impl BlockVolumeProvider for NfsBackedBlockProvider {
 
     fn clone_volume(
         &self,
-        source: Uuid,
-        target: Uuid,
+        source: BackingName,
+        target: BackingName,
         size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
-        self.with_mounted_volume(target, 1, false, |provider| {
+        self.with_mounted_volume(target.id, 1, false, |provider| {
             provider.clone_volume(source, target, size_bytes)
         })?;
         Ok(ProviderVolume {
-            volume_id: target,
+            volume_id: target.id,
             size_bytes,
             constraint: self.placement_constraint(),
         })
@@ -699,39 +700,48 @@ impl BlockVolumeProvider for NfsBackedBlockProvider {
 
     fn checkpoint_volume(
         &self,
-        source: Uuid,
-        target: Uuid,
+        source: BackingName,
+        target: BackingName,
         size_bytes: u64,
     ) -> Result<ProviderVolume, VolumeError> {
-        self.with_mounted_volume(target, 1, false, |provider| {
+        self.with_mounted_volume(target.id, 1, false, |provider| {
             provider.checkpoint_volume(source, target, size_bytes)
         })?;
         Ok(ProviderVolume {
-            volume_id: target,
+            volume_id: target.id,
             size_bytes,
             constraint: self.placement_constraint(),
         })
     }
 
-    fn backing_metadata(&self, id: Uuid, size_bytes: u64) -> Result<fs::Metadata, VolumeError> {
-        self.with_mounted_volume(id, 1, true, |provider| {
-            provider.backing_metadata(id, size_bytes)
+    fn backing_metadata(
+        &self,
+        volume: BackingName,
+        size_bytes: u64,
+    ) -> Result<fs::Metadata, VolumeError> {
+        self.with_mounted_volume(volume.id, 1, true, |provider| {
+            provider.backing_metadata(volume, size_bytes)
         })
     }
 
-    fn rollback(&self, source: Uuid, target: Uuid, size_bytes: u64) -> Result<(), VolumeError> {
-        self.with_mounted_volume(target, 1, false, |provider| {
+    fn rollback(
+        &self,
+        source: BackingName,
+        target: BackingName,
+        size_bytes: u64,
+    ) -> Result<(), VolumeError> {
+        self.with_mounted_volume(target.id, 1, false, |provider| {
             provider.rollback(source, target, size_bytes)
         })
     }
 
-    fn delete(&self, volume_id: Uuid) -> Result<(), VolumeError> {
-        self.with_mounted_volume(volume_id, 1, false, |provider| provider.delete(volume_id))
+    fn delete(&self, volume: BackingName) -> Result<(), VolumeError> {
+        self.with_mounted_volume(volume.id, 1, false, |provider| provider.delete(volume))
     }
 
     fn prepare(
         &self,
-        volume_id: Uuid,
+        volume: BackingName,
         size_bytes: u64,
         mode: AccessMode,
         generation: u64,
@@ -742,12 +752,12 @@ impl BlockVolumeProvider for NfsBackedBlockProvider {
             ));
         }
         let read_only = mode == AccessMode::ReadOnlyMany;
-        let spec = self.nfs.prepare(volume_id, generation, read_only)?;
+        let spec = self.nfs.prepare(volume.id, generation, read_only)?;
         let filesystem = self.mounter.mount(&spec, self.operation_timeout)?;
         let block_root = filesystem.private_path().join(".tarit-block-volumes");
         let result =
             LocalBlockProvider::open(block_root, self.provider_name(), self.max_size_bytes)
-                .and_then(|provider| provider.prepare(volume_id, size_bytes, mode, generation));
+                .and_then(|provider| provider.prepare(volume, size_bytes, mode, generation));
         match result {
             Ok(attachment) => {
                 if let Err(error) = self
@@ -1165,12 +1175,19 @@ mod tests {
         )
         .unwrap();
         let id = Uuid::new_v4();
-        let volume = provider.create(id, MIN_BLOCK_VOLUME_BYTES).unwrap();
+        let volume = provider
+            .create(BackingName::legacy(id), MIN_BLOCK_VOLUME_BYTES)
+            .unwrap();
         assert_eq!(volume.constraint.host_id, None);
         assert_eq!(volume.constraint.region.as_deref(), Some("test-region"));
 
         let attachment = provider
-            .prepare(id, MIN_BLOCK_VOLUME_BYTES, AccessMode::ReadWriteOnce, 1)
+            .prepare(
+                BackingName::legacy(id),
+                MIN_BLOCK_VOLUME_BYTES,
+                AccessMode::ReadWriteOnce,
+                1,
+            )
             .unwrap();
         assert!(find_mount(&mount_root.join(format!("{id}-1")))
             .unwrap()
@@ -1183,7 +1200,12 @@ mod tests {
         drop(attachment);
 
         let attachment = provider
-            .prepare(id, MIN_BLOCK_VOLUME_BYTES, AccessMode::ReadOnlyMany, 1)
+            .prepare(
+                BackingName::legacy(id),
+                MIN_BLOCK_VOLUME_BYTES,
+                AccessMode::ReadOnlyMany,
+                1,
+            )
             .unwrap();
         assert!(find_mount(&mount_root.join(format!("{id}-1")))
             .unwrap()
@@ -1192,9 +1214,14 @@ mod tests {
         attachment.file.read_exact_at(&mut proof, 4096).unwrap();
         assert_eq!(&proof, b"nfs-backed-block-proof");
         drop(attachment);
-        provider.delete(id).unwrap();
+        provider.delete(BackingName::legacy(id)).unwrap();
         assert!(matches!(
-            provider.prepare(id, MIN_BLOCK_VOLUME_BYTES, AccessMode::ReadOnlyMany, 1,),
+            provider.prepare(
+                BackingName::legacy(id),
+                MIN_BLOCK_VOLUME_BYTES,
+                AccessMode::ReadOnlyMany,
+                1,
+            ),
             Err(VolumeError::NotFound)
         ));
     }
