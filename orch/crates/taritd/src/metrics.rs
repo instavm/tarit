@@ -77,6 +77,7 @@ pub struct Metrics {
     vm_create_errors_total: AtomicU64,
     exec_total: AtomicU64,
     store_enqueue_failures_total: AtomicU64,
+    execution_records_unsaved_total: AtomicU64,
     store_write_failures_total: AtomicU64,
     share_requests: [AtomicU64; SHARE_VISIBILITY_COUNT * SHARE_STATUS_CLASS_COUNT],
     share_auth_failures_total: AtomicU64,
@@ -95,6 +96,7 @@ impl Default for Metrics {
             vm_create_errors_total: AtomicU64::new(0),
             exec_total: AtomicU64::new(0),
             store_enqueue_failures_total: AtomicU64::new(0),
+            execution_records_unsaved_total: AtomicU64::new(0),
             store_write_failures_total: AtomicU64::new(0),
             share_requests: std::array::from_fn(|_| AtomicU64::new(0)),
             share_auth_failures_total: AtomicU64::new(0),
@@ -172,6 +174,10 @@ impl Metrics {
 
     pub(crate) fn inc_store_enqueue_failure(&self) {
         increment_counter(&self.store_enqueue_failures_total, 1);
+    }
+
+    pub(crate) fn inc_execution_record_unsaved(&self) {
+        increment_counter(&self.execution_records_unsaved_total, 1);
     }
 
     pub(crate) fn inc_store_write_failure(&self) {
@@ -509,6 +515,20 @@ pub fn render_metrics(state: &AppState) -> String {
         state
             .metrics
             .store_enqueue_failures_total
+            .load(Ordering::Relaxed)
+    );
+    metric_header(
+        &mut out,
+        "taritd_execution_records_unsaved_total",
+        "counter",
+        "Completed /v1/execute commands returned although their record could not be saved.",
+    );
+    let _ = writeln!(
+        out,
+        "taritd_execution_records_unsaved_total {}",
+        state
+            .metrics
+            .execution_records_unsaved_total
             .load(Ordering::Relaxed)
     );
     metric_header(

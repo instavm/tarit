@@ -322,7 +322,15 @@ coverage:
   storage stays its own, and another tenant's volumes are never affected. To
   avoid it, do not reuse a volume `id` while requests for the old volume may
   still be in flight.
-- If the fleet store fails while a crashed VM is being recorded as failed,
-  and DELETE for that VM arrives before the reconciler retries, DELETE only
-  finishes recording the crash and answers `204`; the failed VM remains until
-  a second DELETE removes it.
+- Changing `TARIT_VM_CGROUP_PARENT` while VMs run is unsupported; the systemd
+  unit and [configuration](CONFIGURATION.md) already allow it only on a node
+  with no running VMs. taritd does not record which cgroup a VM started in, so
+  after a restart with a different parent it looks for the VM's cgroup under the
+  new one. A VMM left under the old parent is stopped and its VM marked failed,
+  and its disk attachments can be released before the VMM child in the old
+  cgroup has exited.
+- A crashed VM keeps its disks attached, and DELETE answers `409` with code
+  `busy`, until its exact cgroup is empty and removed. With a PID-namespace
+  jail but no `TARIT_VM_CGROUP_PARENT`, which production does not allow,
+  nothing proves the VMM child gone, so such a VM cannot be deleted while it
+  holds disks.

@@ -184,8 +184,12 @@ pub(crate) enum TerminalPhase {
     PublishFailedOwnership,
     CommitCacheAndRelease,
     CommitCacheOnly,
+    /// A crash after which a process may still write the VM's disks: they
+    /// stay attached in both stores until DELETE.
+    CommitCacheKeepingDisks,
     ReleaseReservation,
     Complete,
+    CompleteKeepingDisks,
 }
 
 impl LifecycleState {
@@ -211,6 +215,8 @@ pub(crate) enum LifecycleFault {
     FleetClaim,
     FleetClear,
     CacheCommit,
+    /// The next execution record write fails as in a fleet store outage.
+    ExecutionRecord,
 }
 
 #[cfg(test)]
@@ -5358,7 +5364,21 @@ async fn execute_impl(
             }
         }
     };
-    persist_exec(state, &rec, identity).await?;
+    if let Err(error) = persist_exec(state, &rec, identity).await {
+        // A record with an exit the guest reported shows the command ran to
+        // its end: answer with it rather than an error that invites a retry.
+        // Any other record, a timeout included, keeps its error.
+        if !guest_reported_exit(&rec) {
+            return Err(error.into());
+        }
+        state.metrics.inc_execution_record_unsaved();
+        tracing::error!(
+            execution = %exec_id,
+            vm = %vm_id,
+            error = %error,
+            "completed execution record not saved; returning its result"
+        );
+    }
     if matches!(rec.status, ExecutionStatus::Completed) {
         usage::meter_exec(
             state,
@@ -5386,6 +5406,20 @@ async fn execute_impl(
         );
     }
     Ok(Json(rec))
+}
+
+/// Exit code the VMM answers for a command it stopped waiting for at its
+/// timeout, with the output so far (vsock and serial exec alike). The guest
+/// agent never reports it: an exit there is the command's status, 128 plus
+/// the signal that ended it, or 127.
+const HOST_TIMEOUT_EXIT_CODE: i32 = -1;
+
+/// Whether `rec` carries an exit the guest itself reported.
+fn guest_reported_exit(rec: &ExecutionRecord) -> bool {
+    matches!(rec.status, ExecutionStatus::Completed)
+        && rec
+            .exit_code
+            .is_some_and(|code| code != HOST_TIMEOUT_EXIT_CODE)
 }
 
 async fn get_execution(
@@ -6355,9 +6389,17 @@ async fn persist_exec(
         .vm_created_at
         .map(Timestamp::to_microsecond_precision);
     let rec = &normalized;
+    #[cfg(test)]
+    if crate::ops::take_lifecycle_fault(state, LifecycleFault::ExecutionRecord) {
+        return Err(cluster::fleet_error(
+            "persist global execution state",
+            cluster::refused_fleet_error().await,
+        ));
+    }
     // Execution records are polled through any node, so the global write is
-    // part of the request: without the fleet store this answers 503 instead
-    // of running a command whose record other nodes could not see.
+    // part of the request. `execute_async` writes before dispatch, so without
+    // the fleet store it answers 503 and runs nothing; `/v1/execute` writes
+    // after, and still returns a completed command's result if this fails.
     if let Some(fleet) = &state.fleet {
         const CONTEXT: &str = "persist global execution state";
         cluster::fleet_lookup(
@@ -8387,6 +8429,307 @@ pub(crate) mod tests {
         });
         server.join().unwrap();
         std::fs::remove_file(socket).unwrap();
+    }
+
+    /// What one `POST /v1/execute` produced: the response, the only request
+    /// that reached the VM's control socket, the usage events and exec audit
+    /// outcomes it queued, and the unsaved-record counter.
+    struct UnsavedRecordExec {
+        status: StatusCode,
+        headers: axum::http::HeaderMap,
+        body: Vec<u8>,
+        request: tarit_vmm_client::ApiRequest,
+        usage: usize,
+        exec_audits: Vec<String>,
+        unsaved: u64,
+    }
+
+    fn unsaved_execution_records(state: &AppState) -> u64 {
+        crate::metrics::render_metrics(state)
+            .lines()
+            .find_map(|line| line.strip_prefix("taritd_execution_records_unsaved_total "))
+            .map_or(0, |value| value.parse().unwrap())
+    }
+
+    /// Run one `POST /v1/execute` whose execution record cannot be saved (the
+    /// write fails as in a fleet store outage) against a control socket that
+    /// answers the exec with `answer`.
+    fn execute_with_unsaved_record(answer: tarit_vmm_client::ApiResponse) -> UnsavedRecordExec {
+        let (state, mut writes) = test_state_with_audit();
+        let vm = Uuid::new_v4();
+        insert_vm(&state, vm, "tenant-a", VmStatus::Running);
+        state
+            .lifecycle_faults
+            .lock()
+            .unwrap()
+            .push(LifecycleFault::ExecutionRecord);
+        test_runtime().block_on(execute_through_fake_socket(&state, &mut writes, vm, answer))
+    }
+
+    /// Run one `POST /v1/execute` for `vm` against a control socket that
+    /// answers the exec with `answer`.
+    async fn execute_through_fake_socket(
+        state: &AppState,
+        writes: &mut tokio::sync::mpsc::Receiver<StoreWrite>,
+        vm: Uuid,
+        answer: tarit_vmm_client::ApiResponse,
+    ) -> UnsavedRecordExec {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        let socket = PathBuf::from(format!("/tmp/tarit-exec-unsaved-{vm}.sock"));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        state
+            .supervisor
+            .install_test_control_runtime(vm, socket.clone());
+        // Accept within a deadline: a request rejected before dispatch never
+        // connects, and the test must then fail rather than wait forever.
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut body = vec![0; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut body).unwrap();
+            let request: tarit_vmm_client::ApiRequest = serde_json::from_slice(&body).unwrap();
+            let response = serde_json::to_vec(&answer).unwrap();
+            stream
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&response).unwrap();
+            Some((listener, request))
+        });
+        let response = request_json(
+            router(state.clone()),
+            "POST",
+            "/v1/execute",
+            "tenant-a-key",
+            serde_json::json!({"vm_id": vm, "command": "echo ran", "timeout_ms": 1000}),
+        )
+        .await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        let Some((listener, request)) = server.join().unwrap() else {
+            std::fs::remove_file(&socket).unwrap();
+            panic!(
+                "no exec reached the VM's control socket; answered {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        };
+        // Nothing else reached the VM: no second connection is waiting (the
+        // listener is still non-blocking).
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        std::fs::remove_file(&socket).unwrap();
+        let (mut usage, mut exec_audits) = (0, Vec::new());
+        while let Ok(write) = writes.try_recv() {
+            match write {
+                StoreWrite::Usage(_) => usage += 1,
+                StoreWrite::Audit(event) if event.action == audit_action::EXEC => {
+                    exec_audits.push(event.outcome)
+                }
+                _ => {}
+            }
+        }
+        UnsavedRecordExec {
+            status,
+            headers,
+            body,
+            request,
+            usage,
+            exec_audits,
+            unsaved: unsaved_execution_records(state),
+        }
+    }
+
+    #[test]
+    fn a_completed_command_returns_its_result_when_its_record_cannot_be_saved() {
+        let exec = execute_with_unsaved_record(tarit_vmm_client::ApiResponse::Exec {
+            exit_code: 0,
+            stdout: "ran\n".into(),
+            stderr: String::new(),
+            duration_ms: 3,
+        });
+        // A retryable error here would invite the caller to run it again.
+        assert_eq!(
+            exec.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&exec.body)
+        );
+        assert!(exec.headers.get(header::RETRY_AFTER).is_none());
+        let record: serde_json::Value = serde_json::from_slice(&exec.body).unwrap();
+        assert_eq!(record["status"], "completed");
+        assert_eq!(record["exit_code"], 0);
+        assert_eq!(record["stdout"], "ran\n");
+        assert_eq!(record["duration_ms"], 3);
+        assert!(matches!(
+            exec.request,
+            tarit_vmm_client::ApiRequest::Exec { .. }
+        ));
+        // Metered and audited like any completed command.
+        assert_eq!(exec.usage, 1);
+        assert_eq!(exec.exec_audits, [audit_outcome::OK]);
+        assert_eq!(exec.unsaved, 1);
+    }
+
+    #[test]
+    fn a_timed_out_command_with_an_unsaved_record_keeps_its_outage_answer() {
+        // The VMM answers a command it stopped waiting for at its timeout
+        // with exit code -1 and the output so far; the guest never confirmed
+        // an exit, so it answers exactly as before.
+        let exec = execute_with_unsaved_record(tarit_vmm_client::ApiResponse::Exec {
+            exit_code: -1,
+            stdout: "started\n".into(),
+            stderr: String::new(),
+            duration_ms: 1000,
+        });
+        assert_eq!(exec.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            exec.headers.get(header::RETRY_AFTER).unwrap(),
+            &cluster::FLEET_OUTAGE_RETRY_AFTER_SECS.to_string()
+        );
+        assert_eq!(exec.body, br#"{"error":"service unavailable"}"#);
+        assert_eq!(exec.usage, 0);
+        assert!(exec.exec_audits.is_empty());
+        assert_eq!(exec.unsaved, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "no exec reached the VM's control socket")]
+    fn the_fake_control_socket_fails_a_request_rejected_before_dispatch() {
+        let (state, mut writes) = test_state_with_audit();
+        let vm = Uuid::new_v4();
+        // Another tenant's VM: the request is refused before any exec.
+        insert_vm(&state, vm, "tenant-b", VmStatus::Running);
+        test_runtime().block_on(execute_through_fake_socket(
+            &state,
+            &mut writes,
+            vm,
+            tarit_vmm_client::ApiResponse::Ok,
+        ));
+    }
+
+    #[test]
+    fn an_exec_error_with_an_unsaved_record_keeps_its_outage_answer() {
+        // Only a result from the guest is evidence the command ran; a failed
+        // exec answers exactly as before.
+        let exec = execute_with_unsaved_record(tarit_vmm_client::ApiResponse::Err {
+            msg: "injected exec failure".into(),
+            code: None,
+        });
+        assert_eq!(exec.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            exec.headers.get(header::RETRY_AFTER).unwrap(),
+            &cluster::FLEET_OUTAGE_RETRY_AFTER_SECS.to_string()
+        );
+        assert_eq!(exec.body, br#"{"error":"service unavailable"}"#);
+        assert!(matches!(
+            exec.request,
+            tarit_vmm_client::ApiRequest::Exec { .. }
+        ));
+        assert_eq!(exec.usage, 0);
+        assert!(exec.exec_audits.is_empty());
+        assert_eq!(exec.unsaved, 0);
+    }
+
+    #[test]
+    fn postgres_a_completed_command_returns_its_result_while_executions_are_locked() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|s| !s.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (mut state, mut writes) = test_state_with_audit();
+        // Past the record write's deadline, so the answer is not a 504.
+        state.config.api_request_timeout_ms = 30_000;
+        let vm = Uuid::new_v4();
+        insert_vm(&state, vm, "tenant-a", VmStatus::Running);
+        let record = state.vm_cache.read().unwrap().get(&vm).unwrap().clone();
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            fleet.upsert_vm(&record).await.unwrap();
+            state.fleet = Some(Arc::clone(&fleet));
+            // A write-only stall: ownership still reads, record writes wait.
+            let (locker, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            locker
+                .batch_execute("BEGIN; LOCK TABLE fleet_executions IN ACCESS EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            let started = std::time::Instant::now();
+            let exec = execute_through_fake_socket(
+                &state,
+                &mut writes,
+                vm,
+                tarit_vmm_client::ApiResponse::Exec {
+                    exit_code: 0,
+                    stdout: "ran\n".into(),
+                    stderr: String::new(),
+                    duration_ms: 3,
+                },
+            )
+            .await;
+            assert_eq!(
+                exec.status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&exec.body)
+            );
+            assert!(started.elapsed() >= cluster::FLEET_LOOKUP_DEADLINE);
+            assert!(exec.headers.get(header::RETRY_AFTER).is_none());
+            let body: serde_json::Value = serde_json::from_slice(&exec.body).unwrap();
+            assert_eq!(body["status"], "completed");
+            assert_eq!(body["stdout"], "ran\n");
+            assert_eq!(exec.usage, 1);
+            assert_eq!(exec.exec_audits, [audit_outcome::OK]);
+            assert_eq!(exec.unsaved, 1);
+            let id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+            let saved = locker
+                .query_one(
+                    "SELECT count(*) FROM fleet_executions WHERE id = $1",
+                    &[&id],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0);
+            assert_eq!(saved, 0);
+            locker.batch_execute("ROLLBACK").await.unwrap();
+            // Other tests count this tenant's VMs in the shared store.
+            fleet.delete_vm(&record).await.unwrap();
+        });
     }
 
     #[test]
