@@ -5096,9 +5096,7 @@ fn row_to_volume(row: &rusqlite::Row<'_>) -> Result<VolumeRecord, rusqlite::Erro
     })
 }
 
-/// Whether two records describe the same volume resource; status, revision
-/// and what it was initialised from are not compared.
-pub fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
+fn same_immutable_volume(left: &VolumeRecord, right: &VolumeRecord) -> bool {
     left.id == right.id
         && left.owner_key == right.owner_key
         && left.name == right.name

@@ -838,35 +838,33 @@ async fn finish_terminal_transition(state: &AppState, id: Uuid) -> Result<(), Or
                     // The store releases a binding only when its tenant and
                     // creation timestamp are this record's. A binding an
                     // earlier VM with this id left (its worker died between
-                    // the reference and publication) answers Conflict and
-                    // stays: only a release carrying that earlier record
-                    // frees it, and nothing holds one once the worker that
-                    // took it is gone. An outage keeps the phase
-                    // retryable: nothing later releases the reference before
-                    // `Complete` must retire a fork child's snapshot.
-                    match fleet.release_vm_artifact_ref(&record).await {
-                        Ok(()) => {}
-                        Err(tarit_fleet::FleetError::Conflict(reason)) => {
-                            tracing::warn!(vm = %id, %reason, "left an artifact reference this VM does not hold");
-                        }
-                        Err(error) => {
-                            return Err(cluster::fleet_error(
-                                "release failed VM artifact reference",
-                                error,
-                            ))
-                        }
+                    // the reference and publication) is reported and stays:
+                    // only a release carrying that earlier record frees it,
+                    // and nothing holds one once the worker that took it is
+                    // gone. Any error keeps the phase retryable: nothing
+                    // later releases the reference before `Complete` must
+                    // retire a fork child's snapshot.
+                    let released =
+                        fleet
+                            .release_own_vm_artifact_ref(&record)
+                            .await
+                            .map_err(|error| {
+                                cluster::fleet_error("release failed VM artifact reference", error)
+                            })?;
+                    if released == tarit_fleet::VmArtifactRefRelease::OtherIncarnation {
+                        tracing::warn!(vm = %id, "left an artifact reference an earlier VM with this id holds");
                     }
                     // Its disks too, as a stopped VM's are. The claim above
                     // proved this incarnation holds the row the bindings
                     // hang off, and the row is kept, so this id has no other
-                    // VM's bindings. `Complete` drops the SQLite copies. If
-                    // this fails, DELETE removes the row and these with it.
+                    // VM's bindings. `Complete` drops the SQLite copies. A
+                    // failure keeps the phase for the reconciler's retry.
                     if let Some(owner_key) = record.owner_key.as_deref() {
-                        if let Err(error) =
-                            unbind_failed_vm_volumes(state, fleet, owner_key, id).await
-                        {
-                            tracing::warn!(vm = %id, %error, "left a failed VM's fleet volume attachments for DELETE");
-                        }
+                        unbind_failed_vm_volumes(state, fleet, owner_key, id)
+                            .await
+                            .map_err(|error| {
+                                cluster::fleet_error("release failed VM volume attachments", error)
+                            })?;
                     }
                 }
                 set_lifecycle_state(
@@ -9314,10 +9312,133 @@ mod tests {
         });
     }
 
-    /// The fleet copy of a crashed VM's attachments goes with its fleet row
-    /// at DELETE, so failing to release it early must not hold up the crash.
+    /// Only a binding the store proves is another incarnation's is left
+    /// alone. A conflict on this VM's own binding (here its artifact's count
+    /// is missing) keeps the crash pending for a retry.
     #[test]
-    fn a_crashed_vm_whose_volume_release_fails_leaves_it_for_delete() {
+    fn a_crashed_vm_whose_own_artifact_release_conflicts_retries_it() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (mut state, writes) = test_state_with_config(|config| {
+            config.host_id = format!("own-binding-host-{}", Uuid::new_v4());
+        });
+        drop(writes);
+        let owner = format!("tenant-{}", Uuid::new_v4());
+        let now = Timestamp::now();
+        let failed = VmRecord {
+            id: Uuid::new_v4(),
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            status: VmStatus::Running,
+            revision: 1,
+            startup_path: Some(VmStartupPath::SnapshotRestore),
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: "kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: true,
+            cmdline: "console=ttyS0".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let artifact_id = Uuid::new_v4();
+        let artifact = ArtifactRecord {
+            artifact_id,
+            owner_key: owner.clone(),
+            host_id: state.config.host_id.clone(),
+            storage_locator: format!("/nonexistent/bundle-{artifact_id}.ram"),
+            kind: ArtifactKind::VmSnapshot,
+            status: ArtifactStatus::Available,
+            content_digest: "sha256:user".into(),
+            size_bytes: 3,
+            immutable_image_digest: "sha256:image".into(),
+            agent_digest: "sha256:agent".into(),
+            boot_manifest_digest: "sha256:boot".into(),
+            parent_artifact_id: None,
+            source_vm_id: Some(Uuid::new_v4()),
+            creation_revision: 1,
+            integrity_manifest_digest: "sha256:user".into(),
+            chunk_size_bytes: 4096,
+            chunk_count: 1,
+            replication_state: ArtifactReplicationState::Ready,
+            reference_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.lock().unwrap().insert_vm(&failed).unwrap();
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(failed.id, failed.clone());
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            state.fleet = Some(Arc::clone(&fleet));
+            fleet.insert_artifact(&artifact).await.unwrap();
+            fleet
+                .acquire_vm_artifact_ref(&failed, artifact_id)
+                .await
+                .unwrap();
+            fleet.upsert_vm(&failed).await.unwrap();
+            let (sql, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            let set_references = |count: i64| {
+                let sql = &sql;
+                async move {
+                    sql.execute(
+                        "UPDATE fleet_artifacts SET reference_count = $2 WHERE artifact_id = $1",
+                        &[&artifact_id, &count],
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            set_references(0).await;
+
+            start_terminal_transition(&state, failed.id, VmStatus::Error, false).unwrap();
+            assert!(finish_terminal_transition(&state, failed.id).await.is_err());
+            assert!(matches!(
+                lifecycle_state(&state, failed.id).unwrap(),
+                Some(LifecycleState::Terminal {
+                    phase: TerminalPhase::PublishFailedOwnership,
+                    ..
+                })
+            ));
+
+            // Once the count is repaired the retry releases the reference.
+            set_references(1).await;
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+            assert!(lifecycle_state(&state, failed.id).unwrap().is_none());
+            assert!(matches!(
+                fleet.get_artifact(&owner, artifact_id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+            start_terminal_transition(&state, failed.id, VmStatus::Stopped, false).unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
+        });
+    }
+
+    /// A failed release of a crashed VM's fleet attachments keeps the crash
+    /// pending, so a later retry frees the disk without waiting for DELETE.
+    #[test]
+    fn a_crashed_vm_whose_volume_release_fails_retries_it() {
         let url = std::env::var("TARIT_TEST_DATABASE_URL")
             .ok()
             .filter(|url| !url.is_empty());
@@ -9421,9 +9542,24 @@ mod tests {
 
             // The VMM dies and the store blinks as its disks are released.
             start_terminal_transition(&state, failed.id, VmStatus::Error, false).unwrap();
-            finish_terminal_transition(&state, failed.id)
-                .await
-                .unwrap_or_else(|error| panic!("crash with a failed volume release: {error}"));
+            assert!(finish_terminal_transition(&state, failed.id).await.is_err());
+            assert!(matches!(
+                lifecycle_state(&state, failed.id).unwrap(),
+                Some(LifecycleState::Terminal {
+                    phase: TerminalPhase::PublishFailedOwnership,
+                    ..
+                })
+            ));
+            assert_eq!(
+                fleet
+                    .volume_attachment_count(&owner, volume.id)
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // The reconciler's retry releases the disk; the VM stays failed.
+            finish_terminal_transition(&state, failed.id).await.unwrap();
             assert!(lifecycle_state(&state, failed.id).unwrap().is_none());
             assert_eq!(vm_get(&state, failed.id).unwrap().status, VmStatus::Error);
             assert_eq!(
@@ -9435,23 +9571,11 @@ mod tests {
                     .volume_attachment_count(&owner, volume.id)
                     .await
                     .unwrap(),
-                1
-            );
-
-            // DELETE removes the fleet row and the attachment with it.
-            start_terminal_transition(&state, failed.id, VmStatus::Stopped, false).unwrap();
-            finish_terminal_transition(&state, failed.id).await.unwrap();
-            assert!(matches!(
-                fleet.get_vm(failed.id).await,
-                Err(tarit_fleet::FleetError::NotFound)
-            ));
-            assert_eq!(
-                fleet
-                    .volume_attachment_count(&owner, volume.id)
-                    .await
-                    .unwrap(),
                 0
             );
+
+            start_terminal_transition(&state, failed.id, VmStatus::Stopped, false).unwrap();
+            finish_terminal_transition(&state, failed.id).await.unwrap();
 
             let revision = fleet.get_volume(&owner, volume.id).await.unwrap().revision;
             fleet

@@ -219,7 +219,6 @@ pub(crate) enum LifecyclePause {
     Fleet,
     SQLite,
     Cache,
-    VolumeReplay,
     VolumeCopy,
     VolumeCopyCheck,
 }
@@ -2034,150 +2033,11 @@ fn ensure_same_volume_init(row: &VolumeRecord, init: Option<&str>) -> Result<(),
     }
 }
 
-/// The caller's finished volume on this worker that this sourced request
-/// created before. A different recorded source is a conflict; anything
-/// uncertain, including an unreadable or slow store, is `None`. Only a row
-/// in this node's store with a recorded fingerprint costs a fleet read, so
-/// a legacy row or a volume held elsewhere adds no wait. Blank creates are
-/// compared only after today's checks, at the insert.
-async fn settled_volume(
-    state: &AppState,
-    owner: &str,
-    request: &CreateVolumeRequest,
-) -> Result<Option<VolumeRecord>, OrchError> {
-    let sourced = request.source_image.is_some() || request.source_volume_id.is_some();
-    let (true, Some(id), Some(init)) = (sourced, request.id, volume_init_fingerprint(request))
-    else {
-        return Ok(None);
-    };
-    let local = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|store| store.get_volume(owner, id).ok())
-        .filter(|row| definite_volume_init(row.init_fingerprint.as_deref()).is_some());
-    let row = match (&state.fleet, local) {
-        (_, None) => return Ok(None),
-        (Some(_), Some(_)) => authoritative_volume(state, owner, id).await,
-        (None, local) => local,
-    };
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    ensure_same_volume_init(&row, Some(&init))?;
-    Ok((row.status == VolumeStatus::Available
-        && row.init_fingerprint.as_deref() == Some(init.as_str()))
-    .then_some(row))
-}
-
-/// One read of the authoritative volume row for the shortcut, bounded so
-/// a slow fleet store hands the request to the full path quickly.
-async fn authoritative_volume(state: &AppState, owner: &str, id: Uuid) -> Option<VolumeRecord> {
-    match &state.fleet {
-        Some(fleet) => cluster::fleet_lookup_within(
-            Duration::from_secs(1),
-            "fleet get_volume",
-            fleet.get_volume(owner, id),
-        )
-        .await
-        .ok()?
-        .ok(),
-        None => state.store.lock().ok()?.get_volume(owner, id).ok(),
-    }
-}
-
-fn volume_capabilities(
-    provider: tarit_volume::VolumeCapabilities,
-    snapshot: bool,
-) -> VolumeCapabilities {
-    VolumeCapabilities {
-        read_only_many: provider.read_only_many,
-        read_write_once: !snapshot && provider.read_write_once,
-        read_write_many: !snapshot && provider.read_write_many,
-        snapshots: provider.snapshots,
-        clones: provider.clones,
-    }
-}
-
-/// Answer a retry of a finished sourced create without consulting its
-/// source: the request describes the same volume, its backing is present
-/// (the check every replay makes), and a fresh read still shows the same
-/// `available` row. It writes nothing; on any doubt it returns `None` and
-/// the request takes the full path.
-async fn replay_settled_volume(
-    state: &AppState,
-    identity: &ApiIdentity,
-    request: &CreateVolumeRequest,
-    row: VolumeRecord,
-) -> Option<(StatusCode, Json<PublicVolumeRecord>)> {
-    let size_bytes = request.size_bytes.unwrap_or(row.size_bytes);
-    // Today's limits still apply; a request outside them gets the full
-    // path's own answer.
-    let max_size_bytes = crate::volume_provider::max_size_bytes(&state.config, &request.provider)?;
-    if !(MIN_BLOCK_VOLUME_BYTES..=max_size_bytes).contains(&size_bytes) {
-        return None;
-    }
-    let provider = crate::volume_provider::open(&state.config, &request.provider).ok()?;
-    let placement = crate::volume_provider::placement(&state.config, &request.provider).ok()?;
-    let capabilities = provider.capabilities();
-    if request.snapshot && !capabilities.snapshots {
-        return None;
-    }
-    let expected = VolumeRecord {
-        name: request.name.clone(),
-        provider: provider.provider_name().into(),
-        storage_class: VolumeStorageClass::Block,
-        size_bytes,
-        capabilities: volume_capabilities(capabilities, request.snapshot),
-        host_id: placement.host_id,
-        region: placement.region,
-        zone: placement.zone,
-        generation: 1,
-        ..row.clone()
-    };
-    let same = |current: &VolumeRecord| {
-        current.status == VolumeStatus::Available
-            && current.init_fingerprint == row.init_fingerprint
-            && tarit_store::same_immutable_volume(current, &expected)
-    };
-    if !same(&row) {
-        return None;
-    }
-    let id = row.id;
-    tokio::task::spawn_blocking(move || provider.backing_metadata(id, size_bytes))
-        .await
-        .ok()?
-        .ok()?;
-    #[cfg(test)]
-    ops::wait_lifecycle_pause(state, LifecyclePause::VolumeReplay).await;
-    // The same incarnation in the same state as the row the decision read.
-    let current = authoritative_volume(state, &identity.tenant, id).await?;
-    if current != row {
-        return None;
-    }
-    audit::record(
-        state,
-        identity,
-        audit_action::CREATE_VOLUME,
-        None,
-        audit_outcome::OK,
-        None,
-    );
-    Some((StatusCode::OK, Json(public_volume(current))))
-}
-
 async fn create_volume_routed(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
     Json(request): Json<CreateVolumeRequest>,
 ) -> Result<Response, ApiError> {
-    // A retry of a finished create that this worker holds is answered here,
-    // without its source. Otherwise, or on any doubt, it is routed as before.
-    if let Some(row) = settled_volume(&state, &identity.tenant, &request).await? {
-        if let Some(replayed) = replay_settled_volume(&state, &identity, &request, row).await {
-            return Ok(replayed.into_response());
-        }
-    }
     let peer = if let Some(vm) = request.source_vm_id {
         match cluster::resolve_owner(&state, vm).await? {
             Owner::Remote(target) => Some(target),
@@ -2217,25 +2077,17 @@ async fn create_volume_routed(
             .into());
         }
     }
-    // The shortcut was tried above; the request is not looked up again.
-    Ok(create_volume_after(state, identity, request, false)
-        .await?
-        .into_response())
+    Ok(
+        create_volume(State(state), Extension(identity), Json(request))
+            .await?
+            .into_response(),
+    )
 }
 
 pub(crate) async fn create_volume(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
     Json(request): Json<CreateVolumeRequest>,
-) -> Result<(StatusCode, Json<PublicVolumeRecord>), ApiError> {
-    create_volume_after(state, identity, request, true).await
-}
-
-async fn create_volume_after(
-    state: AppState,
-    identity: ApiIdentity,
-    request: CreateVolumeRequest,
-    try_settled: bool,
 ) -> Result<(StatusCode, Json<PublicVolumeRecord>), ApiError> {
     validate_volume_name(&request.name)?;
     let max_size_bytes = crate::volume_provider::max_size_bytes(&state.config, &request.provider)
@@ -2257,13 +2109,6 @@ async fn create_volume_after(
             "choose one disk source; source_vm_id requires source_volume_id".into(),
         )
         .into());
-    }
-    if try_settled {
-        if let Some(row) = settled_volume(&state, &identity.tenant, &request).await? {
-            if let Some(replayed) = replay_settled_volume(&state, &identity, &request, row).await {
-                return Ok(replayed);
-            }
-        }
     }
     let init_fingerprint = volume_init_fingerprint(&request);
     let mut size = request.size_bytes;
@@ -2359,7 +2204,13 @@ async fn create_volume_after(
         storage_class: VolumeStorageClass::Block,
         size_bytes,
         status: VolumeStatus::Creating,
-        capabilities: volume_capabilities(capabilities, request.snapshot),
+        capabilities: VolumeCapabilities {
+            read_only_many: capabilities.read_only_many,
+            read_write_once: !request.snapshot && capabilities.read_write_once,
+            read_write_many: !request.snapshot && capabilities.read_write_many,
+            snapshots: capabilities.snapshots,
+            clones: capabilities.clones,
+        },
         host_id: placement.host_id,
         region: placement.region,
         zone: placement.zone,
@@ -7744,264 +7595,6 @@ pub(crate) mod tests {
         });
     }
 
-    /// Removes the fleet VM and retires the host a PostgreSQL test recorded,
-    /// also when the test panics, so a failure cannot leave a VM that counts
-    /// against another test's quota or a healthy host other tests route to.
-    /// It uses its own connection: the test's runtime may be unwinding.
-    struct FleetLeftovers {
-        url: String,
-        vms: Vec<VmRecord>,
-        hosts: Vec<tarit_store::HostRecord>,
-    }
-
-    impl Drop for FleetLeftovers {
-        fn drop(&mut self) {
-            let (url, vms) = (self.url.clone(), std::mem::take(&mut self.vms));
-            let hosts = std::mem::take(&mut self.hosts);
-            let _ = std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                runtime.block_on(async {
-                    let fleet = tarit_fleet::PostgresFleet::unmigrated(&url).unwrap();
-                    for vm in &vms {
-                        if let Some(owner) = &vm.owner_key {
-                            let _ = fleet.unbind_vm_volumes(owner, vm.id).await;
-                        }
-                        let _ = fleet.delete_vm(vm).await;
-                    }
-                    for mut host in hosts {
-                        host.healthy = false;
-                        let _ = fleet.upsert_host(&host).await;
-                    }
-                });
-            })
-            .join();
-        }
-    }
-
-    /// A retry of a finished copy whose disk another worker holds is routed
-    /// exactly as the same request for a disk that was never made: an owner
-    /// without the sandbox routes (v0.2.0) is never contacted, and one with
-    /// them is contacted only as the ordinary routing by source does.
-    #[test]
-    fn a_settled_replay_held_by_another_worker_is_routed_as_before() {
-        let url = std::env::var("TARIT_TEST_DATABASE_URL")
-            .ok()
-            .filter(|url| !url.is_empty());
-        assert!(
-            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
-            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
-        );
-        let Some(url) = url else { return };
-        let _guard = API_POSTGRES_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut front = test_state();
-        let owner_host = format!("v020-settled-owner-{}", Uuid::new_v4());
-        let vm_id = Uuid::new_v4();
-        let scratch = test_state();
-        insert_vm(&scratch, vm_id, "tenant-a", VmStatus::Paused);
-        let mut vm = scratch.store.lock().unwrap().get_vm(vm_id).unwrap();
-        vm.host_id = owner_host.clone();
-        // What PostgreSQL keeps, so rows compare equal after a round trip.
-        let now = Timestamp::now().to_microsecond_precision();
-        let disk = |snapshot: bool, init_fingerprint: Option<String>| VolumeRecord {
-            id: Uuid::new_v4(),
-            owner_key: "tenant-a".into(),
-            name: format!("settled-{}", Uuid::new_v4().simple()),
-            provider: "local_block".into(),
-            storage_class: VolumeStorageClass::Block,
-            size_bytes: MIN_BLOCK_VOLUME_BYTES,
-            status: VolumeStatus::Available,
-            capabilities: VolumeCapabilities {
-                read_only_many: true,
-                read_write_once: !snapshot,
-                read_write_many: false,
-                snapshots: true,
-                clones: true,
-            },
-            host_id: Some(owner_host.clone()),
-            region: Some("local".into()),
-            zone: Some("local".into()),
-            generation: 1,
-            revision: 2,
-            last_error: None,
-            created_at: now,
-            updated_at: now,
-            init_fingerprint,
-        };
-        let source = disk(false, None);
-        let s = source.id;
-        // Finished copies held by the owner, each with the request that
-        // made it: a copy, a snapshot, a disk checkpoint and a boot disk.
-        let shapes = [
-            (
-                false,
-                format!("v1;kind=volume;source={s};vm=;snapshot=0"),
-                serde_json::json!({"source_volume_id": s}),
-            ),
-            (
-                true,
-                format!("v1;kind=volume;source={s};vm=;snapshot=1"),
-                serde_json::json!({"source_volume_id": s, "snapshot": true}),
-            ),
-            (
-                true,
-                format!("v1;kind=vm_disk;source={s};vm={vm_id};snapshot=1"),
-                serde_json::json!({"source_volume_id": s, "source_vm_id": vm_id, "snapshot": true}),
-            ),
-            (
-                false,
-                "v1;kind=image;source=@default;vm=;snapshot=0".to_owned(),
-                serde_json::json!({"source_image": "@default"}),
-            ),
-        ];
-        let settled: Vec<_> = shapes
-            .iter()
-            .map(|(snapshot, fingerprint, _)| disk(*snapshot, Some(fingerprint.clone())))
-            .collect();
-        let body = |id: Uuid, name: &str, shape: &serde_json::Value| {
-            let mut body = serde_json::json!({"id": id, "name": name});
-            body.as_object_mut()
-                .unwrap()
-                .extend(shape.as_object().unwrap().clone());
-            body
-        };
-        let on_host = released_conflict(&format!(
-            "volume {s} is on host {owner_host}; send the copy to that host"
-        ));
-        let checkpoint = released_conflict(
-            "this VM runs on another node, and a disk checkpoint is not forwarded \
-             between nodes yet; send the request to the node that owns it",
-        );
-        test_runtime().block_on(async {
-            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
-            front.fleet = Some(Arc::clone(&fleet));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let (peer, calls) = recording_peer(vm.clone());
-            let server = tokio::spawn(async move {
-                axum::serve(listener, peer).await.unwrap();
-            });
-            let mut host = tarit_fleet::host_record_from_capacity(
-                &owner_host,
-                Uuid::new_v4(),
-                None,
-                Some(format!("http://{addr}")),
-                0,
-                1,
-                256,
-            );
-            let _leftovers = FleetLeftovers {
-                url: url.clone(),
-                vms: vec![vm.clone()],
-                hosts: vec![host.clone()],
-            };
-            fleet.upsert_host_as_v0_2_0(&host).await.unwrap();
-            fleet.upsert_vm(&vm).await.unwrap();
-            for volume in std::iter::once(&source).chain(&settled) {
-                fleet.insert_volume(volume).await.unwrap();
-            }
-            let app = router(front.clone());
-            let send = |body: serde_json::Value| {
-                let app = app.clone();
-                async move {
-                    pinned(
-                        request_raw(
-                            app,
-                            "POST",
-                            "/v1/volumes",
-                            Some("tenant-a-key"),
-                            &body.to_string(),
-                        )
-                        .await,
-                    )
-                    .await
-                }
-            };
-
-            // Each retry against the request for a disk never made: the
-            // same answer, and the owner reached the same number of times.
-            let compare = |advertised: bool| {
-                let (settled, shapes, calls) = (&settled, &shapes, &calls);
-                let (send, body) = (&send, &body);
-                async move {
-                    let mut answers = Vec::new();
-                    for (row, (_, _, shape)) in settled.iter().zip(shapes) {
-                        let before = calls.lock().unwrap().len();
-                        let replay = send(body(row.id, &row.name, shape)).await;
-                        let reached = calls.lock().unwrap().len() - before;
-                        let fresh = Uuid::new_v4();
-                        let never_made = send(body(fresh, &row.name, shape)).await;
-                        let fresh_reached = calls.lock().unwrap().len() - before - reached;
-                        assert_eq!(replay, never_made, "{shape} advertised={advertised}");
-                        assert_eq!(reached, fresh_reached, "{shape} advertised={advertised}");
-                        answers.push((replay, reached));
-                    }
-                    answers
-                }
-            };
-            let answers = compare(false).await;
-            assert_eq!(
-                *calls.lock().unwrap(),
-                Vec::<String>::new(),
-                "reached the old owner"
-            );
-            assert_eq!(answers[0].0, on_host);
-            assert_eq!(answers[1].0, on_host);
-            assert_eq!(answers[2].0, checkpoint);
-            assert_eq!(
-                answers[3].0 .0,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "{:?}",
-                answers[3]
-            );
-            for row in &settled {
-                assert_eq!(&fleet.get_volume("tenant-a", row.id).await.unwrap(), row);
-            }
-
-            // An owner of this release gets what the routing by source sends
-            // it: the copies and the checkpoint, not the boot disk.
-            fleet.upsert_host(&host).await.unwrap();
-            let reached: Vec<_> = compare(true)
-                .await
-                .into_iter()
-                .map(|(_, reached)| reached)
-                .collect();
-            assert_eq!(reached, [1, 1, 1, 0]);
-            assert_eq!(
-                *calls.lock().unwrap(),
-                vec!["POST /internal/sandbox/v1/volumes".to_string(); 6]
-            );
-            for row in &settled {
-                assert_eq!(&fleet.get_volume("tenant-a", row.id).await.unwrap(), row);
-            }
-
-            fleet.delete_vm(&vm).await.unwrap();
-            for volume in std::iter::once(&source).chain(&settled) {
-                fleet
-                    .begin_volume_delete(
-                        "tenant-a",
-                        volume.id,
-                        VolumeStatus::Available,
-                        2,
-                        Timestamp::now(),
-                    )
-                    .await
-                    .unwrap();
-                fleet
-                    .delete_volume_metadata("tenant-a", volume.id, 3)
-                    .await
-                    .unwrap();
-            }
-            host.healthy = false;
-            fleet.upsert_host(&host).await.unwrap();
-            server.abort();
-        });
-    }
-
     #[test]
     fn spill_skips_an_old_peer_only_for_a_persistent_root_create() {
         let url = std::env::var("TARIT_TEST_DATABASE_URL")
@@ -10126,13 +9719,27 @@ pub(crate) mod tests {
         for other in [
             serde_json::json!({"id": id, "name": name, "source_volume_id": source}),
             serde_json::json!({"id": id, "name": name, "size_bytes": size, "source_volume_id": source}),
-            serde_json::json!({"id": id, "name": name, "source_image": "@default"}),
         ] {
             assert_eq!(
                 post(other),
                 (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
             );
         }
+        // A source today's checks refuse gets that refusal first, as a disk
+        // never made does; one they accept gets the conflict.
+        let fresh = Uuid::new_v4();
+        let never_made = post(serde_json::json!({
+            "id": fresh, "name": format!("never-{}", fresh.simple()), "source_image": "@default",
+        }));
+        let expected = if never_made.0.is_success() {
+            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
+        } else {
+            never_made
+        };
+        assert_eq!(
+            post(serde_json::json!({"id": id, "name": name, "source_image": "@default"})),
+            expected
+        );
         assert!(std::fs::read(volume_backing(&state, id))
             .unwrap()
             .starts_with(marker));
@@ -10233,193 +9840,6 @@ pub(crate) mod tests {
         on_both_stores(unmarked_volume_rows);
     }
 
-    /// A finished disk checkpoint replays after its VM was resumed or
-    /// deleted: the retry is answered from the volume, not the VM.
-    fn finished_checkpoint_replay(state: AppState, runtime: &tokio::runtime::Runtime) {
-        let post = |key: &str, body: serde_json::Value| post_volume(&state, runtime, key, body);
-        let (source, id, vm) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let size = 4 * 1024 * 1024;
-        let (status, body) = post(
-            "tenant-a-key",
-            serde_json::json!({
-                "id": source, "name": format!("source-{}", source.simple()), "size_bytes": size,
-            }),
-        );
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let host = state.config.host_id.clone();
-        let fingerprint = format!("v1;kind=vm_disk;source={source};vm={vm};snapshot=1");
-        let seeded = seed_volume(&state, runtime, id, true, Some(&host), Some(fingerprint));
-        let checkpoint = |snapshot: bool, size_bytes: Option<u64>| {
-            let mut body = serde_json::json!({
-                "id": id, "name": seeded.name, "provider": "local_block",
-                "snapshot": snapshot, "source_vm_id": vm, "source_volume_id": source,
-            });
-            if let Some(size_bytes) = size_bytes {
-                body["size_bytes"] = size_bytes.into();
-            }
-            body
-        };
-        for body in [checkpoint(true, None), checkpoint(true, Some(size))] {
-            let (status, answer) = post("tenant-a-key", body);
-            assert_eq!(status, StatusCode::OK, "{answer}");
-            let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
-            assert_eq!(answer["id"], id.to_string());
-            assert_eq!(answer["status"], "available");
-            assert_eq!(answer["revision"], seeded.revision);
-            assert!(answer.get("init_fingerprint").is_none());
-        }
-        // The route a worker forwards to answers the same.
-        let identity = state.config.api_keys.resolve("tenant-a-key").unwrap();
-        let forwarded = |body: serde_json::Value| {
-            runtime.block_on(create_volume(
-                State(state.clone()),
-                Extension(identity.clone()),
-                Json(serde_json::from_value(body).unwrap()),
-            ))
-        };
-        let Ok((status, Json(record))) = forwarded(checkpoint(true, None)) else {
-            panic!("the forwarded replay failed");
-        };
-        assert_eq!((status, record.id), (StatusCode::OK, id));
-        let Err(refused) = forwarded(checkpoint(false, None)) else {
-            panic!("the forwarded conflict was accepted");
-        };
-        assert_eq!(
-            runtime.block_on(snapshot_error_response(refused)),
-            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
-        );
-        assert_eq!(
-            post("tenant-a-key", checkpoint(false, None)),
-            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
-        );
-        // A different size is left to the full path, which answers as before.
-        let (status, _) = post("tenant-a-key", checkpoint(true, Some(2 * size)));
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let read = || {
-            runtime
-                .block_on(read_volume(&state, "tenant-a", id))
-                .unwrap()
-        };
-        assert_eq!(read(), seeded);
-
-        // The same holds for a boot disk whose image this worker cannot
-        // open any more.
-        let boot = Uuid::new_v4();
-        let image = "v1;kind=image;source=@default;vm=;snapshot=0".to_owned();
-        let boot_disk = seed_volume(&state, runtime, boot, false, Some(&host), Some(image));
-        let boot_body =
-            serde_json::json!({"id": boot, "name": boot_disk.name, "source_image": "@default"});
-        let (status, answer) = post("tenant-a-key", boot_body);
-        assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(
-            post(
-                "tenant-a-key",
-                serde_json::json!({"id": boot, "name": boot_disk.name, "source_image": "ubuntu"})
-            ),
-            (StatusCode::CONFLICT, IMMUTABLE_CONFLICT.to_owned())
-        );
-
-        // Another tenant using the same id gets what an unknown id gets.
-        let unused = Uuid::new_v4();
-        let foreign = |id: Uuid| {
-            post(
-                "tenant-b-key",
-                serde_json::json!({
-                    "id": id, "name": seeded.name, "provider": "local_block",
-                    "snapshot": true, "source_vm_id": vm, "source_volume_id": source,
-                }),
-            )
-        };
-        assert_eq!(foreign(id), foreign(unused));
-        assert_eq!(foreign(id).0, StatusCode::NOT_FOUND);
-
-        // Once the disk is deleted, the retry takes the full path again and
-        // records nothing.
-        let deleted = runtime.block_on(request_json(
-            router(state.clone()),
-            "DELETE",
-            &format!("/v1/volumes/{id}"),
-            "tenant-a-key",
-            serde_json::json!({}),
-        ));
-        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-        let (status, _) = post("tenant-a-key", checkpoint(true, None));
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(runtime
-            .block_on(read_volume(&state, "tenant-a", id))
-            .is_err());
-        assert!(state
-            .store
-            .lock()
-            .unwrap()
-            .get_volume("tenant-a", id)
-            .is_err());
-        assert!(!volume_backing(&state, id).exists());
-    }
-
-    #[test]
-    fn a_finished_disk_checkpoint_replays_after_its_vm_is_gone() {
-        on_both_stores(finished_checkpoint_replay);
-    }
-
-    /// A finished checkpoint held where this worker cannot serve it keeps
-    /// today's routing by its source, and today's answer.
-    fn unservable_checkpoint_replay(state: AppState, runtime: &tokio::runtime::Runtime) {
-        let (source, vm) = (Uuid::new_v4(), Uuid::new_v4());
-        let (status, body) = post_volume(
-            &state,
-            runtime,
-            "tenant-a-key",
-            serde_json::json!({
-                "id": source, "name": format!("source-{}", source.simple()), "size_bytes": 4 * 1024 * 1024,
-            }),
-        );
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let fingerprint = format!("v1;kind=vm_disk;source={source};vm={vm};snapshot=1");
-        // Held by an unregistered host, and a shared volume of a provider
-        // this worker does not have.
-        let elsewhere = seed_volume(
-            &state,
-            runtime,
-            Uuid::new_v4(),
-            true,
-            Some("some-other-host"),
-            Some(fingerprint.clone()),
-        );
-        let mut shared = seed_volume(&state, runtime, Uuid::new_v4(), true, None, None);
-        shared.id = Uuid::new_v4();
-        shared.name = format!("shared-{}", shared.id.simple());
-        shared.provider = "nfs_block".into();
-        shared.init_fingerprint = Some(fingerprint);
-        if let Some(fleet) = &state.fleet {
-            runtime.block_on(fleet.insert_volume(&shared)).unwrap();
-        }
-        state.store.lock().unwrap().insert_volume(&shared).unwrap();
-        for row in [elsewhere, shared] {
-            let (status, answer) = post_volume(
-                &state,
-                runtime,
-                "tenant-a-key",
-                serde_json::json!({
-                    "id": row.id, "name": row.name, "provider": row.provider,
-                    "snapshot": true, "source_vm_id": vm, "source_volume_id": source,
-                }),
-            );
-            assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
-            assert_eq!(
-                runtime
-                    .block_on(read_volume(&state, "tenant-a", row.id))
-                    .unwrap(),
-                row
-            );
-        }
-    }
-
-    #[test]
-    fn a_finished_checkpoint_this_worker_cannot_serve_is_routed_as_before() {
-        on_both_stores(unservable_checkpoint_replay);
-    }
-
     /// Another tenant reusing an id sees what it saw before fingerprints,
     /// whatever the owner's row records.
     fn foreign_volume_id_reuse(state: AppState, runtime: &tokio::runtime::Runtime) {
@@ -10493,303 +9913,6 @@ pub(crate) mod tests {
     #[test]
     fn another_tenant_reusing_a_volume_id_sees_what_it_saw_before() {
         on_both_stores(foreign_volume_id_reuse);
-    }
-
-    /// The replay answers only for the row its decision read. A disk
-    /// deleted and recorded again, or moved through another revision, in
-    /// between takes the full path, which here (the source is gone) answers
-    /// what a disk never made gets.
-    fn replay_of_a_changed_row(state: AppState, runtime: &tokio::runtime::Runtime) {
-        let size = 4 * 1024 * 1024;
-        let host = state.config.host_id.clone();
-        let source = Uuid::new_v4();
-        let (status, body) = post_volume(
-            &state,
-            runtime,
-            "tenant-a-key",
-            serde_json::json!({
-                "id": source, "name": format!("source-{}", source.simple()), "size_bytes": size,
-            }),
-        );
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let fingerprint = format!("v1;kind=volume;source={source};vm=;snapshot=0");
-        let delete = |id: Uuid| {
-            let deleted = runtime.block_on(request_json(
-                router(state.clone()),
-                "DELETE",
-                &format!("/v1/volumes/{id}"),
-                "tenant-a-key",
-                serde_json::json!({}),
-            ));
-            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-        };
-        let disks: Vec<_> = (0..3)
-            .map(|_| {
-                let id = Uuid::new_v4();
-                seed_volume(
-                    &state,
-                    runtime,
-                    id,
-                    false,
-                    Some(&host),
-                    Some(fingerprint.clone()),
-                )
-            })
-            .collect();
-        delete(source);
-        let body = |id: Uuid, name: &str| serde_json::json!({"id": id, "name": name, "source_volume_id": source});
-        let fresh = Uuid::new_v4();
-        let never_made = post_volume(&state, runtime, "tenant-a-key", body(fresh, "never-made"));
-        assert_eq!(never_made.0, StatusCode::NOT_FOUND, "{}", never_made.1);
-
-        let pause = ops::pause_lifecycle(&state, LifecyclePause::VolumeReplay);
-        for (change, row) in ["none", "recreated", "revised"].into_iter().zip(&disks) {
-            let app = router(state.clone());
-            let request = body(row.id, &row.name);
-            let task = runtime.spawn(async move {
-                let response =
-                    request_json(app, "POST", "/v1/volumes", "tenant-a-key", request).await;
-                let status = response.status();
-                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                (status, String::from_utf8(body.to_vec()).unwrap())
-            });
-            // The replay has checked the backing and not yet re-read.
-            runtime.block_on(pause.entered.notified());
-            match change {
-                "recreated" => {
-                    delete(row.id);
-                    let again = seed_volume(
-                        &state,
-                        runtime,
-                        row.id,
-                        false,
-                        Some(&host),
-                        row.init_fingerprint.clone(),
-                    );
-                    assert_eq!(again.revision, row.revision);
-                    assert_ne!(again.created_at, row.created_at);
-                }
-                "revised" => runtime.block_on(async {
-                    reserve_copy_source(&state, "tenant-a", row.id)
-                        .await
-                        .unwrap();
-                    release_copy_source(&state, "tenant-a", row.id)
-                        .await
-                        .unwrap();
-                }),
-                _ => {}
-            }
-            pause.release.notify_one();
-            let (status, answer) = runtime.block_on(task).unwrap();
-            if change == "none" {
-                assert_eq!(status, StatusCode::OK, "{answer}");
-            } else {
-                let answer = (status, answer.replace(&row.id.to_string(), "ID"));
-                let never_made = (never_made.0, never_made.1.replace(&fresh.to_string(), "ID"));
-                assert_eq!(answer, never_made, "{change}");
-            }
-        }
-        state
-            .lifecycle_pauses
-            .lock()
-            .unwrap()
-            .remove(&LifecyclePause::VolumeReplay);
-    }
-
-    #[test]
-    fn a_settled_replay_answers_only_for_the_row_it_decided_on() {
-        on_both_stores(replay_of_a_changed_row);
-    }
-
-    /// The replay keeps today's size limit: a finished disk larger than its
-    /// provider now allows gets the full path's 400, as before.
-    fn replay_above_the_size_limit(state: AppState, runtime: &tokio::runtime::Runtime) {
-        use std::os::unix::fs::OpenOptionsExt;
-        let host = state.config.host_id.clone();
-        let big = crate::volume_provider::MAX_LOCAL_BLOCK_VOLUME_BYTES + MIN_BLOCK_VOLUME_BYTES;
-        let template = seed_volume(&state, runtime, Uuid::new_v4(), false, Some(&host), None);
-        let source = VolumeRecord {
-            id: Uuid::new_v4(),
-            name: format!("big-source-{}", Uuid::new_v4().simple()),
-            size_bytes: big,
-            ..template.clone()
-        };
-        let disk = VolumeRecord {
-            id: Uuid::new_v4(),
-            name: format!("big-{}", Uuid::new_v4().simple()),
-            size_bytes: big,
-            init_fingerprint: Some(format!(
-                "v1;kind=volume;source={};vm=;snapshot=0",
-                source.id
-            )),
-            ..template
-        };
-        for row in [&source, &disk] {
-            if let Some(fleet) = &state.fleet {
-                runtime.block_on(fleet.insert_volume(row)).unwrap();
-            }
-            state.store.lock().unwrap().insert_volume(row).unwrap();
-        }
-        // A sparse backing of that size, as the finished disk left it.
-        let backing = volume_backing(&state, disk.id);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&backing)
-            .unwrap()
-            .set_len(big)
-            .unwrap();
-        let retry = serde_json::json!({
-            "id": disk.id, "name": disk.name, "source_volume_id": source.id,
-        });
-        assert_eq!(
-            post_volume(&state, runtime, "tenant-a-key", retry),
-            (
-                StatusCode::BAD_REQUEST,
-                format!(
-                    r#"{{"error":"bad request: block volume size must be between {MIN_BLOCK_VOLUME_BYTES} and {} bytes"}}"#,
-                    crate::volume_provider::MAX_LOCAL_BLOCK_VOLUME_BYTES
-                )
-            )
-        );
-        assert_eq!(
-            runtime
-                .block_on(read_volume(&state, "tenant-a", disk.id))
-                .unwrap(),
-            disk
-        );
-        std::fs::remove_file(backing).unwrap();
-    }
-
-    #[test]
-    fn a_settled_replay_keeps_the_size_limit() {
-        on_both_stores(replay_above_the_size_limit);
-    }
-
-    /// A fleet store that refuses connections, or accepts and never answers,
-    /// leaves a retry of a finished disk this worker holds with the answer a
-    /// legacy row and a disk never made get. The shortcut's one read is
-    /// bounded; how long each request took is printed.
-    #[test]
-    fn a_failing_fleet_store_leaves_retries_their_answers() {
-        let runtime = test_runtime();
-        let state = test_state();
-        let host = state.config.host_id.clone();
-        let size = 4 * 1024 * 1024;
-        let (source, vm) = (Uuid::new_v4(), Uuid::new_v4());
-        let (status, body) = post_volume(
-            &state,
-            &runtime,
-            "tenant-a-key",
-            serde_json::json!({
-                "id": source, "name": format!("source-{}", source.simple()), "size_bytes": size,
-            }),
-        );
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let shapes = [
-            (
-                false,
-                format!("v1;kind=volume;source={source};vm=;snapshot=0"),
-                serde_json::json!({"source_volume_id": source}),
-            ),
-            (
-                true,
-                format!("v1;kind=vm_disk;source={source};vm={vm};snapshot=1"),
-                serde_json::json!({"source_volume_id": source, "source_vm_id": vm, "snapshot": true}),
-            ),
-            (
-                false,
-                "v1;kind=image;source=@default;vm=;snapshot=0".to_owned(),
-                serde_json::json!({"source_image": "@default"}),
-            ),
-        ];
-        let refused = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            format!("postgres://tarit@127.0.0.1:{port}/tarit")
-        };
-        let silent = runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            tokio::spawn(async move {
-                let mut held = Vec::new();
-                while let Ok((socket, _)) = listener.accept().await {
-                    held.push(socket);
-                }
-            });
-            format!("postgres://tarit@127.0.0.1:{port}/tarit")
-        });
-        for (store, url) in [("refused", refused), ("silent", silent)] {
-            let mut broken = state.clone();
-            broken.fleet = Some(Arc::new(
-                tarit_fleet::PostgresFleet::unmigrated(&url).unwrap(),
-            ));
-            // The default request deadline, not the tests' 5 s one, which
-            // would race the store's own 5 s deadline.
-            broken.config.api_request_timeout_ms = 180_000;
-            for (snapshot, fingerprint, shape) in &shapes {
-                let marked = seed_volume(
-                    &state,
-                    &runtime,
-                    Uuid::new_v4(),
-                    *snapshot,
-                    Some(&host),
-                    Some(fingerprint.clone()),
-                );
-                let legacy = seed_volume(
-                    &state,
-                    &runtime,
-                    Uuid::new_v4(),
-                    *snapshot,
-                    Some(&host),
-                    None,
-                );
-                let fresh = Uuid::new_v4();
-                let send = |id: Uuid, name: &str| {
-                    let mut body = serde_json::json!({"id": id, "name": name});
-                    body.as_object_mut()
-                        .unwrap()
-                        .extend(shape.as_object().unwrap().clone());
-                    let started = Instant::now();
-                    let (status, answer) = post_volume(&broken, &runtime, "tenant-a-key", body);
-                    let answer = [marked.id, legacy.id, fresh]
-                        .iter()
-                        .fold(answer, |answer, id| answer.replace(&id.to_string(), "ID"));
-                    (status, answer, started.elapsed())
-                };
-                let marked_answer = send(marked.id, &marked.name);
-                let legacy_answer = send(legacy.id, &legacy.name);
-                let fresh_answer = send(fresh, "never-made");
-                println!(
-                    "{store} {shape}: marked {:?} {:?}, legacy {:?} {:?}, never made {:?} {:?}",
-                    marked_answer.0,
-                    marked_answer.2,
-                    legacy_answer.0,
-                    legacy_answer.2,
-                    fresh_answer.0,
-                    fresh_answer.2,
-                );
-                assert_eq!(marked_answer.0, legacy_answer.0, "{store} {shape}");
-                assert_eq!(marked_answer.0, fresh_answer.0, "{store} {shape}");
-                // A refusing store answers at once, so the texts are fixed.
-                if store == "refused" {
-                    assert_eq!(marked_answer.1, legacy_answer.1, "{store} {shape}");
-                    assert_eq!(marked_answer.1, fresh_answer.1, "{store} {shape}");
-                }
-                assert!(
-                    marked_answer.2 <= legacy_answer.2 + Duration::from_millis(1500),
-                    "{store} {shape}: {marked_answer:?} {legacy_answer:?}"
-                );
-                // An unknown image is refused before any store read, so a
-                // legacy row or a disk never made waits on nothing.
-                if shape.get("source_image").is_some() {
-                    for answer in [&legacy_answer, &fresh_answer] {
-                        assert!(answer.2 < Duration::from_millis(500), "{store}: {answer:?}");
-                    }
-                }
-            }
-        }
     }
 
     #[test]
@@ -10908,62 +10031,41 @@ pub(crate) mod tests {
         assert_eq!(definite_volume_init(None), None);
     }
 
-    /// The settled replay only reads: when the row it found is gone by the
-    /// time it would answer, it gives up and records nothing.
-    #[test]
-    fn a_settled_replay_records_nothing_when_its_row_is_gone() {
-        let state = test_state();
-        let runtime = test_runtime();
-        let identity = state.config.api_keys.resolve("tenant-a-key").unwrap();
-        let (id, source, vm) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let host = state.config.host_id.clone();
-        let fingerprint = format!("v1;kind=vm_disk;source={source};vm={vm};snapshot=1");
-        let row = seed_volume(&state, &runtime, id, true, Some(&host), Some(fingerprint));
-        let request: CreateVolumeRequest = serde_json::from_value(serde_json::json!({
-            "id": id, "name": row.name, "snapshot": true,
-            "source_vm_id": vm, "source_volume_id": source,
-        }))
-        .unwrap();
-        let replay = |row: VolumeRecord| {
-            runtime.block_on(replay_settled_volume(&state, &identity, &request, row))
-        };
-        assert_eq!(replay(row.clone()).unwrap().0, StatusCode::OK);
-        {
-            let store = state.store.lock().unwrap();
-            let deleting = store
-                .begin_volume_delete("tenant-a", id, row.status, row.revision, Timestamp::now())
-                .unwrap();
-            store
-                .delete_volume_metadata("tenant-a", id, deleting.revision)
-                .unwrap();
+    /// Removes the fleet VM and retires the host a PostgreSQL test recorded,
+    /// also when the test panics, so a failure cannot leave a VM that counts
+    /// against another test's quota or a healthy host other tests route to.
+    /// It uses its own connection: the test's runtime may be unwinding.
+    struct FleetLeftovers {
+        url: String,
+        vms: Vec<VmRecord>,
+        hosts: Vec<tarit_store::HostRecord>,
+    }
+
+    impl Drop for FleetLeftovers {
+        fn drop(&mut self) {
+            let (url, vms) = (self.url.clone(), std::mem::take(&mut self.vms));
+            let hosts = std::mem::take(&mut self.hosts);
+            let _ = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let fleet = tarit_fleet::PostgresFleet::unmigrated(&url).unwrap();
+                    for vm in &vms {
+                        if let Some(owner) = &vm.owner_key {
+                            let _ = fleet.unbind_vm_volumes(owner, vm.id).await;
+                        }
+                        let _ = fleet.delete_vm(vm).await;
+                    }
+                    for mut host in hosts {
+                        host.healthy = false;
+                        let _ = fleet.upsert_host(&host).await;
+                    }
+                });
+            })
+            .join();
         }
-        assert!(volume_backing(&state, id).exists());
-        assert!(replay(row.clone()).is_none());
-        assert!(matches!(
-            state.store.lock().unwrap().get_volume("tenant-a", id),
-            Err(tarit_store::StoreError::NotFound)
-        ));
-        // Recorded again but with its backing gone: the full path answers.
-        let again = seed_volume(
-            &state,
-            &runtime,
-            id,
-            true,
-            Some(&host),
-            row.init_fingerprint.clone(),
-        );
-        std::fs::remove_file(volume_backing(&state, id)).unwrap();
-        assert!(replay(again.clone()).is_none());
-        assert_eq!(
-            state
-                .store
-                .lock()
-                .unwrap()
-                .get_volume("tenant-a", id)
-                .unwrap(),
-            again
-        );
-        assert!(!volume_backing(&state, id).exists());
     }
 
     /// One round of two clones of one source sent at once: the answers and
