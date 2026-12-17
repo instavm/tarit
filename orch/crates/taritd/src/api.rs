@@ -235,6 +235,12 @@ pub(crate) enum LifecyclePause {
     VolumeDelete,
     /// A rollback that has released both disks, before its final read.
     VolumeRollbackRead,
+    /// A copy that has written the disk and given back its source, before
+    /// it publishes the disk.
+    VolumePublish,
+    /// A fleet create that has published the disk, before it publishes the
+    /// node's copy of the record.
+    VolumePublishLocal,
 }
 
 #[cfg(test)]
@@ -1825,12 +1831,13 @@ pub(crate) async fn release_unfinished_copies(state: &AppState) {
 /// Refuse when the volume row is definitely no longer `recorded`: missing
 /// answers as a transition of a missing row does, any other change as a
 /// stale transition. A store that cannot answer leaves the request to
-/// today's path.
+/// today's path. `Some` is the row when another request that recorded or
+/// joined the same disk has already published it.
 async fn ensure_same_volume_row(
     state: &AppState,
     owner: &str,
     recorded: &VolumeRecord,
-) -> Result<(), OrchError> {
+) -> Result<Option<VolumeRecord>, OrchError> {
     let current = match &state.fleet {
         Some(fleet) => match cluster::fleet_lookup_within(
             Duration::from_secs(1),
@@ -1843,7 +1850,7 @@ async fn ensure_same_volume_row(
             Ok(Err(tarit_fleet::FleetError::NotFound)) => {
                 return Err(volume_fleet_err(tarit_fleet::FleetError::NotFound))
             }
-            _ => return Ok(()),
+            _ => return Ok(None),
         },
         None => match state
             .store
@@ -1854,7 +1861,7 @@ async fn ensure_same_volume_row(
             Ok(Err(tarit_store::StoreError::NotFound)) => {
                 return Err(store_err(tarit_store::StoreError::NotFound))
             }
-            _ => return Ok(()),
+            _ => return Ok(None),
         },
     };
     // PostgreSQL keeps microseconds; the recorded row may carry more.
@@ -1865,10 +1872,60 @@ async fn ensure_same_volume_row(
         && current.init_fingerprint == recorded.init_fingerprint
         && current.backing_key == recorded.backing_key;
     if same {
-        Ok(())
+        Ok(None)
+    } else if published_elsewhere(recorded, &current) {
+        Ok(Some(current))
     } else {
         Err(OrchError::Conflict("stale volume transition".into()))
     }
+}
+
+/// Whether `current` is the disk `recorded` names, published by another
+/// request that recorded or joined that same disk: the same incarnation,
+/// now `available`. Only such a row lets a request that lost the race
+/// answer as a replay.
+fn published_elsewhere(recorded: &VolumeRecord, current: &VolumeRecord) -> bool {
+    current.status == VolumeStatus::Available
+        && current.backing_key.is_some()
+        && current.backing_key == recorded.backing_key
+        && current.init_fingerprint == recorded.init_fingerprint
+        && current.created_at.to_microsecond_precision()
+            == recorded.created_at.to_microsecond_precision()
+}
+
+/// After a create's publish of this node's copy of the record lost its
+/// race: whether an identical request published that same copy.
+fn local_published_elsewhere(state: &AppState, owner: &str, recorded: &VolumeRecord) -> bool {
+    state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.get_volume(owner, recorded.id).ok())
+        .is_some_and(|current| published_elsewhere(recorded, &current))
+}
+
+/// After a create's publish lost its race: the disk, if an identical
+/// request published it.
+async fn read_published_elsewhere(
+    state: &AppState,
+    owner: &str,
+    recorded: &VolumeRecord,
+) -> Option<VolumeRecord> {
+    let current = match &state.fleet {
+        Some(fleet) => {
+            cluster::fleet_lookup("fleet get_volume", fleet.get_volume(owner, recorded.id))
+                .await
+                .ok()?
+                .ok()?
+        }
+        None => state
+            .store
+            .lock()
+            .ok()?
+            .get_volume(owner, recorded.id)
+            .ok()?,
+    };
+    published_elsewhere(recorded, &current).then_some(current)
 }
 
 /// A volume can be copied only while no VM has it attached.
@@ -2414,13 +2471,34 @@ pub(crate) async fn create_volume(
     if let Some(source) = detached {
         #[cfg(test)]
         ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeCopyCheck).await;
-        if let Err(error) = ensure_same_volume_row(&state, &identity.tenant, &persisted).await {
+        let checked = ensure_same_volume_row(&state, &identity.tenant, &persisted).await;
+        if !matches!(checked, Ok(None)) {
             if let Err(release) =
                 release_copy_source(&state, &identity.tenant, source, source_key).await
             {
                 tracing::error!(volume = %source, error = %release, "volume copy source was not released; a restart releases it");
             }
-            return Err(error.into());
+        }
+        match checked {
+            Ok(None) => {}
+            // An identical request published this disk meanwhile.
+            Ok(Some(published)) => {
+                audit::record(
+                    &state,
+                    &identity,
+                    audit_action::CREATE_VOLUME,
+                    None,
+                    audit_outcome::OK,
+                    None,
+                );
+                let status = if existed {
+                    StatusCode::OK
+                } else {
+                    StatusCode::CREATED
+                };
+                return Ok((status, Json(public_volume(published))));
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     #[cfg(test)]
@@ -2458,12 +2536,14 @@ pub(crate) async fn create_volume(
         {
             tracing::error!(volume = %source, %error, "volume copy source was not released; a restart releases it");
         }
+        #[cfg(test)]
+        ops::wait_lifecycle_pause(&state, LifecyclePause::VolumePublish).await;
     }
     let provider_result = provider_result?;
     let record = match provider_result {
         Ok(_) => {
-            let authoritative = if persisted.status == VolumeStatus::Available {
-                persisted
+            let published = if persisted.status == VolumeStatus::Available {
+                Ok(persisted.clone())
             } else if let Some(fleet) = &state.fleet {
                 cluster::fleet_lookup(
                     "fleet transition_volume",
@@ -2481,7 +2561,7 @@ pub(crate) async fn create_volume(
                     ),
                 )
                 .await?
-                .map_err(volume_fleet_err)?
+                .map_err(volume_fleet_err)
             } else {
                 state
                     .store
@@ -2499,10 +2579,29 @@ pub(crate) async fn create_volume(
                             updated_at: Timestamp::now(),
                         },
                     )
-                    .map_err(store_err)?
+                    .map_err(store_err)
             };
-            if state.fleet.is_some() && local_persisted.status != VolumeStatus::Available {
-                state
+            // A request that recorded or joined this same disk may have
+            // published it first; then this one answers as a replay. A copy
+            // runs on the node holding its source, so that request runs here
+            // too and publishes this node's copy of the record.
+            let (authoritative, published_here) = match published {
+                Ok(row) => (row, true),
+                Err(OrchError::Conflict(message)) => {
+                    match read_published_elsewhere(&state, &identity.tenant, &persisted).await {
+                        Some(row) => (row, false),
+                        None => return Err(OrchError::Conflict(message).into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if published_here
+                && state.fleet.is_some()
+                && local_persisted.status != VolumeStatus::Available
+            {
+                #[cfg(test)]
+                ops::wait_lifecycle_pause(&state, LifecyclePause::VolumePublishLocal).await;
+                let mirrored = state
                     .store
                     .lock()
                     .map_err(|_| OrchError::Internal("store lock".into()))?
@@ -2517,8 +2616,19 @@ pub(crate) async fn create_volume(
                             last_error: None,
                             updated_at: Timestamp::now(),
                         },
-                    )
-                    .map_err(store_err)?;
+                    );
+                match mirrored {
+                    Ok(_) => {}
+                    // An identical request on this node published this
+                    // node's copy first.
+                    Err(tarit_store::StoreError::Conflict(_))
+                        if local_published_elsewhere(
+                            &state,
+                            &identity.tenant,
+                            &local_persisted,
+                        ) => {}
+                    Err(error) => return Err(store_err(error).into()),
+                }
             }
             authoritative
         }
