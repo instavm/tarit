@@ -284,6 +284,13 @@ target/release/vmm pull podman:gcr.io/distroless/python3-debian12 \
 
 With the agent as init, the guest gets `/proc`, `/sys`, `/dev`, `/run`, `/tmp` and a loopback interface (`127.0.0.1`), so programs can reach servers they start inside the VM. Commands run through `/bin/sh -c`; images without a shell (distroless, `scratch`) run plain commands split on whitespace instead.
 
+For an image that already boots systemd via `/sbin/init`, add `--systemd`
+to `vmm pull --agent ...` or `taritd image build`. This preserves the image's
+init, enables `vmm-agent.service` under `multi-user.target` and masks
+`serial-getty@ttyS0.service` to leave the console to the agent. The image
+must supply systemd, its boot dependencies and a usable default target.
+Check `cat /proc/1/comm` and `systemctl is-active vmm-agent` from the guest.
+
 Private registries can pass an auth file:
 
 ```sh
@@ -303,6 +310,7 @@ target/release/vmm pull docker://ghcr.io/owner/image:tag \
 | `--size <MIB>` | `1024` | Disk image size in MiB and basis for OCI unpack limits. |
 | `--auth <PATH>` | none | Auth file for private registries. |
 | `--agent <PATH>` | none | Compiled guest exec agent to inject into the image. |
+| `--systemd` | off | Run the injected agent as a service. Requires `--agent`. |
 
 OCI descriptor size and SHA-256 are verified before extraction. The pull fails
 without publishing an output if the image exceeds 128 layers, an 8 MiB

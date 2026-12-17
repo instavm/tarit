@@ -41,6 +41,8 @@ holds the gate. The `error` text is unchanged from earlier releases; match on
 `code`, not on the text.
 
 The peer HMAC middleware returns a bare `401 Unauthorized` with no JSON body.
+If a peer rejects the forwarding worker's session, the public API returns
+`503`. The caller can retry through another healthy worker with the same key.
 
 API keys are configured either with legacy `TARIT_API_KEY` (tenant `default`,
 role `admin`, unlimited VMs), `TARIT_API_KEYS="key:tenant:role:max_vms,..."`,
@@ -432,7 +434,7 @@ Status codes: `200`, `201`, `204`, `400`, `401`, `404`, `500`.
 
 ### PTY sessions and WebSocket attach
 
-PTY routes operate on the VM's owning node. If a request lands on a non-owner, these routes return `409`; connect to the owner node or use load-balancer stickiness for PTY sessions.
+PTY sessions live on the VM's owning node. In a fleet, any healthy node forwards session requests and WebSocket connections to the owner, so no load-balancer stickiness is needed. While a fleet is upgraded from v0.2.0, a node does not forward to an owner still running v0.2.0 and answers as v0.2.0 did: `409` for the session routes and `401` for a WebSocket connect (see [Rolling upgrade from v0.2.0](OPERATIONS.md#rolling-upgrade-from-v020)).
 
 `POST /v1/vms/{id}/pty/sessions`
 
@@ -485,7 +487,7 @@ Note: the local SQLite VM row is not deleted. On the owner, a later local `GET` 
 it, and answers `200` with `{"checkpoint": {"snapshot_id": "...", "name":
 "before delete", "parent_snapshot_id": "..."}}`. `POST /v1/restore` starts a
 new VM from it. If the checkpoint fails the VM is not deleted. Only the VM's
-own tenant may ask for it, on the node that runs the VM (`409` otherwise).
+own tenant may ask for it. A fleet peer forwards the request to the owner.
 
 ### `POST /v1/vms/{id}/pause`
 
@@ -555,7 +557,7 @@ A process running inside the guest with none of those open does not keep the VM 
 
 An idle VM is hibernated within about a second of its timeout passing. A request that arrives while it is being hibernated waits and then wakes it; it is never served by a VM that is going away. If hibernation fails (for example, no room for the snapshot) the VM keeps running and the attempt is retried after a minute. Each idle hibernation is recorded in the audit log as `hibernate` with `idle_secs` and `idle_timeout_secs` in the detail.
 
-The timeout survives hibernation and wake, including a wake on another fleet node, and is inherited by a fork made on the node that runs the source. A VM restored from a snapshot or branch starts without one. The policy is served by the node that runs the VM; a request to another node returns `409`.
+The timeout survives hibernation and wake, including a wake on another fleet node, and is inherited by a fork made on the node that runs the source. A VM restored from a snapshot or branch starts without one. A fleet peer forwards policy requests to the VM owner.
 
 Status codes: `200`, `400` (out of range), `401`, `403`, `404`, `409`.
 
@@ -693,8 +695,7 @@ Response `200`:
 `head_snapshot_id` is omitted for a VM that has no snapshot and was not
 restored from one.
 
-Status codes: `200`, `401`, `403`, `404`, `409` (the VM runs on another node;
-this request is not forwarded between nodes).
+A fleet peer forwards this request to the owner. A concurrent ownership change can return `409`.
 
 ### `POST /v1/vms/{id}/rollback`
 
@@ -793,15 +794,17 @@ restores every child from it:
   is listed, and becomes the head of the source and of every child, so any of
   them can later be rolled back to the fork point. If the snapshot could not be
   deleted, `snapshot_id` is returned so the caller can delete it.
-- The request must reach the node that runs the source (`409` otherwise) and
-  is not idempotent.
+- A fleet peer forwards the request to the source owner. Repeating the request can create more children.
+  The owner holds the children against the caller's VM limit as its own API key
+  configuration gives it, so every worker needs the same keys; an owner without
+  the caller's key answers `503`.
 
 A VM with data volumes attached cannot be forked.
 
 Status codes: `200` (replay of a single fork), `201`, `400` (`count` out of
 range, or `id` combined with `count` or `keep_snapshot`), `401`, `403`
 (another tenant's VM, or the VM quota is reached), `404`, `409` (source not
-running, child id taken, data volumes attached, or wrong node for `count`),
+running, child id taken, volumes attached),
 `429` (no host capacity, or the source's storage was too busy to pause in
 time; retry after `Retry-After`), `503`.
 
@@ -975,15 +978,16 @@ verified copy of the snapshot is reachable).
 
 ### Volumes: `/v1/volumes`
 
-A volume is a block device that outlives the VMs it is attached to. The root
-disk of a VM is private to that VM and is removed with it; a volume is created
-and deleted on its own and attached when a VM is created.
+A volume is a block device that outlives the VMs it is attached to. The default root
+overlay is removed with the VM. To keep the root, boot from a volume. Both
+root and data volumes have their own identities and deletion requests.
 
 | Method and path | Does |
 | --- | --- |
 | `POST /v1/volumes` | Create a volume. |
 | `GET /v1/volumes` | List the tenant's volumes. |
 | `GET /v1/volumes/{id}` | Read one. |
+| `POST /v1/volumes/{id}/rollback` | Replace a detached, writable volume from a second detached volume. |
 | `DELETE /v1/volumes/{id}` | Delete a volume that is not attached. |
 
 Create:
@@ -1019,7 +1023,7 @@ Response `201` (or `200` for an identical replay with the same `id`):
     "read_only_many": true,
     "read_write_once": true,
     "read_write_many": false,
-    "snapshots": false,
+    "snapshots": true,
     "clones": true
   },
   "region": null,
@@ -1063,38 +1067,63 @@ has it again when it wakes.
 There is no attach or detach for a running VM: the VMM has no device hotplug.
 Deleting the VM releases its attachments and leaves the volumes.
 
-A volume can be copied into a new one with `source_volume_id`, while no VM has
-it attached, so the copy is of one instant. Use it to keep a checkpoint of a
-workspace between sessions:
+#### Persistent root and disk checkpoints
 
-```json
-{ "name": "workspace-before-upgrade", "size_bytes": 10737418240, "source_volume_id": "uuid" }
-```
+1. Create a volume with `POST /v1/volumes` and
+   `{"name":"root","source_image":"@default"}`. A registered image name can
+   replace `@default`. The disk takes the image size. Only blank disks require
+   `size_bytes`. A size supplied for a copy must equal the source size.
+2. Put the volume first in `POST /v1/vms`, for example
+   `{"volumes":[{"volume_id":"<root>","mode":"read_write","mount_path":"/"}]}`.
+   The kernel uses it as `/dev/vda`. Omit `format`, `image` and `rootfs_path`.
+   Nodes requiring signed images or a read-only root refuse writable boot
+   volumes. Other disks still start at `/dev/vdb`.
+3. Quiesce applications, run `sync` in the guest and pause the VM. Then send
+   `POST /v1/volumes` with
+   `{"name":"saved","source_volume_id":"<root>","source_vm_id":"<vm>","snapshot":true}`.
+   Keep the VM paused while copying any other disks. Resume it even if a copy
+   fails. Each disk is published separately. For a detached source omit
+   `source_vm_id`. A snapshot can be read, cloned or deleted. Both write
+   capabilities are false.
+4. For a cold fork, create a writable copy with
+   `{"name":"branch","source_volume_id":"<saved>"}` and boot it as in step 2.
+   Processes, RAM and tmpfs files start fresh. A copy without `snapshot`
+   is writable, including a copy made directly from a paused VM.
+5. For in-place disk rollback, delete the VM to release the root. Read its
+   current volume `revision` and send `POST /v1/volumes/<root>/rollback` with
+   `{"source_volume_id":"<saved>","expected_revision":3}`, substituting that
+   revision. The root keeps its ID. Reattach it to a new VM. A stale revision,
+   an attached disk or a read-only destination returns `409`. Each writable
+   attachment advances the revision, so a revision read before a VM used the
+   disk is stale. The audit log
+   records the rollback as `rollback` without a `vm_id`, with `volume_id` and
+   `source_volume_id` in the detail.
 
-The copy has the source's provider and size. While it runs the source is
-`copying`: no VM can attach it and it cannot be deleted, so no write lands
-during the copy, and a second copy of it is refused with `409` until the first
-ends. A source attached to a VM is refused with `409` too. Retrying a create
-with the same `id` is safe: each copy writes its own staging file and only
-one complete copy is ever published. A source left `copying` by a taritd that
-stopped mid-copy is released when taritd starts again. `local_block` copies
-share extents where the filesystem supports reflinks and otherwise copy only
-the written regions. In a fleet, send the copy of a `local_block` volume to
-the host that holds it: another host answers `409` naming it, and records
-nothing.
+Use the same provider for every copy and rollback. A fleet peer forwards
+operations on host-local disks to their owner. Both local disks in a rollback
+must reside on that host. During a rolling upgrade, a disk or VM on a node
+still running v0.2.0 is not forwarded to: copies, disk checkpoints and
+rollbacks for it are refused with `409` until that node is upgraded, and a
+rollback of a disk a healthy v0.2.0 node can attach (any shared disk) is refused
+with `409` until every such node is upgraded. A v0.2.0 node's writes do not
+advance a disk's revision, so finish the upgrade before using disk rollback and
+re-read the revision after it completes. For shared storage, configure the same NFS export on
+each eligible node and pass `"provider":"nfs_v4_1_block"` on every create.
+The operator must provide working locks, stable writes and atomic directory
+operations. A hard NFS mount can block I/O while the server is unreachable.
 
-What a VM with volumes can and cannot do:
+The VMM holds an exclusive file lock for a writer, or a shared lock for a
+reader. A detached copy reserves the source until completion. The copying
+node releases unfinished reservations at startup. Copies use filesystem
+reflinks when available and otherwise copy data extents. Publication syncs
+the staged file and containing directory. For rollback an atomic rename
+replaces the destination. Use a stable destination ID for create retries.
 
-- It is created cold; the warm pool is not used. A `local_block` volume lives
-  on the node that created it, and a VM that attaches it must be created on
-  that node (`409` elsewhere).
-- Hibernate and resume work. The attachment is kept, and a VM with a
-  `local_block` volume resumes only on the host that holds it.
-- Snapshot, fork and rollback are refused with `409`. A snapshot would capture
-  memory and the root disk but not the volume, and a fork would give two VMs
-  the same writable device.
-- A volume that a VM has attached for writing cannot be attached for writing
-  to a second VM; the create fails with `409`.
+VMs with persistent roots boot cold. On a single node they can also
+hibernate and resume. A local disk pins the VM to its host. Fleet recovery
+from a replicated RAM snapshot requires an admitted image. Use a disk
+checkpoint for a cold boot from a persistent root. Live VM snapshots,
+live forks and RAM rollback reject attached volumes.
 
 Status codes: `200`, `201`, `204`, `400` (invalid name or size), `401`, `404`
 (unknown, or another tenant's), `409` (id or name already used, the volume is
@@ -1245,11 +1274,11 @@ Status codes:
 | `401` | Missing or wrong `X-API-Key`. |
 | `403` | VM belongs to a different tenant; `uid`/`gid` refused by the guest; or native shell access is disabled for a service tenant. |
 | `404` | VM not found, or `cwd` does not exist. |
-| `409` | VM is not running and could not be woken, or it runs on another node. |
+| `409` | VM could not be woken or ownership changed during the request. |
 | `422` | The image's guest agent predates this endpoint. |
 | `429` | The VM already runs its limit of concurrent commands and file transfers, or a background command would exceed the 256 records the guest keeps. |
 
-Exec and file requests are served by the node that runs the VM and are not forwarded between fleet nodes; a request to another node returns `409`.
+Any healthy fleet node can forward exec, file transfers, PTY sessions and terminal WebSockets to the owner. Streaming responses and binary file bodies pass through the peer. An owner still running v0.2.0 during a rolling upgrade is not sent these requests; they get v0.2.0's `409` (the VM runs on another node) until it is upgraded.
 
 ### Background commands: `/v1/vms/{id}/exec/{exec_id}`
 
@@ -1291,7 +1320,7 @@ curl -H "X-API-Key: $KEY" \
   "http://127.0.0.1:8080/v1/vms/$VM/exec/$EXEC/output?stdout_offset=0&stderr_offset=0&wait_ms=30000"
 ```
 
-A wait holds an API request slot and ends 5 s before the API request deadline. These requests wake a hibernated VM, count as use of the VM for the idle timeout while they run, are served only by the node that runs the VM (`409` elsewhere), and need a guest agent with tracked commands (`422` otherwise). A command running in the guest does not by itself count as use: a VM whose only activity is a background command can still hibernate when idle, and the command resumes on wake.
+A wait holds an API request slot and ends 5 s before the API request deadline. These requests wake a hibernated VM, count as use of the VM for the idle timeout while they run, are forwarded to the owner, and need a guest agent with tracked commands (`422` otherwise). A command running in the guest does not by itself count as use: a VM whose only activity is a background command can still hibernate when idle, and the command resumes on wake.
 
 ### Files: `/v1/vms/{id}/files`
 

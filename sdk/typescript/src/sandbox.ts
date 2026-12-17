@@ -1165,11 +1165,18 @@ export class Sandbox {
 type Volume = components["schemas"]["Volume"];
 
 export interface CreateVolumeOptions {
-  sizeBytes: number;
+  /** Make the copy read-only. Clone it before booting. */
+  snapshot?: boolean;
+  /** Required for a blank disk. Copies default to the source size. */
+  sizeBytes?: number;
+  /** Boot disk from a registered image or "@default". */
+  sourceImage?: string;
+  /** With sourceVolumeId, checkpoint an attached disk of this paused VM. */
+  sourceVmId?: string;
   provider?: Volume["provider"];
   /** Use the same id when retrying a create. */
   id?: string;
-  /** Clone a detached disk of the same size and provider. */
+  /** Clone a disk of the same size and provider. */
   sourceVolumeId?: string;
 }
 
@@ -1177,6 +1184,7 @@ export interface VolumeInfo {
   id: string;
   name: string;
   provider: Volume["provider"];
+  revision: number;
   status: Volume["status"];
   sizeBytes: number;
   capabilities: Volume["capabilities"];
@@ -1187,6 +1195,7 @@ function volumeInfo(body: Volume): VolumeInfo {
     id: body.id,
     name: body.name,
     provider: body.provider,
+    revision: body.revision,
     status: body.status,
     sizeBytes: body.size_bytes,
     capabilities: body.capabilities,
@@ -1229,10 +1238,22 @@ export class Volumes {
         provider: options.provider,
         id: options.id,
         source_volume_id: options.sourceVolumeId,
+        source_image: options.sourceImage,
+        source_vm_id: options.sourceVmId,
+        snapshot: options.snapshot,
       },
       timeoutMs: LIFECYCLE_TIMEOUT_MS,
     });
     return volumeInfo((await object("create volume", response, 201, 200)) as Volume);
+  }
+
+  /** Replace a detached disk from a detached checkpoint, keeping the destination ID. */
+  async rollback(id: string, options: { sourceVolumeId: string; expectedRevision: number }): Promise<VolumeInfo> {
+    const response = await send(this.link, "POST", `${volumePath(id)}/rollback`, {
+      json: { source_volume_id: options.sourceVolumeId, expected_revision: options.expectedRevision },
+      timeoutMs: LIFECYCLE_TIMEOUT_MS,
+    });
+    return volumeInfo((await object("roll back volume", response)) as Volume);
   }
 
   async get(id: string): Promise<VolumeInfo> {

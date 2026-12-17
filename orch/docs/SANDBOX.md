@@ -183,8 +183,17 @@ api -d '{"count":4,"keep_snapshot":true}' "$TARIT_URL/v1/vms/$VM/fork"
 ```
 
 `fork_many` creates all the children or none. Up to 16 per request. A child
-inherits the source's egress policy and idle timeout. A VM with data volumes
-cannot be forked.
+inherits the source's egress policy and idle timeout. Live fork requires a VM
+without attached volumes.
+
+## Persistent root disks
+
+For a filesystem that outlives the VM, create a volume from an image and
+attach it first at `/`. Run `sync` and pause the VM before making a disk
+snapshot. A writable clone boots with a fresh kernel and processes. Rollback
+can replace the contents of a detached disk while keeping its volume ID.
+See [disk checkpoints](API.md#persistent-root-and-disk-checkpoints) and the
+[SDK examples](../../sdk/README.md#persistent-root-disks).
 
 ## Sleep when idle
 
@@ -359,11 +368,11 @@ TARIT_URL=... TARIT_API_KEY=... uv run --project sdk/python python orch/tests/sa
 
 ## Limits
 
-- Exec, files, idle policy, the per-VM checkpoint list, rollback, multi-fork
-  and the resolved egress view are served by the node that runs the VM. Another
-  node answers `409` instead of forwarding.
+- A fleet peer forwards exec, files, terminals, idle policy, checkpoint
+  listing and multi-fork to the owner. Request the resolved egress view
+  directly from the owner.
 - The checkpoint tree is kept per node, and so are secrets and their bindings.
-- Rollback is single node only, and not for VMs with data volumes.
+- In-place RAM rollback requires a single node and a VM without attached volumes.
 - An idle timeout is not inherited by a fork made on another node, or by a VM
   restored from a snapshot or branch.
 - A buffered `exec` cannot run longer than `TARIT_API_REQUEST_TIMEOUT_MS`

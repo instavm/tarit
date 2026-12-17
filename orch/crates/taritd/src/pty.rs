@@ -614,6 +614,63 @@ pub(crate) async fn connect_ws(
     Path((vm_id, pty_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<WsQuery>,
 ) -> Result<Response, ApiError> {
+    if state.fleet.is_some() && state.pty_registry.get(vm_id, pty_id).is_err() {
+        // Until the owning worker accepts the token, the answer must not
+        // depend on whether the VM exists or where it runs: an unknown VM, an
+        // unknown session and a wrong token are all 401, as on one node. Only
+        // a fleet store outage, which is the same for every id, stays 503.
+        let token = query.token.as_deref().unwrap_or_default();
+        if !is_well_formed_connect_token(token) {
+            return Err(OrchError::Unauthorized.into());
+        }
+        let owner = match crate::cluster::resolve_owner(&state, vm_id).await {
+            Ok(owner) => owner,
+            Err(error) if crate::cluster::is_fleet_outage(&error) => return Err(error.into()),
+            Err(_) => return Err(OrchError::Unauthorized.into()),
+        };
+        // An owner without the peer PTY route (v0.2.0) is answered locally,
+        // as before forwarding existed: 401, since the session is not here.
+        if let Owner::Remote(peer) = owner {
+            if !peer.serves_sandbox_routes {
+                return connect_local_ws(ws, State(state), Path((vm_id, pty_id)), Query(query))
+                    .await;
+            }
+            let upstream = state
+                .peer
+                .connect_pty(&peer, vm_id, pty_id, token)
+                .await
+                .map_err(|error| match error {
+                    // The owner answers 409 and its PTY admission 429 only
+                    // after accepting the token. Its peer traffic limit can
+                    // also answer 429 first, but that limit is shared by all
+                    // callers of this worker, so it is kept for the retry hint.
+                    OrchError::Conflict(_) | OrchError::Overloaded { .. } => error,
+                    _ => OrchError::Unauthorized,
+                })?;
+            let shutdown = state.share_runtime.shutdown_receiver();
+            return Ok(ws
+                .max_frame_size(MAX_FRAME_LEN)
+                .max_message_size(MAX_FRAME_LEN)
+                .on_upgrade(move |socket| {
+                    crate::share_gateway::bridge_websocket(
+                        socket,
+                        upstream,
+                        PTY_IDLE_TIMEOUT,
+                        state.metrics,
+                        shutdown,
+                    )
+                }));
+        }
+    }
+    connect_local_ws(ws, State(state), Path((vm_id, pty_id)), Query(query)).await
+}
+
+pub(crate) async fn connect_local_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path((vm_id, pty_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<WsQuery>,
+) -> Result<Response, ApiError> {
     let provided = query.token.unwrap_or_default();
     let (session, connection_permit) =
         state.pty_registry.admit_connect(vm_id, pty_id, &provided)?;
@@ -967,10 +1024,11 @@ async fn ensure_local_vm_for_pty(
             ensure_vm_access(identity, &vm)?;
             ops::ensure_active_local_as(state, &vm, &identity.tenant).await
         }
-        // TODO: proxy the WebSocket to the peer returned here once the internal
-        // peer API grows an upgrade/stream forwarding path.
-        Owner::Remote(_) => Err(OrchError::Conflict(
+        Owner::Remote(peer) if !peer.serves_sandbox_routes => Err(OrchError::Conflict(
             "PTY peer forwarding is not implemented yet; connect to the owning node".into(),
+        )),
+        Owner::Remote(_) => Err(OrchError::Conflict(
+            "VM owner changed during PTY setup".into(),
         )),
     }
 }
@@ -998,6 +1056,11 @@ pub(crate) fn validate_shell(shell: Option<&str>) -> Result<(), OrchError> {
 /// rendered as hex without hyphens.
 fn generate_connect_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// Whether `token` has the shape of one [`generate_connect_token`] issues.
+fn is_well_formed_connect_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Constant-time comparison of PTY connect tokens (compare fixed-length SHA-256
@@ -1511,6 +1574,229 @@ mod tests {
             .pty_registry
             .connect_identity(vm_id, session.pty_id, &session.connect_token)
             .is_none());
+    }
+
+    async fn ws_handshake_status(
+        address: std::net::SocketAddr,
+        vm_id: Uuid,
+        pty_id: Uuid,
+        token: Option<&str>,
+    ) -> u16 {
+        let mut uri = format!("ws://{address}/v1/vms/{vm_id}/pty/{pty_id}/connect");
+        if let Some(token) = token {
+            uri.push_str(&format!("?token={token}"));
+        }
+        match tokio_tungstenite::connect_async(&uri).await {
+            Ok(_) => 101,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                response.status().as_u16()
+            }
+            Err(error) => panic!("PTY handshake failed without an HTTP answer: {error}"),
+        }
+    }
+
+    #[test]
+    fn unauthenticated_fleet_pty_connect_cannot_tell_vms_apart() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut front = crate::api::tests::test_state();
+        let mut owner = crate::api::tests::test_state();
+        owner.config.host_id = format!("pty-owner-{}", Uuid::new_v4());
+        owner.config.host_session_id = Uuid::new_v4();
+        let identity = front.config.api_keys.resolve("tenant-a-key").unwrap();
+        let remote_id = Uuid::new_v4();
+        crate::api::tests::insert_vm(
+            &owner,
+            remote_id,
+            "tenant-a",
+            tarit_types::VmStatus::Running,
+        );
+        let remote_vm = owner.store.lock().unwrap().get_vm(remote_id).unwrap();
+        let mut orphan_vm = remote_vm.clone();
+        orphan_vm.id = Uuid::new_v4();
+        orphan_vm.host_id = format!("pty-unregistered-{}", Uuid::new_v4());
+        let session = owner
+            .pty_registry
+            .create(remote_id, 80, 24, None, identity)
+            .unwrap();
+        let wrong = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        crate::api::tests::test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
+            let owner_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let owner_address = owner_listener.local_addr().unwrap();
+            let owner_app = crate::internal::internal_router(owner.clone());
+            let owner_server = tokio::spawn(async move {
+                axum::serve(owner_listener, owner_app).await.unwrap();
+            });
+            let mut host = tarit_fleet::host_record_from_capacity(
+                &owner.config.host_id,
+                owner.config.host_session_id,
+                None,
+                Some(format!("http://{owner_address}")),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host(&host).await.unwrap();
+            fleet.upsert_vm(&remote_vm).await.unwrap();
+            fleet.upsert_vm(&orphan_vm).await.unwrap();
+            let front_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front_address = front_listener.local_addr().unwrap();
+            let front_app = crate::api::router(front.clone());
+            let front_server = tokio::spawn(async move {
+                axum::serve(front_listener, front_app).await.unwrap();
+            });
+
+            // A VM on a healthy worker, a VM whose worker is gone and an
+            // unknown id answer alike to a caller without a valid token.
+            let mut answers = Vec::new();
+            for (label, vm) in [
+                ("healthy owner", remote_id),
+                ("unregistered owner", orphan_vm.id),
+                ("unknown", Uuid::new_v4()),
+            ] {
+                for (session_label, pty) in [("session", session.pty_id), ("other", Uuid::new_v4())]
+                {
+                    for token in [None, Some("invalid"), Some(wrong.as_str())] {
+                        let status = ws_handshake_status(front_address, vm, pty, token).await;
+                        if status != 401 {
+                            answers.push(format!(
+                                "{label} VM, {session_label} PTY, token {}: {status}",
+                                if token.is_some() { "wrong" } else { "missing" }
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(answers.is_empty(), "{answers:#?}");
+            // The session's token still connects through the other worker.
+            assert_eq!(
+                ws_handshake_status(
+                    front_address,
+                    remote_id,
+                    session.pty_id,
+                    Some(&session.connect_token)
+                )
+                .await,
+                101
+            );
+
+            fleet.delete_vm(&remote_vm).await.unwrap();
+            fleet.delete_vm(&orphan_vm).await.unwrap();
+            host.healthy = false;
+            fleet.upsert_host(&host).await.unwrap();
+            front_server.abort();
+            owner_server.abort();
+        });
+    }
+
+    #[test]
+    fn pty_connect_is_not_forwarded_to_an_owner_without_the_route() {
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut front = crate::api::tests::test_state();
+        let scratch = crate::api::tests::test_state();
+        let vm_id = Uuid::new_v4();
+        crate::api::tests::insert_vm(&scratch, vm_id, "tenant-a", tarit_types::VmStatus::Running);
+        let mut vm = scratch.store.lock().unwrap().get_vm(vm_id).unwrap();
+        vm.host_id = format!("v020-pty-owner-{}", Uuid::new_v4());
+        let (pty, token) = (Uuid::new_v4(), generate_connect_token());
+        crate::api::tests::test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            front.fleet = Some(Arc::clone(&fleet));
+            let owner_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let owner_address = owner_listener.local_addr().unwrap();
+            let (owner_app, calls) = crate::api::tests::recording_peer(vm.clone());
+            let owner_server = tokio::spawn(async move {
+                axum::serve(owner_listener, owner_app).await.unwrap();
+            });
+            let mut host = tarit_fleet::host_record_from_capacity(
+                &vm.host_id,
+                Uuid::new_v4(),
+                None,
+                Some(format!("http://{owner_address}")),
+                0,
+                1,
+                256,
+            );
+            fleet.upsert_host_as_v0_2_0(&host).await.unwrap();
+            fleet.upsert_vm(&vm).await.unwrap();
+            let front_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front_address = front_listener.local_addr().unwrap();
+            let front_app = crate::api::router(front.clone());
+            let front_server = tokio::spawn(async move {
+                axum::serve(front_listener, front_app).await.unwrap();
+            });
+
+            // A v0.2.0 owner has no peer PTY route: answer here, as v0.2.0 did.
+            assert_eq!(
+                ws_handshake_status(front_address, vm_id, pty, Some(&token)).await,
+                401
+            );
+            assert!(calls.lock().unwrap().is_empty(), "reached the old owner");
+            // An owner of this release receives the connect.
+            fleet.upsert_host(&host).await.unwrap();
+            assert_eq!(
+                ws_handshake_status(front_address, vm_id, pty, Some(&token)).await,
+                401
+            );
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![format!("GET /internal/v1/pty/{vm_id}/{pty}")]
+            );
+
+            fleet.delete_vm(&vm).await.unwrap();
+            host.healthy = false;
+            fleet.upsert_host(&host).await.unwrap();
+            front_server.abort();
+            owner_server.abort();
+        });
+    }
+
+    #[test]
+    fn fleet_store_outage_reveals_no_vm_to_pty_connect() {
+        let mut state = crate::api::tests::test_state();
+        state.fleet = Some(crate::cluster::unreachable_fleet());
+        let app = crate::api::router(state);
+        crate::api::tests::test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let (vm, pty) = (Uuid::new_v4(), Uuid::new_v4());
+            // Without a well-formed token nothing is looked up.
+            for token in [None, Some("invalid")] {
+                assert_eq!(ws_handshake_status(address, vm, pty, token).await, 401);
+            }
+            // A well-formed token needs the store; its outage is the same
+            // answer for every id.
+            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            assert_eq!(
+                ws_handshake_status(address, vm, pty, Some(&token)).await,
+                503
+            );
+            server.abort();
+        });
     }
 
     #[test]

@@ -109,8 +109,8 @@ def sync_detailed(
     With `count`, one capture of the source starts that many children at once, on the node that runs the
     source. Either all of them are returned running or none is left behind. Each child inherits the
     source's egress policy and idle timeout. The capture is deleted once the children run unless
-    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not
-    forwarded between nodes.
+    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is forwarded to the owner and is
+    not idempotent.
 
     Args:
         id (UUID):
@@ -155,8 +155,8 @@ def sync(
     With `count`, one capture of the source starts that many children at once, on the node that runs the
     source. Either all of them are returned running or none is left behind. Each child inherits the
     source's egress policy and idle timeout. The capture is deleted once the children run unless
-    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not
-    forwarded between nodes.
+    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is forwarded to the owner and is
+    not idempotent.
 
     Args:
         id (UUID):
@@ -196,8 +196,8 @@ async def asyncio_detailed(
     With `count`, one capture of the source starts that many children at once, on the node that runs the
     source. Either all of them are returned running or none is left behind. Each child inherits the
     source's egress policy and idle timeout. The capture is deleted once the children run unless
-    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not
-    forwarded between nodes.
+    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is forwarded to the owner and is
+    not idempotent.
 
     Args:
         id (UUID):
@@ -240,8 +240,8 @@ async def asyncio(
     With `count`, one capture of the source starts that many children at once, on the node that runs the
     source. Either all of them are returned running or none is left behind. Each child inherits the
     source's egress policy and idle timeout. The capture is deleted once the children run unless
-    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not
-    forwarded between nodes.
+    `keep_snapshot` is set. A request with `count` or `keep_snapshot` is forwarded to the owner and is
+    not idempotent.
 
     Args:
         id (UUID):

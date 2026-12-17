@@ -32,6 +32,9 @@ pub struct PeerTarget {
     pub host_id: String,
     pub boot_session_id: Uuid,
     pub rpc_addr: String,
+    /// From the same fleet row: the peer serves the owner routes v0.2.0
+    /// lacks. Only the senders of those routes consult it.
+    pub serves_sandbox_routes: bool,
 }
 
 impl std::fmt::Display for PeerTarget {
@@ -61,6 +64,7 @@ pub(crate) fn set_test_authoritative_owner(
                 host_id: target_host_id.to_string(),
                 boot_session_id: Uuid::nil(),
                 rpc_addr,
+                serves_sandbox_routes: true,
             },
         );
 }
@@ -214,6 +218,7 @@ pub async fn resolve_owner(state: &AppState, id: Uuid) -> Result<Owner, OrchErro
                     host_id: host_id.clone(),
                     boot_session_id,
                     rpc_addr,
+                    serves_sandbox_routes: host.serves_sandbox_routes,
                 })
             })
             .ok_or_else(|| {
@@ -297,6 +302,7 @@ pub async fn place_candidates(state: &AppState, vcpus: u8, mem_mib: u64) -> Vec<
                 host_id: host.host_id,
                 boot_session_id,
                 rpc_addr,
+                serves_sandbox_routes: host.serves_sandbox_routes,
             })
         })
         .collect()
@@ -325,6 +331,7 @@ pub async fn peer_rpc(state: &AppState, host_id: &str) -> Result<Option<PeerTarg
                         host_id: h.host_id,
                         boot_session_id,
                         rpc_addr,
+                        serves_sandbox_routes: h.serves_sandbox_routes,
                     })
                 })
                 .ok_or_else(|| {
@@ -445,6 +452,7 @@ mod tests {
             free_memory_mib: 8_192,
             healthy,
             last_heartbeat,
+            serves_sandbox_routes: true,
         }
     }
 

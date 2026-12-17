@@ -170,6 +170,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Replace a detached disk with the contents of another detached disk
+         * @description Preserves the destination ID and the source. Replaces all destination data.
+         *     Both disks must be available to this tenant on the same provider and host,
+         *     have the same size and have no attachments. A successful response follows
+         *     file and directory sync. After an interrupted request, inspect both disks
+         *     before retrying. A stale expected_revision is refused.
+         */
+        post: operations["rollbackVolume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/vms": {
         parameters: {
             query?: never;
@@ -522,7 +546,7 @@ export interface paths {
         put?: never;
         /**
          * Create PTY session
-         * @description Registers an interactive PTY session for the VM. Tokens are one-time and expire after five minutes. At most 32 pending sessions may exist per VM. PTY routes operate on the VM's owning node only; on a non-owner node they return 409.
+         * @description Registers an interactive PTY session for the VM. Tokens are one-time and expire after five minutes. At most 32 pending sessions may exist per VM. A fleet peer forwards session requests and WebSocket connections to the owning node.
          */
         post: operations["createPtySession"];
         delete?: never;
@@ -758,7 +782,7 @@ export interface paths {
          * Atomically fork a running sandbox
          * @description Takes a bounded live snapshot of the running source, including RAM, device state, and its private disk upper at one fork point, then restores an isolated child with lazy UFFD memory and a new writable disk overlay. In fleet mode, a request received by a healthy non-owner node securely snapshots the source through session-fenced mTLS, localizes and verifies the artifact, requires the configured replica policy, and starts the child on that receiving node. Placement identifiers and host paths are never caller-controlled or returned. The source and child must belong to the authenticated tenant, admin keys included.
          *
-         *     With `count`, one capture of the source starts that many children at once, on the node that runs the source. Either all of them are returned running or none is left behind. Each child inherits the source's egress policy and idle timeout. The capture is deleted once the children run unless `keep_snapshot` is set. A request with `count` or `keep_snapshot` is not idempotent and is not forwarded between nodes.
+         *     With `count`, one capture of the source starts that many children at once, on the node that runs the source. Either all of them are returned running or none is left behind. Each child inherits the source's egress policy and idle timeout. The capture is deleted once the children run unless `keep_snapshot` is set. A request with `count` or `keep_snapshot` is forwarded to the owner and is not idempotent.
          */
         post: operations["forkVm"];
         delete?: never;
@@ -1939,6 +1963,9 @@ export interface components {
             /**
              * @description Mount the volume at this absolute path in the guest once the VM runs (read-only for a
              *     `read_only` attachment). The create fails, and leaves no VM, if the mount fails.
+             *     The exact path / on the first attachment selects a persistent boot disk instead of
+             *     the ephemeral image overlay. Requires read_write, no format, and no image or rootfs_path.
+             *     The disk must already contain a bootable filesystem. Signed-image-only nodes refuse this mode.
              * @example /workspace
              */
             mount_path?: string;
@@ -2019,7 +2046,21 @@ export interface components {
              */
             snapshot_id: string;
         };
+        RollbackVolumeRequest: {
+            /** Format: uuid */
+            source_volume_id: string;
+            /**
+             * Format: uint64
+             * @description Current revision of the destination, from getVolume. A replay with an old revision is refused.
+             */
+            expected_revision: number;
+        };
         CreateVolumeRequest: {
+            /**
+             * Format: uint64
+             * @description Required for a blank volume. Defaults to the source size for copies. Local block volumes are limited to 1 TiB. The NFS limit is set by TARIT_SHARED_BLOCK_MAX_BYTES (1 TiB by default).
+             */
+            size_bytes?: number;
             /**
              * Format: uuid
              * @description Optional client-selected identity for idempotent replay.
@@ -2027,26 +2068,34 @@ export interface components {
             id?: string;
             name: string;
             /**
-             * Format: uint64
-             * @description Local block volumes are limited to 1 TiB. The NFS limit is set by TARIT_SHARED_BLOCK_MAX_BYTES (1 TiB by default).
-             */
-            size_bytes: number;
-            /**
              * @default local_block
              * @enum {string}
              */
             provider: "local_block" | "nfs_v4_1_block";
             /**
              * Format: uuid
-             * @description Start as a copy of this volume of the same tenant and provider, for a provider whose
-             *     `clones` capability is true. `size_bytes` must be the source's size. The source must be
-             *     `available` with no VM attached; for the whole copy it is `copying`, which no VM can attach
-             *     and no request can delete, so the copy is of one instant. Refused with `409` while it is
-             *     attached or being copied. A `local_block` source is copied by the host that holds it;
-             *     another host answers `409`. Retrying with the same `id` is safe: concurrent copies into one
-             *     volume publish one complete copy.
+             * @description Clone a same-tenant volume on the same provider. Fleet requests follow the disk owner. The source must be detached unless source_vm_id identifies its paused VM.
+             *     A supplied size must match. Clone the result again before boot to keep a recovery point.
              */
             source_volume_id?: string;
+            /**
+             * @description With source_volume_id, make a read-only recovery volume. Defaults to false. It can be cloned, read or
+             *     deleted. It cannot be attached for writing or used as a rollback destination.
+             */
+            snapshot?: boolean;
+            /**
+             * @description Initialize a boot disk from an admitted operator image reference or "@default" for the
+             *     configured root filesystem. Mutually exclusive with source_volume_id. If specified,
+             *     size_bytes must match the image. Signed-image-only nodes refuse "@default".
+             */
+            source_image?: string;
+            /**
+             * Format: uuid
+             * @description With source_volume_id, take a disk-only checkpoint of this paused VM's attached volume
+             *     through any fleet node. The VM stays paused. Sync in the guest before pausing for application
+             *     consistency. Repeat for each disk before resuming. The result is an independent volume.
+             */
+            source_vm_id?: string;
         };
         RestoreRequest: {
             /** @description Grow guest-visible RAM to this total within the snapshot reserved maximum. Requires a live hotplug-ready snapshot; shrinking is rejected. */
@@ -2812,6 +2861,67 @@ export interface operations {
             };
         };
     };
+    rollbackVolume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RollbackVolumeRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated destination volume */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description Identical disks, size mismatch or incompatible providers */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Volume absent or belongs to another tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Attachment, stale revision, busy volume or wrong host */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Provider does not support rollback */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     listVms: {
         parameters: {
             query?: {
@@ -3018,7 +3128,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description A checkpoint was asked for a VM that runs on another node, or the VM cannot be checkpointed now */
+            /** @description The VM cannot be checkpointed now or ownership changed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3245,7 +3355,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The VM runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3306,7 +3416,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The VM runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3356,7 +3466,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3425,7 +3535,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3500,7 +3610,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3556,7 +3666,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3628,7 +3738,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3695,7 +3805,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The command has already ended, the VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description The command has already ended, the VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3766,7 +3876,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3850,7 +3960,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3924,7 +4034,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3998,7 +4108,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4072,7 +4182,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4145,7 +4255,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4218,7 +4328,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is not running and could not be woken, or it runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM is not running and could not be woken, or ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4284,7 +4394,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is owned by another node; connect to the owner */
+            /** @description VM ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4357,7 +4467,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is owned by another node; connect to the owner */
+            /** @description VM ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4415,7 +4525,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is owned by another node; connect to the owner */
+            /** @description VM ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4464,7 +4574,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is owned by another node; connect to the owner */
+            /** @description VM ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4534,7 +4644,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description VM is owned by another node; connect to the owner */
+            /** @description VM ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4949,7 +5059,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The VM runs on another node (these requests are not forwarded between nodes) */
+            /** @description VM ownership changed during the request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5003,7 +5113,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The VM is not running, has data volumes attached, or runs on another node */
+            /** @description The VM is not running, has attached volumes, or changed owners */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5080,7 +5190,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Source is not running, the requested child id already exists, or a fork with `count` or `keep_snapshot` reached a node that does not run the source. A source busy with another operation, such as a concurrent fork or snapshot capture, returns code busy; retry after it finishes */
+            /** @description Source is not running, the requested child id already exists, or the source has attached volumes. A source busy with another operation, such as a concurrent fork or snapshot capture, returns code busy; retry after it finishes */
             409: {
                 headers: {
                     [name: string]: unknown;

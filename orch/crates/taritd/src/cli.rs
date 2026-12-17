@@ -202,6 +202,9 @@ pub struct ImageBuildArgs {
     /// Output filesystem size in MiB. This also determines OCI unpack limits.
     #[arg(long, default_value_t = 1024, value_name = "MIB")]
     size: u64,
+    /// Keep systemd as PID 1 and run the guest agent as a service.
+    #[arg(long)]
+    systemd: bool,
     /// Command the image's warm golden VM runs before its snapshot, e.g.
     /// `node -e 0`, so sandboxes start with the runtime already read in.
     #[arg(long, value_name = "COMMAND")]
@@ -686,6 +689,7 @@ fn image_build(args: ImageBuildArgs, json_output: bool) -> Result<()> {
     let image_ref = crate::image::parse_image_ref(&args.name)?;
     let image = crate::image::build_image(crate::image::BuildImageOptions {
         oci_ref: args.oci,
+        systemd: args.systemd,
         size_mib: args.size,
         image_ref,
         vmm_bin: config.vmm_bin,

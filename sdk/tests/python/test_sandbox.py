@@ -125,6 +125,7 @@ def volume_server() -> Server:
     return Server(
         {
             "POST /v1/volumes": json_response(200, disk),
+            f"POST /v1/volumes/{CHILD_A}/rollback": json_response(200, {**disk, "revision": 3}),
             "GET /v1/volumes": json_response(200, [disk]),
             f"GET /v1/volumes/{CHILD_A}": json_response(200, disk),
             f"DELETE /v1/volumes/{CHILD_A}": json_response(409, {"error": "attached"}),
@@ -135,6 +136,27 @@ def volume_server() -> Server:
 
 
 class VolumeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_root_checkpoint_and_revision_guarded_rollback(self) -> None:
+        server = volume_server()
+        with server.client() as client, Volumes(client=client) as disks:
+            root = disks.create("root", source_image="@default")
+            disks.create("saved", source_volume_id=root.id, source_vm_id=VM_ID, snapshot=True)
+            restored = disks.rollback(root.id, source_volume_id=CHILD_B, expected_revision=root.revision)
+            self.assertEqual(restored.revision, 3)
+        seed, checkpoint = server.bodies("POST", "/v1/volumes")
+        self.assertEqual(seed, {"name": "root", "provider": "local_block", "source_image": "@default"})
+        self.assertEqual(checkpoint["source_vm_id"], str(VM_ID))
+        self.assertTrue(checkpoint["snapshot"])
+        self.assertNotIn("size_bytes", checkpoint)
+        async with server.async_client() as client, AsyncVolumes(client=client) as disks:
+            root = await disks.create("root", source_image="@default")
+            restored = await disks.rollback(root.id, source_volume_id=CHILD_B, expected_revision=root.revision)
+            self.assertEqual(restored.revision, 3)
+        self.assertEqual(
+            server.bodies("POST", f"/v1/volumes/{CHILD_A}/rollback"),
+            [{"source_volume_id": str(CHILD_B), "expected_revision": 1}] * 2,
+        )
+
     def test_clone_mount_and_busy_delete(self) -> None:
         server = volume_server()
         with server.client() as client, Volumes(client=client) as disks:

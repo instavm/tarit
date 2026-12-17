@@ -63,9 +63,12 @@ async fn local_vm_with(
             ensure_vm_ancestry_owner(&identity.tenant, &vm)?;
             Ok(vm)
         }
-        Owner::Remote(_) => Err(OrchError::Conflict(format!(
+        Owner::Remote(peer) if !peer.serves_sandbox_routes => Err(OrchError::Conflict(format!(
             "this VM runs on another node, and {what} is not forwarded between nodes yet; \
              send the request to the node that owns it"
+        ))),
+        Owner::Remote(_) => Err(OrchError::Conflict(format!(
+            "VM ownership changed during the {what}, retry the request"
         ))),
     }
 }

@@ -92,8 +92,8 @@ def sync_detailed(
     """Create PTY session
 
      Registers an interactive PTY session for the VM. Tokens are one-time and expire after five minutes.
-    At most 32 pending sessions may exist per VM. PTY routes operate on the VM's owning node only; on a
-    non-owner node they return 409.
+    At most 32 pending sessions may exist per VM. A fleet peer forwards session requests and WebSocket
+    connections to the owning node.
 
     Args:
         id (UUID):
@@ -128,8 +128,8 @@ def sync(
     """Create PTY session
 
      Registers an interactive PTY session for the VM. Tokens are one-time and expire after five minutes.
-    At most 32 pending sessions may exist per VM. PTY routes operate on the VM's owning node only; on a
-    non-owner node they return 409.
+    At most 32 pending sessions may exist per VM. A fleet peer forwards session requests and WebSocket
+    connections to the owning node.
 
     Args:
         id (UUID):
@@ -159,8 +159,8 @@ async def asyncio_detailed(
     """Create PTY session
 
      Registers an interactive PTY session for the VM. Tokens are one-time and expire after five minutes.
-    At most 32 pending sessions may exist per VM. PTY routes operate on the VM's owning node only; on a
-    non-owner node they return 409.
+    At most 32 pending sessions may exist per VM. A fleet peer forwards session requests and WebSocket
+    connections to the owning node.
 
     Args:
         id (UUID):
@@ -193,8 +193,8 @@ async def asyncio(
     """Create PTY session
 
      Registers an interactive PTY session for the VM. Tokens are one-time and expire after five minutes.
-    At most 32 pending sessions may exist per VM. PTY routes operate on the VM's owning node only; on a
-    non-owner node they return 409.
+    At most 32 pending sessions may exist per VM. A fleet peer forwards session requests and WebSocket
+    connections to the owning node.
 
     Args:
         id (UUID):
