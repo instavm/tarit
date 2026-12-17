@@ -462,7 +462,10 @@ fn disk_file(state: &AppState, row: &VolumeRecord) -> PathBuf {
 
 /// `row` as a later disk with the same id is recorded: its own incarnation.
 fn incarnation(row: VolumeRecord) -> VolumeRecord {
-    row
+    VolumeRecord {
+        backing_key: Some(Uuid::new_v4()),
+        ..row
+    }
 }
 
 /// Record `row` in the authoritative store and, on a fleet worker, the
@@ -629,7 +632,6 @@ fn creates_start_from_their_own_contents(state: AppState, runtime: &tokio::runti
 }
 
 #[test]
-#[ignore = "fails until a new disk never starts from an existing file"]
 fn creates_start_from_their_own_contents_on_both_stores() {
     on_both_stores(creates_start_from_their_own_contents);
 }
@@ -803,7 +805,6 @@ fn copy_past_its_check_into_a_replaced_disk(state: AppState, runtime: &tokio::ru
 }
 
 #[test]
-#[ignore = "fails until a new disk never starts from an existing file"]
 fn a_copy_past_its_check_leaves_a_replaced_disk_alone() {
     on_both_stores(copy_past_its_check_into_a_replaced_disk);
 }
@@ -845,13 +846,11 @@ fn delayed_blank_into_a_replaced_disk(
 }
 
 #[test]
-#[ignore = "fails until a new disk never starts from an existing file"]
 fn a_delayed_blank_create_leaves_a_replaced_disk_alone() {
     on_both_stores(|state, runtime| delayed_blank_into_a_replaced_disk(state, runtime, false));
 }
 
 #[test]
-#[ignore = "fails until a new disk never starts from an existing file"]
 fn a_delayed_blank_failure_leaves_a_replaced_disk_alone() {
     on_both_stores(|state, runtime| delayed_blank_into_a_replaced_disk(state, runtime, true));
 }
@@ -1019,7 +1018,6 @@ fn delete_finishing_after_its_disk_was_replaced(
 }
 
 #[test]
-#[ignore = "fails until a delete removes only the records of the disk it claimed"]
 fn a_delete_leaves_a_replaced_disk_to_its_own_delete() {
     on_both_stores(delete_finishing_after_its_disk_was_replaced);
 }
@@ -1161,6 +1159,7 @@ fn legacy_disks_keep_working_on_both_stores() {
 /// and create it again, which then works; a busy one stays busy.
 fn unfinished_legacy_disks_are_refused(state: AppState, runtime: &tokio::runtime::Runtime) {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let disk = legacy_disk(&state, runtime, b"whatever v0.2.0 left in the file");
     let unfinished = VolumeRecord {
         id: Uuid::new_v4(),
@@ -1173,6 +1172,7 @@ fn unfinished_legacy_disks_are_refused(state: AppState, runtime: &tokio::runtime
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(volume_backing(&state, unfinished.id))
         .unwrap();
     file.set_len(unfinished.size_bytes).unwrap();
@@ -1245,7 +1245,6 @@ fn unfinished_legacy_disks_are_refused(state: AppState, runtime: &tokio::runtime
 }
 
 #[test]
-#[ignore = "fails until a disk v0.2.0 left unfinished is refused"]
 fn unfinished_legacy_disks_are_refused_on_both_stores() {
     on_both_stores(unfinished_legacy_disks_are_refused);
 }

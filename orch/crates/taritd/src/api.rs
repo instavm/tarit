@@ -2254,7 +2254,9 @@ pub(crate) async fn create_volume(
         created_at: now,
         updated_at: now,
         init_fingerprint,
-        backing_key: None,
+        // A new disk never starts from an existing file: its storage has a
+        // name no earlier disk had.
+        backing_key: Some(Uuid::new_v4()),
     };
     // Only a missing row means the volume is new; a store that cannot be
     // read must not turn into "absent".
@@ -2417,11 +2419,20 @@ pub(crate) async fn create_volume(
     ops::wait_lifecycle_pause(&state, LifecyclePause::VolumeInit).await;
     // The disk this request recorded or joined, never one read later.
     let target = crate::volume_provider::backing_name(&persisted);
+    // A disk an earlier release left unfinished has no storage of its own
+    // to finish; it is marked failed below and its storage is not touched.
+    let legacy_unfinished = !replay && target.key.is_none();
     let provider_result = tokio::task::spawn_blocking(move || {
         // A retry must never replace a missing published disk with blank
         // storage, or seed it again from a potentially changed source.
         if replay {
             return provider.backing_metadata(target, size_bytes).map(|_| ());
+        }
+        if legacy_unfinished {
+            return Err(VolumeError::Unsupported(format!(
+                "volume {id} was left unfinished by an earlier release; \
+                 delete it and create it again"
+            )));
         }
         match source_name {
             Some(source) if checkpoint_gate.is_some() => {
@@ -2556,6 +2567,9 @@ pub(crate) async fn create_volume(
                     tracing::error!(volume_id = %id, %transition_error,
                         "failed to persist volume provider error");
                 }
+            }
+            if legacy_unfinished {
+                return Err(OrchError::Conflict(safe_error).into());
             }
             return Err(volume_provider_error(id, error).into());
         }
@@ -2854,9 +2868,14 @@ pub(crate) async fn delete_volume_local(
         ))
         .into());
     }
+    // A disk an earlier release left creating has no request finishing it.
+    let abandoned = current.status == VolumeStatus::Creating && current.backing_key.is_none();
     let deleting = match current.status {
         VolumeStatus::Deleting => current,
-        VolumeStatus::Available | VolumeStatus::Error => {
+        VolumeStatus::Creating if !abandoned => {
+            return Err(OrchError::Conflict(format!("volume {id} is creating")).into())
+        }
+        VolumeStatus::Available | VolumeStatus::Error | VolumeStatus::Creating => {
             if let Some(fleet) = &state.fleet {
                 fleet
                     .begin_volume_delete(
@@ -2884,9 +2903,6 @@ pub(crate) async fn delete_volume_local(
                     )
                     .map_err(store_err)?
             }
-        }
-        VolumeStatus::Creating => {
-            return Err(OrchError::Conflict(format!("volume {id} is creating")).into())
         }
         VolumeStatus::Copying => {
             return Err(OrchError::Conflict(format!(
@@ -9087,8 +9103,15 @@ pub(crate) mod tests {
         )).status()
         };
         assert_eq!(create(), StatusCode::CREATED);
+        let key = state
+            .store
+            .lock()
+            .unwrap()
+            .get_volume("tenant-a", id)
+            .unwrap()
+            .backing_key;
         runtime
-            .block_on(reserve_copy_source(&state, "tenant-a", id, None))
+            .block_on(reserve_copy_source(&state, "tenant-a", id, key))
             .unwrap();
         assert_eq!(create(), StatusCode::CONFLICT);
         let read = || {
@@ -9098,14 +9121,10 @@ pub(crate) mod tests {
         };
         assert_eq!(read().status, VolumeStatus::Copying);
         runtime
-            .block_on(release_copy_source(&state, "tenant-a", id, None))
+            .block_on(release_copy_source(&state, "tenant-a", id, key))
             .unwrap();
         let before = read();
-        let path = state
-            .config
-            .images_dir
-            .join("volumes")
-            .join(format!("{id}.block"));
+        let path = volume_backing(&state, id);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(create(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!path.exists());
@@ -9168,7 +9187,7 @@ pub(crate) mod tests {
             mode: tarit_types::VolumeAttachmentMode::ReadWrite,
             volume_generation: read(target).generation,
             created_at: Timestamp::now(),
-            backing_key: None,
+            backing_key: read(target).backing_key,
         };
         let mut granted = Vec::new();
         for _ in 0..2 {
@@ -9187,11 +9206,7 @@ pub(crate) mod tests {
                 .unwrap();
             granted.push(read(target).revision);
         }
-        let path = state
-            .config
-            .images_dir
-            .join("volumes")
-            .join(format!("{target}.block"));
+        let path = volume_backing(&state, target);
         let written = b"written by the VM after the revision was read";
         {
             use std::io::{Seek, Write};
@@ -9602,11 +9617,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(foreign_delete.status(), StatusCode::NOT_FOUND);
 
-        let private_path = state
-            .config
-            .images_dir
-            .join("volumes")
-            .join(format!("{id}.block"));
+        let private_path = volume_backing(&state, id);
         assert!(private_path.is_file());
         let deleted = runtime.block_on(request_json(
             app.clone(),
@@ -9717,12 +9728,21 @@ pub(crate) mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
+    /// The keyed file holding disk `id`'s storage; without one, the name a
+    /// disk recorded before backing keys has.
     fn volume_backing(state: &AppState, id: Uuid) -> PathBuf {
-        state
-            .config
-            .images_dir
-            .join("volumes")
-            .join(format!("{id}.block"))
+        let dir = state.config.images_dir.join("volumes");
+        let prefix = format!("{id}.");
+        std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .find(|name| {
+                name.strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".block"))
+                    .is_some_and(|key| Uuid::parse_str(key).is_ok())
+            })
+            .map_or_else(|| dir.join(format!("{id}.block")), |name| dir.join(name))
     }
 
     fn mark_backing(state: &AppState, id: Uuid, marker: &[u8]) {
@@ -10312,7 +10332,13 @@ pub(crate) mod tests {
             mode: tarit_types::VolumeAttachmentMode::ReadWrite,
             volume_generation: 1,
             created_at: Timestamp::now(),
-            backing_key: None,
+            backing_key: state
+                .store
+                .lock()
+                .unwrap()
+                .get_volume("tenant-a", source)
+                .unwrap()
+                .backing_key,
         };
         if let Some(fleet) = &state.fleet {
             let _leftovers = FleetLeftovers {
@@ -10508,6 +10534,7 @@ pub(crate) mod tests {
             status: VolumeStatus::Creating,
             revision: 1,
             init_fingerprint: Some(format!("v1;kind=volume;source={first};vm=;snapshot=0")),
+            backing_key: Some(Uuid::new_v4()),
             ..template
         };
         if let Some(fleet) = &state.fleet {
@@ -10640,6 +10667,7 @@ pub(crate) mod tests {
             status: VolumeStatus::Creating,
             revision: 1,
             init_fingerprint: Some(format!("v1;kind=volume;source={source};vm=;snapshot=0")),
+            backing_key: Some(Uuid::new_v4()),
             ..template
         };
         runtime.block_on(fleet.insert_volume(&disk)).unwrap();
@@ -10658,18 +10686,23 @@ pub(crate) mod tests {
         // goes away, so giving the source back fails.
         let transition = |id, from: VolumeStatus, revision, to| {
             runtime
-                .block_on(fleet.transition_volume(
-                    "tenant-a",
-                    id,
-                    VolumeTransition {
-                        expected_status: from,
-                        expected_revision: revision,
-                        status: to,
-                        last_error: None,
-                        updated_at: Timestamp::now(),
-                        expected_backing_key: None,
-                    },
-                ))
+                .block_on(
+                    fleet.transition_volume(
+                        "tenant-a",
+                        id,
+                        VolumeTransition {
+                            expected_status: from,
+                            expected_revision: revision,
+                            status: to,
+                            last_error: None,
+                            updated_at: Timestamp::now(),
+                            expected_backing_key: runtime
+                                .block_on(fleet.get_volume("tenant-a", id))
+                                .unwrap()
+                                .backing_key,
+                        },
+                    ),
+                )
                 .unwrap()
         };
         transition(id, VolumeStatus::Creating, 1, VolumeStatus::Error);
@@ -10684,7 +10717,12 @@ pub(crate) mod tests {
             VolumeStatus::Deleting,
         );
         runtime
-            .block_on(fleet.delete_volume_metadata("tenant-a", source, deleting.revision, None))
+            .block_on(fleet.delete_volume_metadata(
+                "tenant-a",
+                source,
+                deleting.revision,
+                deleting.backing_key,
+            ))
             .unwrap();
         pause.release.notify_one();
         let answer = runtime.block_on(waiting).unwrap();
