@@ -278,7 +278,7 @@ jobs:
     # the tag it checks out must name a commit already on main.
     if: github.ref == 'refs/heads/main' && inputs.soak_tag != ''
     runs-on: [self-hosted, linux, x64, kvm, tarit-kvm-ephemeral]
-    timeout-minutes: 420
+    timeout-minutes: 480
     steps:
       - name: Validate release tag
         env:
@@ -492,6 +492,90 @@ jobs:
             2>&1 | tee soak-logs/lifecycle-soak.log
           grep -q '^CONTINUOUS_SOAK_COMPLETE epochs=' soak-logs/lifecycle-soak.log
 
+      # The fleet chaos test runs last: it refuses to start while any Tarit
+      # TAP device, taritd_nat nft table, taritd or VMM process is present, so
+      # leftovers from an earlier gate are reported here as not runnable. It
+      # gets a fresh empty database on the local PostgreSQL; without its
+      # Docker-managed PostgreSQL the script skips its three PostgreSQL-outage
+      # scenarios (pg_stop, pg_blackhole, pg_partition) and logs each skip.
+      - name: Prepare the fleet chaos test
+        id: chaos_prereq
+        run: |
+          set -uo pipefail
+          chaos=yes; reason=""
+          if [ ! -f orch/tests/fleet_chaos.py ]; then
+            chaos=no; reason="orch/tests/fleet_chaos.py is not in this tag"
+          fi
+          if [ "$chaos" = yes ]; then
+            for tool in python3 psql createdb skopeo umoci; do
+              command -v "$tool" >/dev/null || { chaos=no; reason="missing $tool"; break; }
+            done
+          fi
+          if [ "$chaos" = yes ]; then
+            sudo systemctl start postgresql
+            if ! sudo -u postgres psql -qAtc 'select 1' >/dev/null; then
+              chaos=no; reason="local PostgreSQL did not start"
+            fi
+          fi
+          if [ "$chaos" = yes ]; then
+            leftovers=""
+            taps=$(ip -o link show | awk -F': ' '$2 ~ /^insta/ {sub(/@.*/, "", $2); print $2}' | head -5 | tr '\n' ' ')
+            [ -z "$taps" ] || leftovers="TAP devices $taps"
+            if sudo nft list table ip taritd_nat >/dev/null 2>&1; then
+              leftovers="$leftovers nft table ip taritd_nat"
+            fi
+            procs=$(ps -eo pid=,args= | awk '{n = $2; sub(/.*\//, "", n)} n == "taritd" || (n == "vmm" && $3 == "serve") {print $1 " " n}' | head -5 | tr '\n' ' ')
+            [ -z "$procs" ] || leftovers="$leftovers processes $procs"
+            if [ -n "$leftovers" ]; then
+              chaos=no; reason="an earlier gate left Tarit state on the host:$leftovers"
+            fi
+          fi
+          if [ "$chaos" = yes ]; then
+            suffix=$(openssl rand -hex 6)
+            password=$(openssl rand -hex 24)
+            echo "::add-mask::$password"
+            role="tarit_chaos_role_$suffix"
+            db="tarit_chaos_$suffix"
+            if sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -qAtc \
+                "create role $role login password '$password'" >/dev/null &&
+                sudo -u postgres createdb -O "$role" "$db"; then
+              umask 077
+              printf 'postgresql://%s:%s@127.0.0.1:5432/%s?sslmode=disable' "$role" "$password" "$db" \
+                > "$RUNNER_TEMP/fleet-chaos-database-url"
+            else
+              chaos=no; reason="could not create an empty PostgreSQL database"
+            fi
+          fi
+          {
+            echo "chaos=$chaos"
+            echo "chaos_reason=$reason"
+          } >> "$GITHUB_OUTPUT"
+          echo "Fleet chaos test runnable: $chaos ${reason}"
+          exit 0
+
+      - name: Fleet chaos test (fleet_chaos.py, three nodes on this host)
+        id: chaos
+        if: steps.chaos_prereq.outputs.chaos == 'yes'
+        continue-on-error: true
+        env:
+          TARITD_BIN: ${{ github.workspace }}/orch/target/release/taritd
+          VMM_BIN: ${{ github.workspace }}/vmm/target/release/vmm
+          AGENT: ${{ github.workspace }}/vmm/guest/agent/vmm-agent
+          CHAOS_WORK_DIR: /mnt/reflink/tarit-fleet-chaos-${{ github.run_id }}-${{ github.run_attempt }}
+        # SIGINT on timeout lets the script's teardown stop its nodes and VMMs
+        # and write results.json; SIGKILL follows five minutes later.
+        run: |
+          set -o pipefail
+          mkdir -p soak-logs/fleet-chaos
+          sudo -E env "PATH=$PATH" timeout -s INT -k 300 3600 python3 orch/tests/fleet_chaos.py \
+            --taritd "$TARITD_BIN" --vmm "$VMM_BIN" \
+            --kernel /tmp/vmlinux.microvm --rootfs /tmp/vsock-rootfs.ext4 \
+            --vmm-agent "$AGENT" --oci-image ubuntu:24.04 \
+            --database-url "$(cat "$RUNNER_TEMP/fleet-chaos-database-url")" \
+            --work-dir "$CHAOS_WORK_DIR" --out-dir soak-logs/fleet-chaos \
+            2>&1 | tee soak-logs/fleet-chaos.log
+          grep -Eq 'SUMMARY: [1-9][0-9]* passed, 0 failed$' soak-logs/fleet-chaos.log
+
       - name: Collect soak logs
         if: always()
         continue-on-error: true
@@ -517,10 +601,13 @@ jobs:
           VOLUME_NFS: ${{ steps.volume_nfs.outcome }}
           PEER: ${{ steps.peer.outcome }}
           LIFECYCLE: ${{ steps.lifecycle.outcome }}
+          CHAOS: ${{ steps.chaos.outcome }}
           NFS_RUNNABLE: ${{ steps.prereq.outputs.nfs }}
           NFS_REASON: ${{ steps.prereq.outputs.nfs_reason }}
           PEER_RUNNABLE: ${{ steps.prereq.outputs.peer }}
           PEER_REASON: ${{ steps.prereq.outputs.peer_reason }}
+          CHAOS_RUNNABLE: ${{ steps.chaos_prereq.outputs.chaos }}
+          CHAOS_REASON: ${{ steps.chaos_prereq.outputs.chaos_reason }}
         run: |
           set -uo pipefail
           failed=0
@@ -543,4 +630,11 @@ jobs:
           report "persistent volume gate, nfs_v4_1_block" "$VOLUME_NFS" "$NFS_RUNNABLE" "$NFS_REASON"
           report "peer artifact replication gate" "$PEER" "$PEER_RUNNABLE" "$PEER_REASON"
           report "lifecycle soak" "$LIFECYCLE" yes ""
+          report "fleet chaos test" "$CHAOS" "$CHAOS_RUNNABLE" "$CHAOS_REASON"
+          # Scenarios the chaos test skipped (without Docker: the three
+          # PostgreSQL-outage scenarios) are listed, not counted as passes.
+          if [ -f soak-logs/fleet-chaos.log ]; then
+            grep -E '^\[ *[0-9.]+\] skip ' soak-logs/fleet-chaos.log | sed -E 's/^\[[^]]*\] skip /  - fleet chaos test skipped /' |
+              tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           exit "$failed"

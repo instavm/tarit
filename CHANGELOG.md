@@ -17,7 +17,8 @@ versions may contain breaking changes.
   `Release soak` workflow is removed. The KVM runner admits only the KVM
   workflow, so the separate workflow could never get a runner. The soak checks
   out the tag, refuses a tag whose commit is not on `main`, and is never
-  cancelled by a later push.
+  cancelled by a later push. It now also runs the fleet chaos test
+  (`orch/tests/fleet_chaos.py`) minus its three PostgreSQL-outage scenarios.
 
 ## [0.2.1] - 2026-12-17
 
