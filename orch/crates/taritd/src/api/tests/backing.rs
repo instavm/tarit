@@ -602,10 +602,10 @@ fn creates_start_from_their_own_contents(state: AppState, runtime: &tokio::runti
         b"tenant-b's own source bytes",
     );
     let cases: [(serde_json::Value, &[u8]); 3] = [
-        (serde_json::json!({"size_bytes": size}), &[0; 38]),
+        (serde_json::json!({ "size_bytes": size }), &[0; 38]),
         (serde_json::json!({"source_image": "@default"}), &[0; 38]),
         (
-            serde_json::json!({"source_volume_id": source}),
+            serde_json::json!({ "source_volume_id": source }),
             b"tenant-b's own source bytes",
         ),
     ];
@@ -1299,4 +1299,157 @@ fn rollback_answering_after_its_disk_was_replaced(
 #[test]
 fn a_rollback_never_answers_with_a_replaced_disk() {
     on_both_stores(rollback_answering_after_its_disk_was_replaced);
+}
+
+/// Two identical clones of one source into one new disk, where the second
+/// joins the disk after the first has given back its source and before the
+/// first publishes it. `publish_first` lets the first publish before the
+/// second checks the disk; otherwise the second publishes first. Both
+/// callers are told the disk exists, and it ends `available`.
+fn identical_clones_around_a_publish(
+    state: AppState,
+    runtime: &tokio::runtime::Runtime,
+    publish_first: bool,
+) {
+    let source = new_disk(&state, runtime, "tenant-a-key", b"the clone source");
+    let id = Uuid::new_v4();
+    let clone = serde_json::json!({"id": id, "name": format!("clone-{}", id.simple()), "source_volume_id": source});
+    let published = ops::pause_lifecycle(&state, LifecyclePause::VolumePublish);
+    let first = spawn_request(&state, runtime, "POST", "/v1/volumes".into(), clone.clone());
+    runtime.block_on(published.entered.notified());
+    state
+        .lifecycle_pauses
+        .lock()
+        .unwrap()
+        .remove(&LifecyclePause::VolumePublish);
+    let second = if publish_first {
+        let checked = ops::pause_lifecycle(&state, LifecyclePause::VolumeCopyCheck);
+        let second = spawn_request(&state, runtime, "POST", "/v1/volumes".into(), clone);
+        runtime.block_on(checked.entered.notified());
+        state
+            .lifecycle_pauses
+            .lock()
+            .unwrap()
+            .remove(&LifecyclePause::VolumeCopyCheck);
+        published.release.notify_one();
+        let first = runtime.block_on(first).unwrap();
+        checked.release.notify_one();
+        let second = runtime.block_on(second).unwrap();
+        assert_eq!(first.0, StatusCode::CREATED, "{}", first.1);
+        second
+    } else {
+        let second = runtime.block_on(spawn_request(
+            &state,
+            runtime,
+            "POST",
+            "/v1/volumes".into(),
+            clone,
+        ));
+        published.release.notify_one();
+        let first = runtime.block_on(first).unwrap();
+        assert_eq!(first.0, StatusCode::CREATED, "{}", first.1);
+        second.unwrap()
+    };
+    assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+    let row = row_of(&state, runtime, id).unwrap();
+    assert_eq!(row.status, VolumeStatus::Available);
+    assert_eq!(
+        row_of(&state, runtime, source).map(|row| row.status),
+        Some(VolumeStatus::Available)
+    );
+    assert!(std::fs::read(disk_file(&state, &row))
+        .unwrap()
+        .starts_with(b"the clone source"));
+}
+
+#[test]
+fn an_identical_clone_publishing_second_is_told_the_disk_exists() {
+    on_both_stores(|state, runtime| identical_clones_around_a_publish(state, runtime, false));
+}
+
+#[test]
+fn an_identical_clone_checking_after_the_publish_is_told_the_disk_exists() {
+    on_both_stores(|state, runtime| identical_clones_around_a_publish(state, runtime, true));
+}
+
+/// Two identical fleet clones of one source into one new disk, where the
+/// second arrives after the first published the disk and before the first
+/// publishes the node's copy of the record. `first_publishes_local_first`
+/// picks which of the two publishes the node's copy. Both callers are told
+/// the disk exists, and both records end `available`.
+fn identical_fleet_clones_around_the_local_publish(first_publishes_local_first: bool) {
+    let runtime = test_runtime();
+    let _guard = API_POSTGRES_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(state) = fleet_test_state(&runtime) else {
+        return;
+    };
+    let source = new_disk(&state, &runtime, "tenant-a-key", b"the clone source");
+    let id = Uuid::new_v4();
+    let clone = serde_json::json!({"id": id, "name": format!("clone-{}", id.simple()), "source_volume_id": source});
+    let first_pause = ops::pause_lifecycle(&state, LifecyclePause::VolumePublishLocal);
+    let first = spawn_request(
+        &state,
+        &runtime,
+        "POST",
+        "/v1/volumes".into(),
+        clone.clone(),
+    );
+    runtime.block_on(first_pause.entered.notified());
+    let (first, second) = if first_publishes_local_first {
+        // The second waits at the same step, after the first published.
+        let second_pause = ops::pause_lifecycle(&state, LifecyclePause::VolumePublishLocal);
+        let second = spawn_request(&state, &runtime, "POST", "/v1/volumes".into(), clone);
+        runtime.block_on(second_pause.entered.notified());
+        state
+            .lifecycle_pauses
+            .lock()
+            .unwrap()
+            .remove(&LifecyclePause::VolumePublishLocal);
+        first_pause.release.notify_one();
+        let first = runtime.block_on(first).unwrap();
+        second_pause.release.notify_one();
+        (first, runtime.block_on(second).unwrap())
+    } else {
+        state
+            .lifecycle_pauses
+            .lock()
+            .unwrap()
+            .remove(&LifecyclePause::VolumePublishLocal);
+        let second = runtime
+            .block_on(spawn_request(
+                &state,
+                &runtime,
+                "POST",
+                "/v1/volumes".into(),
+                clone,
+            ))
+            .unwrap();
+        first_pause.release.notify_one();
+        (runtime.block_on(first).unwrap(), second)
+    };
+    assert_eq!(first.0, StatusCode::CREATED, "{}", first.1);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+    assert_eq!(
+        row_of(&state, &runtime, id).unwrap().status,
+        VolumeStatus::Available
+    );
+    let local = state
+        .store
+        .lock()
+        .unwrap()
+        .get_volume("tenant-a", id)
+        .unwrap();
+    assert_eq!(local.status, VolumeStatus::Available);
+}
+
+#[test]
+fn an_identical_fleet_clone_publishing_the_node_record_second_is_told_the_disk_exists() {
+    identical_fleet_clones_around_the_local_publish(false);
+}
+
+#[test]
+fn an_identical_fleet_clone_publishing_the_node_record_first_is_told_the_disk_exists() {
+    identical_fleet_clones_around_the_local_publish(true);
 }
