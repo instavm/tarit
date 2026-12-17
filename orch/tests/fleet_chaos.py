@@ -34,6 +34,7 @@ transport security. Guest memory is bounded by --nodes x --vms-per-node x
 of the host's available memory.
 """
 import argparse
+import concurrent.futures
 import fcntl
 import json
 import os
@@ -495,6 +496,8 @@ class Fleet:
             # The image is registered on the first node only.
             vm = self.create_vm(0, image=IMAGE_NAME, marker=False, track=False)
             if vm:
+                status, _, _ = self.req(0, "PUT", f"/v1/vms/{vm}/env", {"env": {"FLEET_TEST": "kept"}})
+                self.check(sc, "set the running VM's environment before the outage", status == 200, status)
                 serving[vm] = 0
         else:
             self.log(f"{sc}: without --oci-image no VM has the guest agent /v1/vms/{{id}}/exec needs; "
@@ -503,10 +506,11 @@ class Fleet:
         self.pg_down(how)
         time.sleep(3)
         sample = list(self.vms.items())[: self.n]
-        local = {v[:8]: self.vm_exec(o, v, timeout=30) for v, o in serving.items()}
+        local = {v[:8]: self.vm_exec(o, v, 'test "$FLEET_TEST" = kept', timeout=30)
+                 for v, o in serving.items()}
         if self.a.oci_image:
             # A node that runs a VM's VMM owns it: running VMs never change owner.
-            self.check(sc, "the owner node still runs commands in its running VMs",
+            self.check(sc, "the owner still runs commands with the VM's environment",
                        serving and all(r[0] for r in local.values()),
                        {k: (r[1], round(r[3], 1)) for k, r in local.items()})
         # /v1/execute writes a fleet-wide record after running the command, so
@@ -524,6 +528,15 @@ class Fleet:
                        status == 503 and not self.vmm_pids(vm=parked), f"{status} in {round(dt, 1)}s")
         slow = {k: round(t, 1) for k, t in timed.items() if t > 10}
         self.check(sc, "requests fail fast instead of hanging", not slow, slow or "")
+        # Exercise concurrent reads while the pool still has connections to
+        # the paused server. An unknown execution must also go to the store.
+        paths = ["vms", "volumes", "cluster", "usage", "audit", "branches", "shares", "snapshots",
+                 "executions/ade423cc-50ef-4871-929b-68211a02a235"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(paths)) as pool:
+            reads = pool.map(lambda path: self.req(0, "GET", f"/v1/{path}", timeout=8), paths)
+            failed = {path: (status, round(dt, 1)) for path, (status, _, dt) in zip(paths, reads)
+                      if status != 503 or dt > 7}
+        self.check(sc, "fleet reads return 503 within seven seconds", not failed, failed or "")
         time.sleep(max(0, secs - (time.monotonic() - start)))
         back = time.monotonic()
         self.pg_up(how)

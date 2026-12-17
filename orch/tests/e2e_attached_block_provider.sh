@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Linux/c8i qualification for stable-identity attached cloud/raw block plumbing.
+# Build the tarit-volume test executable as a regular user with
+# cargo test --locked -p tarit-volume --lib --no-run, then pass its path
+# in TARIT_VOLUME_TEST_BINARY when running this loop-device test as root.
 set -Eeuo pipefail
 umask 077
 
-ROOT="${ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
+TEST_BINARY="${TARIT_VOLUME_TEST_BINARY:?set TARIT_VOLUME_TEST_BINARY to the tarit-volume test executable}"
+test -x "$TEST_BINARY" || { echo "FAIL: missing $TEST_BINARY" >&2; exit 1; }
 SCRATCH_ROOT="${TARIT_ATTACHED_BLOCK_SCRATCH_ROOT:-${TMPDIR:-/tmp}}"
-for command in cargo losetup truncate; do
+for command in losetup truncate; do
   command -v "$command" >/dev/null || { echo "FAIL: missing $command" >&2; exit 1; }
 done
 [ "$(id -u)" -eq 0 ] || { echo "FAIL: attached-block gate must run as root" >&2; exit 1; }
 [ -c /dev/loop-control ] || { echo "FAIL: loop-control unavailable" >&2; exit 1; }
 
 DIR=$(mktemp -d "$SCRATCH_ROOT/tarit-attached-block.XXXXXX")
-TARGET="$DIR/target"
 BACKING="$DIR/cloud-device.raw"
 LOOP=""
 
@@ -33,10 +35,9 @@ truncate -s 67108864 "$BACKING"
 LOOP=$(losetup --find --show "$BACKING")
 test -b "$LOOP"
 
-CARGO_TARGET_DIR="$TARGET" \
 TARIT_TEST_ATTACHED_BLOCK_DEVICE="$LOOP" \
 TARIT_TEST_ATTACHED_BLOCK_SIZE=67108864 \
-cargo test --manifest-path "$ROOT/orch/Cargo.toml" -p tarit-volume
+"$TEST_BINARY" --test-threads=1
 
 proof=$(dd if="$LOOP" bs=1 skip=4096 count=20 status=none)
 [ "$proof" = "tarit-attached-block" ] || {

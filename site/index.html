@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tarit</title>
+<title>Tarit · Linux microVMs for sandboxed workloads</title>
 <meta name="description" content="Tarit is an open source microVM platform by InstaVM, built for AI agent sandboxes and reinforcement learning environments.">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -24,97 +24,59 @@
 
 <h1>Tarit</h1>
 
-<p class="lead">Tarit is an open source microVM platform by
-<a href="https://instavm.io">InstaVM</a>. It runs untrusted code in KVM microVMs
-and was built for AI agent sandboxes and reinforcement learning environments:
-many short-lived VMs that run commands, checkpoint, restore and fork.</p>
+<p class="lead">Tarit runs each sandbox in a Linux microVM with its own kernel.
+Run commands, edit files and save the state of a running program. You can
+return to that state or fork independent VMs from it.</p>
 
-<p>Each sandbox is a VM with its own Linux kernel. Tarit has two programs:</p>
+<h2 id="does">Choose an interface</h2>
 <ul>
-  <li><a href="vmm.html"><code>vmm</code></a> runs one VM per process. Use it on its own or under your own control plane.</li>
-  <li><a href="taritd.html"><code>taritd</code></a> runs many VMs on one host or a fleet, behind an HTTP API with <a href="sdk.html">Python and TypeScript SDKs</a>.</li>
+  <li>Use the <a href="sdk.html">Python or TypeScript SDK</a> to run a task in a sandbox.</li>
+  <li>Run <a href="taritd.html"><code>taritd</code></a> to manage VMs, persistent disks,
+  tenant quotas and networking through an HTTP API on one host or across a fleet.</li>
+  <li>Use <a href="vmm.html"><code>vmm</code></a> directly to control one VM over a Unix socket.</li>
 </ul>
 
-<h2 id="does">What it does</h2>
-<p>Tarit boots a VM from a kernel and a root disk, and runs commands in it through
-a guest agent over vsock. You can also open a PTY or an SSH session, or share a
-port over HTTP. Any OCI, Docker or Podman image can be the root disk.</p>
-<p>It can snapshot a running VM, including its disks, and restore that snapshot
-as many times as you like. Each copy gets its own disk overlay, random state,
-boot ID and network address. taritd uses this to keep warm pools of ready VMs,
-fork a running VM in one call, and hibernate a VM to disk and resume it later.</p>
-<p>Each VMM thread runs under its own seccomp filter. An optional jail adds a
-chroot, namespaces and a cgroup per VM. Outbound traffic is blocked unless the
-VM's policy allows it.</p>
+<h2 id="how">Run a sandbox</h2>
+<p>You need x86_64 Linux with access to <code>/dev/kvm</code>. Follow
+<a href="taritd.html#run">Run one node</a> to build Tarit and start the server.
+In a shell with the same API key, install the <a href="sdk.html#python">Python SDK</a>
+and run this example.</p>
+<pre><code>from tarit_sdk.sandbox import Sandbox
 
-<h2 id="uses">What to use it for</h2>
+with Sandbox.create(memory_mib=256, vcpus=1) as vm:
+    vm.files.write("/work/note", "hello", parents=True)
+    print(vm.run("cat /work/note", check=True).stdout)
+    with vm.fork() as child:
+        child.files.write("/work/note", "changed")
+    assert vm.files.read_text("/work/note") == "hello"</code></pre>
+<p>The fork starts with the parent’s files and running processes. The child’s
+write stays in the child. Each VM is deleted when its block ends.</p>
+
+<h2 id="uses">Which state should survive?</h2>
 <dl>
-  <dt>Agent sandboxes</dt>
-  <dd>One VM per agent session. The agent runs commands and edits files; you
-  checkpoint before risky steps, fork to try several approaches at once, and
-  hibernate the VM between turns.</dd>
-  <dt>Reinforcement learning environments</dt>
-  <dd>Build an environment once, snapshot it, and start every episode from that
-  snapshot. Fork a running environment to branch rollouts from one state. An
-  incremental checkpoint pauses the guest only for memory that changed since the
-  last one.</dd>
-  <dt>Code execution services</dt>
-  <dd>Take a VM from a warm pool, run the code, delete the VM.</dd>
+  <dt>Pause work between sessions</dt>
+  <dd>Hibernate the VM to release CPU and memory. Running a command or reading
+  a file wakes it. A client disconnect alone does not delete the VM.</dd>
+  <dt>Repeat a task from the same starting point</dt>
+  <dd>Save a checkpoint before editing files or starting a training episode.
+  Restore it into a new VM, or roll back the original on a single node without attached data volumes.</dd>
+  <dt>Keep files after deleting a VM</dt>
+  <dd>Mount a <a href="sdk.html#volumes">persistent volume</a> in the guest.
+  Delete the VM to detach it, then mount the disk in another VM.</dd>
 </dl>
 
-<h2 id="how">How to use it</h2>
-<p>You need x86_64 Linux with <code>/dev/kvm</code>.</p>
-<pre><code>git clone https://github.com/instavm/tarit &amp;&amp; cd tarit
-make build                     # as your own user
-sudo make install
-sudo make guest                # pinned kernel and an Ubuntu root disk</code></pre>
+<h2 id="why">What a snapshot contains</h2>
+<p>A full snapshot records memory and device state. The VMM command line also
+captures writable disks by default. A diff needs its chain back to the full
+snapshot. An incremental full snapshot can reuse unchanged pages from an earlier
+capture and still restore independently. See the
+<a href="vmm.html#snapshots">disk and restore requirements</a> before moving or
+deleting an image.</p>
 
-<p>One VM with <code>vmm</code>:</p>
-<pre><code>sudo vmm serve --socket /tmp/vm.sock &amp;
-vm() { sudo vmm --socket /tmp/vm.sock "$@"; }
-
-vm create --kernel guest-assets/vmlinux --rootfs guest-assets/rootfs.ext4
-until vm exec true --timeout 1000 &gt;/dev/null 2&gt;&amp;1; do sleep 0.1; done
-vm exec "uname -a"
-vm snapshot                    # memory, devices and the root disk
-vm stop</code></pre>
-
-<p>Many VMs with <code>taritd</code> and the Python SDK:</p>
-<pre><code>export TARIT_API_KEY=$(openssl rand -hex 24)
-export TARIT_KERNEL=$PWD/guest-assets/vmlinux
-export TARIT_ROOTFS=$PWD/guest-assets/rootfs.ext4
-sudo -E taritd serve</code></pre>
-<pre><code>import os
-from tarit_sdk.high_level import TaritClient
-from tarit_sdk.api.default import create_vm
-from tarit_sdk.models import CreateVmRequest
-
-with TaritClient("http://127.0.0.1:8080", os.environ["TARIT_API_KEY"]) as tarit:
-    vm = create_vm.sync(client=tarit.raw, body=CreateVmRequest(memory_mib=256, vcpus=1))
-    print(tarit.execute(vm.id, "uname -a").stdout)
-    child = tarit.fork(vm.id).vm</code></pre>
-<p>Details: <a href="vmm.html">vmm</a>, <a href="taritd.html">taritd</a>, <a href="sdk.html">SDK</a>.</p>
-
-<h2 id="why">Why Tarit</h2>
-<p>Tarit treats the snapshot as its core operation. Warm pools, fork, hibernate
-and checkpoints are all a snapshot and a restore.</p>
-<p>An incremental full snapshot (<code>--base</code>) pauses the guest only for
-the memory it changed since the previous snapshot, and the result still restores
-on its own. A diff snapshot is smaller, but restoring it needs every snapshot
-before it in the chain. A restore loads memory as the
-guest needs it and checks each chunk against a SHA-256 manifest. Clones of one
-snapshot get fresh entropy, a new boot ID and their own address before they run
-anything.</p>
-<p>The parts you would otherwise build come with it: the guest agent, image
-conversion, the orchestrator, egress policy, SSH, tenant API keys, usage and
-audit records.</p>
-
-<h3 id="numbers">Measured</h3>
-<p>Bare metal: AMD Ryzen 5 5600G, commit
-<a href="https://github.com/instavm/tarit/commit/614a27b">614a27b</a>. Nested:
-Azure Standard_D4ds_v6 with KVM inside the VM, commit
-<a href="https://github.com/instavm/tarit/commit/18a8e9d">18a8e9d</a>. Guest:
-1 vCPU, 256 MiB, Linux 6.12.96. 100 iterations each. "First command" means it
+<h2 id="numbers">Benchmark results</h2>
+<p>The bare-metal host ran an AMD Ryzen 5 5600G at commit
+<a href="https://github.com/instavm/tarit/commit/614a27b">614a27b</a>. The nested host was an Azure Standard_D4ds_v6 VM with KVM at commit
+<a href="https://github.com/instavm/tarit/commit/18a8e9d">18a8e9d</a>. Each test ran 100 times with one vCPU, 256 MiB and Linux 6.12.96. "First command" means it
 has returned with exit code 0. Snapshots exclude disks.</p>
 <div class="table-wrap"><table>
   <tr><th rowspan="2">Operation</th><th colspan="2">Bare metal</th><th colspan="2">Nested</th></tr>
@@ -137,12 +99,9 @@ nested (<a href="bench/kvm-18a8e9d/vmm-perf-gates.txt">vmm</a>,
 <a href="bench/kvm-18a8e9d/taritd-cold.json">cold</a>).
 Results depend on the host CPU, storage, guest image and commit.</p>
 
-<h2 id="firecracker">Why not Firecracker?</h2>
-<p>Firecracker is a VMM for one VM behind an API. Both are KVM VMMs written in
-Rust that run one VM per process, use virtio over MMIO, filter syscalls per
-thread with seccomp, and ship a jailer. Tarit was built for agent sandboxes and RL
-environments, so snapshot, restore and fork are its core operations, and the
-guest agent and orchestrator come with it.</p>
+<h2 id="firecracker">Comparison with Firecracker</h2>
+<p>Both projects use KVM, run one VM per process and expose virtio devices over
+MMIO. Tarit also includes the guest agent and the <code>taritd</code> control plane.</p>
 <p>Firecracker facts below are from its source and docs at commit
 <a href="https://github.com/firecracker-microvm/firecracker/tree/965ce68">965ce68</a>
 (1.19.0-dev, 2026-11-26).</p>
@@ -159,10 +118,8 @@ guest agent and orchestrator come with it.</p>
   <tr><td>Fork a running VM</td><td>One API call</td><td>No fork operation</td></tr>
   <tr><td>Orchestration</td><td>taritd: warm pools, hibernate, egress policy, SSH, multi-node</td><td>Out of scope</td></tr>
 </table></div>
-<p>Firecracker has things Tarit does not: aarch64 hosts, a PCI transport and device
-hotplug (developer preview), CPU templates, I/O rate limiters, the MMDS metadata
-service, virtio-pmem and vhost-user block. If you need those, or only a VMM,
-use Firecracker.</p>
+<p>Other features in the compared Firecracker revision include aarch64 hosts,
+CPU templates, I/O rate limits, MMDS and preview support for PCI and device hotplug.</p>
 
 <h2 id="architecture">Architecture</h2>
 <pre>
@@ -175,14 +132,13 @@ use Firecracker.</p>
     microVM    microVM         KVM guest, own kernel, vmm-agent as PID 1
 </pre>
 <p>One VMM process per VM, virtio over MMIO with no PCI or BIOS, and a wire
-protocol in its own crate so any control plane can drive the VMM. The reasons
-for each choice are on the <a href="architecture.html">architecture page</a>.</p>
+protocol in its own crate so any control plane can drive the VMM. See the <a href="architecture.html">architecture page</a>.</p>
 
 <h2 id="faq">FAQ</h2>
 <dl>
   <dt>Does it need bare metal?</dt>
   <dd>No. It needs x86_64 Linux with <code>/dev/kvm</code>, which includes cloud VMs
-  with nested virtualization; the numbers above come from one. There is no aarch64
+  with nested virtualization enabled. There is no aarch64
   support. It builds on macOS for development, but VMs need KVM.</dd>
   <dt>Is it ready for production?</dt>
   <dd>The VM jail is opt-in. <a href="https://github.com/instavm/tarit/blob/main/PRODUCTION_READINESS.md">PRODUCTION_READINESS.md</a>

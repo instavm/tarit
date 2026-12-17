@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CommandFailed, EventsTruncated, Sandbox, Secrets, followEvents, TaritApiError, type ExecEvent } from "../../typescript/src/index.js";
+import { CommandFailed, EventsTruncated, Sandbox, Secrets, Volumes, followEvents, TaritApiError, type ExecEvent } from "../../typescript/src/index.js";
 
 const vmId = "11111111-1111-4111-8111-111111111111";
 const childA = "22222222-2222-4222-8222-222222222222";
@@ -77,6 +77,56 @@ async function connected(routes: Record<string, Handler>) {
   fake.requests.length = 0;
   return { sandbox, ...fake };
 }
+
+test("clone and mount a volume, propagate busy deletes and accept a missing disk", async () => {
+  const disk = { id: childA, name: "work", size_bytes: 67108864, status: "available", provider: "local_block" };
+  const fake = server({
+    "POST /v1/volumes": () => json(200, disk),
+    "GET /v1/volumes": () => json(200, [disk]),
+    [`GET /v1/volumes/${childA}`]: () => json(200, disk),
+    [`DELETE /v1/volumes/${childA}`]: () => json(409, { error: "attached" }),
+    "POST /v1/vms": () => json(201, vm()),
+    [`DELETE ${vmPath}`]: () => new Response(null, { status: 204 }),
+  });
+  const disks = new Volumes(fake.options);
+  const copy = await disks.create("work", { sizeBytes: 67108864, id: childA, sourceVolumeId: childB });
+  assert.equal(copy.sizeBytes, 67108864);
+  assert.deepEqual(await disks.list(), [await disks.get(copy.id)]);
+  assert.deepEqual(fake.bodies("POST", "/v1/volumes"), [
+    { name: "work", size_bytes: 67108864, id: childA, source_volume_id: childB },
+  ]);
+  const sandbox = await Sandbox.create({
+    ...fake.options,
+    volumes: [{ volumeId: copy.id, mode: "read_only", mountPath: "/data" }],
+  });
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [
+    { volumes: [{ volume_id: childA, mode: "read_only", mount_path: "/data" }] },
+  ]);
+  await assert.rejects(disks.delete(copy.id), (error) => error instanceof TaritApiError && error.status === 409);
+  await sandbox.delete();
+  await disks.delete(childB);
+  await assert.rejects(disks.delete(".."), TypeError);
+});
+
+test("a volume clone of itself is refused before sending", async () => {
+  const fake = server({});
+  const disks = new Volumes(fake.options);
+  await assert.rejects(
+    disks.create("work", { sizeBytes: 67108864, id: childA, sourceVolumeId: childA.toUpperCase() }),
+    TypeError,
+  );
+  // Every spelling the server reads as the same UUID.
+  const simple = childA.replaceAll("-", "");
+  for (const [id, source] of [
+    [childA, simple],
+    [simple.toUpperCase(), childA],
+    [`{${childA.toUpperCase()}}`, simple],
+    [simple, `urn:uuid:${childA}`],
+  ] as [string, string][]) {
+    await assert.rejects(disks.create("work", { sizeBytes: 67108864, id, sourceVolumeId: source }), TypeError);
+  }
+  assert.equal(fake.requests.length, 0);
+});
 
 test("create sends only what was asked, with the API key", async () => {
   const fake = server({ "POST /v1/vms": () => json(201, vm()), [`DELETE ${vmPath}`]: () => new Response(null, { status: 204 }) });

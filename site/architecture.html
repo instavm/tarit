@@ -23,7 +23,7 @@
 </header>
 
 <h1>Architecture</h1>
-<p class="lead">How Tarit is put together, and why each part is the way it is.</p>
+<p class="lead">Each VM runs in a separate process. The node’s <code>taritd</code> server manages those processes and keeps track of their disks, network settings and snapshots.</p>
 
 <pre>
    HTTP API, CLI, SSH gateway
@@ -42,18 +42,18 @@
   <tr><td><code>vmm-agent</code></td><td><code>vmm/guest/agent/</code></td><td>Static C program, PID 1 in the guest. Runs commands and PTYs, repairs clone identity.</td></tr>
   <tr><td><code>tarit-proto</code></td><td><code>proto/</code></td><td>Every type that crosses the VMM socket. No KVM dependency.</td></tr>
   <tr><td><code>taritd</code></td><td><code>orch/</code></td><td>HTTP API, warm pools, networking, snapshots, fleet, SSH and PTY gateways.</td></tr>
-  <tr><td>SDKs</td><td><code>sdk/</code></td><td>Python and TypeScript clients generated from <code>orch/openapi.yaml</code>.</td></tr>
+  <tr><td>SDKs</td><td><code>sdk/</code></td><td>Python and TypeScript sandbox APIs built on clients generated from <code>orch/openapi.yaml</code>.</td></tr>
 </table></div>
 
 <h2 id="decisions">Decisions</h2>
 <dl>
   <dt>One VMM process per VM</dt>
-  <dd>A crash or a compromise stays in one process. Each process can have its own
-  uid, namespaces, cgroup and seccomp filters, and taritd can stop one VM without
-  touching the others.</dd>
+  <dd>taritd can stop or restart a VMM independently. Each process uses
+  per-thread seccomp filters. Enable the jail to give a VMM its own uid,
+  namespaces and resource limits.</dd>
 
   <dt>A small device model</dt>
-  <dd>virtio over MMIO only: block, net, vsock, balloon, mem and rng, plus a
+  <dd>The VMM exposes virtio block, net, vsock, balloon, mem and rng over MMIO, plus a
   serial port. No PCI, no BIOS. The kernel is loaded as an ELF <code>vmlinux</code>
   and entered directly in 64-bit mode, which skips the decompressor.</dd>
 
@@ -62,10 +62,10 @@
   in <code>tarit-proto</code>, which builds without KVM, so taritd and any other
   control plane use the same definitions.</dd>
 
-  <dt>Snapshots underneath everything</dt>
-  <dd>Warm pools, fork, hibernate, branches and checkpoints are all a snapshot
-  and a restore. Fork is a live snapshot restored in a new VMM process rather
-  than a process fork, so each child has its own process, filters and limits.</dd>
+  <dt>How a fork works</dt>
+  <dd>taritd captures one live snapshot of the parent and restores each child
+  in a separate VMM process. The parent keeps running. VMs with attached
+  data volumes can hibernate and wake, but cannot fork.</dd>
 
   <dt>Several kinds of snapshot</dt>
   <dd>
@@ -95,10 +95,9 @@
   changes.</dd>
 
   <dt>The guest agent ships with the VMM</dt>
-  <dd>The agent and the VMM are versioned as a pair. After a restore the agent
-  reseeds the kernel RNG, replaces the boot ID and reapplies network settings
-  before it accepts commands, so two clones of one snapshot do not share random
-  state or addresses.</dd>
+  <dd>The agent and the VMM are versioned as a pair. When a snapshot becomes a new VM, the agent
+  refreshes the guest’s random state and boot ID and applies the new network
+  settings. Applications that cache identifiers may need to refresh them too.</dd>
 
   <dt>Confinement in layers</dt>
   <dd>Every VMM thread has a seccomp filter for its role. With the jail on, each
@@ -107,14 +106,15 @@
   hides VMX and SVM, so a guest cannot start its own hypervisor.</dd>
 
   <dt>Policy stays on the host</dt>
-  <dd>Each VM has its own TAP device and a <code>/30</code> address. taritd enforces
-  the egress policy with nftables on the host; outbound traffic is denied unless
-  allowed.</dd>
+  <dd>With networking enabled, taritd assigns a TAP device and a <code>/30</code>
+  subnet to each VM. Host nftables rules deny outbound traffic by default.
+  Standalone VMM users must configure their own host firewall.</dd>
 
   <dt>State in two places</dt>
   <dd>Each node keeps its VM and execution records in SQLite. In a fleet,
-  PostgreSQL holds node membership and VM ownership; there is no gossip. Any node
-  can take a request and forward it to the owner.</dd>
+  PostgreSQL tracks node membership and VM ownership. Nodes can forward
+  some lifecycle requests to the owner. Send sandbox commands, file operations
+  and idle-policy changes directly to the owner. Other nodes return HTTP 409.</dd>
 
   <dt>Huge pages for the kernel image only</dt>
   <dd>The kernel's load range is backed by 2 MiB pages, which shortens boot.

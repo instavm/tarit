@@ -19,6 +19,7 @@ print('e2e-peer-' + secrets.token_hex(32))
 PY
 )}"
 DATABASE_URL="${TARIT_DATABASE_URL:-postgresql://taritd:taritd@127.0.0.1:5432/taritd?sslmode=disable}"
+TARITD="${TARITD_BIN:-$ROOT/target/release/taritd}"
 VMM_BIN="${TARIT_VMM_BIN:-$ROOT/../vmm/target/release/vmm}"
 KERNEL="${TARIT_KERNEL:-/tmp/vmlinux.microvm}"
 ROOTFS="${TARIT_ROOTFS:-/tmp/vsock-rootfs.ext4}"
@@ -27,7 +28,7 @@ MAX_VMS="${TARIT_MAX_VMS:-2}"
 ADMISSION_TIMEOUT_MS="${TARIT_ADMISSION_TIMEOUT_MS:-750}"
 RUN_ID="e2e-$(date +%H%M%S)-$$"
 # Keep this path short: Unix socket paths are limited to ~108 bytes.
-RUN_DIR="$ROOT/e/$RUN_ID"
+RUN_DIR=$(mktemp -d "${TARIT_TEST_SOCKET_ROOT:-${TMPDIR:-/tmp}}/$RUN_ID.XXXXXX")
 REPORT_ROWS=()
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -35,6 +36,7 @@ PIDS=()
 CREATED_VMS=()
 HOST_IDS=("$RUN_ID-n1" "$RUN_ID-n2" "$RUN_ID-n3")
 URLS=("http://127.0.0.1:${BASE_PORT}" "http://127.0.0.1:$((BASE_PORT+1))" "http://127.0.0.1:$((BASE_PORT+2))")
+PEER_URLS=("http://127.0.0.1:$((BASE_PORT+3))" "http://127.0.0.1:$((BASE_PORT+4))" "http://127.0.0.1:$((BASE_PORT+5))")
 LAST_CODE=""
 LAST_BODY=""
 CREATED_ID=""
@@ -95,7 +97,7 @@ request() {
 
 api() { request "$2" "${URLS[$1]}$3" "${4-}" api "${5:-$CURL_MAX_TIME}"; }
 noauth() { request "$2" "${URLS[$1]}$3" "${4-}" none "${5:-$CURL_MAX_TIME}"; }
-peer() { request "$2" "${URLS[$1]}$3" "${4-}" peer "${5:-$CURL_MAX_TIME}"; }
+peer() { request "$2" "${PEER_URLS[$1]}$3" "${4-}" peer "${5:-$CURL_MAX_TIME}"; }
 
 expect_code() {
   local expected="$1"
@@ -250,6 +252,7 @@ SQL
 }
 
 cleanup() {
+  local status=$?
   set +e
   for id in "${CREATED_VMS[@]:-}"; do
     stop_vm_best_effort "$id" >/dev/null 2>&1 || true
@@ -265,6 +268,11 @@ cleanup() {
     fi
   done
   postgres_cleanup
+  if [[ $status -eq 0 && ${TARIT_TEST_KEEP_DIR:-0} != 1 ]]; then
+    rm -rf -- "$RUN_DIR"
+  else
+    log "Cluster logs in $RUN_DIR"
+  fi
 }
 trap cleanup EXIT
 
@@ -288,12 +296,12 @@ run_case() {
 }
 
 start_cluster() {
-  [[ -x ./target/release/taritd ]] || cargo build --release -p taritd
+  [[ -x "$TARITD" ]] || { echo "missing taritd binary: $TARITD" >&2; return 1; }
   [[ -x "$VMM_BIN" ]] || { echo "missing VMM binary: $VMM_BIN" >&2; return 1; }
   [[ -r "$KERNEL" ]] || { echo "missing kernel: $KERNEL" >&2; return 1; }
   [[ -r "$ROOTFS" ]] || { echo "missing rootfs: $ROOTFS" >&2; return 1; }
   set +e
-  if command -v sudo >/dev/null 2>&1; then
+  if (( EUID != 0 )) && command -v sudo >/dev/null 2>&1; then
     sudo e2fsck -fy "$ROOTFS" >/dev/null
   else
     e2fsck -fy "$ROOTFS" >/dev/null
@@ -301,7 +309,6 @@ start_cluster() {
   local fsck_rc=$?
   set -e
   (( fsck_rc <= 3 )) || { echo "e2fsck failed with $fsck_rc" >&2; return 1; }
-  mkdir -p "$RUN_DIR"
   postgres_cleanup
   for i in 0 1 2; do
     local node_dir="$RUN_DIR/node$((i+1))"
@@ -311,7 +318,7 @@ start_cluster() {
       export TARIT_PEER_SECRET="$PEER_SECRET"
       export TARIT_DATABASE_URL="$DATABASE_URL"
       export TARIT_LISTEN="127.0.0.1:$((BASE_PORT+i))"
-      export TARIT_RPC_ADDR="${URLS[$i]}"
+      export TARIT_PEER_LISTEN="${PEER_URLS[$i]#http://}" TARIT_RPC_ADDR="${PEER_URLS[$i]}"
       export TARIT_ALLOW_INSECURE_PEER_HTTP=1
       export TARIT_HOST_ID="${HOST_IDS[$i]}"
       export TARIT_SOCKET_DIR="$node_dir/sockets"
@@ -327,7 +334,7 @@ start_cluster() {
       export TARIT_MAX_MEMORY_MIB="${TARIT_MAX_MEMORY_MIB:-65536}"
       export TARIT_ADMISSION_TIMEOUT_MS="$ADMISSION_TIMEOUT_MS"
       export RUST_LOG="${RUST_LOG:-taritd=info,tower_http=warn}"
-      exec ./target/release/taritd >"$node_dir/taritd.log" 2>&1
+      exec "$TARITD" serve >"$node_dir/taritd.log" 2>&1
     ) &
     PIDS+=("$!")
   done
@@ -369,10 +376,10 @@ case_lifecycle_state_machine() {
   exec_expect 0 "$vm_id" 'echo resumed-ok' 'resumed-ok'
   api 0 POST "/v1/vms/$vm_id/snapshot" '{"diff":false}' 60
   expect_code 200
-  json_assert "$LAST_BODY" 'bool(data.get("path")) and bool(data.get("host_id"))'
-  full_snap="$(json_get "$LAST_BODY" 'data["path"]')"
-  echo "$full_snap" >"$RUN_DIR/full_snapshot_path"
-  echo "$(json_get "$LAST_BODY" 'data["host_id"]')" >"$RUN_DIR/full_snapshot_host"
+  json_assert "$LAST_BODY" 'bool(data.get("snapshot_id"))'
+  full_snap="$(json_get "$LAST_BODY" 'data["snapshot_id"]')"
+  echo "$full_snap" >"$RUN_DIR/full_snapshot_id"
+
   # diff=true is accepted and, like every snapshot, is standalone.
   api 0 POST "/v1/vms/$vm_id/snapshot" '{"diff":true}' 60
   expect_code 200
@@ -386,10 +393,10 @@ case_lifecycle_state_machine() {
 }
 
 case_restore_from_snapshot() {
-  local snap host restored
-  snap="$(cat "$RUN_DIR/full_snapshot_path")"
-  host="$(cat "$RUN_DIR/full_snapshot_host")"
-  api 1 POST /v1/restore "$(printf '{"snapshot_path":"%s","host_id":"%s"}' "$snap" "$host")" 70
+  local snap restored
+  snap="$(cat "$RUN_DIR/full_snapshot_id")"
+
+  api 1 POST /v1/restore "$(printf '{"snapshot_id":"%s"}' "$snap")" 70
   expect_code 201
   restored="$(json_get "$LAST_BODY" 'data["id"]')"
   record_vm "$restored"
@@ -516,15 +523,15 @@ case_cross_node_routing() {
   wait_running_ready "$route_idx" "$target"
   api "$route_idx" POST "/v1/vms/$target/snapshot" '{"diff":false}' 60
   expect_code 200
-  json_assert "$LAST_BODY" 'bool(data.get("path")) and data.get("host_id") == "'"$owner"'"'
+  json_assert "$LAST_BODY" 'bool(data.get("snapshot_id"))'
   # Remote egress is equally fail-closed when the owner has no provisioned net.
   api "$route_idx" PATCH "/v1/egress/vm/$target" '{"allowlist":["192.168.0.0/16:443/tcp"],"allow_existing":true}' 20
   expect_code 400
 
   api "$owner_idx" POST "/v1/vms/$target/snapshot" '{"diff":false}' 60
   expect_code 200
-  snap_owner="$(json_get "$LAST_BODY" 'data["path"]')"
-  api "$route_idx" POST /v1/restore "$(printf '{"snapshot_path":"%s","host_id":"%s"}' "$snap_owner" "$owner")" 70
+  snap_owner="$(json_get "$LAST_BODY" 'data["snapshot_id"]')"
+  api "$route_idx" POST /v1/restore "$(printf '{"snapshot_id":"%s"}' "$snap_owner")" 70
   expect_code 201
   restored="$(json_get "$LAST_BODY" 'data["id"]')"
   record_vm "$restored"
@@ -545,7 +552,7 @@ case_cross_node_routing() {
 case_peer_security() {
   local missing
   missing="$(uuid)"
-  noauth 0 GET "/internal/v1/vms/$missing"
+  request GET "${PEER_URLS[0]}/internal/v1/vms/$missing" "" none
   expect_code 401
   # Bare shared-secret peer requests are rejected; peers must sign requests.
   peer 0 GET "/internal/v1/vms/$missing"

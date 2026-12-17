@@ -8,8 +8,9 @@
 # online-but-frozen, so the jiffies delta is the real phase-B proof.
 #
 # Run on the c8i KVM host (needs sudo for /dev/kvm):
-#   sudo bash /tmp/smp-snapshot-validate.sh
-set -uo pipefail
+#   sudo bash ci/smp-snapshot-validate.sh
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
 
 VMM="${VMM:-$HOME/tarit/vmm/target/release/vmm}"
 KERNEL="${KERNEL:-/tmp/vmlinux.microvm}"
@@ -20,7 +21,7 @@ rm -f "$SOCK" "$LOG"
 
 api() {
   python3 - "$SOCK" "$1" <<'PY'
-import socket, struct, sys
+import json, socket, struct, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(45)
 try:
@@ -34,9 +35,13 @@ try:
         if not chunk:
             break
         data += chunk
+    reply = json.loads(data)
+    op = json.loads(sys.argv[2])["op"]
+    expected = {"create":"ok", "stop":"ok", "exec":"exec", "restore":"restored",
+                "snapshot":"snapshot", "release_scratch":"ok"}
+    if reply.get("status") != expected[op]:
+        raise SystemExit(f"{op} failed: {reply}")
     print(data.decode())
-except Exception as e:
-    print('{"error":"client: %s"}' % e)
 finally:
     s.close()
 PY
@@ -73,6 +78,13 @@ probe_nproc() {
 
 RUST_LOG=info "$VMM" serve --socket "$SOCK" >"$LOG" 2>&1 &
 SERVE_PID=$!
+SNAP=
+cleanup() {
+  kill "$SERVE_PID" 2>/dev/null || true
+  wait "$SERVE_PID" 2>/dev/null || true
+  if [[ -n "$SNAP" ]]; then rm -f -- "$SNAP"; fi
+}
+trap cleanup EXIT
 sleep 1
 
 CMDLINE="console=ttyS0 reboot=k panic=-1 pci=off i8042.noaux random.trust_cpu=on nowatchdog nokaslr root=/dev/vda rw"
@@ -93,11 +105,14 @@ gexec "taskset -c 1 timeout 2 sh -c 'while :; do :; done'" 6000 >/dev/null
 B1=$(gexec "awk '/^cpu1 /{print \$2+\$4}' /proc/stat")
 echo "  cpu1 jiffies: $B0 -> $B1"
 
+[[ "$B0" =~ ^[0-9]+$ && "$B1" =~ ^[0-9]+$ && "$B1" -gt "$B0" ]] || { echo "FAIL: CPU 1 stalled before capture"; exit 1; }
 echo "=== snapshot A ==="
 RA=$(api '{"op":"snapshot","diff":false}')
 echo "  $RA"
 SNAP=$(echo "$RA" | python3 -c "import sys,json;print(json.loads(sys.stdin.read()).get('path',''))" 2>/dev/null)
 echo "  snap=$SNAP"
+[[ -s "$SNAP" ]]
+api "$(python3 "$HERE/scratch_identity.py" "$SNAP")"
 
 echo "=== stop ==="
 api '{"op":"stop"}'
@@ -119,6 +134,7 @@ gexec "taskset -c 1 timeout 2 sh -c 'while :; do :; done'" 6000 >/dev/null
 A1=$(gexec "awk '/^cpu1 /{print \$2+\$4}' /proc/stat")
 echo "  cpu1 jiffies: $A0 -> $A1   (delta>0 => AP thread is live after restore)"
 
+[[ "$A0" =~ ^[0-9]+$ && "$A1" =~ ^[0-9]+$ && "$A1" -gt "$A0" ]] || { echo "FAIL: CPU 1 stalled after restore"; exit 1; }
 echo "=== snapshot B (re-pauses ALL vCPUs incl. the restored AP) ==="
 api '{"op":"snapshot","diff":false}'
 sleep 1
@@ -126,12 +142,14 @@ sleep 1
 echo "=== stop ==="
 api '{"op":"stop"}'
 sleep 1
-kill "$SERVE_PID" 2>/dev/null || true
-sleep 1
+cleanup
+trap - EXIT
 
 echo ""
 echo "=== restore outcome (server log) ==="
-grep -nE "restored|reconstruct|could not|AP |vcpu|online" "$LOG" | tail -12
+grep -nE "restored|reconstruct|could not|AP |vcpu|online" "$LOG" | tail -12 || true
 echo ""
 echo "=== any KVM errors / guest panic ==="
-grep -niE "panic|SHUTDOWN|triple|KVM_RUN|internal error|fault|BUG:" "$LOG" | tail -20
+grep -niE "panic|SHUTDOWN|triple|KVM_RUN|internal error|fault|BUG:" "$LOG" | tail -20 || true
+if grep -qiE "kernel panic|triple fault|KVM_RUN.*error" "$LOG"; then exit 1; fi
+echo "PASS: both CPUs online, CPU 1 advanced before and after restore"

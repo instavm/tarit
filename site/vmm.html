@@ -35,7 +35,7 @@ its command line or over a Unix socket.</p>
   <tr><td>Checked restore</td><td>The VMM serves memory through userfaultfd itself and checks each chunk against a SHA-256 manifest. Chunks a guest touched are loaded ahead on the next restore. Mapped and eager restores are also available.</td></tr>
   <tr><td>Copy-on-write disks</td><td>A read-only base image plus a private sparse overlay per VM.</td></tr>
   <tr><td>Guest agent</td><td>PID 1 in the guest. Runs commands and PTYs over vsock, and repairs entropy, boot ID and network after a restore.</td></tr>
-  <tr><td>Container images</td><td><code>vmm pull</code> turns an OCI, Docker or Podman image into a bootable ext4 disk without root.</td></tr>
+  <tr><td>Container images</td><td><code>vmm pull</code> turns an OCI, Docker or Podman image into a bootable ext4 disk.</td></tr>
   <tr><td>Guest kernel</td><td><code>vmm kernel install</code> installs a pinned, checksum-verified kernel.</td></tr>
   <tr><td>Confinement</td><td>A seccomp filter per thread role, and an optional jail with chroot, dropped capabilities, namespaces and cgroup v2 limits.</td></tr>
 </table></div>
@@ -43,38 +43,55 @@ its command line or over a Unix socket.</p>
 <h2 id="build">Build and install</h2>
 <pre><code>make vmm               # as your own user
 sudo make install-vmm  # copies the built binary
-sudo vmm kernel install
+sudo make guest        # prepare guest-assets/vmlinux and an Ubuntu disk
 </code></pre>
-<p>The install targets only copy what <code>make</code> built; they never run Cargo as
-root. On macOS, <code>make VMM_FEATURES= vmm</code> builds without KVM for
+<p>Run these commands from the repository root on x86_64 Linux with KVM.
+<code>make guest</code> verifies the release kernel or builds it from pinned
+source if the download is unavailable. On macOS, <code>make VMM_FEATURES= vmm</code> builds without KVM for
 development.</p>
 
 <h2 id="first-vm">Run a VM</h2>
 <p>Turn a container image into a root disk with the guest agent, start a server
-for one VM, boot it and run a command:</p>
-<pre><code>vmm pull docker://python:3.12-slim --output python.ext4 --size 1024 \
+for one VM and run Python in the guest. Run this in Bash with
+<code>skopeo</code>, <code>umoci</code> and <code>e2fsprogs</code> installed.</p>
+<pre><code>sudo vmm pull docker://python:3.12-slim --output python.ext4 --size 1024 \
   --agent vmm/guest/agent/vmm-agent
 
-sudo vmm serve --socket /tmp/vm.sock &amp;
-vm() { sudo vmm --socket /tmp/vm.sock "$@"; }
-
-vm create --rootfs python.ext4 --mem 512 --vcpus 1
-until vm exec true --timeout 1000 &gt;/dev/null 2&gt;&amp;1; do sleep 0.1; done
+work=$(mktemp -d)
+sudo vmm serve --socket "$work/vm.sock" &amp; server=$!
+vm() { sudo vmm --socket "$work/vm.sock" "$@"; }
+for i in {1..100}; do [[ -S "$work/vm.sock" ]] &amp;&amp; break; sleep 0.1; done
+vm create --kernel "$PWD/guest-assets/vmlinux" --rootfs "$PWD/python.ext4" --mem 256 --vcpus 1
+for i in {1..100}; do vm exec true --timeout 1000 &gt;/dev/null 2&gt;&amp;1 &amp;&amp; break; sleep 0.1; done
 vm exec "python3 -c 'print(6 * 7)'"
 vm stop
-</code></pre>
+sudo kill -TERM "$server"
+wait "$server"
+rmdir "$work"</code></pre>
 <p><code>vmm pull</code> also reads <code>docker-daemon:</code> and <code>podman:</code>
-references, and does not need root. Without <code>--kernel</code>, <code>create</code>
-uses the kernel that <code>vmm kernel install</code> put in place.</p>
+references. These local engines support rootless conversion with <code>debugfs</code>.
+The registry example uses <code>sudo</code> so <code>umoci</code> can preserve file ownership.
+Without <code>--kernel</code>, <code>create</code>
+uses the kernel installed by <code>vmm kernel install</code>. That command requires a published kernel binary. Use <code>make guest</code> for the source fallback.</p>
 
 <h2 id="snapshots">Snapshots, restore and fork</h2>
-<pre><code>vm snapshot                   # full: memory, devices, writable disks
-vm snapshot --diff            # pages changed since the last snapshot
-vm snapshot --base last.snap  # full, but pauses only for changed pages
-vm snapshot --live            # guest keeps running; see the disk note below
-vm snapshot --memory-only     # leave disks to the caller
+<p>Try these commands before <code>vm stop</code> above. Save the path from
+the snapshot response with <code>jq</code>. Restore into a second server with
+its own socket.</p>
+<pre><code>snap=$(vm snapshot | jq -er .path)
+sudo vmm snapshot-verify "$snap"
+vm snapshot --base "$snap"
+vm snapshot --diff
+vm snapshot --live
+vm snapshot --memory-only
 
-sudo vmm --socket /tmp/vm2.sock restore --snapshot /path/to.snap
+sudo vmm serve --socket "$work/copy.sock" &amp; copy=$!
+for i in {1..100}; do [[ -S "$work/copy.sock" ]] &amp;&amp; break; sleep 0.1; done
+sudo vmm --socket "$work/copy.sock" restore --snapshot "$snap"
+sudo vmm --socket "$work/copy.sock" exec "uname -a"
+sudo vmm --socket "$work/copy.sock" stop
+sudo kill -TERM "$copy"
+wait "$copy"
 </code></pre>
 <ul>
   <li>Restoring the same snapshot several times gives several independent VMs. Each
@@ -108,12 +125,16 @@ global <code>--socket</code> flag (default <code>/run/vmm.sock</code>).</p>
   <tr><td><code>snapshot</code></td><td>API. See above.</td></tr>
   <tr><td><code>restore --snapshot PATH</code></td><td>Restore into a running <code>serve</code>, or in this process if none is listening.</td></tr>
   <tr><td><code>balloon</code></td><td>API. Read or set the virtio-balloon target.</td></tr>
-  <tr><td><code>memory-hotplug</code></td><td>API. Read or set the virtio-mem size.</td></tr>
+  <tr><td><code>memory-hotplug</code></td><td>API. Read or set extra RAM above <code>--boot-memory-mib</code>. Before growing, set <code>/sys/devices/system/memory/auto_online_blocks</code> to <code>online_movable</code> in the guest if you plan to unplug memory. Pinned pages can delay removal.</td></tr>
+  <tr><td><code>compat</code></td><td>Print supported snapshot formats and guest agent transport.</td></tr>
+  <tr><td><code>update-egress</code></td><td>API. Validate rules. Apply the policy on the host or through taritd.</td></tr>
+  <tr><td><code>migrate-in</code>, <code>migrate-out</code></td><td>API. Move a running VM between VMM processes on the same host.</td></tr>
+  <tr><td><code>fence-migration</code>, <code>resolve-migration</code></td><td>API. Fence the destination and settle an interrupted handoff.</td></tr>
   <tr><td><code>stop</code></td><td>API. Stop the VM.</td></tr>
   <tr><td><code>pull IMAGE</code></td><td>Convert an OCI image to an ext4 disk.</td></tr>
   <tr><td><code>kernel install</code></td><td>Install the pinned, checksum-verified guest kernel.</td></tr>
   <tr><td><code>snapshot-verify PATH</code></td><td>Check a snapshot file offline.</td></tr>
-  <tr><td><code>gc DIR</code></td><td>Remove scratch files left by VMMs that are gone.</td></tr>
+  <tr><td><code>gc --dir DIR</code></td><td>Remove scratch files left by VMMs that are gone.</td></tr>
 </table></div>
 
 <h2 id="confinement">Confinement</h2>
@@ -130,15 +151,15 @@ device is passed in as a file descriptor.</p>
 
 <h2 id="api">Socket API</h2>
 <p>Each request is a 4-byte big-endian length followed by a JSON body, at most
-16 MiB. One request, one response per connection, except <code>attach_pty</code>,
-which turns the connection into a stream. Only root or the server's own uid may
+16 MiB. One request, one response per connection, except for <code>attach_pty</code> and <code>attach_agent</code>,
+which switch to streaming. Only root or the server's own uid may
 connect.</p>
 <pre><code>{"op": "exec", "command": "uname -a", "timeout_ms": 5000}
 {"status": "exec", "exit_code": 0, "stdout": "Linux ...\n", "stderr": "", "duration_ms": 9}
 </code></pre>
-<p>Operations: <code>create</code>, <code>stop</code>, <code>pause</code>,
+<p>Requests include <code>create</code>, <code>stop</code>, <code>pause</code>,
 <code>resume</code>, <code>suspend</code>, <code>snapshot</code>,
-<code>restore</code>, <code>exec</code>, <code>attach_pty</code>,
+<code>restore</code>, <code>exec</code>, <code>attach_pty</code>, <code>attach_agent</code>,
 <code>status</code>, <code>repair_guest_network</code>, balloon and memory hotplug.
 The types live in the <a href="https://github.com/instavm/tarit/tree/main/proto"><code>tarit-proto</code></a>
 crate, which does not depend on KVM, so another control plane can use them

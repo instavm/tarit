@@ -5,10 +5,10 @@ set -uo pipefail
 
 ORCH_ROOT="${ORCH_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 VMM_ROOT="${VMM_ROOT:-$ORCH_ROOT/../vmm}"
-TARITD_HOME="${TARITD_HOME:-$HOME/.taritd}"
+TEST_DIR=$(mktemp -d "${TARIT_TEST_SOCKET_ROOT:-${TMPDIR:-/tmp}}/tarit-mt.XXXXXX") || exit 1
 TARIT="${TARIT:-$ORCH_ROOT/target/debug/taritd}"
 BASE_ROOTFS="${BASE_ROOTFS:-${TARIT_ROOTFS:-/tmp/vsock-rootfs.ext4}}"
-ROOTFS=/tmp/taritd-pty-rootfs.ext4
+ROOTFS="$TEST_DIR/rootfs.ext4"
 BASE=http://127.0.0.1:8080
 
 export TARIT_API_KEY="admin-key"                      # legacy => default/admin/unlimited
@@ -19,31 +19,46 @@ export TARIT_KERNEL="${TARIT_KERNEL:-/tmp/vmlinux.microvm}"
 export TARIT_ROOTFS="$ROOTFS"
 export TARIT_ROOTFS_READONLY="0"
 export TARIT_ENABLE_NET="0"
-export TARIT_MAX_VMS="8"
+# Leave room for all five guests even on a two-core test runner.
+export TARIT_MAX_VMS=8 TARIT_MAX_VCPUS=8 TARIT_MAX_MEMORY_MIB=4096
 # No warm pool: its spares would fill the 8-VM cap and turn the cross-tenant
 # refusals this suite checks into capacity answers (429).
 export TARIT_WARM_POOL="0"
-export TARIT_SOCKET_DIR="${TARIT_SOCKET_DIR:-$TARITD_HOME/sockets}"
-export TARIT_DB="${TARIT_DB:-$TARITD_HOME/fleet.db}"
-export RUST_LOG="info"
-LOG=/tmp/taritd-mt.log
-B2_BODY=/tmp/taritd-mt-b2-$$.json
+export TARIT_SOCKET_DIR="$TEST_DIR/sockets" TARIT_DB="$TEST_DIR/fleet.db"
+export TARIT_REAP_ON_SHUTDOWN=1 RUST_LOG=info
+LOG="$TEST_DIR/taritd.log"
+B2_BODY="$TEST_DIR/b2.json"
 PASS=1
-mkdir -p "$TARIT_SOCKET_DIR"; rm -f "$TARIT_DB" "$LOG"
-for p in $(pgrep -f 'target/debug/taritd' 2>/dev/null) $(pgrep -f 'vmm serve' 2>/dev/null); do kill "$p" 2>/dev/null || true; done
-sleep 1
-
-make -C "$VMM_ROOT/guest/agent" >/dev/null 2>&1 || true
-cp -f "$BASE_ROOTFS" "$ROOTFS"; e2fsck -fy "$ROOTFS" >/dev/null 2>&1 || true
-sh "$VMM_ROOT/guest/agent/bake-agent.sh" "$ROOTFS" "$VMM_ROOT/guest/agent/vmm-agent" >/dev/null
-
-"$TARIT" serve >"$LOG" 2>&1 & SP=$!
-sleep 4
-cleanup() { kill "$SP" 2>/dev/null || true; sleep 1; rm -f "$B2_BODY"; }
+SP=
+cleanup() {
+  local status=$?
+  if [[ -n "$SP" ]]; then
+    kill "$SP" 2>/dev/null || true
+    wait "$SP" 2>/dev/null || true
+  fi
+  if [[ "$status" = 0 ]]; then
+    rm -rf -- "$TEST_DIR"
+  else
+    echo "Multitenant logs in $TEST_DIR" >&2
+  fi
+}
 trap cleanup EXIT
 
+mkdir -p "$TARIT_SOCKET_DIR" || exit 1
+cp --reflink=auto "$BASE_ROOTFS" "$ROOTFS" || exit 1
+e2fsck -fy "$ROOTFS" >/dev/null 2>&1 || [[ $? = 1 ]] || exit 1
+sh "$VMM_ROOT/guest/agent/bake-agent.sh" "$ROOTFS" "$VMM_ROOT/guest/agent/vmm-agent" >/dev/null || exit 1
+
+"$TARIT" serve >"$LOG" 2>&1 & SP=$!
+for _ in {1..100}; do
+  kill -0 "$SP" 2>/dev/null || exit 1
+  curl -fsS --max-time 1 "$BASE/readyz" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+kill -0 "$SP" 2>/dev/null && curl -fsS --max-time 2 "$BASE/readyz" >/dev/null || exit 1
+
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
-create() { curl -s -H "X-API-Key: $1" -H 'Content-Type: application/json' -d '{"memory_mib":512,"vcpus":1}' "$BASE/v1/vms"; }
+create() { curl -s -H "X-API-Key: $1" -H 'Content-Type: application/json' -d '{"memory_mib":256,"vcpus":1}' "$BASE/v1/vms"; }
 exec_ok() {
   local key=$1 vm_id=$2 marker=$3 payload reply
   payload=$(python3 -c 'import json,sys; print(json.dumps({"vm_id":sys.argv[1],"command":"bash -c \"echo "+sys.argv[2]+"\"","timeout_ms":30000}))' "$vm_id" "$marker")
@@ -85,10 +100,10 @@ echo "$LB" | grep -q "$B_VM" || { echo "FAIL: B can't see its VM"; PASS=0; }
 echo "$LB" | grep -q "$A_VM" && { echo "FAIL: B sees A's VM"; PASS=0; }
 
 echo "=== 5) per-tenant quota: tenantA max_vms=1, 2nd create -> 403 ==="
-C=$(code -H 'X-API-Key: key-a' -H 'Content-Type: application/json' -d '{"memory_mib":512,"vcpus":1}' "$BASE/v1/vms")
+C=$(code -H 'X-API-Key: key-a' -H 'Content-Type: application/json' -d '{"memory_mib":256,"vcpus":1}' "$BASE/v1/vms")
 echo "  tenantA 2nd create: $C"; [ "$C" = 403 ] || { echo "FAIL: quota not enforced (got $C)"; PASS=0; }
 echo "  tenantB 2nd create (quota 5):"
-C=$(curl -s -o "$B2_BODY" -w '%{http_code}' -H 'X-API-Key: key-b' -H 'Content-Type: application/json' -d '{"memory_mib":512,"vcpus":1}' "$BASE/v1/vms")
+C=$(curl -s -o "$B2_BODY" -w '%{http_code}' -H 'X-API-Key: key-b' -H 'Content-Type: application/json' -d '{"memory_mib":256,"vcpus":1}' "$BASE/v1/vms")
 echo "    $C"; [ "$C" = 200 ] || [ "$C" = 201 ] || { echo "FAIL: tenantB within quota rejected ($C)"; PASS=0; }
 if [ "$C" = 200 ] || [ "$C" = 201 ]; then
   B2_VM=$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))' <"$B2_BODY")
@@ -102,7 +117,7 @@ service() {
   curl -sS -H 'X-API-Key: key-service' -H "X-Tarit-On-Behalf-Of: $tenant" -H 'Content-Type: application/json' "$@"
 }
 for tenant in svc.a svc.b; do
-  vm=$(service "$tenant" -f -d '{}' "$BASE/v1/vms" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])') || exit 1
+  vm=$(service "$tenant" -f -d '{"memory_mib":256,"vcpus":1}' "$BASE/v1/vms" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])') || exit 1
   C=$(service "$tenant" -o /dev/null -w '%{http_code}' -d '{}' "$BASE/v1/vms")
   [ "$C" = 403 ] || { echo "FAIL: service tenant quota ($C)"; PASS=0; }
   C=$(service "$tenant" -o /dev/null -w '%{http_code}' -d "{\"vm_id\":\"$vm\",\"command\":\"true\"}" "$BASE/v1/execute")

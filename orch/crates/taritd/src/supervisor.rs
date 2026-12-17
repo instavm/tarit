@@ -14747,7 +14747,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn capacity_failure_refill_burst_is_bounded_and_shutdown_interrupts_idle() {
+    async fn full_ledger_blocks_refill_and_failed_boot_backs_off_until_shutdown() {
         let template = test_supervisor();
         let mut config = template.config.clone();
         config.warm_pool.enabled = true;
@@ -14761,22 +14761,35 @@ mod tests {
         )];
         config.warm_pool.classes[0].restore = false;
         let supervisor = Arc::new(VmmSupervisor::new(config.clone()));
-        // Fill the actual host placement ledger, so every attempt fails before
-        // launching a VMM. A huge target must not turn this into 1000 attempts.
-        for _ in 0..config.max_vms {
+        let estimate = Arc::new(Scheduler::new(config.clone()));
+        // Even with a huge target, a full ledger must prevent all attempts.
+        let reservations: Vec<_> = (0..config.max_vms).map(|_| Uuid::new_v4()).collect();
+        for id in &reservations {
+            estimate
+                .try_reserve(*id, ResourceShape::new(1, 256))
+                .unwrap();
             supervisor
                 .scheduler
-                .try_reserve(Uuid::new_v4(), ResourceShape::new(1, 256))
+                .try_reserve(*id, ResourceShape::new(1, 256))
                 .unwrap();
         }
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
         let replenisher = crate::warmpool::spawn_replenisher(
             Arc::clone(&supervisor),
             config,
-            Arc::clone(&supervisor.scheduler),
+            Arc::clone(&estimate),
             shutdown_rx,
         )
         .unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(supervisor.warm_spawn_attempts.load(Ordering::Relaxed), 0);
+
+        // Simulate a race: the estimate has room, but foreground requests
+        // have taken every slot by the time each spawn tries to reserve it.
+        // Verify bounded retries and shutdown without starting any VMM.
+        for id in reservations {
+            assert!(estimate.release(id));
+        }
         let started = std::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(5), async {
             while supervisor.warm_spawn_attempts.load(Ordering::Relaxed) < 2 {
@@ -14801,7 +14814,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(started.elapsed() >= Duration::from_secs(1));
         shutdown_tx.send(Some("test")).unwrap();
         tokio::time::timeout(
             Duration::from_secs(1),

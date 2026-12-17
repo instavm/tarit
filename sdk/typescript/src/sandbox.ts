@@ -1,3 +1,4 @@
+import type { components } from "./generated/schema.js";
 import { TaritApiError, TaritClient, type PtyConnection, type PtyOptions } from "./tarit.js";
 
 /**
@@ -34,6 +35,17 @@ export interface SandboxConnectionOptions {
   fetch?: typeof globalThis.fetch;
 }
 
+type Attachment = components["schemas"]["VmVolumeAttachmentRequest"];
+
+export interface VolumeMount {
+  volumeId: string;
+  mode: Attachment["mode"];
+  /** Omit to attach a raw block device. */
+  mountPath?: string;
+  /** Initialize an empty disk before mounting it. Requires read_write. */
+  format?: Attachment["format"];
+}
+
 export interface CreateSandboxOptions extends SandboxConnectionOptions {
   memoryMib?: number;
   vcpus?: number;
@@ -53,7 +65,8 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   /** Record its commands, shells and file operations; see `recordings()`. */
   record?: boolean;
   id?: string;
-  /** Further create fields, such as `volumes`, sent as given. */
+  volumes?: readonly VolumeMount[];
+  /** Further create fields sent as given. */
   options?: Record<string, unknown>;
 }
 
@@ -751,6 +764,11 @@ export class Sandbox {
     if (options.env !== undefined) body.env = { ...options.env };
     if (options.labels !== undefined) body.labels = { ...options.labels };
     if (options.record) body.record = true;
+    if (options.volumes !== undefined) {
+      body.volumes = options.volumes.map(({ volumeId, mode, mountPath, format }) => ({
+        volume_id: volumeId, mode, mount_path: mountPath, format,
+      }));
+    }
     if (options.id !== undefined) body.id = options.id;
     const response = await send(link, "POST", "/v1/vms", { json: body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
     return new Sandbox(String((await object("create sandbox", response, 201, 200)).id), link);
@@ -1141,6 +1159,99 @@ export class Sandbox {
     }
     await empty("delete sandbox", response, 204, 404);
     return undefined;
+  }
+}
+
+type Volume = components["schemas"]["Volume"];
+
+export interface CreateVolumeOptions {
+  sizeBytes: number;
+  provider?: Volume["provider"];
+  /** Use the same id when retrying a create. */
+  id?: string;
+  /** Clone a detached disk of the same size and provider. */
+  sourceVolumeId?: string;
+}
+
+export interface VolumeInfo {
+  id: string;
+  name: string;
+  provider: Volume["provider"];
+  status: Volume["status"];
+  sizeBytes: number;
+  capabilities: Volume["capabilities"];
+}
+
+function volumeInfo(body: Volume): VolumeInfo {
+  return {
+    id: body.id,
+    name: body.name,
+    provider: body.provider,
+    status: body.status,
+    sizeBytes: body.size_bytes,
+    capabilities: body.capabilities,
+  };
+}
+
+/** The 32 hex digits of a UUID in any spelling the server parses as one
+ * (hyphenated, 32 digits, `{hyphenated}`, `urn:uuid:hyphenated`). */
+function uuidDigits(value: string): string | undefined {
+  const hyphenated = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+  const match = new RegExp(`^(?:([0-9a-fA-F]{32})|(${hyphenated})|\\{(${hyphenated})\\}|urn:uuid:(${hyphenated}))$`).exec(value);
+  const digits = match?.slice(1).find((group) => group !== undefined);
+  return digits?.replaceAll("-", "").toLowerCase();
+}
+
+function volumePath(id: string): string {
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) {
+    throw new TypeError("expected a volume UUID");
+  }
+  return `/v1/volumes/${id}`;
+}
+
+/** Manage persistent disks independently of the sandboxes that attach them. */
+export class Volumes {
+  private readonly link: Connection;
+
+  constructor(options: SandboxConnectionOptions = {}) {
+    this.link = connection(options);
+  }
+
+  async create(name: string, options: CreateVolumeOptions): Promise<VolumeInfo> {
+    const id = options.id === undefined ? undefined : uuidDigits(options.id);
+    if (id !== undefined && id === uuidDigits(options.sourceVolumeId ?? "")) {
+      throw new TypeError("a clone needs an id other than its source's");
+    }
+    const response = await send(this.link, "POST", "/v1/volumes", {
+      json: {
+        name,
+        size_bytes: options.sizeBytes,
+        provider: options.provider,
+        id: options.id,
+        source_volume_id: options.sourceVolumeId,
+      },
+      timeoutMs: LIFECYCLE_TIMEOUT_MS,
+    });
+    return volumeInfo((await object("create volume", response, 201, 200)) as Volume);
+  }
+
+  async get(id: string): Promise<VolumeInfo> {
+    const response = await send(this.link, "GET", volumePath(id));
+    return volumeInfo((await object("get volume", response)) as Volume);
+  }
+
+  async list(): Promise<VolumeInfo[]> {
+    const response = await send(this.link, "GET", "/v1/volumes");
+    if (response.status !== 200) throw await failure("list volumes", response);
+    const body: unknown = await response.json();
+    if (!Array.isArray(body)) throw new TaritApiError("list volumes", 200, "response is not a JSON array", body);
+    return body.map(volumeInfo);
+  }
+
+  /** Delete a detached disk and its data. A missing disk is already gone. */
+  async delete(id: string): Promise<void> {
+    const response = await send(this.link, "DELETE", volumePath(id), { timeoutMs: LIFECYCLE_TIMEOUT_MS });
+    await empty("delete volume", response, 204, 404);
   }
 }
 

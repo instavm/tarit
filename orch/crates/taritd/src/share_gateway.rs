@@ -1381,9 +1381,8 @@ async fn verify_share_vm_owner(
     share: &ShareRecord,
 ) -> Result<Option<String>, GatewayError> {
     let vm = if let Some(fleet) = &state.fleet {
-        fleet
-            .get_vm(share.vm_id)
-            .await
+        crate::cluster::fleet_lookup("fleet get_vm", fleet.get_vm(share.vm_id))
+            .await?
             .map_err(|error| match error {
                 tarit_fleet::FleetError::NotFound => GatewayError::NotFound,
                 _ => GatewayError::Unavailable,

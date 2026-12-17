@@ -2,9 +2,12 @@
 //!
 //! Uses `tokio-postgres` + `deadpool-postgres` (both MIT OR Apache-2.0).
 
-use deadpool_postgres::{Config as PoolConfig, Pool, Runtime};
+use deadpool_postgres::{
+    Config as PoolConfig, Manager, ManagerConfig, Pool, RecyclingMethod, Runtime,
+};
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::HashSet;
+use std::time::Duration;
 use tarit_store::{HostRecord, SnapshotRecord, VolumeTransition};
 use tarit_types::Timestamp;
 use tarit_types::{
@@ -62,6 +65,15 @@ pub enum FleetError {
     InvalidShareRow(String),
 }
 
+/// What [`PostgresFleet::release_own_vm_artifact_ref`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmArtifactRefRelease {
+    /// The VM's binding was released, or it had none.
+    Released,
+    /// The binding belongs to another incarnation of the id; it is untouched.
+    OtherIncarnation,
+}
+
 /// Tries of the startup schema migration when PostgreSQL picks it as a
 /// deadlock victim.
 const SCHEMA_MIGRATION_ATTEMPTS: u64 = 5;
@@ -78,6 +90,133 @@ pub struct NodeState {
     /// VMs creating, running, paused or suspended on the node.
     pub active_vms: u64,
     pub hibernated_vms: u64,
+}
+
+/// How long a caller waits for a pooled connection, and how long opening or
+/// checking one may take. Without these a pool whose database is gone waits
+/// forever and every request that needs the fleet store hangs with it.
+const POOL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Defaults for connections whose URL does not set its own. A database host
+/// that stops answering is detected by keepalives on an idle connection and
+/// by the TCP user timeout on a connection with a query in flight, instead of
+/// after the kernel's retransmission limit (about 15 minutes on Linux).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_USER_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEPALIVES_IDLE: Duration = Duration::from_secs(10);
+const KEEPALIVES_INTERVAL: Duration = Duration::from_secs(2);
+const KEEPALIVES_RETRIES: u32 = 3;
+/// Server-side limits for connections whose URL sets no `options`. Socket
+/// timeouts do not fire while the server acknowledges traffic, so a statement
+/// stuck behind a lock or a wedged backend is cancelled by the server instead
+/// of holding a pooled connection. The schema migration lifts both (see
+/// `PostgresFleet::migrate`).
+const SESSION_OPTIONS: &str = "-c statement_timeout=5000 -c lock_timeout=5000";
+
+impl FleetError {
+    /// The fleet store could not be reached or stopped answering, as opposed
+    /// to rejecting the request. Callers report this as a temporary outage.
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Pool(deadpool_postgres::PoolError::Backend(error)) | Self::Postgres(error) => {
+                postgres_error_is_unavailable(error)
+            }
+            Self::Pool(
+                deadpool_postgres::PoolError::Timeout(_) | deadpool_postgres::PoolError::Closed,
+            ) => true,
+            _ => false,
+        }
+    }
+}
+
+fn postgres_error_is_unavailable(error: &tokio_postgres::Error) -> bool {
+    if error.is_closed() {
+        return true;
+    }
+    if let Some(code) = error.code() {
+        return postgres_error_is_unavailable_code(code);
+    }
+    // Connect failures, timeouts and broken sockets carry an I/O error.
+    std::error::Error::source(error).is_some_and(|source| source.is::<std::io::Error>())
+}
+
+fn postgres_error_is_unavailable_code(code: &tokio_postgres::error::SqlState) -> bool {
+    use tokio_postgres::error::SqlState;
+    // Class 08 is connection exceptions; the next four mean the server is
+    // shutting down, restarting or full. QUERY_CANCELED and LOCK_NOT_AVAILABLE
+    // are what `statement_timeout` and `lock_timeout` raise: the store did not
+    // answer in time.
+    code.code().starts_with("08")
+        || [
+            SqlState::ADMIN_SHUTDOWN,
+            SqlState::CRASH_SHUTDOWN,
+            SqlState::CANNOT_CONNECT_NOW,
+            SqlState::TOO_MANY_CONNECTIONS,
+            SqlState::QUERY_CANCELED,
+            SqlState::LOCK_NOT_AVAILABLE,
+        ]
+        .contains(code)
+}
+
+/// Parse `database_url` and fill in the connection timeouts and server-side
+/// statement limits it leaves unset.
+fn fleet_pg_config(database_url: &str) -> Result<tokio_postgres::Config, FleetError> {
+    let mut cfg = PoolConfig::new();
+    // Supply the idle default first. The PostgreSQL parser applies later
+    // parameters in order, even if the operator chose its built-in 7200s.
+    let idle = KEEPALIVES_IDLE.as_secs();
+    cfg.url = Some(
+        if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+            let (url, options) = database_url.split_once('?').unwrap_or((database_url, ""));
+            format!("{url}?keepalives_idle={idle}&{options}")
+        } else {
+            format!("keepalives_idle={idle} {database_url}")
+        },
+    );
+    let mut pg = cfg
+        .get_pg_config()
+        .map_err(|e| FleetError::Config(e.to_string()))?;
+    if pg.get_connect_timeout().is_none() {
+        pg.connect_timeout(CONNECT_TIMEOUT);
+    }
+    if pg.get_tcp_user_timeout().is_none() {
+        pg.tcp_user_timeout(TCP_USER_TIMEOUT);
+    }
+    if pg.get_keepalives_interval().is_none() {
+        pg.keepalives_interval(KEEPALIVES_INTERVAL);
+    }
+    if pg.get_keepalives_retries().is_none() {
+        pg.keepalives_retries(KEEPALIVES_RETRIES);
+    }
+    if pg.get_options().is_none() {
+        pg.options(SESSION_OPTIONS);
+    }
+    Ok(pg)
+}
+
+/// A caller that gives up on a query (a request deadline) drops its future,
+/// but the query stays queued on the connection. Checking the connection with
+/// an empty query before reuse waits for that answer, and the pool's recycle
+/// timeout discards a connection whose server is silent instead of handing it
+/// to the next caller.
+fn fleet_manager_config() -> ManagerConfig {
+    ManagerConfig {
+        recycling_method: RecyclingMethod::Verified,
+    }
+}
+
+fn fleet_pool(database_url: &str) -> Result<Pool, FleetError> {
+    let manager = Manager::from_config(
+        fleet_pg_config(database_url)?,
+        make_rustls_connector()?,
+        fleet_manager_config(),
+    );
+    Pool::builder(manager)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(POOL_TIMEOUT))
+        .create_timeout(Some(POOL_TIMEOUT))
+        .recycle_timeout(Some(POOL_TIMEOUT))
+        .build()
+        .map_err(|e| FleetError::Config(e.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +280,18 @@ impl PostgresFleet {
         Self::connect_with_replication_policy(database_url, min_replicas, min_failure_domains).await
     }
 
+    /// A handle whose pool connects on first use and whose schema is never
+    /// migrated, so a URL nothing listens on yields a store that is down.
+    /// Only for tests of how callers handle an unreachable store.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn unmigrated(database_url: &str) -> Result<Self, FleetError> {
+        Ok(Self {
+            pool: fleet_pool(database_url)?,
+            min_artifact_replicas: 1,
+            min_artifact_failure_domains: 1,
+        })
+    }
+
     pub async fn connect_with_replication_policy(
         database_url: &str,
         min_artifact_replicas: u64,
@@ -155,12 +306,7 @@ impl PostgresFleet {
                     .into(),
             ));
         }
-        let mut cfg = PoolConfig::new();
-        cfg.url = Some(database_url.to_string());
-        let tls = make_rustls_connector()?;
-        let pool = cfg
-            .create_pool(Some(Runtime::Tokio1), tls)
-            .map_err(|e| FleetError::Config(e.to_string()))?;
+        let pool = fleet_pool(database_url)?;
         // Nodes that start together contend here: the advisory lock below
         // orders the migrations, but a node that has finished migrating already
         // writes rows while the next one's ALTER TABLE ... IF NOT EXISTS waits
@@ -195,6 +341,13 @@ impl PostgresFleet {
     ) -> Result<(), FleetError> {
         let mut client = pool.get().await?;
         let tx = client.transaction().await?;
+        // The pool's connections carry short statement and lock timeouts for
+        // request traffic. The migration waits on the advisory lock for other
+        // nodes' migrations and takes table locks that live traffic may hold,
+        // so it lifts both for this transaction only; SET LOCAL ends with it
+        // and the pooled connection goes back with its own limits.
+        tx.batch_execute("SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = 0")
+            .await?;
         // Every node may start concurrently. The transaction-scoped advisory
         // lock serializes schema migration without leaving a session lock behind
         // when startup fails.
@@ -1314,6 +1467,24 @@ impl PostgresFleet {
         Ok(())
     }
 
+    /// Release `vm`'s artifact binding, reporting rather than refusing a
+    /// binding that belongs to another incarnation of the id.
+    pub async fn release_own_vm_artifact_ref(
+        &self,
+        vm: &VmRecord,
+    ) -> Result<VmArtifactRefRelease, FleetError> {
+        let vm = normalize_vm_timestamps_for_postgres(vm);
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let released = release_own_vm_artifact_ref_tx(&tx, &vm).await?;
+        tx.commit().await?;
+        Ok(if released {
+            VmArtifactRefRelease::Released
+        } else {
+            VmArtifactRefRelease::OtherIncarnation
+        })
+    }
+
     pub async fn insert_artifact(&self, artifact: &ArtifactRecord) -> Result<(), FleetError> {
         if artifact.reference_count != 0 {
             return Err(FleetError::Conflict(
@@ -2133,7 +2304,11 @@ impl PostgresFleet {
         }
         // The lazy-restore binding is acquired before fleet VM publication, so
         // failed boots must release it even when no fleet_vms row was reached.
-        release_vm_artifact_ref_tx(&tx, &vm).await?;
+        // A binding an earlier VM with this id left (its worker died before
+        // publication) is not this VM's: it stays, and the delete goes on.
+        if !release_own_vm_artifact_ref_tx(&tx, &vm).await? {
+            tracing::warn!(vm = %vm.id, "left an artifact reference an earlier VM with this id holds");
+        }
         if let Some(row) = tx
             .query_opt(
                 "DELETE FROM fleet_hibernations WHERE vm_id = $1 RETURNING artifact_id, owner_key",
@@ -4021,6 +4196,20 @@ async fn release_vm_artifact_ref_tx(
     tx: &tokio_postgres::Transaction<'_>,
     vm: &VmRecord,
 ) -> Result<(), FleetError> {
+    if release_own_vm_artifact_ref_tx(tx, vm).await? {
+        return Ok(());
+    }
+    Err(FleetError::Conflict(
+        "refusing stale VM artifact reference release".into(),
+    ))
+}
+
+/// Release `vm`'s artifact binding, if any. Answers `false`, changing
+/// nothing, when the binding belongs to another incarnation of the id.
+async fn release_own_vm_artifact_ref_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    vm: &VmRecord,
+) -> Result<bool, FleetError> {
     let Some(row) = tx
         .query_opt(
             "SELECT owner_key, artifact_id, vm_created_at
@@ -4029,15 +4218,13 @@ async fn release_vm_artifact_ref_tx(
         )
         .await?
     else {
-        return Ok(());
+        return Ok(true);
     };
     let owner_key: String = row.get(0);
     let artifact_id: Uuid = row.get(1);
     let created_at: Timestamp = row.get(2);
     if vm.owner_key.as_deref() != Some(owner_key.as_str()) || vm.created_at != created_at {
-        return Err(FleetError::Conflict(
-            "refusing stale VM artifact reference release".into(),
-        ));
+        return Ok(false);
     }
     tx.execute(
         "DELETE FROM fleet_vm_artifact_refs
@@ -4059,7 +4246,7 @@ async fn release_vm_artifact_ref_tx(
         ));
     }
     delete_unreferenced_artifact_chain_tx(tx, &owner_key, artifact_id).await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn delete_unreferenced_artifact_chain_tx(
@@ -4355,6 +4542,146 @@ mod tests {
     // PostgreSQL DDL can deadlock even though test rows use unique UUIDs, so
     // serialize only these external-DB cases.
     static POSTGRES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn connection_timeouts_default_but_the_url_wins() {
+        let pg = fleet_pg_config("postgres://u:p@db.example/tarit").unwrap();
+        assert_eq!(pg.get_connect_timeout(), Some(&CONNECT_TIMEOUT));
+        assert_eq!(pg.get_tcp_user_timeout(), Some(&TCP_USER_TIMEOUT));
+        assert_eq!(pg.get_keepalives_idle(), KEEPALIVES_IDLE);
+        assert_eq!(pg.get_keepalives_interval(), Some(KEEPALIVES_INTERVAL));
+        assert_eq!(pg.get_keepalives_retries(), Some(KEEPALIVES_RETRIES));
+        assert_eq!(pg.get_options(), Some(SESSION_OPTIONS));
+
+        let pg = fleet_pg_config(
+            "postgres://u:p@db.example/tarit?connect_timeout=30&tcp_user_timeout=60&keepalives_idle=120&keepalives_interval=9&keepalives_retries=7&options=-c%20statement_timeout%3D60000",
+        )
+        .unwrap();
+        assert_eq!(pg.get_options(), Some("-c statement_timeout=60000"));
+        assert_eq!(pg.get_connect_timeout(), Some(&Duration::from_secs(30)));
+        assert_eq!(pg.get_tcp_user_timeout(), Some(&Duration::from_secs(60)));
+        assert_eq!(pg.get_keepalives_idle(), Duration::from_secs(120));
+        for dsn in [
+            "postgresql://db.example/tarit?keepalives_idle=7200",
+            "host=db.example dbname=tarit keepalives_idle=7200",
+        ] {
+            assert_eq!(
+                fleet_pg_config(dsn).unwrap().get_keepalives_idle(),
+                Duration::from_secs(7200)
+            );
+        }
+        assert_eq!(pg.get_keepalives_interval(), Some(Duration::from_secs(9)));
+        assert_eq!(pg.get_keepalives_retries(), Some(7));
+    }
+
+    #[test]
+    fn only_outages_read_as_unavailable() {
+        assert!(FleetError::Pool(deadpool_postgres::PoolError::Timeout(
+            deadpool_postgres::TimeoutType::Wait
+        ))
+        .is_unavailable());
+        assert!(FleetError::Pool(deadpool_postgres::PoolError::Closed).is_unavailable());
+        assert!(!FleetError::NotFound.is_unavailable());
+        assert!(!FleetError::Conflict("taken".into()).is_unavailable());
+        assert!(!FleetError::Config("bad".into()).is_unavailable());
+    }
+
+    #[test]
+    fn server_side_timeouts_read_as_unavailable() {
+        use tokio_postgres::error::SqlState;
+        // What `statement_timeout` and `lock_timeout` raise.
+        assert!(postgres_error_is_unavailable_code(
+            &SqlState::QUERY_CANCELED
+        ));
+        assert!(postgres_error_is_unavailable_code(
+            &SqlState::LOCK_NOT_AVAILABLE
+        ));
+        assert!(postgres_error_is_unavailable_code(
+            &SqlState::CONNECTION_FAILURE
+        ));
+        assert!(!postgres_error_is_unavailable_code(
+            &SqlState::UNIQUE_VIOLATION
+        ));
+        assert!(!postgres_error_is_unavailable_code(
+            &SqlState::T_R_DEADLOCK_DETECTED
+        ));
+    }
+
+    #[test]
+    fn the_pool_checks_a_connection_before_reuse() {
+        let pool = fleet_pool("postgres://u:p@db.example/tarit").unwrap();
+        assert_eq!(
+            fleet_manager_config().recycling_method,
+            RecyclingMethod::Verified
+        );
+        let timeouts = pool.timeouts();
+        assert_eq!(timeouts.wait, Some(POOL_TIMEOUT));
+        assert_eq!(timeouts.create, Some(POOL_TIMEOUT));
+        assert_eq!(timeouts.recycle, Some(POOL_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn pooled_connections_carry_statement_limits_when_database_is_configured(
+    ) -> Result<(), FleetError> {
+        let Some(database_url) = postgres_test_database_url() else {
+            return Ok(());
+        };
+        let _database_guard = POSTGRES_TEST_LOCK.lock().await;
+        // Connecting runs the schema migration, which lifts the limits for its
+        // own transaction only.
+        let fleet = PostgresFleet::connect(&database_url).await?;
+        let client = fleet.pool.get().await?;
+        for (setting, expected) in [("statement_timeout", "5s"), ("lock_timeout", "5s")] {
+            let row = client.query_one(&format!("SHOW {setting}"), &[]).await?;
+            assert_eq!(row.get::<_, String>(0), expected, "{setting}");
+        }
+        let error = client
+            .batch_execute("SELECT pg_sleep(6)")
+            .await
+            .expect_err("statement_timeout cancels a statement that runs too long");
+        assert!(FleetError::Postgres(error).is_unavailable());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_database_is_unavailable() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let url = format!("postgres://u:p@127.0.0.1:{port}/tarit?sslmode=disable");
+        let error = PostgresFleet::connect_with_replication_policy(&url, 1, 1)
+            .await
+            .err()
+            .expect("nothing listens on the port");
+        assert!(error.is_unavailable(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_database_that_never_answers_fails_within_the_pool_timeout() {
+        // Accepts connections and reads nothing: a paused or wedged server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let url = format!("postgres://u:p@127.0.0.1:{port}/tarit?sslmode=disable");
+        let started = std::time::Instant::now();
+        let error = PostgresFleet::connect_with_replication_policy(&url, 1, 1)
+            .await
+            .err()
+            .expect("a silent server cannot complete startup");
+        assert!(error.is_unavailable(), "{error:?}");
+        assert!(
+            started.elapsed() < POOL_TIMEOUT + Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        held.abort();
+    }
 
     fn postgres_test_database_url() -> Option<String> {
         let url = std::env::var("TARIT_TEST_DATABASE_URL")

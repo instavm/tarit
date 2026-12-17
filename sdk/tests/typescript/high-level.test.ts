@@ -220,6 +220,7 @@ test("fork aborts an in-flight request at its deadline", async () => {
   const fetch: typeof globalThis.fetch = async (request, init) => {
     const incoming = request instanceof Request ? request : new Request(request, init);
     return new Promise((_resolve, reject) => {
+      incoming.signal.throwIfAborted();
       incoming.signal.addEventListener("abort", () => reject(incoming.signal.reason), { once: true });
     });
   };
@@ -278,6 +279,7 @@ test("fork deadline exposes the SDK-generated child ID sent to the server", asyn
     const incoming = request instanceof Request ? request : new Request(request, init);
     sentId = (await incoming.json() as { id: string }).id;
     return new Promise((_resolve, reject) => {
+      incoming.signal.throwIfAborted();
       incoming.signal.addEventListener("abort", () => reject(incoming.signal.reason), { once: true });
     });
   };

@@ -511,7 +511,7 @@ impl PeerClient {
             )))
             .send()
             .await
-            .map_err(|error| OrchError::Internal(format!("peer share request: {error}")))?;
+            .map_err(|error| peer_send_error("share", error))?;
         let status = response.status();
         let headers = Self::sanitized_share_response_headers(response.headers());
         let mut builder = Response::builder().status(status);
@@ -663,9 +663,7 @@ impl PeerClient {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         let req = self.with_request_signature(req, target, "POST", path, &payload_hash, identity);
-        let resp = req
-            .send()
-            .map_err(|e| OrchError::Internal(format!("peer {what} request: {e}")))?;
+        let resp = req.send().map_err(|error| peer_send_error(what, error))?;
         Self::decode(resp, what)
     }
 
@@ -712,7 +710,7 @@ impl PeerClient {
         let request = self.empty_request(target, reqwest::Method::GET, &path, Some(identity))?;
         let mut response = request
             .send()
-            .map_err(|error| OrchError::Internal(format!("peer artifact request: {error}")))?;
+            .map_err(|error| peer_send_error("artifact", error))?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().unwrap_or_default();
@@ -779,7 +777,7 @@ impl PeerClient {
         let response = self
             .empty_request(target, reqwest::Method::GET, &path, Some(identity))?
             .send()
-            .map_err(|error| OrchError::Internal(format!("peer artifact request: {error}")))?;
+            .map_err(|error| peer_send_error("artifact", error))?;
         Self::decode(response, "artifact descriptor")
     }
 
@@ -849,6 +847,11 @@ impl PeerClient {
             }
             if status.as_u16() == 401 {
                 return Err(OrchError::Unauthorized);
+            }
+            if status.as_u16() == 503 {
+                return Err(OrchError::Unavailable(format!(
+                    "peer {what} unavailable: {body}"
+                )));
             }
             return Err(OrchError::Internal(format!(
                 "peer {what} HTTP {status}: {body}"
@@ -1054,7 +1057,7 @@ impl PeerClient {
             self.with_request_signature(req, target, "PATCH", &path, &payload_hash, Some(identity));
         let resp = req
             .send()
-            .map_err(|e| OrchError::Internal(format!("peer egress request: {e}")))?;
+            .map_err(|error| peer_send_error("egress", error))?;
         Self::decode(resp, "egress")
     }
 
@@ -1161,9 +1164,7 @@ impl PeerClient {
     ) -> Result<VmRecord, OrchError> {
         let path = format!("/internal/v1/vms/{vm_id}");
         let req = self.empty_request(target, reqwest::Method::GET, &path, Some(identity))?;
-        let resp = req
-            .send()
-            .map_err(|e| OrchError::Internal(format!("peer get request: {e}")))?;
+        let resp = req.send().map_err(|error| peer_send_error("get", error))?;
         Self::decode(resp, "get")
     }
 
@@ -1177,7 +1178,7 @@ impl PeerClient {
         let req = self.empty_request(target, reqwest::Method::GET, &path, Some(identity))?;
         let resp = req
             .send()
-            .map_err(|e| OrchError::Internal(format!("peer status request: {e}")))?;
+            .map_err(|error| peer_send_error("status", error))?;
         Self::decode(resp, "status")
     }
 
@@ -1191,7 +1192,7 @@ impl PeerClient {
         let request = self.empty_request(target, reqwest::Method::GET, &path, Some(identity))?;
         let response = request
             .send()
-            .map_err(|error| OrchError::Internal(format!("peer balloon request: {error}")))?;
+            .map_err(|error| peer_send_error("balloon", error))?;
         Self::decode(response, "balloon")
     }
 
@@ -1219,9 +1220,7 @@ impl PeerClient {
     ) -> Result<(), OrchError> {
         let path = format!("/internal/v1/vms/{vm_id}");
         let req = self.empty_request(target, reqwest::Method::DELETE, &path, Some(identity))?;
-        let resp = req
-            .send()
-            .map_err(|e| OrchError::Internal(format!("peer stop request: {e}")))?;
+        let resp = req.send().map_err(|error| peer_send_error("stop", error))?;
         let status = resp.status();
         if !status.is_success() {
             if status.as_u16() == 404 {
@@ -1229,6 +1228,9 @@ impl PeerClient {
             }
             if status.as_u16() == 403 {
                 return Err(OrchError::Forbidden("peer stop: forbidden".into()));
+            }
+            if status.as_u16() == 503 {
+                return Err(OrchError::Unavailable("peer stop unavailable".into()));
             }
             return Err(OrchError::Internal(format!("peer stop HTTP {status}")));
         }
@@ -1245,7 +1247,7 @@ impl PeerClient {
         let req = self.empty_request(target, reqwest::Method::DELETE, &path, Some(identity))?;
         let resp = req
             .send()
-            .map_err(|error| OrchError::Internal(format!("peer volume delete request: {error}")))?;
+            .map_err(|error| peer_send_error("volume delete", error))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(());
@@ -1256,6 +1258,9 @@ impl PeerClient {
                 "peer volume delete: volume is attached or lifecycle changed".into(),
             )),
             403 => Err(OrchError::Forbidden("peer volume delete: forbidden".into())),
+            503 => Err(OrchError::Unavailable(
+                "peer volume delete unavailable".into(),
+            )),
             _ => Err(OrchError::Internal(format!(
                 "peer volume delete HTTP {status}"
             ))),
@@ -1379,6 +1384,22 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+/// Map a peer call that got no HTTP response. The owner node is unreachable or
+/// stopped answering, which is the same condition as a stale owner, so answer
+/// 503 rather than 500. Without a connection the request never reached the
+/// owner; after one, it may have, and the message says so.
+fn peer_send_error(what: &str, error: reqwest::Error) -> OrchError {
+    if error.is_builder() {
+        OrchError::Internal(format!("peer {what} request: {error}"))
+    } else if error.is_connect() {
+        OrchError::Unavailable(format!("peer {what}: owner node unreachable: {error}"))
+    } else {
+        OrchError::Unavailable(format!(
+            "peer {what}: no response from the owner node; the request may have reached it: {error}"
+        ))
     }
 }
 
@@ -1509,6 +1530,57 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), expected);
         assert_eq!(digest, format!("sha256:{:x}", Sha256::digest(&expected)));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_peer_503_is_unavailable_not_internal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body = r#"{"error":"service unavailable"}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let client = PeerClient::new("peer-secret".into());
+        let target = PeerTarget {
+            host_id: "node-b".into(),
+            boot_session_id: Uuid::new_v4(),
+            rpc_addr: format!("http://{address}"),
+        };
+        let identity = ApiIdentity {
+            api_key_id: "key-a".into(),
+            tenant: "tenant-a".into(),
+            role: ApiRole::User,
+            max_vms: None,
+        };
+        let get = client.get_remote(&target, Uuid::new_v4(), &identity);
+        assert!(matches!(get, Err(OrchError::Unavailable(_))), "{get:?}");
+        let stop = client.stop_remote(&target, Uuid::new_v4(), &identity);
+        assert!(matches!(stop, Err(OrchError::Unavailable(_))), "{stop:?}");
+        let delete = client.delete_volume_remote(&target, Uuid::new_v4(), &identity);
+        assert!(
+            matches!(delete, Err(OrchError::Unavailable(_))),
+            "{delete:?}"
+        );
+        server.join().unwrap();
     }
 
     #[test]

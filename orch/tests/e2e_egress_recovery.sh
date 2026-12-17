@@ -969,6 +969,7 @@ cleanup_recorded_tap_policies() {
 delete_recorded_vms() {
   local index
   for ((index=${#VM_IDS[@]} - 1; index >= 0; index--)); do
+    [[ "${VM_IDS[$index]}" != "${OLD_VM_A:-}" ]] || continue
     delete_vm "${VM_IDS[$index]}" || true
   done
 }
@@ -1262,7 +1263,8 @@ assert_known_tarit_tap() {
 }
 
 assert_closed_tarit_chain_for_tap() {
-  local listing=$1 chain=$2 tap=$3 vm_id=$4 guest=$5 uplink=$6 line rule comment daddr
+  local listing=$1 chain=$2 tap=$3 vm_id=$4 guest=$5 uplink=$6 line rule comment daddr gateway
+  gateway=$(python3 -c 'import ipaddress,sys; print(ipaddress.IPv4Address(sys.argv[1])-1)' "$guest")
   while IFS= read -r line; do
     line=$(normalize_nft_rule "$line")
     [[ "$line" == "table "* || "$line" == "chain "* || "$line" == "}" ||
@@ -1305,6 +1307,7 @@ assert_closed_tarit_chain_for_tap() {
       "vm_egress:iifname \"$tap\" ip saddr $guest ip daddr $EGRESS_TEST_IP tcp dport $EGRESS_TEST_PORT accept:taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_egress:iifname \"$tap\" ip saddr $guest drop:taritd-egress slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_input:iifname \"$tap\" ip saddr != $guest counter drop:taritd-input slot=${tap#insta} vm=$vm_id tap=$tap"|\
+      "vm_input:iifname \"$tap\" ip saddr $guest ip daddr $gateway tcp dport 443 socket mark 0x54415249 accept:taritd-input slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_input:iifname \"$tap\" ct state established,related accept:taritd-input slot=${tap#insta} vm=$vm_id tap=$tap"|\
       "vm_input:iifname \"$tap\" drop:taritd-input slot=${tap#insta} vm=$vm_id tap=$tap")
         ;;

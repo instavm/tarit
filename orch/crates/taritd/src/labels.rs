@@ -152,10 +152,9 @@ pub(crate) async fn all_visible(
 ) -> Result<std::collections::HashMap<Uuid, Labels>, OrchError> {
     let owner = (!identity.is_admin()).then_some(identity.tenant.as_str());
     if let Some(fleet) = &state.fleet {
-        return fleet
-            .list_vm_labels(owner)
-            .await
-            .map_err(|error| OrchError::Internal(format!("fleet labels: {error}")));
+        return crate::cluster::fleet_lookup("fleet list_vm_labels", fleet.list_vm_labels(owner))
+            .await?
+            .map_err(|error| crate::cluster::fleet_error("fleet labels", error));
     }
     state
         .store
@@ -177,10 +176,10 @@ pub(crate) async fn of_vm(state: &AppState, vm: &VmRecord) -> Result<Labels, Orc
 
 async fn lookup(state: &AppState, owner: &str, id: Uuid) -> Result<Labels, OrchError> {
     if let Some(fleet) = &state.fleet {
-        let labels = fleet
-            .get_vm_labels(owner, id)
-            .await
-            .map_err(|error| OrchError::Internal(format!("fleet labels: {error}")))?;
+        let labels =
+            crate::cluster::fleet_lookup("fleet get_vm_labels", fleet.get_vm_labels(owner, id))
+                .await?
+                .map_err(|error| crate::cluster::fleet_error("fleet labels", error))?;
         if let Some(labels) = labels {
             return Ok(labels);
         }
@@ -223,13 +222,15 @@ pub(crate) async fn set(
 ) -> Result<(), OrchError> {
     validate(labels)?;
     if let Some(fleet) = &state.fleet {
-        fleet
-            .set_vm_labels(owner, id, labels)
-            .await
-            .map_err(|error| match error {
-                tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
-                other => OrchError::Internal(format!("fleet labels: {other}")),
-            })?;
+        crate::cluster::fleet_lookup(
+            "fleet set_vm_labels",
+            fleet.set_vm_labels(owner, id, labels),
+        )
+        .await?
+        .map_err(|error| match error {
+            tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
+            other => crate::cluster::fleet_error("fleet labels", other),
+        })?;
     }
     state
         .store

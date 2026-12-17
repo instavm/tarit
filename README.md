@@ -36,8 +36,9 @@ types.
   resumes the captured processes with independent lazy RAM and a private disk
   overlay. Before admitting requests, taritd waits for guest repair. Workloads
   with cached keys or PRNG state need a [post-fork hook](vmm/guest/agent/README.md#post-fork-repair).
-- **Images.** Build an ext4 root filesystem from a Linux container image without
-  root using `taritd image build` or `vmm pull`.
+- **Images.** Build an ext4 disk with `taritd image build` or `vmm pull`. Registry
+  pulls use `umoci` and need permission to restore file ownership. For rootless
+  conversion, use a [local Docker or Podman image](vmm/docs/STANDALONE.md#oci-images).
 - **Network.** With taritd's networking on, each VM gets its own TAP and
   address, and outbound traffic is denied unless allowed.
 - **Access.** Commands run over vsock; there are also PTYs, an SSH
@@ -95,17 +96,24 @@ OCI rootfs once. If the release artifact is unavailable, it builds the same
 kernel from checksum-pinned source. It writes `guest-assets/vmlinux` and
 `guest-assets/rootfs.ext4`, so later starts do not repeat image conversion.
 The [guest kernel documentation](vmm/guest/README.md) lists the pins, build,
-and release checks. Boot one, run a command in it, tear it down:
+and release checks. In Bash, start the server, wait for its socket and run a
+command in the guest. Keep this shell open for Layer 2.
 
-```sh
-sudo vmm serve --socket /tmp/vm.sock &
-sudo vmm --socket /tmp/vm.sock create --kernel guest-assets/vmlinux --rootfs guest-assets/rootfs.ext4
-sleep 12                                             # let the guest boot and dial the agent
-sudo vmm --socket /tmp/vm.sock exec "uname -a"
-sudo vmm --socket /tmp/vm.sock stop                  # skip this if continuing to Layer 2
+```bash
+sudo true
+work=$(mktemp -d)
+sudo vmm serve --socket "$work/vm.sock" & server=$!
+vm() { sudo vmm --socket "$work/vm.sock" "$@"; }
+for i in {1..100}; do [[ -S "$work/vm.sock" ]] && break; sleep 0.1; done
+vm create --kernel "$PWD/guest-assets/vmlinux" --rootfs "$PWD/guest-assets/rootfs.ext4" --mem 256 --vcpus 1
+for i in {1..100}; do vm exec true --timeout 1000 >/dev/null 2>&1 && break; sleep 0.1; done
+vm exec "uname -a"
 ```
 
-For a kernel-only install, run `sudo vmm kernel install`. Interactive
+If you finish here, run the [shutdown commands](#stop-the-vm-and-server).
+
+For a published kernel binary, run `sudo vmm kernel install`. If the download
+returns 404, use `sudo make guest` and pass `--kernel guest-assets/vmlinux`. Interactive
 `vmm run` and `vmm create` commands offer to install that pinned kernel when
 `--kernel` is omitted. Non-interactive commands require `--kernel` or a prior
 install.
@@ -131,14 +139,35 @@ restore. Suspend parks the block, network, and vsock workers after stopping the
 vCPUs; resume waits for those workers to leave the parked state before vCPUs
 run again.
 
-```sh
-sudo vmm --socket /tmp/vm.sock snapshot              # full snapshot, prints the .snap path
-sudo vmm --socket /tmp/vm.sock snapshot --diff       # incremental (dirty pages only)
-sudo vmm --socket /tmp/vm.sock snapshot --live       # live: guest keeps running
-sudo vmm --socket /tmp/vm.sock suspend               # release resident guest RAM
-sudo vmm --socket /tmp/vm.sock resume
-sudo vmm --socket /tmp/vm2.sock restore --snapshot /path/to.snap  # restore in a new VMM process that serves its API
+Use `jq` to save the path of the full snapshot. The second server restores
+that snapshot while the first VM is still running.
+
+```bash
+snap=$(vm snapshot | jq -er .path)
+vm snapshot --diff
+vm snapshot --live
+vm suspend
+vm resume
+sudo vmm serve --socket "$work/copy.sock" & copy=$!
+for i in {1..100}; do [[ -S "$work/copy.sock" ]] && break; sleep 0.1; done
+sudo vmm --socket "$work/copy.sock" restore --snapshot "$snap"
+sudo vmm --socket "$work/copy.sock" exec "uname -a"
+sudo vmm --socket "$work/copy.sock" stop
+sudo kill -TERM "$copy"
+wait "$copy"
 ```
+
+#### Stop the VM and server
+
+```bash
+vm stop
+sudo kill -TERM "$server"
+wait "$server"
+rmdir "$work"
+```
+
+The snapshots and their disk artifacts remain at the paths printed by the
+snapshot commands. Keep the full snapshot while any diff depends on it.
 
 Tarit also does **live snapshots** (`snapshot --live`): pre-copy rounds run
 while the guest executes, then a final stop copies only the residual dirty
@@ -160,18 +189,22 @@ jailer, and PTY surface.
 ### Layer 3: run a fleet with the orchestrator
 
 `taritd` manages many microVMs across one or more nodes over an HTTP API, with
-placement, warm pools, per-key usage accounting, and an SSH/PTY gateway. Single
-node:
+placement, warm pools, per-key usage accounting, and an SSH/PTY gateway.
+Start one node from the repository root. The shell keeps the API key for
+the [HTTP and SDK examples](https://tarit.instavm.io/taritd.html#run).
 
-```sh
-cd orch
-TARIT_API_KEY=$(openssl rand -hex 24) \
-TARIT_VMM_BIN=$(command -v vmm) \
-TARIT_KERNEL=$PWD/../guest-assets/vmlinux TARIT_ROOTFS=$PWD/../guest-assets/rootfs.ext4 \
-  taritd serve
+```bash
+export TARIT_API_KEY=$(openssl rand -hex 24)
+export TARIT_URL=http://127.0.0.1:8080
+sudo true
+sudo --preserve-env=TARIT_API_KEY env TARIT_LISTEN=127.0.0.1:8080 \
+  TARIT_VMM_BIN="$(command -v vmm)" TARIT_WARM_POOL=0 \
+  TARIT_KERNEL="$PWD/guest-assets/vmlinux" \
+  TARIT_ROOTFS="$PWD/guest-assets/rootfs.ext4" taritd serve &
 ```
 
-Then create and drive VMs over HTTP, and scale to a multi-node cluster:
+After the examples, bring the server to the foreground with `fg` and press Ctrl-C to stop it.
+For configuration and multi-node deployment, see the following guides.
 
 - Orchestrator quickstart and config: [orch/docs/QUICKSTART.md](orch/docs/QUICKSTART.md),
   [orch/docs/CONFIGURATION.md](orch/docs/CONFIGURATION.md)
