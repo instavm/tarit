@@ -823,7 +823,9 @@ mod tests {
         starts(copy, b"the keyed source's own contents");
         let checkpoint = keyed(Uuid::new_v4());
         let checkpoint_planted = plant(checkpoint.id);
-        provider.checkpoint_volume(source, checkpoint, size).unwrap();
+        provider
+            .checkpoint_volume(source, checkpoint, size)
+            .unwrap();
         starts(checkpoint, b"the keyed source's own contents");
         let image_file = root.join("image.raw");
         fs::write(&image_file, vec![7u8; size as usize]).unwrap();
@@ -845,7 +847,12 @@ mod tests {
             provider.delete(name).unwrap();
             assert!(!root.join(name.file_name()).exists());
         }
-        for planted in [source_planted, copy_planted, checkpoint_planted, image_planted] {
+        for planted in [
+            source_planted,
+            copy_planted,
+            checkpoint_planted,
+            image_planted,
+        ] {
             assert!(fs::read(&planted).unwrap().starts_with(other));
         }
         // A keyed name that was never written is missing, not the legacy file.
@@ -854,9 +861,11 @@ mod tests {
             Err(VolumeError::NotFound)
         ));
         // Staging files carry the final name.
-        assert!(fs::read_dir(&root)
+        assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
             .unwrap()
-            .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains("cloning")));
+            .file_name()
+            .to_string_lossy()
+            .contains("cloning")));
         fs::remove_dir_all(root).unwrap();
     }
 

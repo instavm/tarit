@@ -2445,16 +2445,19 @@ mod tests {
         store.insert_volume(&volume).unwrap();
         store.insert_vm(&record).unwrap();
         store
-            .bind_vm_volumes(&[VmVolumeAttachmentRecord {
-                vm_id: id,
-                volume_id: volume.id,
-                device_index: 0,
-                owner_key: "tenant-a".into(),
-                mode: VolumeAttachmentMode::ReadOnly,
-                volume_generation: 1,
-                created_at: now,
-                backing_key: None,
-            }])
+            .bind_vm_volumes(
+                &[VmVolumeAttachmentRecord {
+                    vm_id: id,
+                    volume_id: volume.id,
+                    device_index: 0,
+                    owner_key: "tenant-a".into(),
+                    mode: VolumeAttachmentMode::ReadOnly,
+                    volume_generation: 1,
+                    created_at: now,
+                    backing_key: None,
+                }],
+                true,
+            )
             .unwrap();
         let configs = readopt_volume_configs(&config, &store, std::slice::from_ref(&record));
         let recovered = &configs[&id];

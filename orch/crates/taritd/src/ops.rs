@@ -2600,7 +2600,7 @@ pub(crate) async fn bind_requested_vm_volumes(
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .bind_vm_volumes(&bindings)
+        .bind_vm_volumes(&bindings, state.fleet.is_none())
         .map_err(crate::api::store_err);
     if let Err(error) = local_result {
         if let Some(fleet) = &state.fleet {
@@ -2654,6 +2654,7 @@ async fn attached_volume_spawn_config(
         };
         let target = crate::volume_provider::placement_target(&state.config, &volume)?;
         if volume.generation != attachment.volume_generation
+            || volume.backing_key != attachment.backing_key
             || target
                 .as_deref()
                 .is_some_and(|host| host != state.config.host_id)
@@ -2685,7 +2686,7 @@ async fn attached_volume_spawn_config(
             .store
             .lock()
             .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-            .bind_vm_volumes(&attachments)
+            .bind_vm_volumes(&attachments, false)
             .map_err(crate::api::store_err)?;
     }
     Ok(spawn)
@@ -9063,7 +9064,7 @@ mod tests {
             store.insert_vm(&failed).unwrap();
             store.insert_vm(&replacement).unwrap();
             store.insert_volume(&volume).unwrap();
-            store.bind_vm_volumes(&[writer(failed.id)]).unwrap();
+            store.bind_vm_volumes(&[writer(failed.id)], true).unwrap();
         }
         state
             .vm_cache
@@ -9114,7 +9115,7 @@ mod tests {
                 .store
                 .lock()
                 .unwrap()
-                .bind_vm_volumes(&[writer(replacement.id)])
+                .bind_vm_volumes(&[writer(replacement.id)], true)
                 .unwrap();
 
             // A retried failure transition and the later DELETE of the failed
@@ -9164,12 +9165,13 @@ mod tests {
                     volume.id,
                     tarit_types::VolumeStatus::Available,
                     revision,
+                    None,
                     Timestamp::now(),
                 )
                 .await
                 .unwrap();
             fleet
-                .delete_volume_metadata(&owner, volume.id, revision + 1)
+                .delete_volume_metadata(&owner, volume.id, revision + 1, None)
                 .await
                 .unwrap();
         });
@@ -9524,7 +9526,7 @@ mod tests {
             store.insert_vm(&failed).unwrap();
             store.insert_volume(&volume).unwrap();
             store
-                .bind_vm_volumes(std::slice::from_ref(&writer))
+                .bind_vm_volumes(std::slice::from_ref(&writer), true)
                 .unwrap();
         }
         state
@@ -9591,12 +9593,13 @@ mod tests {
                     volume.id,
                     tarit_types::VolumeStatus::Available,
                     revision,
+                    None,
                     Timestamp::now(),
                 )
                 .await
                 .unwrap();
             fleet
-                .delete_volume_metadata(&owner, volume.id, revision + 1)
+                .delete_volume_metadata(&owner, volume.id, revision + 1, None)
                 .await
                 .unwrap();
         });
@@ -11321,16 +11324,19 @@ mod tests {
             store.insert_vm(&record).unwrap();
             store.insert_volume(&volume).unwrap();
             store
-                .bind_vm_volumes(&[tarit_types::VmVolumeAttachmentRecord {
-                    vm_id: id,
-                    volume_id: volume.id,
-                    device_index: 0,
-                    owner_key: "test".into(),
-                    mode: tarit_types::VolumeAttachmentMode::ReadWrite,
-                    volume_generation: 1,
-                    created_at: now,
-                    backing_key: None,
-                }])
+                .bind_vm_volumes(
+                    &[tarit_types::VmVolumeAttachmentRecord {
+                        vm_id: id,
+                        volume_id: volume.id,
+                        device_index: 0,
+                        owner_key: "test".into(),
+                        mode: tarit_types::VolumeAttachmentMode::ReadWrite,
+                        volume_generation: 1,
+                        created_at: now,
+                        backing_key: None,
+                    }],
+                    true,
+                )
                 .unwrap();
         }
         let runtime = test_runtime();
@@ -11780,16 +11786,19 @@ mod tests {
             // The attached volume has no backing device, so runtime preparation
             // fails after the wake has reserved scheduler capacity.
             store
-                .bind_vm_volumes(&[VmVolumeAttachmentRecord {
-                    vm_id: id,
-                    volume_id: volume.id,
-                    device_index: 0,
-                    owner_key: "test".into(),
-                    mode: VolumeAttachmentMode::ReadWrite,
-                    volume_generation: volume.generation,
-                    created_at: now,
-                    backing_key: None,
-                }])
+                .bind_vm_volumes(
+                    &[VmVolumeAttachmentRecord {
+                        vm_id: id,
+                        volume_id: volume.id,
+                        device_index: 0,
+                        owner_key: "test".into(),
+                        mode: VolumeAttachmentMode::ReadWrite,
+                        volume_generation: volume.generation,
+                        created_at: now,
+                        backing_key: None,
+                    }],
+                    true,
+                )
                 .unwrap();
         }
 

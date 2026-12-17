@@ -360,7 +360,9 @@ const SINGLE_NODE_BUDGET: &[(&str, usize)] = &[
     ("detach", 1),
     ("rollback", 21),
     ("replay, full path (blank)", 3),
-    ("delete", 10),
+    // The base sent 10: a delete now removes the row it claimed without
+    // reading it again.
+    ("delete", 9),
 ];
 
 /// `(request, PostgreSQL statements, pool acquisitions, SQLite statements)`
@@ -373,7 +375,8 @@ const FLEET_BUDGET: &[(&str, usize, usize, usize)] = &[
     ("detach", 1, 1, 1),
     ("rollback", 19, 19, 12),
     ("replay, full path (blank)", 3, 2, 3),
-    ("delete", 9, 5, 9),
+    // The base sent (9, 5, 9); see the single-node delete.
+    ("delete", 9, 5, 8),
 ];
 
 fn print_costs(label: &str, costs: &[(&'static str, Sent)]) {
@@ -483,6 +486,7 @@ fn remove_rows(state: &AppState, runtime: &tokio::runtime::Runtime, id: Uuid) {
         status: VolumeStatus::Error,
         last_error: Some("ended by the test"),
         updated_at: Timestamp::now(),
+        expected_backing_key: row.backing_key,
     };
     if let Some(fleet) = &state.fleet {
         let mut row = runtime.block_on(fleet.get_volume("tenant-a", id)).unwrap();
@@ -497,11 +501,17 @@ fn remove_rows(state: &AppState, runtime: &tokio::runtime::Runtime, id: Uuid) {
                 id,
                 row.status,
                 row.revision,
+                row.backing_key,
                 Timestamp::now(),
             ))
             .unwrap();
         runtime
-            .block_on(fleet.delete_volume_metadata("tenant-a", id, deleting.revision))
+            .block_on(fleet.delete_volume_metadata(
+                "tenant-a",
+                id,
+                deleting.revision,
+                deleting.backing_key,
+            ))
             .unwrap();
     }
     let store = state.store.lock().unwrap();
@@ -512,10 +522,17 @@ fn remove_rows(state: &AppState, runtime: &tokio::runtime::Runtime, id: Uuid) {
             .unwrap();
     }
     let deleting = store
-        .begin_volume_delete("tenant-a", id, row.status, row.revision, Timestamp::now())
+        .begin_volume_delete(
+            "tenant-a",
+            id,
+            row.status,
+            row.revision,
+            row.backing_key,
+            Timestamp::now(),
+        )
         .unwrap();
     store
-        .delete_volume_metadata("tenant-a", id, deleting.revision)
+        .delete_volume_metadata("tenant-a", id, deleting.revision, deleting.backing_key)
         .unwrap();
 }
 
@@ -871,6 +888,7 @@ fn copy_whose_disk_vanished_before_recording(state: AppState, runtime: &tokio::r
             status: to,
             last_error: None,
             updated_at: Timestamp::now(),
+            expected_backing_key: row.backing_key,
         };
         if let Some(fleet) = &state.fleet {
             let row = runtime
@@ -906,7 +924,6 @@ fn copy_whose_disk_vanished_before_recording(state: AppState, runtime: &tokio::r
 }
 
 #[test]
-#[ignore = "fails until a copy that saw its disk joins it instead of recording a new one"]
 fn a_copy_whose_disk_vanished_leaves_no_stranded_disk() {
     on_both_stores(copy_whose_disk_vanished_before_recording);
 }
@@ -938,14 +955,14 @@ fn delete_finishing_after_its_disk_was_replaced(
     if let Some(fleet) = &state.fleet {
         let row = runtime.block_on(fleet.get_volume("tenant-a", id)).unwrap();
         runtime
-            .block_on(fleet.delete_volume_metadata("tenant-a", id, row.revision))
+            .block_on(fleet.delete_volume_metadata("tenant-a", id, row.revision, row.backing_key))
             .unwrap();
     }
     {
         let store = state.store.lock().unwrap();
         let row = store.get_volume("tenant-a", id).unwrap();
         store
-            .delete_volume_metadata("tenant-a", id, row.revision)
+            .delete_volume_metadata("tenant-a", id, row.revision, row.backing_key)
             .unwrap();
     }
     let (status, body) = post_volume(&state, runtime, "tenant-a-key", blank);
@@ -959,6 +976,7 @@ fn delete_finishing_after_its_disk_was_replaced(
                 id,
                 row.status,
                 row.revision,
+                row.backing_key,
                 Timestamp::now(),
             ))
             .unwrap();
@@ -967,7 +985,14 @@ fn delete_finishing_after_its_disk_was_replaced(
         let store = state.store.lock().unwrap();
         let row = store.get_volume("tenant-a", id).unwrap();
         store
-            .begin_volume_delete("tenant-a", id, row.status, row.revision, Timestamp::now())
+            .begin_volume_delete(
+                "tenant-a",
+                id,
+                row.status,
+                row.revision,
+                row.backing_key,
+                Timestamp::now(),
+            )
             .unwrap()
     };
     pause.release.notify_one();

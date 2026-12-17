@@ -2618,6 +2618,7 @@ impl PostgresFleet {
                      SET status = $5, revision = $6, last_error = $7, updated_at = $8,
                          copy_host_id = CASE WHEN $5 = 'copying' THEN $9::text ELSE NULL END
                      WHERE id = $1 AND owner_key = $2 AND status = $3 AND revision = $4
+                       AND backing_key IS NOT DISTINCT FROM $10
                      RETURNING {VOLUME_COLUMNS}"
                 ),
                 &[
@@ -2630,6 +2631,7 @@ impl PostgresFleet {
                     &transition.last_error,
                     &transition.updated_at,
                     &copy_host,
+                    &transition.expected_backing_key,
                 ],
             )
             .await?;
@@ -2650,13 +2652,14 @@ impl PostgresFleet {
         id: Uuid,
         expected_status: VolumeStatus,
         expected_revision: u64,
+        expected_backing_key: Option<Uuid>,
         updated_at: Timestamp,
     ) -> Result<VolumeRecord, FleetError> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         let row = tx
             .query_opt(
-                "SELECT status, revision FROM fleet_volumes
+                "SELECT status, revision, backing_key FROM fleet_volumes
                  WHERE id = $1 AND owner_key = $2 FOR UPDATE",
                 &[&id, &owner_key],
             )
@@ -2664,6 +2667,7 @@ impl PostgresFleet {
             .ok_or(FleetError::NotFound)?;
         if row.get::<_, String>(0) != expected_status.as_str()
             || row.get::<_, i64>(1) != u64_to_sql_i64(expected_revision)?
+            || row.try_get::<_, Option<Uuid>>(2)? != expected_backing_key
         {
             return Err(FleetError::Conflict("stale volume deletion claim".into()));
         }
@@ -2705,17 +2709,23 @@ impl PostgresFleet {
         owner_key: &str,
         id: Uuid,
         expected_revision: u64,
+        expected_backing_key: Option<Uuid>,
     ) -> Result<(), FleetError> {
         let client = self.pool.get().await?;
         let deleted = client
             .execute(
                 "DELETE FROM fleet_volumes v
                  WHERE v.id = $1 AND v.owner_key = $2 AND v.status = 'deleting'
-                   AND v.revision = $3
+                   AND v.revision = $3 AND v.backing_key IS NOT DISTINCT FROM $4
                    AND NOT EXISTS (
                      SELECT 1 FROM fleet_vm_volume_attachments a WHERE a.volume_id = v.id
                    )",
-                &[&id, &owner_key, &u64_to_sql_i64(expected_revision)?],
+                &[
+                    &id,
+                    &owner_key,
+                    &u64_to_sql_i64(expected_revision)?,
+                    &expected_backing_key,
+                ],
             )
             .await?;
         if deleted == 1 {
@@ -2777,13 +2787,14 @@ impl PostgresFleet {
             let volume = tx
                 .query_opt(
                     "SELECT owner_key, status, generation, read_only_many, read_write_once,
-                            read_write_many
+                            read_write_many, backing_key
                      FROM fleet_volumes WHERE id = $1 FOR UPDATE",
                     &[&attachment.volume_id],
                 )
                 .await?
                 .ok_or(FleetError::NotFound)?;
             if volume.get::<_, String>(0) != attachment.owner_key
+                || volume.try_get::<_, Option<Uuid>>(6)? != attachment.backing_key
                 || volume.get::<_, String>(1) != VolumeStatus::Available.as_str()
                 || volume.get::<_, i64>(2) != u64_to_sql_i64(attachment.volume_generation)?
                 || (attachment.mode == VolumeAttachmentMode::ReadOnly && !volume.get::<_, bool>(3))
@@ -5817,6 +5828,7 @@ mod tests {
                     status: VolumeStatus::Copying,
                     last_error: None,
                     updated_at: Timestamp::now(),
+                    expected_backing_key: None,
                 },
                 Some(&host),
             )
@@ -5837,6 +5849,7 @@ mod tests {
                     status: VolumeStatus::Copying,
                     last_error: None,
                     updated_at: Timestamp::now(),
+                    expected_backing_key: None,
                 },
             )
             .await
@@ -6061,6 +6074,7 @@ mod tests {
                         status: VolumeStatus::Available,
                         last_error: None,
                         updated_at: Timestamp::now(),
+                        expected_backing_key: None,
                     },
                 )
                 .await?;
@@ -6224,6 +6238,7 @@ mod tests {
                         status: VolumeStatus::Available,
                         last_error: None,
                         updated_at: Timestamp::now(),
+                        expected_backing_key: None,
                     },
                 )
                 .await?;
@@ -6240,6 +6255,7 @@ mod tests {
                             status: VolumeStatus::Error,
                             last_error: Some("stale"),
                             updated_at: Timestamp::now(),
+                            expected_backing_key: None,
                         },
                     )
                     .await,
@@ -6318,6 +6334,7 @@ mod tests {
                         volume.id,
                         VolumeStatus::Available,
                         3,
+                        None,
                         Timestamp::now()
                     )
                     .await,
@@ -6342,12 +6359,15 @@ mod tests {
                     volume.id,
                     VolumeStatus::Available,
                     3,
+                    None,
                     Timestamp::now(),
                 )
                 .await?;
             assert_eq!(deleting.status, VolumeStatus::Deleting);
             assert_eq!(deleting.revision, 4);
-            fleet.delete_volume_metadata(&owner, volume.id, 4).await?;
+            fleet
+                .delete_volume_metadata(&owner, volume.id, 4, None)
+                .await?;
             assert!(matches!(
                 fleet.get_volume(&owner, volume.id).await,
                 Err(FleetError::NotFound)
