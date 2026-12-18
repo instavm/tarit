@@ -17,8 +17,18 @@ versions may contain breaking changes.
   `Release soak` workflow is removed. The KVM runner admits only the KVM
   workflow, so the separate workflow could never get a runner. The soak checks
   out the tag, refuses a tag whose commit is not on `main`, and is never
-  cancelled by a later push. It now also runs the fleet chaos test
-  (`orch/tests/fleet_chaos.py`) minus its three PostgreSQL-outage scenarios.
+  cancelled by a later push. It also runs the fleet chaos test
+  (`orch/tests/fleet_chaos.py`), all scenarios: its PostgreSQL runs in Docker,
+  which the soak installs with its firewall rules off. Without Docker the test
+  falls back to the local PostgreSQL and skips the three PostgreSQL-outage
+  scenarios.
+- Release binaries no longer depend on the GitHub runner image: the Rust
+  toolchain (1.100.1) and cargo-zigbuild (0.23.0) are pinned, and `vmm-agent`
+  is built and every binary stripped in a digest-pinned Ubuntu 26.04 image with
+  apt pinned to one archive snapshot (`scripts/release-toolchain.sh`). A stable
+  release now fails to publish unless `taritd`, `vmm` and `vmm-agent` match the
+  release candidate on the same commit. (In 0.2.1, `vmm-agent` differs from
+  0.2.1-rc.1 because the runner image changed between the two builds.)
 
 ## [0.2.1] - 2026-12-17
 

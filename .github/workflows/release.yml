@@ -39,9 +39,13 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
+      # The toolchain versions are pinned so a release candidate and the
+      # stable release built from its commit give identical binaries (the
+      # publish job checks this). Bump them in their own commit.
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
+          toolchain: 1.100.1
           targets: x86_64-unknown-linux-musl
 
       # zig provides a complete cross sysroot, which lets the C dependencies in
@@ -55,7 +59,7 @@ jobs:
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2
         with:
-          tool: cargo-zigbuild
+          tool: cargo-zigbuild@0.23.0
 
       - name: Cache cargo build (orch)
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
@@ -77,9 +81,10 @@ jobs:
         working-directory: vmm
         run: cargo zigbuild --release --locked --target "$TARGET" -p vmm --features boot
 
+      # Built and stripped in a pinned image and apt snapshot
+      # (scripts/release-toolchain.sh), not with the runner image's compiler.
       - name: Build guest agent
-        working-directory: vmm/guest/agent
-        run: make
+        run: bash scripts/release-toolchain.sh agent vmm/guest/agent/vmm-agent
 
       - name: Stage artifacts
         run: |
@@ -88,7 +93,7 @@ jobs:
           cp "orch/target/$TARGET/release/taritd" dist/taritd
           cp "vmm/target/$TARGET/release/vmm" dist/vmm
           cp "vmm/guest/agent/vmm-agent" dist/vmm-agent
-          strip dist/taritd dist/vmm dist/vmm-agent
+          bash scripts/release-toolchain.sh strip dist/taritd dist/vmm
 
       - name: Generate SPDX SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
@@ -248,6 +253,37 @@ jobs:
         with:
           name: linux-x86_64-musl
           path: dist
+
+      # A stable release must carry the binaries its release candidate was
+      # tested with: when a candidate tag of this version points at the same
+      # commit, taritd, vmm and vmm-agent must match its SHA256SUMS.
+      - name: Match the release candidate's binaries
+        if: github.ref_name == format('v{0}', needs.sdk.outputs.version)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          commit=$(gh api "repos/$REPO/commits/$TAG" --jq .sha)
+          rc=""
+          for t in $(gh api "repos/$REPO/git/matching-refs/tags/$TAG-rc." --jq '.[].ref' | sed 's#^refs/tags/##' | sort -V); do
+            [ "$(gh api "repos/$REPO/commits/$t" --jq .sha)" = "$commit" ] && rc=$t
+          done
+          if [ -z "$rc" ]; then
+            echo "No release candidate of $TAG points at $commit; nothing to match."
+            exit 0
+          fi
+          gh release download "$rc" --repo "$REPO" --pattern SHA256SUMS --output rc-SHA256SUMS
+          for bin in taritd vmm vmm-agent; do
+            want=$(awk -v b="$bin" '$2 == b {print $1}' rc-SHA256SUMS)
+            got=$(awk -v b="$bin" '$2 == b {print $1}' dist/SHA256SUMS)
+            if [ -z "$want" ] || [ "$want" != "$got" ]; then
+              echo "::error::$bin differs from $rc ($got vs ${want:-missing})"
+              exit 1
+            fi
+            echo "$bin matches $rc: $got"
+          done
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
