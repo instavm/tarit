@@ -45,10 +45,11 @@ const DEFAULT_OUTPUT_BYTES: u64 = 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 /// More records than the agent ever keeps; a guest that sends more is wrong.
 const MAX_RECORDS: usize = 1024;
-/// Most memory the records of one reply may take, counting each argument's
-/// string as well as its bytes. The agent keeps at most 256 records of at
-/// most 8704 bytes and about 1700 arguments each, which comes to about
-/// 12 MiB by this count; typical records are a few hundred bytes.
+/// Most one reply's records may take, by [`record_cost`]. The agent keeps
+/// at most 256 records, each sent in at most 8704 bytes, which hold at most
+/// about 1700 arguments or 8.5 KB of text. That comes to at most about
+/// 49 KB per record and 12 MiB per reply by this count; typical records cost
+/// a few hundred bytes.
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const ENOSYS: u32 = 38;
 
@@ -240,10 +241,22 @@ fn tracked_error(payload: &[u8]) -> OrchError {
 #[derive(Debug, Default)]
 struct Reply {
     records: Vec<ExecRecord>,
-    /// What `records` holds, by the measure of [`MAX_RECORD_BYTES`].
+    /// What `records` cost, by [`record_cost`].
     record_bytes: usize,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+}
+
+/// What a record costs the reader: the bytes received, the text decoded from
+/// them (bytes that are not UTF-8 decode to three each) and each argument's
+/// `String`.
+fn record_cost(payload_len: usize, record: &ExecRecord) -> usize {
+    let arguments: usize = record
+        .argv
+        .iter()
+        .map(|arg| arg.len() + std::mem::size_of::<String>())
+        .sum();
+    payload_len + record.id.len() + record.command.as_ref().map_or(0, String::len) + arguments
 }
 
 fn too_many_record_bytes() -> OrchError {
@@ -272,10 +285,9 @@ async fn read_reply(session: &mut AgentSession, wait: Duration) -> Result<Reply,
                         "guest agent listed more commands than it keeps".into(),
                     ));
                 }
-                // Refuse before decoding, then again with the arguments'
-                // strings counted, which a decoded record adds.
-                let mut record_bytes = reply.record_bytes + payload.len();
-                if record_bytes > MAX_RECORD_BYTES {
+                // Refuse before decoding, then again with what the decoded
+                // record holds counted.
+                if reply.record_bytes + payload.len() > MAX_RECORD_BYTES {
                     return Err(too_many_record_bytes());
                 }
                 let record = ExecRecord::decode(&payload).map_err(|error| {
@@ -283,7 +295,7 @@ async fn read_reply(session: &mut AgentSession, wait: Duration) -> Result<Reply,
                         "guest agent sent a malformed command record: {error}"
                     ))
                 })?;
-                record_bytes += record.argv.len() * std::mem::size_of::<String>();
+                let record_bytes = reply.record_bytes + record_cost(payload.len(), &record);
                 if record_bytes > MAX_RECORD_BYTES {
                     return Err(too_many_record_bytes());
                 }
@@ -633,6 +645,17 @@ mod tests {
         assert_eq!(reply.records.len(), AGENT_RECORDS_MAX);
         assert!(reply.record_bytes <= MAX_RECORD_BYTES);
 
+        // The most text a record holds, in every record.
+        let text = vec![b'x'; AGENT_RECORD_MAX - agent_record("", Some(&[])).len() - 32 - 5];
+        let records: Vec<Vec<u8>> = (0..AGENT_RECORDS_MAX)
+            .map(|i| agent_record(&format!("{i:032x}"), Some(&[&text])))
+            .collect();
+        assert!(records.iter().all(|r| r.len() == AGENT_RECORD_MAX));
+        assert_eq!(
+            reply_to(records).await.unwrap().records.len(),
+            AGENT_RECORDS_MAX
+        );
+
         let ordinary = agent_record("abc", Some(&[b"sh", b"-c", b"make test"]));
         let reply = reply_to(vec![ordinary]).await.unwrap();
         assert_eq!(reply.records[0].argv, ["sh", "-c", "make test"]);
@@ -659,6 +682,16 @@ mod tests {
         let count = MAX_RECORD_BYTES / charged + 1;
         assert!(count < MAX_RECORDS && count * wide.len() < MAX_RECORD_BYTES);
         assert!(refused_for_size(reply_to(vec![wide; count]).await));
+
+        // Bytes that are not UTF-8 decode to three bytes each.
+        let mut lossy = agent_record("lossy", Some(&[]));
+        lossy.push(RECORD_COMMAND);
+        let text = vec![0xff; MAX_SESSION_FRAME_LEN - lossy.len() - 4];
+        lossy.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        lossy.extend_from_slice(&text);
+        let count = MAX_RECORD_BYTES / (4 * text.len()) + 1;
+        assert!(count * lossy.len() < MAX_RECORD_BYTES);
+        assert!(refused_for_size(reply_to(vec![lossy; count]).await));
     }
 
     #[test]
