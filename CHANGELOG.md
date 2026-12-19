@@ -20,6 +20,12 @@ versions may contain breaking changes.
   affected. The agent sends at most about 12 MiB by this count (256 records,
   each with the most arguments that fit in its 8704 bytes), so no reply from a
   real agent is refused.
+- The SSH gateway limits channels per connection: one connection may hold at
+  most 64 channels that have not started a shell or command (channels running
+  one are already limited by the PTY connection limits). A channel past that
+  is refused with the standard SSH "resource shortage" failure; the connection
+  and its other channels carry on. Channels the gateway has closed itself no
+  longer stay recorded until the connection ends.
 
 ### CI
 

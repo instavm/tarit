@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Msg, Server as _, Session};
-use russh::{Channel, ChannelId, MethodKind, MethodSet};
+use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -25,6 +25,12 @@ use crate::pty::{validate_shell, PtyConnectionPermit, PtyRegistry};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
+/// Channels one connection may hold that have not started a shell or a
+/// command. A client asks for its shell or command as soon as a channel
+/// opens, and OpenSSH's own server allows 10 sessions per connection by
+/// default (`MaxSessions`). Channels running one are limited by the PTY
+/// connection limits instead.
+const MAX_WAITING_CHANNELS: usize = 64;
 
 pub(crate) async fn run(state: AppState, listener: TcpListener) -> Result<()> {
     let host_key = load_or_generate_host_key(&state.config.ssh_gateway_host_key_path)?;
@@ -444,6 +450,22 @@ impl GatewayHandler {
         }
     }
 
+    /// Forget the channels this gateway has closed. russh drops a channel
+    /// once its close is sent and does not report the peer's answering close,
+    /// so `channel_close` never runs for them. russh refuses a channel whose
+    /// maximum packet size is zero, so zero here means it no longer has one.
+    fn forget_closed_channels(&mut self, session: &Session) {
+        let closed: Vec<ChannelId> = self
+            .channels
+            .keys()
+            .filter(|channel| session.max_packet_size(channel) == 0)
+            .copied()
+            .collect();
+        for channel in closed {
+            self.remove_channel(channel);
+        }
+    }
+
     async fn authorize_verified_key(
         &mut self,
         user: &str,
@@ -565,8 +587,19 @@ impl server::Handler for GatewayHandler {
         &mut self,
         channel: Channel<Msg>,
         reply: server::ChannelOpenHandle,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.forget_closed_channels(session);
+        let waiting = self
+            .channels
+            .values()
+            .filter(|state| !state.started)
+            .count();
+        if waiting >= MAX_WAITING_CHANNELS {
+            tracing::info!(peer = ?self.peer_addr, "SSH gateway refused a channel: too many channels without a shell or command");
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
         self.channels.insert(channel.id(), ChannelState::default());
         reply.accept().await;
         Ok(())
@@ -1423,6 +1456,81 @@ mod tests {
             })
             .await;
             assert!(freed.is_ok(), "the tenant's slot was not released");
+            server.abort();
+            let _ = server.await;
+        });
+    }
+
+    #[test]
+    fn a_connection_holds_a_bounded_number_of_waiting_channels() {
+        let state = test_state();
+        let (vm_id, key) = register_test_key(&state, "tenant-a");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                serve_ssh(
+                    test_host_config(),
+                    &listener,
+                    &mut GatewayServer { state },
+                    SshAdmission::default(),
+                )
+                .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let client = try_login(address, vm_id, &key).await.expect("login");
+                let mut open = Vec::new();
+                for _ in 0..MAX_WAITING_CHANNELS {
+                    open.push(client.channel_open_session().await.expect("channel"));
+                }
+                // One more is refused the standard way, and the connection
+                // and its channels carry on.
+                assert!(matches!(
+                    client.channel_open_session().await,
+                    Err(russh::Error::ChannelOpenFailure(
+                        ChannelOpenFailure::ResourceShortage
+                    ))
+                ));
+                assert!(!client.is_closed());
+                open.pop().unwrap().close().await.unwrap();
+                let reopened = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        match client.channel_open_session().await {
+                            Ok(channel) => break channel,
+                            // The close may not have reached the server yet.
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("a closed channel's place was not freed");
+                open.push(reopened);
+                for channel in open {
+                    channel.close().await.unwrap();
+                }
+
+                // Channels the gateway closes itself (here because the VM has
+                // no VMM to attach to) do not count either: one connection
+                // runs command after command.
+                let client = try_login(address, vm_id, &key).await.expect("login");
+                for _ in 0..MAX_WAITING_CHANNELS + 8 {
+                    let mut channel = client.channel_open_session().await.expect("channel");
+                    channel.exec(true, "true").await.unwrap();
+                    let mut closed = false;
+                    while let Some(message) = channel.wait().await {
+                        closed |= matches!(message, russh::ChannelMsg::Close);
+                    }
+                    assert!(closed, "the gateway did not close the channel");
+                }
+            })
+            .await
+            .expect("channel test timed out");
             server.abort();
             let _ = server.await;
         });

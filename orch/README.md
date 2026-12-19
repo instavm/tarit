@@ -246,7 +246,9 @@ for you.
 Each node accepts at most 256 SSH connections at once, of which at most 32 may
 be still authenticating and at most 64 may belong to one tenant. A connection must finish its handshake and
 authenticate within 15 seconds of being accepted. Connections over either limit,
-or past that deadline, are closed.
+or past that deadline, are closed. One connection may hold at most 64 channels
+that have not yet started a shell or command; a channel past that is refused
+(SSH "resource shortage") and the connection carries on.
 
 Optional warm-pool TOML shape:
 
