@@ -12,6 +12,15 @@ versions may contain breaking changes.
 
 ### CI
 
+- The self-hosted KVM runner now only runs trusted workflows from `main`.
+  `scripts/setup-kvm-runner.sh` installs a root-owned job-started hook,
+  `scripts/kvm-runner-job-guard.sh`, which runs before any step of every job.
+  It lets a job go on only for `kvm.yml` or `guest-kernel.yml` on `main` of
+  `instavm/tarit`, started by a push or a manual dispatch. Every other job
+  (pull requests, other branches and tags, other workflow files) is stopped
+  before its first step, including steps marked `if: always()`. This no longer
+  depends on remembering never to approve a fork pull request's workflow run.
+  Existing runners pick it up when the setup script is run again.
 - The release soak is now a manual run of the KVM workflow with `soak_tag`
   set to the candidate tag (for example `v0.2.1-rc.1`); the separate
   `Release soak` workflow is removed. The KVM runner admits only the KVM
