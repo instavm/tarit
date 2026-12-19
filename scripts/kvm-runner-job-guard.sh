@@ -20,7 +20,10 @@
 # step, marks the job failed and then still runs every later step whose
 # condition is always(). A refusal therefore also kills this script's parent,
 # the Runner.Worker process that runs the job, before it starts another step.
-# The runner then reports the job as failed and waits for the next one.
+# The runner's listener then completes the job as failed and waits for the
+# next one (actions/runner JobDispatcher). The job's log may end before the
+# refusal message, so the refusal is also written to the system log under the
+# tag kvm-runner-job-guard.
 #
 # Tests: scripts/tests/test_kvm_runner_job_guard.py.
 
@@ -115,5 +118,6 @@ fi
 echo "::error title=Job refused by the KVM runner::This runner only runs trusted workflows from main of $TRUSTED_REPOSITORY."
 echo "kvm-runner-job-guard: job refused: $refusal"
 describe
+logger -t kvm-runner-job-guard -- "job refused: $refusal; $(describe | tr -s ' \n' ' ')" 2>/dev/null
 stop_job
 exit 1

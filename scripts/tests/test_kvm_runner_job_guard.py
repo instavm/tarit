@@ -12,6 +12,7 @@ small script named Runner.Worker in for the runner and need Linux /proc.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -203,6 +204,49 @@ class GuardStopsTheJob(unittest.TestCase):
         result = run_hook(REFUSED["pull request merge ref"])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("parent process is not Runner.Worker", result.stderr)
+
+
+def proc_parent(pid: int) -> int:
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("PPid:"):
+            return int(line.split()[1])
+    raise AssertionError(f"no PPid for {pid}")
+
+
+@unittest.skipUnless(
+    os.environ.get("GITHUB_ACTIONS") == "true" and Path("/proc/self/comm").exists(),
+    "needs a Linux GitHub Actions job",
+)
+class RealRunnerAssumptions(unittest.TestCase):
+    """Check, on a real Actions runner, what the hook relies on.
+
+    A run step's shell is started the same way as the job-started hook
+    (ScriptHandler through ProcessInvoker), so this job's own process tree
+    shows whether the hook's parent is a process named exactly Runner.Worker.
+    """
+
+    def test_step_shell_is_a_direct_child_of_runner_worker(self):
+        chain = []
+        pid = os.getpid()
+        while pid > 1:
+            name = Path(f"/proc/{pid}/comm").read_text().strip()
+            chain.append((pid, name))
+            if name == "Runner.Worker":
+                break
+            pid = proc_parent(pid)
+        names = [name for _, name in chain]
+        self.assertEqual(names[-1], "Runner.Worker", names)
+        # The process just below Runner.Worker is the step's shell.
+        self.assertGreaterEqual(len(chain), 2, names)
+        self.assertEqual(proc_parent(chain[-2][0]), chain[-1][0], names)
+        self.assertIn(chain[-2][1], ("bash", "sh"), names)
+
+    def test_workflow_ref_names_the_workflow_file_at_the_run_ref(self):
+        repo = os.environ["GITHUB_REPOSITORY"]
+        ref = os.environ["GITHUB_REF"]
+        workflow_ref = os.environ["GITHUB_WORKFLOW_REF"]
+        pattern = rf"{re.escape(repo)}/\.github/workflows/[^/@]+\.ya?ml@{re.escape(ref)}"
+        self.assertRegex(workflow_ref, rf"\A{pattern}\Z")
 
 
 class SetupInstallsTheGuard(unittest.TestCase):
