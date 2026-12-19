@@ -1078,6 +1078,10 @@ mod tests {
         record
     }
 
+    /// A file whose presence makes the fake agent answer a command listing
+    /// with more than a real agent keeps.
+    const OVERSIZED_LISTING: &str = "/fake-agent/oversized-listing";
+
     /// Plays the guest agent on one session, the way `vmm-agent.c` answers.
     fn serve_session(mut stream: UnixStream, files: Arc<Mutex<HashMap<String, Vec<u8>>>>) {
         let (kind, payload) = read_session_frame(&mut stream).unwrap();
@@ -1153,7 +1157,19 @@ mod tests {
             send(FRAME_STARTED, &7u32.to_be_bytes());
             send(FRAME_OK, &0u64.to_be_bytes());
         } else if op == SessionOp::ExecInfo as u8 {
+            let listing = files.lock().unwrap().get(OVERSIZED_LISTING).cloned();
             match text_field(&fields, FIELD_EXEC_ID).as_str() {
+                "" if listing.is_some() => {
+                    // A guest that answers a listing with far more than the
+                    // agent keeps: each record fits in one frame.
+                    let mut record = exec_record("big", 1_000, None, b"");
+                    record.extend_from_slice(&[RECORD_COMMAND, 0, 0xf, 0xff, 0]);
+                    record.resize(record.len() + 0xfff00, b'x');
+                    for _ in 0..64 {
+                        send(FRAME_RECORD, &record);
+                    }
+                    send(FRAME_OK, &64u64.to_be_bytes());
+                }
                 "" => {
                     send(FRAME_RECORD, &exec_record("b", 2_000, None, b""));
                     send(FRAME_RECORD, &exec_record("a", 1_000, Some(0), b""));
@@ -1208,6 +1224,9 @@ mod tests {
         } else if op == SessionOp::Stat as u8 {
             send(FRAME_OUT, &dir_record(b'l', 0o120777, 9, ""));
             send(FRAME_OK, &1u64.to_be_bytes());
+        } else if op == SessionOp::Remove as u8 {
+            files.lock().unwrap().remove(&path);
+            send(FRAME_OK, &0u64.to_be_bytes());
         } else {
             send(FRAME_OK, &0u64.to_be_bytes());
         }
@@ -1479,6 +1498,50 @@ mod tests {
             assert_eq!(body["exec_id"], serde_json::Value::Null);
             // The refused tracked start, then the plain one.
             assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn an_oversized_command_listing_fails_that_call_only() {
+        with_vm(|app, id, _served| async move {
+            let list = || {
+                let app = app.clone();
+                async move {
+                    request_json(
+                        app,
+                        "GET",
+                        &format!("/v1/vms/{id}/exec"),
+                        "tenant-a-key",
+                        serde_json::json!({}),
+                    )
+                    .await
+                }
+            };
+            let files = |method: &'static str| {
+                let app = app.clone();
+                async move {
+                    send_raw(
+                        app,
+                        method,
+                        &format!("/v1/vms/{id}/files?path={OVERSIZED_LISTING}"),
+                        "tenant-a-key",
+                        None,
+                        Body::from("on"),
+                    )
+                    .await
+                }
+            };
+            assert_eq!(files("PUT").await.status(), StatusCode::OK);
+            let refused = list().await;
+            assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(response_json(refused).await["error"], "VM operation failed");
+
+            // The VM's next listing, on a new session, is answered as usual.
+            assert_eq!(files("DELETE").await.status(), StatusCode::NO_CONTENT);
+            let listed = list().await;
+            assert_eq!(listed.status(), StatusCode::OK);
+            let listed = response_json(listed).await;
+            assert_eq!(listed["commands"].as_array().unwrap().len(), 2);
         });
     }
 

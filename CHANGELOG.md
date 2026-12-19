@@ -10,6 +10,17 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Changed
+
+- taritd caps the total size of a tracked-command reply from the guest agent
+  (`GET /v1/vms/{id}/exec` and the other tracked-command endpoints): its
+  records may take at most 16 MiB, counting each argument's string, and one
+  record may hold at most 4096 arguments. A reply past either cap fails that
+  request with 500 `VM operation failed`; the VM and later requests are not
+  affected. The agent sends at most about 12 MiB by this count (256 records,
+  each with the most arguments that fit in its 8704 bytes), so no reply from a
+  real agent is refused.
+
 ### CI
 
 - The release soak is now a manual run of the KVM workflow with `soak_tag`

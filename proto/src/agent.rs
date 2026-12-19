@@ -395,7 +395,14 @@ impl ExecRecord {
                 RECORD_STDERR_START => record.stderr_start = u64_value()?,
                 RECORD_STDERR_END => record.stderr_end = u64_value()?,
                 RECORD_COMMAND => record.command = Some(text()),
-                RECORD_ARG => record.argv.push(text()),
+                RECORD_ARG => {
+                    // The agent sends at most 4096 bytes of arguments, so far
+                    // fewer than this; more would only cost the reader memory.
+                    if record.argv.len() >= MAX_SESSION_LIST_FIELDS {
+                        return Err("record has more arguments than a command can".into());
+                    }
+                    record.argv.push(text());
+                }
                 _ => {}
             }
         }
@@ -602,6 +609,19 @@ mod tests {
         inverted.extend(field(RECORD_STATE, &0u32.to_be_bytes()));
         inverted.extend(field(RECORD_STDERR_START, &3u64.to_be_bytes()));
         assert!(ExecRecord::decode(&inverted).is_err());
+    }
+
+    #[test]
+    fn exec_records_hold_no_more_arguments_than_a_command_takes() {
+        let mut payload = field(RECORD_ID, b"abc");
+        payload.extend(field(RECORD_STATE, &0u32.to_be_bytes()));
+        for _ in 0..MAX_SESSION_LIST_FIELDS {
+            payload.extend(field(RECORD_ARG, b""));
+        }
+        let record = ExecRecord::decode(&payload).unwrap();
+        assert_eq!(record.argv.len(), MAX_SESSION_LIST_FIELDS);
+        payload.extend(field(RECORD_ARG, b""));
+        assert!(ExecRecord::decode(&payload).is_err());
     }
 
     #[test]
