@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "tarit-bench"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2975,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "tarit-fleet"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "deadpool-postgres",
  "rustls",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "tarit-proto"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3004,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "tarit-store"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "tarit-types"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "bytes",
@@ -3031,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "tarit-vmm-client"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "serde",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "tarit-volume"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "sha2 0.10.9",
@@ -3052,7 +3052,7 @@ dependencies = [
 
 [[package]]
 name = "taritd"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
