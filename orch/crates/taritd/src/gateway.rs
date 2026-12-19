@@ -356,6 +356,7 @@ impl GatewayHandler {
         session: &mut Session,
     ) -> Result<(), russh::Error> {
         tracing::debug!(?channel, "gateway: start_pty enter");
+        self.channels.entry(channel).or_default().requested = true;
         if self
             .channels
             .get(&channel)
@@ -452,14 +453,18 @@ impl GatewayHandler {
 
     /// Forget the channels this gateway has closed. russh drops a channel
     /// once its close is sent and does not report the peer's answering close,
-    /// so `channel_close` never runs for them. russh refuses a channel whose
-    /// maximum packet size is zero, so zero here means it no longer has one.
+    /// so `channel_close` never runs for them. The gateway closes a channel
+    /// only after a shell or command was asked for on it, which russh passes
+    /// on only for a channel it holds; one whose open is still being
+    /// confirmed is not in russh yet and must be kept. `max_packet_size` is
+    /// this server's configured size (never zero) for a channel russh holds,
+    /// and zero once russh no longer has it.
     fn forget_closed_channels(&mut self, session: &Session) {
         let closed: Vec<ChannelId> = self
             .channels
-            .keys()
-            .filter(|channel| session.max_packet_size(channel) == 0)
-            .copied()
+            .iter()
+            .filter(|(channel, state)| state.requested && session.max_packet_size(channel) == 0)
+            .map(|(channel, _)| *channel)
             .collect();
         for channel in closed {
             self.remove_channel(channel);
@@ -711,6 +716,8 @@ struct Authenticated {
 struct ChannelState {
     cols: u16,
     rows: u16,
+    /// A shell or command was asked for on this channel.
+    requested: bool,
     started: bool,
     writer: Option<Arc<AsyncMutex<OwnedWriteHalf>>>,
     vmm_task: Option<tokio::task::JoinHandle<()>>,
@@ -723,6 +730,7 @@ impl Default for ChannelState {
         Self {
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
+            requested: false,
             started: false,
             writer: None,
             vmm_task: None,
@@ -1527,6 +1535,84 @@ mod tests {
                         closed |= matches!(message, russh::ChannelMsg::Close);
                     }
                     assert!(closed, "the gateway did not close the channel");
+                }
+            })
+            .await
+            .expect("channel test timed out");
+            server.abort();
+            let _ = server.await;
+        });
+    }
+
+    #[test]
+    fn channels_opened_all_at_once_are_held_to_the_limit() {
+        let state = test_state();
+        let (vm_id, key) = register_test_key(&state, "tenant-a");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                serve_ssh(
+                    test_host_config(),
+                    &listener,
+                    &mut GatewayServer { state },
+                    SshAdmission::default(),
+                )
+                .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                // Several connections, since how the opens interleave with
+                // their confirmations varies from run to run.
+                for _ in 0..5 {
+                    // A client that lets the server send nothing, so the
+                    // gateway's answer to a failed command stays queued with
+                    // its close. With data queued, russh may read the next
+                    // open before it confirms the previous one.
+                    let config = russh::client::Config {
+                        window_size: 0,
+                        ..Default::default()
+                    };
+                    let mut client =
+                        russh::client::connect(Arc::new(config), address, AcceptAnyHostKey)
+                            .await
+                            .unwrap();
+                    let authentication = client
+                        .authenticate_publickey(
+                            vm_id.to_string(),
+                            russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(authentication.success());
+                    let stuck = client.channel_open_session().await.expect("channel");
+                    stuck.exec(true, "true").await.unwrap();
+                    let client = Arc::new(client);
+                    let mut opens = tokio::task::JoinSet::new();
+                    for _ in 0..MAX_WAITING_CHANNELS + 50 {
+                        let client = Arc::clone(&client);
+                        opens.spawn(async move { client.channel_open_session().await });
+                    }
+                    let mut accepted = Vec::new();
+                    let mut refused = 0;
+                    while let Some(opened) = opens.join_next().await {
+                        match opened.unwrap() {
+                            Ok(channel) => accepted.push(channel),
+                            Err(russh::Error::ChannelOpenFailure(
+                                ChannelOpenFailure::ResourceShortage,
+                            )) => refused += 1,
+                            Err(error) => panic!("unexpected open failure: {error}"),
+                        }
+                    }
+                    // The channel whose close is still queued holds a place.
+                    assert_eq!((accepted.len(), refused), (MAX_WAITING_CHANNELS - 1, 51));
+                    for channel in accepted {
+                        channel.close().await.unwrap();
+                    }
                 }
             })
             .await
