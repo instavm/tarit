@@ -10,6 +10,15 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-19
+
+### Upgrading from 0.2.1
+
+- Replace `taritd`, `vmm` and `vmm-agent` on each node. A rolling upgrade
+  works: 0.2.1 and 0.2.2 nodes can share a fleet, and going back to 0.2.1 is
+  possible. There is no schema change and no change to the guest agent, its
+  protocol, the SSH protocol or the HTTP API.
+
 ### Changed
 
 - taritd caps the total size of a tracked-command reply from the guest agent
@@ -19,13 +28,13 @@ versions may contain breaking changes.
   most 4096 arguments. A reply past either cap fails that request with 500
   `VM operation failed`; the VM and later requests are not affected. The agent
   sends at most about 12 MiB by this count (256 records of at most 8704 bytes
-  each), so no reply from a real agent is refused.
+  each), so no reply from a real agent is refused. (#285)
 - The SSH gateway limits channels per connection: one connection may hold at
   most 64 channels that have not started a shell or command (channels running
   one are already limited by the PTY connection limits). A channel past that
   is refused with the standard SSH "resource shortage" failure; the connection
   and its other channels carry on. Channels the gateway has closed itself no
-  longer stay recorded until the connection ends.
+  longer stay recorded until the connection ends. (#285)
 
 ### CI
 
@@ -37,7 +46,7 @@ versions may contain breaking changes.
   (pull requests, other branches and tags, other workflow files) is stopped
   before its first step, including steps marked `if: always()`. This no longer
   depends on remembering never to approve a fork pull request's workflow run.
-  Existing runners pick it up when the setup script is run again.
+  Existing runners pick it up when the setup script is run again. (#284)
 - The release soak is now a manual run of the KVM workflow with `soak_tag`
   set to the candidate tag (for example `v0.2.1-rc.1`); the separate
   `Release soak` workflow is removed. The KVM runner admits only the KVM
@@ -47,7 +56,7 @@ versions may contain breaking changes.
   (`orch/tests/fleet_chaos.py`), all scenarios: its PostgreSQL runs in Docker,
   which the soak installs with its firewall rules off. Without Docker the test
   falls back to the local PostgreSQL and skips the three PostgreSQL-outage
-  scenarios.
+  scenarios. (#281, #282, #283)
 - Release binaries no longer depend on the GitHub runner image: the Rust
   toolchain (1.100.1) and cargo-zigbuild (0.23.0) are pinned, and `vmm-agent`
   is built and every binary stripped in a digest-pinned Ubuntu 26.04 image with
@@ -55,6 +64,7 @@ versions may contain breaking changes.
   release now fails to publish unless `taritd`, `vmm` and `vmm-agent` match the
   release candidate on the same commit. (In 0.2.1, `vmm-agent` differs from
   0.2.1-rc.1 because the runner image changed between the two builds.)
+  (#283)
 
 ## [0.2.1] - 2026-12-17
 
