@@ -19,6 +19,18 @@ versions may contain breaking changes.
   running VM whose TAP was deleted stays up without a network instead of
   blocking the node.
 
+### Changed
+
+- Restarting taritd no longer interrupts the network of running VMs. taritd
+  used to take every TAP down at start and rebuild its rules one VM after
+  another. It now first compares each TAP and its nftables rules with the saved
+  egress policy and leaves an exact match untouched. A TAP with anything
+  missing, extra, changed or unreadable is contained and rebuilt as before, and
+  so is the TAP of a VM the database does not have as live. A start that fails
+  after that check and before network recovery completes takes every TAP down. A taritd that is killed
+  during startup leaves verified TAPs up under their saved policy, as a stopped
+  taritd does. Nodes with a per-VM bandwidth limit keep the old behaviour.
+
 ## [0.2.2] - 2026-12-19
 
 ### Upgrading from 0.2.1

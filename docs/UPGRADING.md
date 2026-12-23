@@ -152,6 +152,15 @@ process, its socket, its cgroup, its network allocation and that it answers;
 the log shows `re-adopted running VM after restart` for each. A VM that fails
 those checks is stopped and marked `error`.
 
+A re-adopted VM keeps its network while taritd starts if its TAP and firewall
+rules are exactly what this taritd would install for its saved egress policy.
+Otherwise taritd takes that TAP down and rebuilds its rules first, which stops
+the VM's traffic for a moment. The log line `recovered VM networks` counts both
+(`kept`, `rebuilt`), and a warning names each TAP that was not kept and why.
+Expect a rebuild for every VM when the new release changes the rules, when
+`TARIT_DENY_EGRESS_CIDRS` or the uplink changed, or when a per-VM bandwidth
+limit (`TARIT_VM_NET_INGRESS_BPS_MAX`, `TARIT_VM_NET_EGRESS_BPS_MAX`) is set.
+
 Check a node before relying on it:
 
 ```sh
