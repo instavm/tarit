@@ -10,6 +10,15 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- taritd starts again after it was killed while creating a VM. If it died
+  between saving the VM's network slot and creating its TAP, every later start
+  failed with `Cannot find device "instaN"` and left all VMs on the node without
+  network. Such a slot is now set aside, and only that VM is marked `error`. A
+  running VM whose TAP was deleted stays up without a network instead of
+  blocking the node.
+
 ## [0.2.2] - 2026-12-19
 
 ### Upgrading from 0.2.1

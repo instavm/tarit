@@ -6109,12 +6109,12 @@ pub async fn put_egress_policy_local(
 // last committed policy on either failure; never publish the requested revision
 // before successful host application. NetProvisioner contains failed updates.
 //
-// BadRequest/NotFound from the apply step are refusals, not host failures
+// BadRequest/Conflict/NotFound from the apply step are refusals, not host failures
 // (see Supervisor::update_egress and NetProvisioner::apply_egress). BadRequest
 // (no host networking, no allocation, invalid rule) is always raised before
-// any host rule is touched. NotFound means this VM's allocation is not, or no
+// any host rule is touched, and so is Conflict (the VM lost its TAP). NotFound means this VM's allocation is not, or no
 // longer, active; if it is raised after rules were touched, apply_egress has
-// already taken the TAP down. In both cases a restore would be refused the
+// already taken the TAP down. In all cases a restore would be refused the
 // same way and turn a clean 4xx into a 500, so return the refusal as is.
 fn apply_and_commit_egress(
     current: &EgressPolicyRecord,
@@ -6124,7 +6124,9 @@ fn apply_and_commit_egress(
     persist: impl FnOnce() -> Result<EgressPolicyRecord, OrchError>,
 ) -> Result<EgressPolicyRecord, OrchError> {
     let result = match apply(allowlist, allow_existing) {
-        Err(refused @ (OrchError::BadRequest(_) | OrchError::NotFound(_))) => return Err(refused),
+        Err(
+            refused @ (OrchError::BadRequest(_) | OrchError::Conflict(_) | OrchError::NotFound(_)),
+        ) => return Err(refused),
         applied => applied.and_then(|_| persist()),
     };
     match result {
@@ -11915,6 +11917,7 @@ mod tests {
         let current = get_egress_policy_local(&state, id, "test").unwrap();
         for refusal in [
             OrchError::BadRequest("no host networking".into()),
+            OrchError::Conflict("the VM lost its network device".into()),
             OrchError::NotFound("allocation no longer active".into()),
         ] {
             let status = refusal.http_status();

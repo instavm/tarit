@@ -224,6 +224,16 @@ impl NetProvisioner {
                 error,
             ));
         }
+        let recovered_allocations = match provisioner.set_aside_lost_taps(recovered_allocations) {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                return Err(provisioner.recovery_failure_after_emergency_isolation(
+                    &all_allocations,
+                    "set aside allocations without a TAP",
+                    error,
+                ));
+            }
+        };
         for alloc in all_allocations.iter().filter(|alloc| {
             !live_vm_ids.contains(&alloc.vm_id)
                 || provisioner.is_cleanup_pending(alloc).unwrap_or(false)
@@ -485,6 +495,11 @@ impl NetProvisioner {
         let cause = OrchError::Internal(format!(
             "{cause}; the VM's network was taken down until it is set up again"
         ));
+        // No TAP, nothing to take down: a failed link-down would otherwise
+        // switch off forwarding for the whole host.
+        if self.is_tap_lost(alloc).unwrap_or(false) {
+            return cause;
+        }
         self.fail_egress_update(alloc, cause)
     }
 
@@ -1117,6 +1132,53 @@ impl NetProvisioner {
             })
     }
 
+    /// Take allocations whose TAP does not exist out of recovery, so one of
+    /// them cannot stop every other VM's network from coming back. A taritd
+    /// killed while it created a VM leaves its slot persisted before the TAP
+    /// exists. Without a TAP nothing can be forwarded, and there is nothing to
+    /// contain or rebuild.
+    ///
+    /// Nothing is released here. The slot stays reserved until re-adoption has
+    /// confirmed that the VM has no VMM process left, or the VM is deleted.
+    /// Only a TAP that is neither listed nor found by name counts as absent;
+    /// any other answer leaves the allocation to normal recovery.
+    fn set_aside_lost_taps(&self, recovered: Vec<NetAlloc>) -> Result<Vec<NetAlloc>, OrchError> {
+        if recovered.is_empty() {
+            return Ok(recovered);
+        }
+        let taps = discover_strict_tap_names()?;
+        let mut present = Vec::with_capacity(recovered.len());
+        for alloc in recovered {
+            if taps.contains(&alloc.tap)
+                || run("ip", &["link", "show", "dev", &alloc.tap]).is_ok()
+                || !strict_tap_is_absent(&alloc.tap)?
+            {
+                present.push(alloc);
+                continue;
+            }
+            delete_ingress_table_for_slot(alloc.idx)?;
+            self.delete_nft_rules_for_slot(alloc.idx)?;
+            self.require_no_tagged_policy_residual(&alloc)?;
+            tracing::warn!(tap = %alloc.tap, vm = %alloc.vm_id,
+                "net: the TAP of a persisted allocation does not exist; keeping its slot reserved without a network");
+            self.inner
+                .lock()
+                .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?
+                .tap_lost
+                .insert(alloc.vm_id);
+        }
+        Ok(present)
+    }
+
+    fn is_tap_lost(&self, alloc: &NetAlloc) -> Result<bool, OrchError> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?;
+        Ok(inner.by_slot.get(&alloc.idx) == Some(&alloc.vm_id)
+            && inner.tap_lost.contains(&alloc.vm_id))
+    }
+
     fn install_recovery_quarantine(&self, allocations: &[NetAlloc]) -> Result<(), OrchError> {
         if allocations.is_empty() {
             return Ok(());
@@ -1219,7 +1281,9 @@ impl NetProvisioner {
             inner
                 .active_allocations()
                 .into_iter()
-                .filter(|(_, vm_id)| !inner.quarantined.contains(vm_id))
+                .filter(|(_, vm_id)| {
+                    !inner.quarantined.contains(vm_id) && !inner.tap_lost.contains(vm_id)
+                })
                 .map(|(slot, vm_id)| {
                     let alloc = NetAlloc::for_slot(vm_id, slot)?;
                     let policy = inner.egress_policy_for(&alloc)?;
@@ -1515,6 +1579,12 @@ impl NetProvisioner {
             && inner.by_slot.get(&alloc.idx) == Some(&alloc.vm_id)
             && !inner.cleanup_pending.contains(&alloc.vm_id)
         {
+            if inner.tap_lost.contains(&alloc.vm_id) {
+                return Err(OrchError::Conflict(format!(
+                    "VM {} lost its network device and has no network until it is set up again",
+                    alloc.vm_id
+                )));
+            }
             Ok(())
         } else {
             Err(OrchError::NotFound(format!(
@@ -1693,6 +1763,9 @@ struct SlotAllocator {
     egress_by_vm: HashMap<Uuid, Option<EgressPolicy>>,
     quarantined: HashSet<Uuid>,
     cleanup_pending: HashSet<Uuid>,
+    /// Startup found no TAP for these. Not persisted: the next start looks
+    /// again.
+    tap_lost: HashSet<Uuid>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1714,6 +1787,7 @@ impl SlotAllocator {
             egress_by_vm: HashMap::new(),
             quarantined: HashSet::new(),
             cleanup_pending: HashSet::new(),
+            tap_lost: HashSet::new(),
         }
     }
 
@@ -1744,6 +1818,8 @@ impl SlotAllocator {
     }
 
     fn allocate(&mut self, vm_id: Uuid) -> Result<NetAlloc, OrchError> {
+        // Provisioning builds a new TAP.
+        self.tap_lost.remove(&vm_id);
         if let Some(slot) = self.by_vm.get(&vm_id).copied() {
             return NetAlloc::for_slot(vm_id, slot);
         }
@@ -1770,6 +1846,7 @@ impl SlotAllocator {
                 self.egress_by_vm.remove(&alloc.vm_id);
                 self.quarantined.remove(&alloc.vm_id);
                 self.cleanup_pending.remove(&alloc.vm_id);
+                self.tap_lost.remove(&alloc.vm_id);
             }
             None => match self.by_slot.get(&alloc.idx).copied() {
                 Some(owner) if owner == alloc.vm_id => {
@@ -1778,6 +1855,7 @@ impl SlotAllocator {
                     self.egress_by_vm.remove(&alloc.vm_id);
                     self.quarantined.remove(&alloc.vm_id);
                     self.cleanup_pending.remove(&alloc.vm_id);
+                    self.tap_lost.remove(&alloc.vm_id);
                 }
                 Some(owner) => tracing::warn!(
                     slot = alloc.idx,
@@ -9624,6 +9702,11 @@ case "${0##*/}:$*" in
   'ip:link del insta0')
     [ "$TARIT_TEST_CT_MODE" != 'delete-failure' ] || exit 1
     rm -f "$TARIT_TEST_CT_ROOT/tap" ;;
+  'ip:link set insta0 down'|'ip:link show dev insta0')
+    if [ "$TARIT_TEST_CT_MODE" = no-device ] && [ ! -e "$TARIT_TEST_CT_ROOT/tap" ]; then
+      echo 'Cannot find device "insta0"' >&2; exit 1
+    fi
+    [ "$TARIT_TEST_CT_MODE" != down-failure ] || exit 1 ;;
   'ip:route get 8.8.8.8') echo '8.8.8.8 via 192.0.2.1 dev eth0 src 192.0.2.2' ;;
   'nft:-j list chain ip taritd_nat post') echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"post","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}]}' ;;
   'nft:-j list chain ip taritd_nat vm_egress') echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_egress","type":"filter","hook":"forward","prio":0,"policy":"accept"}}]}' ;;
@@ -10155,6 +10238,94 @@ esac
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(fixture.persisted().allocations[0].quarantined);
         assert!(!provisioner.inner.lock().unwrap().free.contains(&alloc.idx));
+    }
+
+    /// taritd was killed after it persisted a new VM's slot and before the TAP
+    /// existed. The next start used to fail on that slot every time, with every
+    /// VM of the node contained.
+    #[test]
+    fn a_slot_persisted_without_its_tap_does_not_stop_startup() {
+        let _environment_guard = RECOVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fixture = ConntrackFixture::new();
+        let vm_id = Uuid::new_v4();
+        let mut allocator = SlotAllocator::empty();
+        let alloc = allocator.allocate(vm_id).unwrap();
+        persist_allocator(&fixture.root.join("state.json"), &allocator).unwrap();
+        std::env::set_var("TARIT_TEST_CT_MODE", "no-device");
+
+        let start = || {
+            NetProvisioner::new(
+                fixture.root.join("state.json"),
+                [vm_id],
+                VmNetQuotaConfig::default(),
+            )
+        };
+        start().unwrap();
+        let provisioner = start().unwrap();
+        let log = fixture.log();
+        assert!(!log.contains("ip_forward=0"), "{log}");
+        assert!(!log.contains("ip link set insta0 up"), "{log}");
+        // The slot is still this VM's: only confirmed VMM death releases it.
+        let persisted = fixture.persisted().allocations;
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].vm_id, vm_id);
+        assert_eq!(
+            provisioner.allocation_for_vm(vm_id).unwrap().as_ref(),
+            Some(&alloc)
+        );
+        provisioner
+            .validate_complete_effective_policies(None)
+            .unwrap();
+
+        // Neither a policy change nor its containment may touch the host.
+        for error in [
+            provisioner.apply_egress(&alloc, &[], false).unwrap_err(),
+            provisioner
+                .apply_exit(&alloc, Some([192, 0, 2, 9].into()))
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, OrchError::Conflict(_)), "{error}");
+        }
+        provisioner.contain(&alloc, OrchError::Internal("undo failed".into()));
+        assert!(!fixture.log().contains("ip_forward=0"));
+
+        provisioner.teardown_vm_id(vm_id).unwrap();
+        assert!(fixture.persisted().allocations.is_empty());
+        assert!(!provisioner.is_tap_lost(&alloc).unwrap());
+    }
+
+    #[test]
+    fn a_tap_that_is_listed_or_found_by_name_is_never_set_aside() {
+        let _environment_guard = RECOVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fixture = ConntrackFixture::new();
+        let mut allocator = SlotAllocator::empty();
+        let alloc = allocator.allocate(Uuid::new_v4()).unwrap();
+        let provisioner = fixture.provisioner(allocator);
+        for (tap_listed, mode) in [
+            (true, "no-device"),
+            (true, "down-failure"),
+            // Not listed, but found by name.
+            (false, ""),
+        ] {
+            let tap = fixture.root.join("tap");
+            let _ = std::fs::remove_file(&tap);
+            if tap_listed {
+                std::fs::write(&tap, "").unwrap();
+            }
+            std::env::set_var("TARIT_TEST_CT_MODE", mode);
+            assert_eq!(
+                provisioner
+                    .set_aside_lost_taps(vec![alloc.clone()])
+                    .unwrap(),
+                std::slice::from_ref(&alloc),
+                "{tap_listed} {mode}"
+            );
+            assert!(!provisioner.is_tap_lost(&alloc).unwrap());
+        }
     }
 
     #[test]
