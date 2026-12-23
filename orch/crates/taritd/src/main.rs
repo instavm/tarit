@@ -113,11 +113,11 @@ async fn main() -> anyhow::Result<()> {
         raise_open_file_limit();
         // Refuse an invalid configuration before touching any TAP: a refused
         // start leaves running guests exactly as a stopped taritd does, with
-        // their installed rules, instead of taking every TAP down.
+        // their installed rules, instead of taking any TAP down.
         let config = Config::from_env().context("load config")?;
         let pty_limits = PtyConnectionLimits::from_env().context("load PTY connection limits")?;
         let agent_limits = AgentLimits::from_env().context("load guest agent limits")?;
-        let preflight_taps = net::startup_preflight()
+        let preflight_taps = net::HeldTaps::before_discovery(&config)
             .context("contain pre-existing Tarit TAPs before database, image, or VM discovery")?;
         run_server(config, preflight_taps, pty_limits, agent_limits).await
     } else {
@@ -513,7 +513,7 @@ fn readopt_vm_volume_configs(
 
 async fn run_server(
     mut config: Config,
-    preflight_taps: Vec<String>,
+    mut preflight_taps: net::HeldTaps,
     pty_limits: PtyConnectionLimits,
     agent_limits: AgentLimits,
 ) -> anyhow::Result<()> {
@@ -544,15 +544,9 @@ async fn run_server(
     }
 
     let store = Store::open(&config.db_path).context("open store")?;
-    image::resolve_warm_pool_images(&mut config, &store).context("resolve warm-pool images")?;
-    warmpool::validate_exact_classes(&config).context("validate warm-pool classes")?;
     let mut persisted_vms = store
         .list_vms()
         .context("load persisted VMs during startup")?;
-    let persisted_hibernations = store
-        .list_hibernations()
-        .context("load pending hibernations during startup")?;
-    let mut aborted_fleet_hibernations = Vec::new();
     let owned_vm_ids = persisted_vms
         .iter()
         .filter(|vm| {
@@ -581,6 +575,9 @@ async fn run_server(
         })
         .map(|vm| vm.id)
         .collect::<Vec<_>>();
+    preflight_taps
+        .keep_live(&live_vm_ids)
+        .context("contain the networks of VMs that are not live")?;
     // Recovery checks each surviving VM's exit by the name it was granted,
     // not only by address, before any recovered network forwards again.
     let stored_exits = store
@@ -588,17 +585,29 @@ async fn run_server(
         .context("read stored egress exits before network recovery")?
         .into_iter()
         .collect::<std::collections::HashMap<_, _>>();
+    // Before anything slow: admitting warm-pool images reads whole root
+    // filesystems.
+    preflight_taps
+        .keep_servable_exits(&stored_exits, &config.egress_exits)
+        .context("contain networks whose egress exit changed")?;
+    image::resolve_warm_pool_images(&mut config, &store).context("resolve warm-pool images")?;
+    warmpool::validate_exact_classes(&config).context("validate warm-pool classes")?;
+    let persisted_hibernations = store
+        .list_hibernations()
+        .context("load pending hibernations during startup")?;
+    let mut aborted_fleet_hibernations = Vec::new();
     let scheduler = Arc::new(Scheduler::new(config.clone()));
     let supervisor = Arc::new(
         VmmSupervisor::new_with_live_vms(
             config.clone(),
             live_vm_ids.iter().copied(),
-            &preflight_taps,
+            &preflight_taps.all,
             Arc::clone(&scheduler),
             &stored_exits,
         )
         .context("initialize fail-closed network recovery")?,
     );
+    preflight_taps.release();
     reconcile_legacy_creating_records(&config, &store, &supervisor, &mut persisted_vms)
         .context("reconcile legacy Creating VMs before runtime-layout backfill")?;
     backfill_legacy_runtime_layouts(&config, &store, &mut persisted_vms)
@@ -3435,7 +3444,7 @@ mod tests {
 
         let error = run_server(
             config,
-            Vec::new(),
+            net::HeldTaps::default(),
             PtyConnectionLimits::default(),
             AgentLimits::default(),
         )
@@ -4003,7 +4012,7 @@ mod tests {
         );
     }
 
-    fn test_config() -> Config {
+    pub(crate) fn test_config() -> Config {
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             api_keys: config::ApiKeyRegistry::from_plaintext_entries(vec![(

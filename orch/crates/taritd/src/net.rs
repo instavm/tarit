@@ -24,6 +24,8 @@ use std::time::Duration;
 use tarit_types::OrchError;
 use uuid::Uuid;
 
+mod verify;
+
 const NFT_TABLE: &str = "taritd_nat";
 const NFT_CHAIN: &str = "post";
 /// Filter/forward chain that enforces per-VM egress allowlists (R-005). The
@@ -198,8 +200,25 @@ impl NetProvisioner {
         // Verify the dependency before changing live networking. Once that
         // succeeds, contain existing TAPs before reading ownership or policy;
         // corrupt state must not leave them forwarding during failed recovery.
+        // The exception is a TAP whose installed rules are exactly its
+        // persisted policy: it keeps forwarding under them. Until recovery
+        // completes, dropping `held` contains those TAPs too.
         conntrack_preflight()?;
-        let _ = startup_preflight()?;
+        let denied_destinations = denied_egress_destinations(deny_egress_cidrs);
+        let mut held = HeldTaps::contain_unverified(
+            discover_startup_taps()?,
+            verify::Expected {
+                state_path: state_path.clone(),
+                quota: quota.clone(),
+                denied: denied_destinations.clone(),
+                exits: egress_exits.clone(),
+                identity: Some(verify::Identity {
+                    live_vm_ids: live_vm_ids.clone(),
+                    tap_owners: recovered_tap_owners.clone(),
+                    stored_exits: stored_exits.clone(),
+                }),
+            },
+        )?;
         let uplink = default_uplink()?;
         let entries = load_state(&state_path, &live_vm_ids)?;
         let allocator = SlotAllocator::from_entries(entries)?;
@@ -209,7 +228,7 @@ impl NetProvisioner {
             state_path,
             uplink,
             quota,
-            denied_destinations: denied_egress_destinations(deny_egress_cidrs),
+            denied_destinations,
             recovered_tap_owners,
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
@@ -224,6 +243,16 @@ impl NetProvisioner {
                 error,
             ));
         }
+        let recovered_allocations = match provisioner.set_aside_lost_taps(recovered_allocations) {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                return Err(provisioner.recovery_failure_after_emergency_isolation(
+                    &all_allocations,
+                    "set aside allocations without a TAP",
+                    error,
+                ));
+            }
+        };
         for alloc in all_allocations.iter().filter(|alloc| {
             !live_vm_ids.contains(&alloc.vm_id)
                 || provisioner.is_cleanup_pending(alloc).unwrap_or(false)
@@ -243,7 +272,13 @@ impl NetProvisioner {
                 ));
             }
         }
-        provisioner.reconcile_recovered_allocations(&recovered_allocations)?;
+        let contained_allocations = recovered_allocations
+            .iter()
+            .filter(|alloc| !held.kept.contains_key(&alloc.tap))
+            .cloned()
+            .collect::<Vec<_>>();
+        provisioner
+            .reconcile_recovered_allocations(&recovered_allocations, &contained_allocations)?;
         if let Err(error) = (|| {
             let allocator = provisioner
                 .inner
@@ -307,7 +342,8 @@ impl NetProvisioner {
                 )),
             ));
         }
-        let released = &recovered_allocations;
+        // The kept TAPs passed the same complete-policy check above.
+        let released = &contained_allocations;
         if let Err(error) = provisioner.delete_recovery_quarantine_atomically(released) {
             return Err(provisioner.recovery_failure_after_cleanup(
                 &recovered_allocations,
@@ -315,6 +351,12 @@ impl NetProvisioner {
                 error,
             ));
         }
+        held.release();
+        tracing::info!(
+            kept = recovered_allocations.len() - contained_allocations.len(),
+            rebuilt = contained_allocations.len(),
+            "net: recovered VM networks"
+        );
         Ok(provisioner)
     }
 
@@ -485,6 +527,11 @@ impl NetProvisioner {
         let cause = OrchError::Internal(format!(
             "{cause}; the VM's network was taken down until it is set up again"
         ));
+        // No TAP, nothing to take down: a failed link-down would otherwise
+        // switch off forwarding for the whole host.
+        if self.is_tap_lost(alloc).unwrap_or(false) {
+            return cause;
+        }
         self.fail_egress_update(alloc, cause)
     }
 
@@ -1029,15 +1076,22 @@ impl NetProvisioner {
         self.set_quarantined(alloc, true)
     }
 
-    fn reconcile_recovered_allocations(&self, allocations: &[NetAlloc]) -> Result<(), OrchError> {
-        if let Err(error) = self.install_recovery_quarantine(allocations) {
+    /// Rebuild the policy of `contained` under quarantine. The rest of
+    /// `allocations` keeps the rules it was verified to have, and is contained
+    /// with the others if any step fails.
+    fn reconcile_recovered_allocations(
+        &self,
+        allocations: &[NetAlloc],
+        contained: &[NetAlloc],
+    ) -> Result<(), OrchError> {
+        if let Err(error) = self.install_recovery_quarantine(contained) {
             return Err(self.recovery_failure_after_emergency_isolation(
                 allocations,
                 "install recovery quarantine",
                 error,
             ));
         }
-        let isolation = self.emergency_isolate_recovered_taps(allocations);
+        let isolation = self.emergency_isolate_recovered_taps(contained);
         if !isolation.failures.is_empty() {
             return Err(self.recovery_failure_after_emergency_isolation(
                 allocations,
@@ -1045,7 +1099,7 @@ impl NetProvisioner {
                 OrchError::Internal(isolation.failures.join("; ")),
             ));
         }
-        for alloc in allocations {
+        for alloc in contained {
             if let Err(error) = self.egress_policy_for(alloc) {
                 return Err(self.recovery_failure_after_emergency_isolation(
                     allocations,
@@ -1055,7 +1109,7 @@ impl NetProvisioner {
             }
         }
 
-        for alloc in allocations {
+        for alloc in contained {
             if let Err(error) = self.delete_stale_recovery_rules_for_alloc(alloc) {
                 return Err(self.recovery_failure_after_emergency_isolation(
                     allocations,
@@ -1065,7 +1119,7 @@ impl NetProvisioner {
             }
         }
 
-        for alloc in allocations {
+        for alloc in contained {
             if let Err(error) = self.program_recovered_allocation(alloc) {
                 return Err(self.recovery_failure_after_cleanup(
                     allocations,
@@ -1107,7 +1161,7 @@ impl NetProvisioner {
                 error,
             ));
         }
-        self.raise_recovered_allocations(allocations)
+        self.raise_recovered_allocations(contained)
             .map_err(|error| {
                 self.recovery_failure_after_cleanup(
                     allocations,
@@ -1115,6 +1169,53 @@ impl NetProvisioner {
                     error,
                 )
             })
+    }
+
+    /// Take allocations whose TAP does not exist out of recovery, so one of
+    /// them cannot stop every other VM's network from coming back. A taritd
+    /// killed while it created a VM leaves its slot persisted before the TAP
+    /// exists. Without a TAP nothing can be forwarded, and there is nothing to
+    /// contain or rebuild.
+    ///
+    /// Nothing is released here. The slot stays reserved until re-adoption has
+    /// confirmed that the VM has no VMM process left, or the VM is deleted.
+    /// Only a TAP that is neither listed nor found by name counts as absent;
+    /// any other answer leaves the allocation to normal recovery.
+    fn set_aside_lost_taps(&self, recovered: Vec<NetAlloc>) -> Result<Vec<NetAlloc>, OrchError> {
+        if recovered.is_empty() {
+            return Ok(recovered);
+        }
+        let taps = discover_strict_tap_names()?;
+        let mut present = Vec::with_capacity(recovered.len());
+        for alloc in recovered {
+            if taps.contains(&alloc.tap)
+                || run("ip", &["link", "show", "dev", &alloc.tap]).is_ok()
+                || !strict_tap_is_absent(&alloc.tap)?
+            {
+                present.push(alloc);
+                continue;
+            }
+            delete_ingress_table_for_slot(alloc.idx)?;
+            self.delete_nft_rules_for_slot(alloc.idx)?;
+            self.require_no_tagged_policy_residual(&alloc)?;
+            tracing::warn!(tap = %alloc.tap, vm = %alloc.vm_id,
+                "net: the TAP of a persisted allocation does not exist; keeping its slot reserved without a network");
+            self.inner
+                .lock()
+                .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?
+                .tap_lost
+                .insert(alloc.vm_id);
+        }
+        Ok(present)
+    }
+
+    fn is_tap_lost(&self, alloc: &NetAlloc) -> Result<bool, OrchError> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?;
+        Ok(inner.by_slot.get(&alloc.idx) == Some(&alloc.vm_id)
+            && inner.tap_lost.contains(&alloc.vm_id))
     }
 
     fn install_recovery_quarantine(&self, allocations: &[NetAlloc]) -> Result<(), OrchError> {
@@ -1219,7 +1320,9 @@ impl NetProvisioner {
             inner
                 .active_allocations()
                 .into_iter()
-                .filter(|(_, vm_id)| !inner.quarantined.contains(vm_id))
+                .filter(|(_, vm_id)| {
+                    !inner.quarantined.contains(vm_id) && !inner.tap_lost.contains(vm_id)
+                })
                 .map(|(slot, vm_id)| {
                     let alloc = NetAlloc::for_slot(vm_id, slot)?;
                     let policy = inner.egress_policy_for(&alloc)?;
@@ -1515,6 +1618,12 @@ impl NetProvisioner {
             && inner.by_slot.get(&alloc.idx) == Some(&alloc.vm_id)
             && !inner.cleanup_pending.contains(&alloc.vm_id)
         {
+            if inner.tap_lost.contains(&alloc.vm_id) {
+                return Err(OrchError::Conflict(format!(
+                    "VM {} lost its network device and has no network until it is set up again",
+                    alloc.vm_id
+                )));
+            }
             Ok(())
         } else {
             Err(OrchError::NotFound(format!(
@@ -1693,6 +1802,9 @@ struct SlotAllocator {
     egress_by_vm: HashMap<Uuid, Option<EgressPolicy>>,
     quarantined: HashSet<Uuid>,
     cleanup_pending: HashSet<Uuid>,
+    /// Startup found no TAP for these. Not persisted: the next start looks
+    /// again.
+    tap_lost: HashSet<Uuid>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1714,6 +1826,7 @@ impl SlotAllocator {
             egress_by_vm: HashMap::new(),
             quarantined: HashSet::new(),
             cleanup_pending: HashSet::new(),
+            tap_lost: HashSet::new(),
         }
     }
 
@@ -1744,6 +1857,8 @@ impl SlotAllocator {
     }
 
     fn allocate(&mut self, vm_id: Uuid) -> Result<NetAlloc, OrchError> {
+        // Provisioning builds a new TAP.
+        self.tap_lost.remove(&vm_id);
         if let Some(slot) = self.by_vm.get(&vm_id).copied() {
             return NetAlloc::for_slot(vm_id, slot);
         }
@@ -1770,6 +1885,7 @@ impl SlotAllocator {
                 self.egress_by_vm.remove(&alloc.vm_id);
                 self.quarantined.remove(&alloc.vm_id);
                 self.cleanup_pending.remove(&alloc.vm_id);
+                self.tap_lost.remove(&alloc.vm_id);
             }
             None => match self.by_slot.get(&alloc.idx).copied() {
                 Some(owner) if owner == alloc.vm_id => {
@@ -1778,6 +1894,7 @@ impl SlotAllocator {
                     self.egress_by_vm.remove(&alloc.vm_id);
                     self.quarantined.remove(&alloc.vm_id);
                     self.cleanup_pending.remove(&alloc.vm_id);
+                    self.tap_lost.remove(&alloc.vm_id);
                 }
                 Some(owner) => tracing::warn!(
                     slot = alloc.idx,
@@ -2801,13 +2918,18 @@ fn recovered_tap_reconcile_argv(
     uplink: &str,
     denied: &[Ipv4Net],
 ) -> Vec<Vec<String>> {
-    tap_provision_argv(alloc, uplink, None, denied)
-        .into_iter()
+    recovery_steps(alloc, tap_provision_argv(alloc, uplink, None, denied))
+}
+
+/// The provisioning steps that apply to a TAP that already exists.
+fn recovery_steps(alloc: &NetAlloc, plan: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    plan.into_iter()
         .filter_map(|mut argv| {
             if argv.starts_with(&["ip".into(), "tuntap".into(), "add".into()]) {
                 return None;
             }
-            if argv.starts_with(&["ip".into(), "link".into(), "set".into()]) {
+            // Raised only once its policy is verified.
+            if argv == ["ip", "link", "set", alloc.tap.as_str(), "up"] {
                 return None;
             }
             if argv.starts_with(&["ip".into(), "addr".into(), "add".into()]) {
@@ -3177,30 +3299,156 @@ fn strict_tap_is_absent(tap: &str) -> Result<bool, OrchError> {
     Ok(!discover_strict_tap_names()?.iter().any(|name| name == tap))
 }
 
-/// Quarantine pre-existing strict Tarit TAPs before any configuration, database,
-/// image, or VM discovery can fail. Repeating this is safe: lowering an already
-/// down TAP is idempotent.
-pub fn startup_preflight() -> Result<Vec<String>, OrchError> {
-    let taps = match discover_strict_tap_names() {
-        Ok(taps) => taps,
-        Err(error) => {
-            return Err(catastrophic_startup_containment_error(
-                "discover strict Tarit TAPs before recovery",
-                vec![error.to_string()],
-            ))
-        }
-    };
+/// List every strict Tarit TAP and, if there is any, check the conntrack
+/// dependency before startup changes live networking.
+fn startup_preflight() -> Result<Vec<String>, OrchError> {
+    let taps = discover_startup_taps()?;
     if !taps.is_empty() {
         conntrack_preflight()?;
     }
-    let isolation = emergency_isolate_tap_names(&taps);
+    Ok(taps)
+}
+
+/// List every strict Tarit TAP. If that fails, switch forwarding off: nothing
+/// says which TAPs to lower.
+fn discover_startup_taps() -> Result<Vec<String>, OrchError> {
+    discover_strict_tap_names().map_err(|error| {
+        catastrophic_startup_containment_error(
+            "discover strict Tarit TAPs before recovery",
+            vec![error.to_string()],
+        )
+    })
+}
+
+/// Lower these TAPs. Repeating this is safe: lowering an already down TAP is
+/// idempotent. It needs nothing but `ip`, so it works when startup is failing.
+fn contain_startup_taps<'a>(taps: impl Iterator<Item = &'a String>) -> Result<(), OrchError> {
+    let isolation = emergency_isolate_tap_names(&taps.cloned().collect::<Vec<_>>());
     if isolation.failures.is_empty() {
-        Ok(taps)
+        Ok(())
     } else {
         Err(catastrophic_startup_containment_error(
             "contain pre-existing Tarit TAPs before recovery",
             isolation.failures,
         ))
+    }
+}
+
+/// Pre-existing TAPs during startup. Those not verified are down; those kept
+/// up are contained too if startup fails before [`Self::release`].
+#[derive(Default)]
+pub struct HeldTaps {
+    /// Every strict Tarit TAP found, contained or kept.
+    pub all: Vec<String>,
+    /// TAPs still up, with what the saved state says about them.
+    kept: BTreeMap<String, Claim>,
+}
+
+/// The VM a kept TAP belongs to, and the exit address it leaves from.
+type Claim = (Uuid, Option<std::net::Ipv4Addr>);
+
+impl HeldTaps {
+    /// Contain pre-existing strict Tarit TAPs before any database, image, or
+    /// VM discovery can fail, except those that carry exactly their persisted
+    /// policy. [`Self::keep_live`] then applies what the database says, and
+    /// [`NetProvisioner::new_with_tap_owners`] repeats the whole check once it
+    /// also knows who owns each TAP.
+    pub fn before_discovery(config: &crate::config::Config) -> Result<Self, OrchError> {
+        let taps = startup_preflight()?;
+        if !config.enable_net {
+            contain_startup_taps(taps.iter())?;
+            return Ok(Self {
+                all: taps,
+                kept: BTreeMap::new(),
+            });
+        }
+        Self::contain_unverified(
+            taps,
+            verify::Expected {
+                state_path: config.net_state_path.clone(),
+                quota: config.vm_net_quota.clone(),
+                denied: denied_egress_destinations(&config.deny_egress_cidrs),
+                exits: config.egress_exits.clone(),
+                identity: None,
+            },
+        )
+    }
+
+    fn contain_unverified(
+        taps: Vec<String>,
+        expected: verify::Expected,
+    ) -> Result<Self, OrchError> {
+        // First lower what the state file alone rules out: orphans, slots in
+        // cleanup, VMs known not to be live. That must not wait for the check.
+        let deadline = std::time::Instant::now() + verify::CHECK_TIMEOUT;
+        let mut candidates = verify::candidates(&expected, deadline);
+        candidates.retain(|(alloc, _)| taps.contains(&alloc.tap));
+        let mut held = Self {
+            all: taps,
+            kept: candidates
+                .iter()
+                .map(|(alloc, policy)| (alloc.tap.clone(), (alloc.vm_id, policy.exit)))
+                .collect(),
+        };
+        contain_startup_taps(held.all.iter().filter(|tap| !held.kept.contains_key(*tap)))?;
+        if !held.kept.is_empty() {
+            let verified = verify::verified_taps(expected, candidates, deadline);
+            held.keep_only(|tap, _| verified.contains(tap))?;
+        }
+        Ok(held)
+    }
+
+    /// Contain the TAPs of VMs the database does not have as live here.
+    pub fn keep_live(&mut self, live_vm_ids: &[Uuid]) -> Result<(), OrchError> {
+        self.keep_only(|_, (vm_id, _)| live_vm_ids.contains(vm_id))
+    }
+
+    /// Contain every TAP if a VM's named exit is not the one it leaves from:
+    /// recovery refuses to start then.
+    pub fn keep_servable_exits(
+        &mut self,
+        stored_exits: &HashMap<Uuid, String>,
+        exits: &BTreeMap<String, std::net::Ipv4Addr>,
+    ) -> Result<(), OrchError> {
+        let leaving = self.kept.values().copied().collect::<Vec<_>>();
+        if unservable_exits(&leaving, stored_exits, exits).is_empty() {
+            Ok(())
+        } else {
+            self.keep_only(|_, _| false)
+        }
+    }
+
+    /// Contain the kept TAPs that `keep` rejects. On an error they stay
+    /// listed, so dropping `self` tries again.
+    fn keep_only(&mut self, keep: impl Fn(&str, &Claim) -> bool) -> Result<(), OrchError> {
+        contain_startup_taps(
+            self.kept
+                .iter()
+                .filter(|(tap, claim)| !keep(tap, claim))
+                .map(|(tap, _)| tap),
+        )?;
+        self.kept.retain(|tap, claim| keep(tap, claim));
+        Ok(())
+    }
+
+    /// Network recovery has completed: every TAP left up enforces its policy.
+    pub fn release(&mut self) {
+        self.kept.clear();
+    }
+}
+
+impl Drop for HeldTaps {
+    fn drop(&mut self) {
+        if self.kept.is_empty() {
+            return;
+        }
+        // The known ones first: that needs no listing to succeed.
+        let known = contain_startup_taps(self.kept.keys());
+        let all = discover_startup_taps().and_then(|taps| contain_startup_taps(taps.iter()));
+        match known.and(all) {
+            Ok(()) => tracing::warn!("net: startup stopped; contained every Tarit TAP"),
+            Err(error) => tracing::error!(%error, "net: startup stopped; containment failed"),
+        }
     }
 }
 
@@ -5100,7 +5348,7 @@ mod tests {
     }
 
     static RECOVERY_TEST_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-    static RECOVERY_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static RECOVERY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn alloc_addressing_is_a_slash30() {
@@ -7526,7 +7774,10 @@ esac
         std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
         std::env::set_var("TARIT_TEST_FAKE_STATE", &fake_state);
         std::env::set_var("TARIT_TEST_VM_ID", vm_id.to_string());
-        let result = provisioner.reconcile_recovered_allocations(&[recovered]);
+        let result = provisioner.reconcile_recovered_allocations(
+            std::slice::from_ref(&recovered),
+            std::slice::from_ref(&recovered),
+        );
         if let Some(path) = old_path {
             std::env::set_var("PATH", path);
         } else {
@@ -8679,7 +8930,7 @@ esac
     }
 
     #[test]
-    fn corrupt_state_is_not_loaded_before_existing_strict_taps_are_contained() {
+    fn corrupt_state_contains_existing_strict_taps_before_anything_else_runs() {
         let _environment_guard = RECOVERY_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -9624,6 +9875,11 @@ case "${0##*/}:$*" in
   'ip:link del insta0')
     [ "$TARIT_TEST_CT_MODE" != 'delete-failure' ] || exit 1
     rm -f "$TARIT_TEST_CT_ROOT/tap" ;;
+  'ip:link set insta0 down'|'ip:link show dev insta0')
+    if [ "$TARIT_TEST_CT_MODE" = no-device ] && [ ! -e "$TARIT_TEST_CT_ROOT/tap" ]; then
+      echo 'Cannot find device "insta0"' >&2; exit 1
+    fi
+    [ "$TARIT_TEST_CT_MODE" != down-failure ] || exit 1 ;;
   'ip:route get 8.8.8.8') echo '8.8.8.8 via 192.0.2.1 dev eth0 src 192.0.2.2' ;;
   'nft:-j list chain ip taritd_nat post') echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"post","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}]}' ;;
   'nft:-j list chain ip taritd_nat vm_egress') echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_egress","type":"filter","hook":"forward","prio":0,"policy":"accept"}}]}' ;;
@@ -10155,6 +10411,94 @@ esac
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(fixture.persisted().allocations[0].quarantined);
         assert!(!provisioner.inner.lock().unwrap().free.contains(&alloc.idx));
+    }
+
+    /// taritd was killed after it persisted a new VM's slot and before the TAP
+    /// existed. The next start used to fail on that slot every time, with every
+    /// VM of the node contained.
+    #[test]
+    fn a_slot_persisted_without_its_tap_does_not_stop_startup() {
+        let _environment_guard = RECOVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fixture = ConntrackFixture::new();
+        let vm_id = Uuid::new_v4();
+        let mut allocator = SlotAllocator::empty();
+        let alloc = allocator.allocate(vm_id).unwrap();
+        persist_allocator(&fixture.root.join("state.json"), &allocator).unwrap();
+        std::env::set_var("TARIT_TEST_CT_MODE", "no-device");
+
+        let start = || {
+            NetProvisioner::new(
+                fixture.root.join("state.json"),
+                [vm_id],
+                VmNetQuotaConfig::default(),
+            )
+        };
+        start().unwrap();
+        let provisioner = start().unwrap();
+        let log = fixture.log();
+        assert!(!log.contains("ip_forward=0"), "{log}");
+        assert!(!log.contains("ip link set insta0 up"), "{log}");
+        // The slot is still this VM's: only confirmed VMM death releases it.
+        let persisted = fixture.persisted().allocations;
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].vm_id, vm_id);
+        assert_eq!(
+            provisioner.allocation_for_vm(vm_id).unwrap().as_ref(),
+            Some(&alloc)
+        );
+        provisioner
+            .validate_complete_effective_policies(None)
+            .unwrap();
+
+        // Neither a policy change nor its containment may touch the host.
+        for error in [
+            provisioner.apply_egress(&alloc, &[], false).unwrap_err(),
+            provisioner
+                .apply_exit(&alloc, Some([192, 0, 2, 9].into()))
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, OrchError::Conflict(_)), "{error}");
+        }
+        provisioner.contain(&alloc, OrchError::Internal("undo failed".into()));
+        assert!(!fixture.log().contains("ip_forward=0"));
+
+        provisioner.teardown_vm_id(vm_id).unwrap();
+        assert!(fixture.persisted().allocations.is_empty());
+        assert!(!provisioner.is_tap_lost(&alloc).unwrap());
+    }
+
+    #[test]
+    fn a_tap_that_is_listed_or_found_by_name_is_never_set_aside() {
+        let _environment_guard = RECOVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fixture = ConntrackFixture::new();
+        let mut allocator = SlotAllocator::empty();
+        let alloc = allocator.allocate(Uuid::new_v4()).unwrap();
+        let provisioner = fixture.provisioner(allocator);
+        for (tap_listed, mode) in [
+            (true, "no-device"),
+            (true, "down-failure"),
+            // Not listed, but found by name.
+            (false, ""),
+        ] {
+            let tap = fixture.root.join("tap");
+            let _ = std::fs::remove_file(&tap);
+            if tap_listed {
+                std::fs::write(&tap, "").unwrap();
+            }
+            std::env::set_var("TARIT_TEST_CT_MODE", mode);
+            assert_eq!(
+                provisioner
+                    .set_aside_lost_taps(vec![alloc.clone()])
+                    .unwrap(),
+                std::slice::from_ref(&alloc),
+                "{tap_listed} {mode}"
+            );
+            assert!(!provisioner.is_tap_lost(&alloc).unwrap());
+        }
     }
 
     #[test]
