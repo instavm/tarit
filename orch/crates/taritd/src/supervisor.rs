@@ -3574,6 +3574,39 @@ impl Drop for CapacityWaiter<'_> {
     }
 }
 
+/// One lifecycle gate per VM, found by id. Ids share gates once there are more
+/// VMs than gates, which only makes unrelated VMs wait for each other.
+struct VmGates(Box<[tokio::sync::RwLock<()>]>);
+
+impl VmGates {
+    const COUNT: usize = 1024;
+
+    fn new() -> Self {
+        Self(
+            (0..Self::COUNT)
+                .map(|_| tokio::sync::RwLock::new(()))
+                .collect(),
+        )
+    }
+
+    fn of(&self, id: Uuid) -> &tokio::sync::RwLock<()> {
+        // The low bits of a random UUID are random.
+        &self.0[(id.as_u128() % Self::COUNT as u128) as usize]
+    }
+}
+
+/// Shared hold on one VM's lifecycle; fields release the VM's gate first.
+struct SharedVmLifecycle<'a> {
+    _vm: tokio::sync::RwLockReadGuard<'a, ()>,
+    _all: tokio::sync::RwLockReadGuard<'a, ()>,
+}
+
+/// Exclusive hold on one VM's lifecycle; fields release the VM's gate first.
+struct ExclusiveVmLifecycle<'a> {
+    _vm: tokio::sync::RwLockWriteGuard<'a, ()>,
+    _all: tokio::sync::RwLockReadGuard<'a, ()>,
+}
+
 /// A warm VM selected by one claim. Dropping it, however the claim ends,
 /// makes the VM selectable again if it is still parked.
 struct WarmClaim<'a> {
@@ -3701,16 +3734,20 @@ pub struct VmmSupervisor {
     network_leases: Mutex<HashMap<Uuid, NetworkLeaseState>>,
     booting: Mutex<HashMap<Uuid, BootingVm>>,
     /// Orders VMM spawn registration and lifecycle publication against
-    /// shutdown's boot cancellation sweep, VM stops, exit reconciliation and
-    /// re-adoption. Boots, publications and warm claims hold it shared, so
-    /// they proceed in parallel, each touching only its own VM's entries; the
-    /// others hold it exclusively and so never interleave with any of them.
+    /// shutdown's boot cancellation sweep and re-adoption, which hold it
+    /// exclusively and so never interleave with any VM's. Everything that
+    /// touches one VM's entries holds it shared, together with that VM's gate
+    /// in `vm_gates`; see [`VmmSupervisor::share_vm_lifecycle`].
     ///
     /// Lifecycle publication orders locks as `boot_gate` -> `running`/`warm` ->
     /// `booting`. It is async because Running publication intentionally holds it
     /// through fleet and durable-store acknowledgement, never while holding a
     /// synchronous supervisor lock.
     boot_gate: tokio::sync::RwLock<()>,
+    /// Orders one VM's boots, publications and warm claim (shared) against its
+    /// stop, exit reconciliation and warm cleanup (exclusive). Taken after
+    /// `boot_gate`, one VM at a time.
+    vm_gates: VmGates,
     /// Warm VMs a claim has selected and not yet finished with, so that
     /// concurrent claims select different VMs.
     warm_claims: Mutex<HashSet<Uuid>>,
@@ -3951,6 +3988,7 @@ impl VmmSupervisor {
             network_leases: Mutex::new(HashMap::new()),
             booting: Mutex::new(HashMap::new()),
             boot_gate: tokio::sync::RwLock::new(()),
+            vm_gates: VmGates::new(),
             warm_claims: Mutex::new(HashSet::new()),
             warm: Mutex::new(VecDeque::new()),
             capacity_waiters: AtomicUsize::new(0),
@@ -4585,7 +4623,7 @@ impl VmmSupervisor {
         // obtain the gate, preventing a late pause/resume result from replacing
         // the terminal error state.
         let _operation = operation_gate.blocking_lock();
-        let gate = self.boot_gate.blocking_write();
+        let gate = self.blocking_fence_vm_lifecycle(id);
         let location = self
             .running
             .lock()
@@ -5235,7 +5273,7 @@ impl VmmSupervisor {
             SpawnPurpose::Live => "VM create or restore",
             SpawnPurpose::Refill => "warm-pool refill",
         })?;
-        let _gate = self.boot_gate.read().await;
+        let _gate = self.share_vm_lifecycle(id).await;
         if self.is_shutting_down() {
             return Err(self.shutdown_error());
         }
@@ -5601,7 +5639,35 @@ impl VmmSupervisor {
         Ok(control)
     }
 
-    /// Whether any create is waiting for host capacity right now.
+    /// Hold VM `id`'s lifecycle for a boot, publication or claim. These hold
+    /// it through fleet and store acknowledgements, so a stop waits only for
+    /// its own VM's and never holds up another's.
+    async fn share_vm_lifecycle(&self, id: Uuid) -> SharedVmLifecycle<'_> {
+        let all = self.boot_gate.read().await;
+        SharedVmLifecycle {
+            _vm: self.vm_gates.of(id).read().await,
+            _all: all,
+        }
+    }
+
+    fn blocking_share_vm_lifecycle(&self, id: Uuid) -> SharedVmLifecycle<'_> {
+        let all = self.boot_gate.blocking_read();
+        SharedVmLifecycle {
+            _vm: self.vm_gates.of(id).blocking_read(),
+            _all: all,
+        }
+    }
+
+    /// Exclude VM `id`'s boots, publications and claims, and shutdown.
+    fn blocking_fence_vm_lifecycle(&self, id: Uuid) -> ExclusiveVmLifecycle<'_> {
+        let all = self.boot_gate.blocking_read();
+        ExclusiveVmLifecycle {
+            _vm: self.vm_gates.of(id).blocking_write(),
+            _all: all,
+        }
+    }
+
+    /// Whether any create, restore or wake is waiting for host capacity.
     pub(crate) fn creates_waiting_for_capacity(&self) -> bool {
         self.capacity_waiters.load(Ordering::Acquire) > 0
     }
@@ -5632,7 +5698,9 @@ impl VmmSupervisor {
 
     /// Stop one unclaimed warm VM whose spawn configuration `select` accepts.
     pub(crate) fn reclaim_idle_warm_where(&self, select: impl Fn(&VmSpawnConfig) -> bool) -> bool {
-        let gate = self.boot_gate.blocking_write();
+        // Marked retiring under the warm lock, where claims select, and only if
+        // no claim has it; the gate orders this against shutdown.
+        let gate = self.boot_gate.blocking_read();
         if self.is_shutting_down() {
             return false;
         }
@@ -5688,7 +5756,7 @@ impl VmmSupervisor {
             self.record_failed_warm_cleanup(id, vm, &error);
             return Err(error);
         }
-        let _gate = self.boot_gate.blocking_write();
+        let _gate = self.blocking_fence_vm_lifecycle(id);
         let removed = self.warm.lock().ok().and_then(|mut warm| {
             let index = warm
                 .iter()
@@ -5760,7 +5828,7 @@ impl VmmSupervisor {
     /// The lifecycle owner performs the durable Error/Stopped transition and
     /// releases its reservation afterwards, so this only removes the boot entry.
     pub(crate) async fn abort_unstarted_boot(&self, ticket: &BootTicket) {
-        let _gate = self.boot_gate.read().await;
+        let _gate = self.share_vm_lifecycle(ticket.id).await;
         let is_current = self
             .booting
             .lock()
@@ -5793,13 +5861,22 @@ impl VmmSupervisor {
         id: Uuid,
         spec: VmSpawnConfig,
     ) -> Result<(), OrchError> {
+        self.seed_warm_process_for_test(id, spec, &mut Command::new("true"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_warm_process_for_test(
+        &self,
+        id: Uuid,
+        spec: VmSpawnConfig,
+        vmm: &mut Command,
+    ) -> Result<(), OrchError> {
         self.register_artifact_owner(id)?;
         self.scheduler
             .try_reserve(id, spec.resource_shape())
             .unwrap();
         let process = ManagedProcess::new(
-            Command::new("true")
-                .spawn()
+            vmm.spawn()
                 .map_err(|error| OrchError::Internal(format!("spawn warm test VMM: {error}")))?,
         );
         self.warm
@@ -6059,7 +6136,7 @@ impl VmmSupervisor {
         } = booted;
         let pid = vm.pid;
         let socket_path = vm.socket_path.clone();
-        let gate = self.boot_gate.read().await;
+        let gate = self.share_vm_lifecycle(id).await;
         let boot_is_current = match self.booting.lock() {
             Ok(booting) => {
                 boot_can_publish(&control, self.is_shutting_down())
@@ -6141,7 +6218,7 @@ impl VmmSupervisor {
             control,
             completion: _completion,
         } = booted;
-        let gate = self.boot_gate.read().await;
+        let gate = self.share_vm_lifecycle(id).await;
         let mut warm = match self.warm.lock() {
             Ok(warm) => warm,
             Err(_) => {
@@ -6340,7 +6417,7 @@ impl VmmSupervisor {
                 return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
             }
         };
-        let boot_gate = self.boot_gate.blocking_read();
+        let boot_gate = self.blocking_share_vm_lifecycle(id);
         // The poisoned guard is dropped inside `map_err`, so nothing below
         // re-locks `booting` while this thread still holds it.
         let registered = self
@@ -7409,6 +7486,38 @@ impl VmmSupervisor {
         result
     }
 
+    /// Reserve an idle warm VM matching `want` for one claim.
+    fn select_warm(&self, want: &VmSpawnConfig) -> Result<Option<WarmClaim<'_>>, OrchError> {
+        let warm = self
+            .warm
+            .lock()
+            .map_err(|_| OrchError::Internal("warm lock poisoned".into()))?;
+        let mut claims = self
+            .warm_claims
+            .lock()
+            .map_err(|_| OrchError::Internal("warm claim lock poisoned".into()))?;
+        // A VM whose own restore task has published it but not finished
+        // yet still holds that task under its id; a claim taking the id
+        // over now would conflict with it, so wait for the next VM.
+        let restoring = self
+            .owned_tasks
+            .lock()
+            .map_err(|_| OrchError::Internal("owned task lock poisoned".into()))?;
+        let Some(warm_vm) = warm.iter().find(|warm_vm| {
+            !warm_vm.retiring
+                && &warm_vm.spec == want
+                && !claims.contains(&warm_vm.id)
+                && !restoring.contains_key(&warm_vm.id)
+        }) else {
+            return Ok(None);
+        };
+        claims.insert(warm_vm.id);
+        Ok(Some(WarmClaim {
+            claims: &self.warm_claims,
+            id: warm_vm.id,
+        }))
+    }
+
     /// Claim and publish a matching warm VM under the same lifecycle gate as a
     /// cold boot. A shutdown/delete either waits for this publication then tears
     /// it down, or wins before it starts; no write-behind warm visibility exists.
@@ -7426,39 +7535,25 @@ impl VmmSupervisor {
         F: FnOnce(Uuid, u32, PathBuf) -> Fut + Send,
         Fut: std::future::Future<Output = Result<T, PublicationFailure>> + Send,
     {
-        let _gate = self.boot_gate.read().await;
-        if self.is_shutting_down() || task.is_cancelled() {
-            return Ok(WarmClaimOutcome::NoMatch);
-        }
-        let claim = {
-            let warm = self
-                .warm
-                .lock()
-                .map_err(|_| OrchError::Internal("warm lock poisoned".into()))?;
-            let mut claims = self
-                .warm_claims
-                .lock()
-                .map_err(|_| OrchError::Internal("warm claim lock poisoned".into()))?;
-            // A VM whose own restore task has published it but not finished
-            // yet still holds that task under its id; a claim taking the id
-            // over now would conflict with it, so wait for the next VM.
-            let restoring = self
-                .owned_tasks
-                .lock()
-                .map_err(|_| OrchError::Internal("owned task lock poisoned".into()))?;
-            let Some(warm_vm) = warm.iter().find(|warm_vm| {
-                !warm_vm.retiring
-                    && &warm_vm.spec == want
-                    && !claims.contains(&warm_vm.id)
-                    && !restoring.contains_key(&warm_vm.id)
-            }) else {
+        let _all = self.boot_gate.read().await;
+        let (claim, _vm) = loop {
+            if self.is_shutting_down() || task.is_cancelled() {
+                return Ok(WarmClaimOutcome::NoMatch);
+            }
+            let Some(claim) = self.select_warm(want)? else {
                 return Ok(WarmClaimOutcome::NoMatch);
             };
-            drop(restoring);
-            claims.insert(warm_vm.id);
-            WarmClaim {
-                claims: &self.warm_claims,
-                id: warm_vm.id,
+            let gate = self.vm_gates.of(claim.id).read().await;
+            // Until this claim held the VM's gate, a stop or an exit could
+            // still retire the VM.
+            let parked = self
+                .warm
+                .lock()
+                .map_err(|_| OrchError::Internal("warm lock poisoned".into()))?
+                .iter()
+                .any(|warm_vm| warm_vm.id == claim.id && !warm_vm.retiring);
+            if parked {
+                break (claim, gate);
             }
         };
         let candidate_id = claim.id;
@@ -8627,7 +8722,7 @@ impl VmmSupervisor {
 
     pub fn stop_vm(&self, id: Uuid) -> Result<(), OrchError> {
         let booting = {
-            let _gate = self.boot_gate.blocking_write();
+            let _gate = self.blocking_fence_vm_lifecycle(id);
             let booting_vm = self
                 .booting
                 .lock()
@@ -8646,29 +8741,32 @@ impl VmmSupervisor {
         }
 
         // Remove from the running map under the lifecycle gate, then do slow
-        // teardown without any lock held.
-        let running = {
-            let _gate = self.boot_gate.blocking_write();
-            let mut guard = self
+        // teardown without any lock held. One gate covers both lookups: a
+        // claim between them would move the VM from the pool to the running
+        // map, and this stop would find it in neither.
+        let (running, warm) = {
+            let _gate = self.blocking_fence_vm_lifecycle(id);
+            let running = self
                 .running
                 .lock()
-                .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))?;
-            guard.remove(&id)
-        };
-        let Some(running) = running else {
-            let warm = {
-                let _gate = self.boot_gate.blocking_write();
-                let mut warm = self
-                    .warm
+                .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))?
+                .remove(&id);
+            let warm = if running.is_some() {
+                None
+            } else {
+                self.warm
                     .lock()
-                    .map_err(|_| OrchError::Internal("warm lock poisoned".into()))?;
-                warm.iter_mut()
+                    .map_err(|_| OrchError::Internal("warm lock poisoned".into()))?
+                    .iter_mut()
                     .find(|warm_vm| warm_vm.id == id)
                     .map(|entry| {
                         entry.retiring = true;
                         entry.vm.clone()
                     })
             };
+            (running, warm)
+        };
+        let Some(running) = running else {
             if let Some(warm) = warm {
                 return self.cleanup_retiring_warm(id, &warm, false).map(|_| ());
             }
@@ -14346,6 +14444,195 @@ mod tests {
         creator.join().unwrap();
         deleter.join().unwrap();
         assert!(!supervisor.is_running(id));
+    }
+
+    /// Two ids whose lifecycles use different gates.
+    fn ids_with_separate_gates(supervisor: &VmmSupervisor) -> (Uuid, Uuid) {
+        let first = Uuid::new_v4();
+        loop {
+            let second = Uuid::new_v4();
+            if !std::ptr::eq(
+                supervisor.vm_gates.of(first),
+                supervisor.vm_gates.of(second),
+            ) {
+                return (first, second);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_waits_for_its_own_vms_publication_and_no_other() {
+        let supervisor = test_supervisor();
+        let (publishing, other) = ids_with_separate_gates(&supervisor);
+        let spec = spawn_config(false, Some(PathBuf::from("/rootfs.ext4")));
+        supervisor
+            .seed_warm_for_test(publishing, spec.clone())
+            .unwrap();
+        supervisor.register_artifact_owner(other).unwrap();
+        let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
+        supervisor.running.lock().unwrap().insert(
+            other,
+            RunningVm::new(
+                process.pid,
+                PathBuf::from(format!("other-{other}.sock")),
+                process,
+                None,
+            ),
+        );
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (allow_tx, allow_rx) = mpsc::channel();
+        let claimer = Arc::clone(&supervisor);
+        let claim = thread::spawn(move || {
+            let outcome = test_runtime().block_on(claimer.take_warm_with_publication(
+                &spec,
+                &OwnedTaskControl::new(),
+                |_| async { Ok(()) },
+                move |id, _, _| async move {
+                    started_tx.send(()).unwrap();
+                    allow_rx.recv().unwrap();
+                    Ok(id)
+                },
+            ));
+            matches!(outcome, Ok(WarmClaimOutcome::Published(id)) if id == publishing)
+        });
+        started_rx.recv().unwrap();
+
+        // Finishes while the publication is still held up.
+        supervisor.stop_vm(other).unwrap();
+        assert!(!supervisor.is_running(other));
+
+        let stopper = Arc::clone(&supervisor);
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let stop = thread::spawn(move || stopped_tx.send(stopper.stop_vm(publishing)).unwrap());
+        assert!(
+            stopped_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a stop must wait for its own VM's publication"
+        );
+        assert!(supervisor.is_running(publishing));
+        allow_tx.send(()).unwrap();
+        assert!(claim.join().unwrap());
+        stopped_rx.recv().unwrap().unwrap();
+        stop.join().unwrap();
+        assert!(!supervisor.is_running(publishing));
+    }
+
+    #[test]
+    fn a_claim_skips_a_warm_vm_stopped_before_it_held_the_vms_gate() {
+        let supervisor = test_supervisor();
+        let (stopping, spare) = ids_with_separate_gates(&supervisor);
+        let spec = spawn_config(false, Some(PathBuf::from("/rootfs.ext4")));
+        supervisor
+            .seed_warm_for_test(stopping, spec.clone())
+            .unwrap();
+        supervisor.seed_warm_for_test(spare, spec.clone()).unwrap();
+        // The claim selects the first VM and then waits here for its gate.
+        let fence = supervisor.blocking_fence_vm_lifecycle(stopping);
+        let claimer = Arc::clone(&supervisor);
+        let claim = thread::spawn(move || {
+            test_runtime().block_on(claimer.take_warm_with_publication(
+                &spec,
+                &OwnedTaskControl::new(),
+                |_| async { Ok(()) },
+                |id, _, _| async move { Ok::<_, PublicationFailure>(id) },
+            ))
+        });
+        while !supervisor.warm_claims.lock().unwrap().contains(&stopping) {
+            thread::yield_now();
+        }
+        supervisor
+            .warm
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|vm| vm.id == stopping)
+            .unwrap()
+            .retiring = true;
+        drop(fence);
+        match claim.join().unwrap().unwrap() {
+            WarmClaimOutcome::Published(id) => assert_eq!(id, spare),
+            _ => panic!("the claim must take the VM that is still parked"),
+        }
+        assert!(!supervisor.is_running(stopping));
+        assert!(supervisor.warm_claims.lock().unwrap().is_empty());
+    }
+
+    /// Claim any parked VM of `spec`, or `None` when there is none.
+    fn claim_warm(supervisor: &VmmSupervisor, spec: &VmSpawnConfig) -> Option<Uuid> {
+        let outcome = test_runtime().block_on(supervisor.take_warm_with_publication(
+            spec,
+            &OwnedTaskControl::new(),
+            |_| async { Ok(()) },
+            |id, _, _| async move {
+                tokio::task::yield_now().await;
+                Ok::<_, PublicationFailure>(id)
+            },
+        ));
+        match outcome.unwrap() {
+            WarmClaimOutcome::Published(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_stop_racing_a_claim_of_the_same_vm_never_leaves_it_running() {
+        let supervisor = test_supervisor();
+        let spec = spawn_config(false, Some(PathBuf::from("/rootfs.ext4")));
+        for _ in 0..200 {
+            let id = Uuid::new_v4();
+            supervisor.seed_warm_for_test(id, spec.clone()).unwrap();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let claimer = {
+                let (supervisor, spec, start) =
+                    (Arc::clone(&supervisor), spec.clone(), Arc::clone(&start));
+                thread::spawn(move || {
+                    start.wait();
+                    claim_warm(&supervisor, &spec)
+                })
+            };
+            start.wait();
+            supervisor.stop_vm(id).unwrap();
+            let claimed = claimer.join().unwrap();
+            assert!(!supervisor.is_running(id), "claimed: {claimed:?}");
+            assert!(supervisor.warm.lock().unwrap().is_empty());
+            supervisor.release_reservation_after_terminal(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn claims_and_stops_of_many_vms_leave_every_vm_in_one_state() {
+        let supervisor = test_supervisor();
+        let spec = spawn_config(false, Some(PathBuf::from("/rootfs.ext4")));
+        let pooled = supervisor.config.max_vms;
+        for _ in 0..8 {
+            for _ in 0..pooled {
+                supervisor
+                    .seed_warm_for_test(Uuid::new_v4(), spec.clone())
+                    .unwrap();
+            }
+            let claimed = Arc::new(Mutex::new(HashSet::new()));
+            let workers = (0..2 * pooled)
+                .map(|_| {
+                    let (supervisor, spec, claimed) =
+                        (Arc::clone(&supervisor), spec.clone(), Arc::clone(&claimed));
+                    thread::spawn(move || {
+                        while let Some(id) = claim_warm(&supervisor, &spec) {
+                            assert!(claimed.lock().unwrap().insert(id), "{id} was claimed twice");
+                            supervisor.stop_vm(id).unwrap();
+                            assert!(!supervisor.is_running(id));
+                            supervisor.release_reservation_after_terminal(id).unwrap();
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            assert_eq!(claimed.lock().unwrap().len(), pooled);
+        }
+        assert!(supervisor.warm.lock().unwrap().is_empty());
+        assert!(supervisor.running.lock().unwrap().is_empty());
+        assert!(supervisor.warm_claims.lock().unwrap().is_empty());
     }
 
     #[test]
