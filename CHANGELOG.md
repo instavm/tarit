@@ -31,6 +31,10 @@ versions may contain breaking changes.
   names, and they are checked again right after taritd starts. A stored policy that is damaged blocks the
   egress of its own VM only, is logged as an error, and can be replaced through
   the API, which used to answer 500 for one that could not be read.
+- A running VM whose TAP is deleted no longer uses a full CPU core. The VMM's
+  network thread was woken for the dead TAP over and over; it now stops watching
+  it and keeps serving the VM, which has no network until it is resumed from
+  hibernation, as before.
 
 ### Changed
 

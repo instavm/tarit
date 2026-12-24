@@ -373,6 +373,9 @@ fn run(
     // A frame read from the tap that found no guest buffer (copying path).
     let mut pending: Option<usize> = None;
     let mut rx_blocked = false;
+    // The TAP was deleted while the VM runs. It never comes back on this fd,
+    // so there is nothing to receive from it again.
+    let mut tap_gone = false;
 
     'run: while !stop.load(Ordering::Relaxed) {
         // Pause request: acknowledge and park. While parked this thread
@@ -386,7 +389,8 @@ fn run(
             // A frame this drain retains must be retried on the next queue
             // kick exactly as one retained outside a pause.
             if !drain_kick(tx_kick_fd, &device)
-                || !service_rx(ep, tap_fd, &device, &mut buf, &mut pending, &mut rx_blocked)
+                || !tap_gone
+                    && !service_rx(ep, tap_fd, &device, &mut buf, &mut pending, &mut rx_blocked)
             {
                 break;
             }
@@ -414,6 +418,16 @@ fn run(
         let mut tap_ready = false;
         for ev in &events[..n as usize] {
             match ev.u64 {
+                1 if ev.events & libc::EPOLLERR as u32 != 0 && tap_is_gone(tap_fd) => {
+                    // epoll reports the error on every call until the fd is
+                    // removed. The worker stays for the queues, pause and stop.
+                    if let Err(error) = unwatch_tap(ep, tap_fd) {
+                        log::error!("net_io_loop: stop watching deleted tap: {error}");
+                        break 'run;
+                    }
+                    log::warn!("net_io_loop: the tap was deleted; the VM has no network");
+                    tap_gone = true;
+                }
                 1 => tap_ready = true,
                 2 if !drain_kick(tx_kick_fd, &device) => break 'run,
                 3 => drain_wake(wake_fd),
@@ -422,7 +436,8 @@ fn run(
         }
         // While blocked, retry on every wake-up (a queue kick after the guest
         // posts buffers, or the timeout as a backstop).
-        if (tap_ready || rx_blocked)
+        if !tap_gone
+            && (tap_ready || rx_blocked)
             && !service_rx(ep, tap_fd, &device, &mut buf, &mut pending, &mut rx_blocked)
         {
             break;
@@ -610,6 +625,25 @@ fn tap_readable(tap_fd: RawFd) -> bool {
     };
     // SAFETY: `fd` is valid for the call; a zero timeout never blocks.
     unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLIN != 0 }
+}
+
+/// Whether the interface behind the fd was deleted, which is final. An empty
+/// read takes no frame; the kernel answers EBADFD once the fd has no tap.
+fn tap_is_gone(tap_fd: RawFd) -> bool {
+    let mut empty = [0u8; 0];
+    // SAFETY: a zero-length read writes nothing.
+    let rc = unsafe { libc::read(tap_fd, empty.as_mut_ptr() as *mut libc::c_void, 0) };
+    rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EBADFD)
+}
+
+/// Remove the tap from epoll. Without this its error is reported even when no
+/// events are asked for.
+fn unwatch_tap(ep: RawFd, tap_fd: RawFd) -> io::Result<()> {
+    // SAFETY: EPOLL_CTL_DEL ignores the event pointer; errors are returned.
+    if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_DEL, tap_fd, std::ptr::null_mut()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Watch the tap for input, or stop while the guest has no free buffer.
@@ -922,6 +956,79 @@ mod tests {
         for fd in [tap, peer] {
             // SAFETY: both descriptors are owned by this test.
             unsafe { libc::close(fd) };
+        }
+    }
+
+    /// A tap that was deleted reports an error on every epoll call. The worker
+    /// must not loop on it, and must still serve the queues, pause and stop.
+    #[test]
+    fn a_deleted_tap_does_not_spin_the_worker_or_stop_it() {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A tun fd without an interface is in the state a deleted tap leaves.
+        let tun = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/net/tun");
+        let tun = match tun {
+            Ok(tun) => tun,
+            Err(error) => {
+                eprintln!("skipped: /dev/net/tun: {error}");
+                return;
+            }
+        };
+        assert!(tap_is_gone(tun.as_raw_fd()));
+        for vnet_hdr in [true, false] {
+            let (device, mem, tap, peer) = rx_device(vnet_hdr);
+            assert!(!tap_is_gone(tap));
+            post_rx_buffer(&mem, 0);
+            device.set_tap_fd(tun.as_raw_fd(), vnet_hdr);
+            let kick = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+            let mut worker =
+                spawn_net_io_loop(device.clone(), tun.as_raw_fd(), kick.as_raw_fd()).unwrap();
+            let pthread =
+                std::os::unix::thread::JoinHandleExt::as_pthread_t(worker.handle.as_ref().unwrap());
+            let cpu_time = || {
+                let mut clock = 0;
+                let mut time = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: the worker is joined only by `stop` below, and both
+                // out-pointers are valid.
+                unsafe {
+                    assert_eq!(libc::pthread_getcpuclockid(pthread, &mut clock), 0);
+                    assert_eq!(libc::clock_gettime(clock, &mut time), 0);
+                }
+                std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+            };
+            let before = cpu_time();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let used = cpu_time() - before;
+            assert!(
+                used < std::time::Duration::from_millis(100),
+                "the worker used {used:?} of 500 ms"
+            );
+            for _ in 0..2 {
+                worker.pause().unwrap();
+                worker.resume().unwrap();
+            }
+            kick.write(1).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tap_readable(kick.as_raw_fd()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the queue kick was not served"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!device.is_failed());
+            worker.stop();
+            assert!(!device.is_failed());
+            for fd in [tap, peer] {
+                // SAFETY: both descriptors are owned by this test.
+                unsafe { libc::close(fd) };
+            }
         }
     }
 
