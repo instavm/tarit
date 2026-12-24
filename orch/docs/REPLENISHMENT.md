@@ -20,6 +20,15 @@ golden can still require a cold boot.
   and runs `sync`. Its clones then have nothing left to write to their overlays
   after they are restored. If the image has no `sync`, each clone writes it
   itself a few seconds later.
+- After a burst of creates, refill waits while more VMs were handed out in the
+  last 250 ms than the host has CPUs, for at most one second. Refilling then
+  would only slow down the first commands of those VMs. Steady demand is
+  refilled as it is served.
+- `TARIT_WARM_POOL_PREWARM_CLONES=1` also runs the class’s prewarm command in
+  each restored VM before it joins the pool. A clone starts with the command’s
+  files in its page cache but still faults their pages in on first use; this
+  moves those faults ahead of the create. Each pooled VM then keeps the memory
+  the command touched. A clone whose command fails does not join the pool.
 - `TARIT_REFILL_CGROUP` and `TARIT_REFILL_CPU_WEIGHT` can place refill VMMs
   in a lower-weight CPU cgroup. The default weight is 10 when configured.
 

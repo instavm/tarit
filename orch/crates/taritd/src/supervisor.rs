@@ -3572,6 +3572,28 @@ struct LearnedClass {
 /// Prefix of the error a boot gets when the host has no capacity for it.
 pub(crate) const HOST_CAPACITY_EXHAUSTED: &str = "host resource capacity exhausted";
 
+/// Run a warm class's prewarm command, or `true` without one, in the VM at
+/// `socket_path`. `what` names the VM in errors.
+async fn run_prewarm(socket_path: &Path, class: &WarmClass, what: &str) -> Result<(), OrchError> {
+    let socket_path = socket_path.to_path_buf();
+    let command = class.prewarm.clone().unwrap_or_else(|| "true".into());
+    match tokio::task::spawn_blocking(move || {
+        VmmClient::new(&socket_path)
+            .with_request_timeout(LIFECYCLE_OP_TIMEOUT)
+            .exec(&command, GOLDEN_PREWARM_TIMEOUT_MS)
+    })
+    .await
+    {
+        Ok(Ok((0, ..))) => Ok(()),
+        Ok(Ok((code, _, stderr, _))) => Err(OrchError::Vmm(format!(
+            "{what} prewarm exited {code}: {}",
+            stderr.trim().chars().take(512).collect::<String>()
+        ))),
+        Ok(Err(error)) => Err(OrchError::Vmm(format!("{what} prewarm: {error}"))),
+        Err(error) => Err(OrchError::Internal(format!("{what} prewarm task: {error}"))),
+    }
+}
+
 /// A create counted in [`VmmSupervisor::wait_for_capacity`].
 pub(crate) struct CapacityWaiter<'a> {
     waiters: &'a AtomicUsize,
@@ -3782,6 +3804,8 @@ pub struct VmmSupervisor {
     /// Creates waiting for host capacity. While any wait, warm refills defer
     /// to them instead of taking the capacity they are waiting for.
     capacity_waiters: AtomicUsize,
+    /// Warm VMs handed out within the last moments.
+    pub(crate) claim_burst: crate::warmpool::ClaimBurst,
     /// Async lifecycle/refill workers are owned here rather than by the API or
     /// replenisher future that awaits their result. Shutdown can therefore mark,
     /// enumerate, and wait every worker before tearing resources down.
@@ -4023,6 +4047,9 @@ impl VmmSupervisor {
             warm_claims: Mutex::new(HashSet::new()),
             warm: Mutex::new(VecDeque::new()),
             capacity_waiters: AtomicUsize::new(0),
+            claim_burst: crate::warmpool::ClaimBurst::new(
+                std::thread::available_parallelism().map_or(1, usize::from),
+            ),
             owned_tasks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             spawn_attachment_pause: Mutex::new(None),
@@ -7503,24 +7530,7 @@ impl VmmSupervisor {
         // page cache; otherwise each clone reads them from disk on its first
         // command. A failing prewarm fails the golden rather than leaving a
         // class different from what it was configured to be.
-        let socket_path = booted.vm.socket_path.clone();
-        let command = class.prewarm.clone().unwrap_or_else(|| "true".into());
-        let prewarm_error = match tokio::task::spawn_blocking(move || {
-            VmmClient::new(&socket_path)
-                .with_request_timeout(LIFECYCLE_OP_TIMEOUT)
-                .exec(&command, GOLDEN_PREWARM_TIMEOUT_MS)
-        })
-        .await
-        {
-            Ok(Ok((0, ..))) => None,
-            Ok(Ok((code, _, stderr, _))) => Some(OrchError::Vmm(format!(
-                "golden prewarm exited {code}: {}",
-                stderr.trim().chars().take(512).collect::<String>()
-            ))),
-            Ok(Err(error)) => Some(OrchError::Vmm(format!("golden prewarm: {error}"))),
-            Err(error) => Some(OrchError::Internal(format!("golden prewarm task: {error}"))),
-        };
-        if let Some(error) = prewarm_error {
+        if let Err(error) = run_prewarm(&booted.vm.socket_path, &class, "golden").await {
             return Err(self.cleanup_boot_failure(id, &booted.control, &booted.vm, error));
         }
         self.write_guest_disk(&booted.vm, id).await;
@@ -7664,16 +7674,19 @@ impl VmmSupervisor {
     }
 
     /// Restore one warm-pool VM from an existing golden snapshot and park it.
+    /// `prewarm` first runs the class's prewarm command in the clone; a
+    /// restore some create is waiting for skips it.
     pub(crate) async fn spawn_warm_restore(
         self: Arc<Self>,
         class: WarmClass,
         bundle: OperatorGolden,
+        prewarm: bool,
     ) -> Result<(), OrchError> {
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
         self.run_owned_task(id, SpawnPurpose::Refill, move |task| async move {
             worker
-                .spawn_warm_restore_owned(id, class, bundle, &task)
+                .spawn_warm_restore_owned(id, class, bundle, prewarm, &task)
                 .await
         })
         .await
@@ -7684,6 +7697,7 @@ impl VmmSupervisor {
         id: Uuid,
         class: WarmClass,
         bundle: OperatorGolden,
+        prewarm: bool,
         task: &OwnedTaskControl,
     ) -> Result<(), OrchError> {
         let spec = VmSpawnConfig::from_warm_class(&self.config, &class);
@@ -7722,6 +7736,19 @@ impl VmmSupervisor {
                 return Err(self.cleanup_boot_join_failure(&boot, "warm restore task", error));
             }
         };
+        if prewarm && !task.is_cancelled() {
+            // A clone starts with the golden's page cache but none of it
+            // mapped, so the first run of a command faults in every page it
+            // touches. Take those faults here instead of in the tenant's
+            // first command.
+            if let Err(error) = run_prewarm(&booted.vm.socket_path, &class, "clone").await {
+                let error = self.cleanup_boot_failure(id, &booted.control, &booted.vm, error);
+                if task.is_cancelled() && !self.has_retained_boot(id) {
+                    task.mark_terminal_converged();
+                }
+                return Err(error);
+            }
+        }
         if task.is_cancelled() {
             let error = self.discard_booted_vm(booted);
             if !self.has_retained_boot(id) {
@@ -7762,6 +7789,7 @@ impl VmmSupervisor {
             return Ok(None);
         };
         claims.insert(warm_vm.id);
+        self.claim_burst.claimed(Instant::now());
         Ok(Some(WarmClaim {
             claims: &self.warm_claims,
             id: warm_vm.id,
@@ -14944,6 +14972,7 @@ mod tests {
                         snapshot_path: "golden.snap".into(),
                         overlay_path: Some("golden.cow".into()),
                     },
+                    false,
                 )
                 .await
         });

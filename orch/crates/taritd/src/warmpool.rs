@@ -11,12 +11,12 @@
 use crate::config::{Config, WarmClass};
 use crate::scheduler::Scheduler;
 use crate::supervisor::{VmSpawnConfig, VmmSupervisor};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex, PoisonError,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tarit_store::Store;
 use tarit_types::CreateVmRequest;
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
@@ -308,6 +308,17 @@ pub(crate) fn spawn_replenisher(
                     }
                     continue;
                 }
+                // The VMs just handed out need the CPUs more than the pool does.
+                if sup.claim_burst.holds_refill(Instant::now()) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(BURST_POLL) => {}
+                        _ = wait_for_shutdown(&mut shutdown_rx) => {
+                            worker_cancelled.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(pause) = paused.take().filter(|pause| pause.logged) {
                     tracing::info!(
                         reason = %pause.reason,
@@ -480,6 +491,7 @@ pub(crate) fn spawn_replenisher(
                             let sup = Arc::clone(&sup);
                             let class = class.clone();
                             let golden_bundle = golden_bundle.clone();
+                            let prewarm = config.warm_pool.prewarm_clones;
                             let cancelled = Arc::clone(&worker_cancelled);
                             set.push(
                                 worker_children
@@ -487,9 +499,9 @@ pub(crate) fn spawn_replenisher(
                                         if cancelled.load(Ordering::Acquire) {
                                             return false;
                                         }
-                                        match tokio::runtime::Handle::current()
-                                            .block_on(sup.spawn_warm_restore(class, golden_bundle))
-                                        {
+                                        match tokio::runtime::Handle::current().block_on(
+                                            sup.spawn_warm_restore(class, golden_bundle, prewarm),
+                                        ) {
                                             Ok(()) => true,
                                             Err(e) => {
                                                 tracing::warn!("warm restore spawn failed: {e}");
@@ -583,6 +595,69 @@ pub(crate) fn spawn_replenisher(
         children,
         cancelled,
     })
+}
+
+/// How long a VM that was just handed out counts as busy with its first
+/// command.
+const BURST_WINDOW: Duration = Duration::from_millis(250);
+/// Longest a burst holds refills back. Demand that lasts longer is steady, and
+/// is refilled while it is served.
+const BURST_LONGEST_HOLD: Duration = Duration::from_secs(1);
+const BURST_POLL: Duration = Duration::from_millis(25);
+
+/// Holds refills back while a burst of claims uses the CPUs.
+///
+/// Every VM handed out is about to run its first command. With more of them
+/// than CPUs, a refill can only slow those commands down, so it waits until
+/// they had time to finish. With CPUs to spare it does not wait.
+pub(crate) struct ClaimBurst {
+    cpus: usize,
+    state: Mutex<BurstState>,
+}
+
+#[derive(Default)]
+struct BurstState {
+    /// Claims within `BURST_WINDOW`, oldest first.
+    claims: VecDeque<Instant>,
+    /// When this burst first held a refill back.
+    held_since: Option<Instant>,
+}
+
+impl ClaimBurst {
+    pub(crate) fn new(cpus: usize) -> Self {
+        Self {
+            cpus,
+            state: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn claimed(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.expire(now);
+        state.claims.push_back(now);
+    }
+
+    pub(crate) fn holds_refill(&self, now: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.expire(now);
+        state.claims.len() > self.cpus
+            && now.duration_since(*state.held_since.get_or_insert(now)) < BURST_LONGEST_HOLD
+    }
+}
+
+impl BurstState {
+    fn expire(&mut self, now: Instant) {
+        while self
+            .claims
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= BURST_WINDOW)
+        {
+            self.claims.pop_front();
+        }
+        if self.claims.is_empty() {
+            self.held_since = None;
+        }
+    }
 }
 
 /// How long replenishment must stay paused for one reason before it is
@@ -717,6 +792,42 @@ mod tests {
     };
     use std::time::Duration;
     use tokio::sync::{oneshot, watch};
+
+    #[test]
+    fn a_burst_holds_refills_only_while_its_vms_fill_the_cpus() {
+        use super::{ClaimBurst, BURST_LONGEST_HOLD, BURST_WINDOW};
+
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let burst = ClaimBurst::new(4);
+        for _ in 0..4 {
+            burst.claimed(at(0));
+        }
+        assert!(
+            !burst.holds_refill(at(0)),
+            "a CPU for each: no need to wait"
+        );
+        burst.claimed(at(10));
+        assert!(burst.holds_refill(at(10)));
+        assert!(burst.holds_refill(at(249)));
+        assert!(!burst.holds_refill(at(251)), "the burst is over");
+
+        // Demand that does not end is refilled after the longest hold, and
+        // does not get another hold without a quiet moment in between.
+        let burst = ClaimBurst::new(4);
+        let longest = BURST_LONGEST_HOLD.as_millis() as u64;
+        for ms in (0..longest * 3).step_by(10) {
+            burst.claimed(at(ms));
+            let held = burst.holds_refill(at(ms));
+            assert_eq!(held, (40..40 + longest).contains(&ms), "at {ms} ms");
+        }
+        let quiet = longest * 3 + BURST_WINDOW.as_millis() as u64;
+        assert!(!burst.holds_refill(at(quiet)));
+        for _ in 0..5 {
+            burst.claimed(at(quiet));
+        }
+        assert!(burst.holds_refill(at(quiet)));
+    }
 
     #[test]
     fn a_lasting_replenishment_pause_is_logged_once() {

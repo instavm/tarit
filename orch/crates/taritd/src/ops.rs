@@ -2213,7 +2213,8 @@ async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDem
     };
     let supervisor = Arc::clone(&state.supervisor);
     let restored = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(supervisor.spawn_warm_restore(class, bundle))
+        tokio::runtime::Handle::current()
+            .block_on(supervisor.spawn_warm_restore(class, bundle, false))
     })
     .await;
     match restored {

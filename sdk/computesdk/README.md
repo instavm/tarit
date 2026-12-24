@@ -47,6 +47,12 @@ on the host:
 taritd image prewarm node:22 'node -e 0'
 ```
 
+A pool class in `TARIT_CONFIG` that names the image uses the same command
+unless it sets its own `prewarm`. To serve a burst from the pool, set that
+class's `target` to at least the burst size. `prewarm_clones = true` also runs
+the command in every pooled VM, which costs memory per VM and makes the first
+command faster still. See `orch/docs/REPLENISHMENT.md`.
+
 On the reference host (6-core desktop, other load present), ComputeSDK's
 time-to-interactive benchmark measured a 66 ms median and a 99.1 score with
 10 sandboxes at once. Treat that as a lower bound for a remote host, which

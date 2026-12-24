@@ -174,6 +174,11 @@ pub struct WarmPoolConfig {
     pub cpu_overcommit: f64,
     /// Max warm VMs to spawn concurrently while replenishing.
     pub replenish_concurrency: usize,
+    /// Also run a class's prewarm command in each clone before it is parked.
+    /// The golden's run leaves the command's files in the clone's page cache,
+    /// but the clone still faults every page in on first use. Off by default:
+    /// the command must be safe to run again in a guest that has run it.
+    pub prewarm_clones: bool,
     /// Optional low-priority cgroup for background refill VMM children.
     pub refill_cgroup: RefillCgroupConfig,
     pub classes: Vec<WarmClass>,
@@ -212,6 +217,7 @@ impl Default for WarmPoolConfig {
             enabled: true,
             cpu_overcommit: 4.0,
             replenish_concurrency: 4,
+            prewarm_clones: false,
             refill_cgroup: RefillCgroupConfig::default(),
             classes: vec![WarmClassSpec::default_class()
                 .finish()
@@ -636,6 +642,8 @@ struct WarmPoolFile {
     #[serde(default)]
     replenish_concurrency: Option<usize>,
     #[serde(default)]
+    prewarm_clones: Option<bool>,
+    #[serde(default)]
     refill_cgroup: Option<String>,
     #[serde(default)]
     refill_cpu_weight: Option<u64>,
@@ -725,6 +733,7 @@ struct WarmPoolDraft {
     enabled: bool,
     cpu_overcommit: f64,
     replenish_concurrency: usize,
+    prewarm_clones: bool,
     refill_cgroup: RefillCgroupConfig,
     classes: Vec<WarmClassSpec>,
     learn: LearnedWarmConfig,
@@ -736,6 +745,7 @@ impl Default for WarmPoolDraft {
             enabled: true,
             cpu_overcommit: 4.0,
             replenish_concurrency: 4,
+            prewarm_clones: false,
             refill_cgroup: RefillCgroupConfig::default(),
             classes: vec![WarmClassSpec::default_class()],
             learn: LearnedWarmConfig::default(),
@@ -754,6 +764,7 @@ impl WarmPoolDraft {
             enabled: self.enabled,
             cpu_overcommit: self.cpu_overcommit,
             replenish_concurrency: self.replenish_concurrency,
+            prewarm_clones: self.prewarm_clones,
             refill_cgroup: self.refill_cgroup,
             classes,
             learn: self.learn,
@@ -2388,6 +2399,9 @@ fn warm_pool_draft_from_file(file_config: Option<&FileConfig>) -> WarmPoolDraft 
             if let Some(c) = f.replenish_concurrency {
                 draft.replenish_concurrency = c.max(1);
             }
+            if let Some(prewarm_clones) = f.prewarm_clones {
+                draft.prewarm_clones = prewarm_clones;
+            }
             if let Some(path) = &f.refill_cgroup {
                 draft.refill_cgroup.path = non_empty_path(path);
             }
@@ -2472,6 +2486,9 @@ fn apply_warm_pool_env(draft: &mut WarmPoolDraft) {
                 first.prewarm = Some(command.trim().to_string());
             }
         }
+    }
+    if let Ok(v) = env::var("TARIT_WARM_POOL_PREWARM_CLONES") {
+        draft.prewarm_clones = v == "1" || v.eq_ignore_ascii_case("true");
     }
     if let Some(classes) = env_usize("TARIT_WARM_POOL_LEARN_CLASSES") {
         draft.learn.max_classes = classes;
@@ -3378,6 +3395,7 @@ mod tests {
             enabled = true
             cpu_overcommit = 3.5
             replenish_concurrency = 0
+            prewarm_clones = true
             refill_cgroup = "/sys/fs/cgroup/taritd-refill"
             refill_cpu_weight = 10
 
@@ -3399,6 +3417,7 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.cpu_overcommit, 3.5);
         assert_eq!(config.replenish_concurrency, 1);
+        assert!(config.prewarm_clones);
         assert_eq!(
             config.refill_cgroup.path,
             Some(PathBuf::from("/sys/fs/cgroup/taritd-refill"))
@@ -3418,6 +3437,31 @@ mod tests {
             class.rootfs,
             Some(PathBuf::from("target/taritd-config-test/rootfs.ext4"))
         );
+    }
+
+    #[test]
+    fn clones_are_prewarmed_only_when_asked_and_the_environment_wins() {
+        let _guard = env_lock();
+        let with_env = |value: Option<&str>, in_file: bool| {
+            match value {
+                Some(value) => std::env::set_var("TARIT_WARM_POOL_PREWARM_CLONES", value),
+                None => std::env::remove_var("TARIT_WARM_POOL_PREWARM_CLONES"),
+            }
+            let mut draft = WarmPoolDraft {
+                prewarm_clones: in_file,
+                ..WarmPoolDraft::default()
+            };
+            apply_warm_pool_env(&mut draft);
+            std::env::remove_var("TARIT_WARM_POOL_PREWARM_CLONES");
+            draft.prewarm_clones
+        };
+        assert!(!WarmPoolDraft::default().prewarm_clones);
+        assert!(!with_env(None, false));
+        assert!(with_env(None, true));
+        assert!(with_env(Some("1"), false));
+        assert!(with_env(Some("TRUE"), false));
+        assert!(!with_env(Some("0"), true));
+        assert!(!with_env(Some("yes please"), true));
     }
 
     #[test]

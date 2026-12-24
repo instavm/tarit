@@ -126,6 +126,7 @@ Set `TARIT_SHARED_BLOCK_PROVIDER=nfs_v4_1_block` with
 | `TARIT_WARM_POOL_ROOTFS` | path | unset | Override the first warm-pool class rootfs when non-empty. `~/` is expanded. |
 | `TARIT_WARM_POOL_IMAGE` | string | unset | Override the first warm-pool class image reference when non-empty after trimming. |
 | `TARIT_WARM_POOL_PREWARM` | string | unset | Command to run on the first class’s golden VM before capture. |
+| `TARIT_WARM_POOL_PREWARM_CLONES` | bool | `false` | Also run a class’s prewarm command in every VM restored for the pool, before it is handed out. The first command in a sandbox then skips the page faults the golden’s run does not remove. Costs one run of the command and the memory it touches per pooled VM, and the command must be safe to run twice. VMs a create restores for itself skip it. For this variable, only `1` or `true` enables it. |
 | `TARIT_WARM_POOL_RESTORE` | bool | `true` | Restore-from-golden replenishment for the first class. For this variable, only `1` or `true` enables it; any other value refills by cold boot. |
 | `TARIT_WARM_POOL_LOW_WATERMARK` | usize | derived from target | Override the first class low watermark. Refill starts when depth is below this value. |
 | `TARIT_WARM_POOL_HIGH_WATERMARK` | usize | derived from target | Override the first class high watermark. Refill does not intentionally grow past this ceiling. |
@@ -338,6 +339,7 @@ Supported top-level TOML sections are `[api_keys]` and `[warm_pool]`. Other daem
 enabled = true                 # bool, default false
 cpu_overcommit = 4.0           # f64, default 4.0
 replenish_concurrency = 4      # usize, default 4; file value 0 becomes 1
+prewarm_clones = false         # bool, default false; also prewarm each restored VM
 refill_cgroup = "/sys/fs/cgroup/taritd-refill" # optional string path
 refill_cpu_weight = 10         # u64, default 10, clamped to 1..=10000
 
@@ -350,6 +352,7 @@ low_watermark = 6              # optional usize, derived when omitted
 high_watermark = 10            # optional usize, derived when omitted
 restore = true                 # optional bool, default true
 image = "node20"               # optional registered image name[:tag]
+# prewarm = "node -v"          # optional; run in the golden VM before its snapshot, default the image's
 # rootfs = "/var/lib/taritd/rootfs.ext4" # optional path; do not set with image
 
 [[warm_pool.class]]
@@ -368,7 +371,7 @@ TOML and environment variables interact as follows:
 - Class-specific warm-pool environment overrides apply only to the first class. Use TOML for multiple classes.
 - `TARIT_WARM_POOL_TARGET`, `TARIT_WARM_POOL_HARD_FLOOR`, `TARIT_WARM_POOL_LOW_WATERMARK`, `TARIT_WARM_POOL_HIGH_WATERMARK`, `TARIT_WARM_POOL_RESTORE`, `TARIT_WARM_POOL_ROOTFS`, and `TARIT_WARM_POOL_IMAGE` target the first class only.
 - If `[warm_pool]` omits `class`, the built-in default class remains.
-- A warm-pool class may set `image` or `rootfs`, not both.
+- A warm-pool class may set `image` or `rootfs`, not both. A class with `image` and no `prewarm` uses the image's prewarm command as it was when taritd started.
 
 ## Example environment blocks
 
