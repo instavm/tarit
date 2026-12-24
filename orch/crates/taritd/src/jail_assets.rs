@@ -7,7 +7,8 @@
 //! keeps one copy per source next to the jails and hard-links it into each.
 //!
 //! The copy belongs to taritd and nobody may write it, so a VMM can read its
-//! link and remove it, but not change what other jails see.
+//! link and remove it, but not change what other jails see. The VMM binary is
+//! not linked: every jail gets its own, made from the shared copy.
 //!
 //! A VMM must not map such a file as guest memory: guests of different tenants
 //! would then share physical pages. The memory image of a snapshot may come
@@ -72,6 +73,29 @@ impl JailAssets {
         immutable: bool,
         copy: impl FnOnce(&File, &File, u64) -> Result<(), E>,
     ) -> Result<bool, E> {
+        let linked = self.with_copy(source, immutable, copy, |staged| {
+            std::fs::hard_link(staged, destination)
+        })?;
+        Ok(linked.is_some())
+    }
+
+    /// Open the shared copy of `source` under the same conditions as `link`.
+    /// It is known to be complete, so a copy made from it needs no check.
+    pub(crate) fn open_copy<E: From<io::Error>>(
+        &self,
+        source: &Path,
+        copy: impl FnOnce(&File, &File, u64) -> Result<(), E>,
+    ) -> Result<Option<File>, E> {
+        self.with_copy(source, false, copy, |staged| File::open(staged))
+    }
+
+    fn with_copy<T, E: From<io::Error>>(
+        &self,
+        source: &Path,
+        immutable: bool,
+        copy: impl FnOnce(&File, &File, u64) -> Result<(), E>,
+        use_copy: impl Fn(&Path) -> io::Result<T>,
+    ) -> Result<Option<T>, E> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -81,7 +105,7 @@ impl JailAssets {
         // The identity of a file changed a moment ago can also be that of its
         // next version.
         if !metadata.is_file() || !(immutable || identity.settled()) {
-            return Ok(false);
+            return Ok(None);
         }
         let slot = Arc::clone(
             self.slots
@@ -93,21 +117,21 @@ impl JailAssets {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         slot.unused_since = None;
         if let Some(staged) = &slot.staged {
-            match std::fs::hard_link(staged, destination) {
-                Ok(()) => return Ok(true),
+            match use_copy(staged) {
+                Ok(used) => return Ok(Some(used)),
                 // Something else removed the copy: make another.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 // Such as the file system's limit of links to one file.
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(None),
             }
         }
         slot.staged = None;
         let staged = self.dir.join(Uuid::new_v4().to_string());
         let made = Self::copy(&file, &staged, metadata.len(), copy).and_then(|()| {
             let unchanged = FileIdentity::of(&file.metadata()?) == identity;
-            Ok(unchanged && std::fs::hard_link(&staged, destination).is_ok())
+            Ok(unchanged.then(|| use_copy(&staged).ok()).flatten())
         });
-        if let Ok(true) = made {
+        if let Ok(Some(_)) = made {
             slot.staged = Some(staged);
         } else {
             let _ = std::fs::remove_file(&staged);
@@ -134,7 +158,8 @@ impl JailAssets {
         Ok(())
     }
 
-    /// Remove the copies that no jail has linked for `idle`.
+    /// Remove the copies that no jail has linked, and none was made from, for
+    /// `idle`.
     pub(crate) fn sweep(&self, idle: Duration) {
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots.retain(|_, slot| {
@@ -302,6 +327,35 @@ mod tests {
         }
         assert_eq!(base.inode("a"), base.inode("b"));
         assert_eq!(base.stored(), 1);
+    }
+
+    #[test]
+    fn a_copy_that_is_opened_is_made_once_and_kept_while_it_is_used() {
+        let base = Base::new();
+        let source = base.source("vmm", b"program");
+        let open = || {
+            base.assets.open_copy(&source, |mut from, mut to, _| {
+                base.copies.fetch_add(1, Ordering::SeqCst);
+                io::copy(&mut from, &mut to).map(|_| ())
+            })
+        };
+        for _ in 0..3 {
+            let copy = open().unwrap().unwrap();
+            assert_eq!(io::read_to_string(&copy).unwrap(), "program");
+            assert_eq!(copy.metadata().unwrap().mode() & 0o7777, 0o444);
+            base.assets.sweep(Duration::from_secs(600));
+        }
+        assert_eq!(base.copies.load(Ordering::SeqCst), 1);
+        // One that was just replaced has to be checked by the caller.
+        std::fs::write(&source, b"upgrade").unwrap();
+        assert!(open().unwrap().is_none());
+        base.settle(&source);
+        assert_eq!(
+            io::read_to_string(open().unwrap().unwrap()).unwrap(),
+            "upgrade"
+        );
+        base.assets.sweep(Duration::ZERO);
+        assert_eq!(base.stored(), 0);
     }
 
     #[test]

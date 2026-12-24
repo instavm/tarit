@@ -4653,7 +4653,7 @@ impl VmmSupervisor {
         let _staging = reserve(&private)?;
         prepare_jail_layout(lease)?;
         timer.mark("layout");
-        let vmm_directory = stage_jail_vmm(&self.config.vmm_bin, &lease.root)?;
+        let vmm_directory = stage_jail_vmm(&self.config.vmm_bin, &lease.root, &jails.assets)?;
         timer.mark("vmm");
         let share = |source: &Path, in_jail: &str, immutable: bool| {
             let destination = lease.root.join(in_jail.trim_start_matches('/'));
@@ -10355,7 +10355,11 @@ fn prepare_jail_layout(lease: &JailLease) -> Result<(), OrchError> {
     Ok(())
 }
 
-fn stage_jail_vmm(configured: &Path, root: &Path) -> Result<File, OrchError> {
+fn stage_jail_vmm(
+    configured: &Path,
+    root: &Path,
+    assets: &crate::jail_assets::JailAssets,
+) -> Result<File, OrchError> {
     let source = configured_vmm_path(configured)
         .map_err(|e| OrchError::Internal(format!("resolve VMM executable: {e}")))?;
     let digest = |path: &Path| {
@@ -10399,11 +10403,27 @@ fn stage_jail_vmm(configured: &Path, root: &Path) -> Result<File, OrchError> {
             source.display()
         )));
     }
-    let expected = digest(&source)?;
     let destination = root.join(JAIL_VMM_BINARY);
     // The jail identity must never be able to modify the image executed before privilege drop.
-    let euid = unsafe { libc::geteuid() };
-    copy_jail_asset(&source, &destination, euid, unsafe { libc::getegid() })?;
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let shared = assets
+        .open_copy(&source, |from, to, length| {
+            copy_artifact_data(from, to, length).map_err(JailLinkError::from)
+        })
+        .map_err(|error| error.describe(&source))?;
+    // Only taritd can write the shared copy, which was read while its source
+    // did not change. A copy of a VMM installed a moment ago is checked.
+    let expected = match shared {
+        Some(shared) => {
+            write_jail_asset(&shared, &source, &destination, euid, egid)?;
+            None
+        }
+        None => {
+            let expected = digest(&source)?;
+            copy_jail_asset(&source, &destination, euid, egid)?;
+            Some(expected)
+        }
+    };
     std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
         .map_err(|e| OrchError::Internal(format!("chmod staged VMM executable: {e}")))?;
     // Verify the copy through descriptors and return its directory. The launch
@@ -10443,13 +10463,15 @@ fn stage_jail_vmm(configured: &Path, root: &Path) -> Result<File, OrchError> {
     if !meta.is_file() || meta.uid() != euid || meta.mode() & 0o022 != 0 || meta.nlink() != 1 {
         return Err(invalid("executable"));
     }
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut &staged, &mut hasher)
-        .map_err(|e| OrchError::Internal(format!("hash staged VMM executable: {e}")))?;
-    if format!("sha256:{:x}", hasher.finalize()) != expected {
-        return Err(OrchError::Internal(
-            "staged VMM executable SHA-256 mismatch".into(),
-        ));
+    if let Some(expected) = expected {
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut &staged, &mut hasher)
+            .map_err(|e| OrchError::Internal(format!("hash staged VMM executable: {e}")))?;
+        if format!("sha256:{:x}", hasher.finalize()) != expected {
+            return Err(OrchError::Internal(
+                "staged VMM executable SHA-256 mismatch".into(),
+            ));
+        }
     }
     Ok(directory)
 }
@@ -10513,6 +10535,18 @@ fn copy_jail_asset(
             source_path.display()
         ))
     })?;
+    write_jail_asset(&source, source_path, destination_path, uid, gid)
+}
+
+/// Write the contents of `source`, which was opened for `source_path`, to a new
+/// file in a jail.
+fn write_jail_asset(
+    source: &File,
+    source_path: &Path,
+    destination_path: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<(), OrchError> {
     let metadata = source.metadata().map_err(|error| {
         OrchError::Internal(format!(
             "inspect jail asset source {}: {error}",
@@ -10538,7 +10572,7 @@ fn copy_jail_asset(
                 destination_path.display()
             ))
         })?;
-    if let Err(error) = copy_artifact_data(&source, &destination, metadata.len()) {
+    if let Err(error) = copy_artifact_data(source, &destination, metadata.len()) {
         let _ = std::fs::remove_file(destination_path);
         return Err(OrchError::Internal(format!(
             "copy jail asset {} to {}: {error}",
@@ -11972,9 +12006,10 @@ mod tests {
         let source = root.join("configured");
         std::fs::write(&source, b"configured VMM").unwrap();
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let assets = crate::jail_assets::JailAssets::open(&root).unwrap();
         let mut inodes = HashSet::from([std::fs::metadata(&source).unwrap().ino()]);
         for jail in [&a, &b] {
-            stage_jail_vmm(&source, jail).unwrap();
+            stage_jail_vmm(&source, jail, &assets).unwrap();
             let staged = jail.join(JAIL_VMM_BINARY);
             let meta = std::fs::metadata(&staged).unwrap();
             assert!(inodes.insert(meta.ino()));
@@ -11986,7 +12021,7 @@ mod tests {
                     .inode,
                 meta.ino()
             );
-            assert!(stage_jail_vmm(&source, jail).is_err());
+            assert!(stage_jail_vmm(&source, jail, &assets).is_err());
         }
         // An installed link to a release is staged from its target.
         let link = root.join("symlink");
@@ -11994,15 +12029,59 @@ mod tests {
         let c = root.join("c");
         std::fs::create_dir(&c).unwrap();
         std::fs::set_permissions(&c, std::fs::Permissions::from_mode(0o755)).unwrap();
-        stage_jail_vmm(&link, &c).unwrap();
+        stage_jail_vmm(&link, &c, &assets).unwrap();
         assert_eq!(
             std::fs::read(c.join(JAIL_VMM_BINARY)).unwrap(),
             b"configured VMM"
         );
         // A link whose target others can write is refused.
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(stage_jail_vmm(&link, &root).is_err());
+        assert!(stage_jail_vmm(&link, &root, &assets).is_err());
         assert!(!root.join(JAIL_VMM_BINARY).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn jails_get_their_own_vmm_from_one_checked_copy_of_each_version() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/vmm-shared-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = crate::jail_assets::JailAssets::open(&root).unwrap();
+        let source = root.join("configured");
+        let install = |contents: &[u8]| {
+            std::fs::write(&source, contents).unwrap();
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let identity = || crate::image::FileIdentity::of(&std::fs::metadata(&source).unwrap());
+            while !identity().settled() {
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let mut inodes = HashSet::new();
+        let mut stage = |name: &str, contents: &[u8]| {
+            let jail = root.join(name);
+            std::fs::create_dir(&jail).unwrap();
+            std::fs::set_permissions(&jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+            stage_jail_vmm(&source, &jail, &assets).unwrap();
+            // What an older taritd requires of a VMM that it takes over.
+            let staged = ExpectedExecutable::for_runtime(&source, Some(&jail)).unwrap();
+            assert!(staged.staged && inodes.insert(staged.inode));
+            let path = jail.join(JAIL_VMM_BINARY);
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o555);
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+        };
+        let shared = || {
+            std::fs::read_dir(root.join(".tarit-shared"))
+                .unwrap()
+                .count()
+        };
+        install(b"version 1");
+        stage("a", b"version 1");
+        stage("b", b"version 1");
+        assert_eq!(shared(), 1);
+        install(b"version 2");
+        stage("c", b"version 2");
+        assert_eq!(shared(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -12016,7 +12095,8 @@ mod tests {
         std::fs::create_dir_all(&jail).unwrap();
         std::fs::set_permissions(&jail, std::fs::Permissions::from_mode(0o755)).unwrap();
         let shell = std::fs::canonicalize(configured_vmm_path(Path::new("sh")).unwrap()).unwrap();
-        let directory = stage_jail_vmm(&shell, &jail).unwrap();
+        let assets = crate::jail_assets::JailAssets::open(&root).unwrap();
+        let directory = stage_jail_vmm(&shell, &jail, &assets).unwrap();
         // Another file at the jail path after verification must not be run.
         std::fs::rename(&jail, root.join("moved")).unwrap();
         std::fs::create_dir(&jail).unwrap();
@@ -12645,14 +12725,15 @@ mod tests {
         });
         let supervisor = Arc::new(VmmSupervisor::new(config));
         let id = Uuid::new_v4();
-        let lease = supervisor.jails.as_ref().unwrap().lease(id).unwrap();
+        let jails = supervisor.jails.as_ref().unwrap();
+        let lease = jails.lease(id).unwrap();
         let shell = std::fs::canonicalize(configured_vmm_path(Path::new("sh")).unwrap()).unwrap();
-        stage_jail_vmm(&shell, &lease.root).unwrap();
+        stage_jail_vmm(&shell, &lease.root, &jails.assets).unwrap();
         let mut child = spawn_jailed_vmm_standin(&lease.root);
         let wrong_jail = root.join("other-jail");
         std::fs::create_dir(&wrong_jail).unwrap();
         std::fs::set_permissions(&wrong_jail, std::fs::Permissions::from_mode(0o755)).unwrap();
-        stage_jail_vmm(&shell, &wrong_jail).unwrap();
+        stage_jail_vmm(&shell, &wrong_jail, &jails.assets).unwrap();
         let expected = ExpectedExecutable::for_runtime(&shell, Some(&wrong_jail)).unwrap();
         assert!(matches!(
             verified_process_cmdline(
