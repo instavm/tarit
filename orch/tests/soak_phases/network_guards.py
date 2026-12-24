@@ -60,6 +60,9 @@ def host(*args, script=None):
         raise
 
 
+INGRESS_TABLE = "taritd_ingress"
+
+
 def nft_address(net):
     return str(net.network_address) if net.prefixlen == 32 else str(net)
 
@@ -84,10 +87,6 @@ class Allocation:
     @property
     def guest(self):
         return self.gateway + 1
-
-    @property
-    def table(self):
-        return f"taritd_ingress_{self.slot}"
 
     def tagged(self, rule, kind):
         return f'{rule} comment "taritd{kind} slot={self.slot} vm={self.vm} tap={self.tap}"'
@@ -120,7 +119,7 @@ def expected_chains(a, denied, uplink, policy):
     input_rules = [f"{src} ip saddr != {a.guest} counter drop",
                    f"{src} ct state established,related accept", f"{src} drop"]
     return {
-        "ingress": [a.tagged(rule, "-ingress") for rule in ingress],
+        "ingress": [a.tagged(rule, "-tap-ingress") for rule in ingress],
         "guards": [a.tagged(rule, "-guard") for rule in guards],
         "egress": [a.tagged(rule, "-egress") for rule in egress],
         "vm_input": [a.tagged(rule, "-input") for rule in input_rules],
@@ -183,13 +182,14 @@ def verify_tables(allocations, denied, uplink, shared, ingress):
                 wanted = rules[name]
             require(actual == wanted, f"{tap}/{name}: expected {wanted}, got {actual}")
 
+    # The shared table stays when its last TAP goes, and is absent before the first.
+    chains = table_chains(ingress, "netdev", INGRESS_TABLE) if ingress else {}
+    require(set(chains) == set(expected), f"ingress chains {list(chains)}, TAPs {list(expected)}")
     for a, _ in allocations.values():
-        chains = table_chains(ingress[a.table], "netdev", a.table)
-        require(set(chains) == {"ingress"}, f"{a.table}: unexpected chains {list(chains)}")
         header = f'type filter hook ingress device "{a.tap}" priority {{priority}}; policy drop'
-        actual = consume_header(chains, "ingress", header, ("filter", "0"))
+        actual = consume_header(chains, a.tap, header, ("filter", "0"))
         wanted = expected[a.tap]["ingress"]
-        require(actual == wanted, f"{a.table}: expected {wanted}, got {actual}")
+        require(actual == wanted, f"{a.tap}/ingress: expected {wanted}, got {actual}")
 
 
 @dataclass
@@ -233,7 +233,7 @@ def audit_network(ctx):
     active = allocations(run)
     links = {link["ifname"]: link for link in json.loads(host("ip", "-j", "addr", "show"))
              if re.fullmatch(r"insta[0-9]+", link["ifname"])}
-    tables = set(re.findall(r"^table netdev (taritd_ingress_\d+)$",
+    tables = set(re.findall(r"^table netdev (taritd_ingress\S*)$",
                             host("nft", "list", "tables"), re.M))
     require(set(links) == {a.tap for a, _ in active.values()},
             f"TAPs {list(links)}, allocations {active}")
@@ -242,8 +242,7 @@ def audit_network(ctx):
         addrs = [(addr["local"], addr["prefixlen"]) for addr in link["addr_info"]]
         require("UP" in link["flags"] and (str(a.gateway), 30) in addrs,
                 f"{a.tap}: expected UP with {a.gateway}/30, got {link}")
-    require(tables == {a.table for a, _ in active.values()},
-            f"ingress tables {tables}, allocations {active}")
+    require(tables <= {INGRESS_TABLE}, f"ingress tables of an earlier release: {tables}")
     for vm, owned in run.owned.items():
         resident = vm in ctx.vms and ctx.vms[vm].status == "running"
         require(resident == (vm in active), f"{vm}: resident={resident}, allocation={active.get(vm)}")
@@ -251,7 +250,7 @@ def audit_network(ctx):
             require(active[vm][1] == owned.policy,
                     f"{vm}: expected policy {owned.policy}, allocator has {active[vm][1]}")
     verify_tables(active, run.denied, run.uplink, host("nft", "list", "table", "ip", "taritd_nat"),
-                  {name: host("nft", "list", "table", "netdev", name) for name in tables})
+                  host("nft", "list", "table", "netdev", INGRESS_TABLE) if tables else "")
     return active
 
 
@@ -462,13 +461,13 @@ def verify_probes(a, probes, counts, source_delta):
 
 
 def source_drops(a):
-    listing = host("nft", "list", "table", "netdev", a.table)
+    listing = host("nft", "list", "chain", "netdev", INGRESS_TABLE, a.tap)
     prefix = f"ip saddr != {a.guest} "
     for line in listing.splitlines():
         match = COUNTER.search(line)
-        if match and COUNTER.sub("counter", line.strip()) == a.tagged(prefix + "counter drop", "-ingress"):
+        if match and COUNTER.sub("counter", line.strip()) == a.tagged(prefix + "counter drop", "-tap-ingress"):
             return int(match[1])
-    raise AssertionError(f"{a.table}: missing identified ingress source counter")
+    raise AssertionError(f"{a.tap}: missing identified ingress source counter")
 
 
 def probe_guest(ctx, a, siblings):

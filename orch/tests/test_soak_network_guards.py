@@ -21,19 +21,31 @@ DENIED = tuple(sorted((ng.WIRE_SERVER, ng.LINK_LOCAL, ng.POOL, IPv4Network("198.
 SENDER = ng.Allocation(VM, 7)
 SIBLING = ng.Allocation(OTHER, 8)
 POLICY = (("203.0.113.10:443/tcp",), True)
-INGRESS = f'''table netdev taritd_ingress_7 {{
- chain ingress {{
+INGRESS = f'''table netdev taritd_ingress {{
+ chain insta7 {{
  type filter hook ingress device "insta7" priority filter; policy drop;
- ether type arp accept comment "taritd-ingress {TAG}"
- ip saddr != 172.16.0.30 counter packets 17 bytes 3000 drop comment "taritd-ingress {TAG}"
- ip daddr 172.16.0.29 accept comment "taritd-ingress {TAG}"
- ip daddr 168.63.129.16 drop comment "taritd-ingress {TAG}"
- ip daddr 169.254.0.0/16 drop comment "taritd-ingress {TAG}"
- ip daddr 172.16.0.0/16 drop comment "taritd-ingress {TAG}"
- ip daddr 198.18.0.0/24 drop comment "taritd-ingress {TAG}"
- ether type ip accept comment "taritd-ingress {TAG}"
+ ether type arp accept comment "taritd-tap-ingress {TAG}"
+ ip saddr != 172.16.0.30 counter packets 17 bytes 3000 drop comment "taritd-tap-ingress {TAG}"
+ ip daddr 172.16.0.29 accept comment "taritd-tap-ingress {TAG}"
+ ip daddr 168.63.129.16 drop comment "taritd-tap-ingress {TAG}"
+ ip daddr 169.254.0.0/16 drop comment "taritd-tap-ingress {TAG}"
+ ip daddr 172.16.0.0/16 drop comment "taritd-tap-ingress {TAG}"
+ ip daddr 198.18.0.0/24 drop comment "taritd-tap-ingress {TAG}"
+ ether type ip accept comment "taritd-tap-ingress {TAG}"
  }}
 }}
+'''
+EMPTY_NAT = '''table ip taritd_nat {
+ chain post {
+ type nat hook postrouting priority srcnat; policy accept;
+ }
+ chain vm_egress {
+ type filter hook forward priority filter; policy accept;
+ }
+ chain vm_input {
+ type filter hook input priority filter; policy accept;
+ }
+}
 '''
 NAT = f'''table ip taritd_nat {{
  chain post {{
@@ -67,7 +79,7 @@ NAT = f'''table ip taritd_nat {{
 
 
 def verify(nat=NAT, ingress=INGRESS):
-    ng.verify_tables({VM: (SENDER, POLICY)}, DENIED, "eth0", nat, {SENDER.table: ingress})
+    ng.verify_tables({VM: (SENDER, POLICY)}, DENIED, "eth0", nat, ingress)
 
 
 def run_state():
@@ -196,13 +208,17 @@ class OwnershipTest(unittest.TestCase):
             ([{"ifname": "insta7"}], "", False, "TAPs"),
             ([], "table netdev taritd_ingress_7", False, "ingress tables"),
             ([], "", True, "taritd_nat chains"),
+            ([], "table netdev taritd_ingress", False, "ingress chains"),
         ):
             def host(*args):
                 if args[0] == "ip":
                     return json.dumps(link_output)
                 if args[-1] == "tables":
                     return tables
-                self.assertTrue(extra_chain)
+                if args[-1] == "taritd_ingress":
+                    return "table netdev taritd_ingress {\nchain insta7 {\n}\n}"
+                if not extra_chain:
+                    return EMPTY_NAT
                 return 'table ip taritd_nat {\nchain stale {\n}\n}'
             with patch.object(ng, "allocations", return_value={}), patch.object(ng, "host", host):
                 with self.assertRaisesRegex(AssertionError, message):

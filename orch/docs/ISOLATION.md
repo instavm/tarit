@@ -88,9 +88,9 @@ no Linux capabilities and does not process guest requests.
 
 Each networked VM has its own TAP and `/30`; there is no shared guest bridge.
 taritd programs every rule below before the TAP is brought up, again on every
-recovery while the TAP is quarantined and down, and for every slot reuse. The
-TAP's ingress table is written in one nft transaction, so a taritd that stops
-part way leaves it complete or absent, never partial. None of it is
+recovery while the TAP is quarantined and down, and for every slot reuse. All
+rules of a TAP are written in one nft transaction, so a taritd that stops
+part way leaves them complete or absent, never partial. None of it is
 configurable per VM or per tenant.
 
 **Destinations no guest can reach.** Each TAP's `netdev` ingress chain drops

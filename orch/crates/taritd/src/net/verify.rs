@@ -137,6 +137,7 @@ fn try_verified_taps(
             .get(&format!("ip {NFT_TABLE}"))
             .ok_or_else(|| unproven(format!("table ip {NFT_TABLE} is missing")))?,
     )?;
+    let ingress = ingress_policies(&tables)?;
     let links = links(&command_stdout("ip", &["-j", "-d", "addr", "show"])?)?;
     let qdiscs = command_stdout("tc", &["qdisc", "show"])?;
     let owners = expected
@@ -155,12 +156,16 @@ fn try_verified_taps(
             if slots.get(&alloc.idx) != Some(&planned.slot) {
                 return Err(unproven("its rules are not its persisted policy".into()));
             }
-            let ingress = tables
-                .get(&format!("netdev {}", ingress_table_name(alloc.idx)))
-                .filter(|text| ingress_table_enforces(text, alloc, &expected.denied))
-                .and_then(|text| ingress_rules(text));
-            if ingress != Some(planned.ingress) {
-                return Err(unproven("its ingress table is not the policy".into()));
+            // After a downgrade and an upgrade a slot can have both homes. A
+            // frame has to pass each of them.
+            let ingress = ingress.get(&alloc.idx).map_or(&[][..], Vec::as_slice);
+            if ingress.is_empty()
+                || !ingress.iter().all(|(home, text)| {
+                    ingress_enforces(*home, text, alloc, &expected.denied)
+                        && ingress_rules(text).as_ref() == Some(&planned.ingress)
+                })
+            {
+                return Err(unproven("its ingress policy is not the current one".into()));
             }
             check_link(links.get(&alloc.tap), alloc)?;
             check_unshaped(&qdiscs, &alloc.tap)?;
@@ -219,6 +224,70 @@ fn split_tables(listing: &str) -> Result<HashMap<String, String>, OrchError> {
     match open {
         Some((key, _)) => Err(unproven(format!("table {key} is cut short"))),
         None => Ok(tables),
+    }
+}
+
+/// The ingress policy of every slot, each as `nft -a` lists it on its own. The
+/// shared table must hold nothing but the chains of TAPs: a flag on it, such as
+/// `dormant`, would apply to all of them.
+fn ingress_policies(
+    tables: &HashMap<String, String>,
+) -> Result<HashMap<u32, Vec<(IngressHome, String)>>, OrchError> {
+    let mut policies = HashMap::<u32, Vec<(IngressHome, String)>>::new();
+    for (key, text) in tables {
+        let Some(name) = key.strip_prefix("netdev ") else {
+            continue;
+        };
+        if name == NFT_INGRESS_TABLE {
+            for (slot, listing) in shared_ingress_chains(text)? {
+                policies
+                    .entry(slot)
+                    .or_default()
+                    .push((IngressHome::Shared, listing));
+            }
+        } else if let Some(slot) = slot_of_own_ingress_table(name) {
+            policies
+                .entry(slot)
+                .or_default()
+                .push((IngressHome::OwnTable, text.clone()));
+        }
+    }
+    Ok(policies)
+}
+
+fn shared_ingress_chains(table: &str) -> Result<Vec<(u32, String)>, OrchError> {
+    let mut chains = Vec::new();
+    let mut open: Option<(u32, String)> = None;
+    let lines = table.lines().collect::<Vec<_>>();
+    // The first and last line are the table's own.
+    for line in lines.get(1..lines.len() - 1).unwrap_or_default() {
+        let text = line.trim();
+        if let Some((slot, mut listing)) = open.take() {
+            listing.push_str(line);
+            listing.push('\n');
+            if text == "}" {
+                listing.push('}');
+                chains.push((slot, listing));
+            } else {
+                open = Some((slot, listing));
+            }
+        } else if !text.is_empty() {
+            let slot = without_handle(text)
+                .strip_prefix("chain ")
+                .and_then(|rest| rest.strip_suffix(" {"))
+                .and_then(slot_from_tap)
+                .ok_or_else(|| {
+                    unproven(format!("unexpected {text:?} in table {NFT_INGRESS_TABLE}"))
+                })?;
+            open = Some((
+                slot,
+                format!("table netdev {NFT_INGRESS_TABLE} {{\n{line}\n"),
+            ));
+        }
+    }
+    match open {
+        Some(_) => Err(unproven(format!("table {NFT_INGRESS_TABLE} is cut short"))),
+        None => Ok(chains),
     }
 }
 
@@ -321,7 +390,9 @@ fn plan(
 #[derive(Debug, Default)]
 struct PlannedRules {
     slot: SlotRules,
-    ingress: Vec<Rule>,
+    /// Without comments: those depend on where the policy lives, and
+    /// `ingress_enforces` checks them.
+    ingress: Vec<String>,
 }
 
 /// The rules a plan installs. Every other step must be one this module checks
@@ -329,7 +400,6 @@ struct PlannedRules {
 /// proves nothing: the TAP is rebuilt, which runs that step.
 fn planned_rules(alloc: &NetAlloc, plan: &[Vec<String>]) -> Result<PlannedRules, OrchError> {
     let tap = alloc.tap.as_str();
-    let ingress_table = ingress_table_name(alloc.idx);
     let ingress_hook =
         format!("{{ type filter hook ingress device {tap} priority filter ; policy drop ; }}");
     let address = format!("{}/{}", alloc.host_ip, alloc.prefix);
@@ -349,20 +419,24 @@ fn planned_rules(alloc: &NetAlloc, plan: &[Vec<String>]) -> Result<PlannedRules,
                     .ok_or_else(|| unproven(format!("plan uses unknown chain {chain}")))?;
                 rules.slot[index].push(rule(body)?);
             }
-            ["nft", "add", "rule", "netdev", table, NFT_INGRESS_CHAIN, body @ ..]
-                if *table == ingress_table =>
+            ["nft", "add", "rule", "netdev", NFT_INGRESS_TABLE, chain, body @ ..]
+                if *chain == tap =>
             {
-                rules.ingress.push(rule(body)?);
+                rules.ingress.push(rule(body)?.0);
             }
-            // `ingress_table_enforces`
-            ["nft", "add", "table", "netdev", table] if *table == ingress_table => {}
-            ["nft", "add", "chain", "netdev", table, NFT_INGRESS_CHAIN, hook]
-                if *table == ingress_table && *hook == ingress_hook => {}
+            // `ingress_enforces`
+            ["nft", "add", "table", "netdev", NFT_INGRESS_TABLE] => {}
+            ["nft", "add", "chain", "netdev", NFT_INGRESS_TABLE, chain, hook]
+                if *chain == tap && *hook == ingress_hook => {}
+            ["nft", "flush", "chain", "netdev", NFT_INGRESS_TABLE, chain] if *chain == tap => {}
             // `check_link`
             ["ip", "tuntap", "add", "dev", name, "mode", "tap"] if *name == tap => {}
             ["ip", "addr", "add", planned, "dev", name] if *planned == address && *name == tap => {}
             // `taps_with_expected_sysctls`
-            ["sysctl", "-qw", setting] if sysctls.iter().any(|known| known == setting) => {}
+            ["sysctl", "-qw", settings @ ..]
+                if settings
+                    .iter()
+                    .all(|setting| sysctls.iter().any(|known| known == setting)) => {}
             _ => {
                 return Err(unproven(format!(
                     "provisioning has a step this check does not know: {}",
@@ -374,12 +448,12 @@ fn planned_rules(alloc: &NetAlloc, plan: &[Vec<String>]) -> Result<PlannedRules,
     Ok(rules)
 }
 
-/// The rules of a slot's ingress table, in order.
-fn ingress_rules(table: &str) -> Option<Vec<Rule>> {
-    table
+/// The rules of a slot's ingress policy, in order and without comments.
+fn ingress_rules(listing: &str) -> Option<Vec<String>> {
+    listing
         .lines()
         .filter(|line| line.contains(" comment "))
-        .map(|line| split_rule(without_handle(line)))
+        .map(|line| Some(split_rule(without_handle(line))?.0))
         .collect()
 }
 
@@ -545,7 +619,7 @@ esac
                 vms,
             };
             host.write_state(NET_STATE_VERSION, "");
-            std::fs::write(host.root.join("ruleset"), host.ruleset()).unwrap();
+            host.install(&[IngressHome::Shared]);
             let addr = host.vms.iter().map(|vm| format!(
                 r#"{{"ifname":"{}","flags":["BROADCAST","UP"],"linkinfo":{{"info_kind":"tun","info_data":{{"type":"tap"}}}},"addr_info":[{{"family":"inet","local":"{}","prefixlen":30}}]}}"#,
                 vm.tap, vm.host_ip
@@ -603,11 +677,17 @@ esac
             .unwrap();
         }
 
+        /// Install every VM's policy, its ingress part in each of `homes`.
+        fn install(&self, homes: &[IngressHome]) {
+            std::fs::write(self.root.join("ruleset"), self.ruleset(homes)).unwrap();
+        }
+
         /// The ruleset as nft lists it, with counters and handles.
-        fn ruleset(&self) -> String {
+        fn ruleset(&self, homes: &[IngressHome]) -> String {
             let denied = denied_egress_destinations(&[]);
             let mut chains = [String::new(), String::new(), String::new()];
-            let mut ingress = String::new();
+            let mut shared = String::new();
+            let mut own = String::new();
             for vm in &self.vms {
                 let mut plan = tap_provision_argv(vm, "eth0", None, &denied);
                 plan.push(masquerade_nft_argv(vm, "eth0", None));
@@ -622,9 +702,9 @@ esac
                             .replace("counter drop", "counter packets 3 bytes 180 drop")
                     )
                 };
-                ingress += &format!(
-                    "table netdev taritd_ingress_{} {{ # handle 4\n\tchain ingress {{ # handle 1\n\t\ttype filter hook ingress device \"{}\" priority filter; policy drop;\n",
-                    vm.idx, vm.tap
+                let mut ingress = format!(
+                    "\t\ttype filter hook ingress device \"{}\" priority filter; policy drop;\n",
+                    vm.tap
                 );
                 for argv in plan
                     .iter()
@@ -637,7 +717,23 @@ esac
                         chains[index] += &listed(&argv[6..]);
                     }
                 }
-                ingress += "\t}\n}\n";
+                ingress += "\t}\n";
+                shared += &format!("\tchain {} {{ # handle 1\n{ingress}\n", vm.tap);
+                let ingress =
+                    ingress.replace(IngressHome::Shared.tag(), IngressHome::OwnTable.tag());
+                own += &format!(
+                    "table netdev taritd_ingress_{} {{ # handle 4\n\tchain ingress {{ # handle 1\n{ingress}}}\n",
+                    vm.idx
+                );
+            }
+            let mut ingress = String::new();
+            for home in homes {
+                ingress += &match home {
+                    IngressHome::Shared => {
+                        format!("table netdev taritd_ingress {{ # handle 3\n{shared}}}\n")
+                    }
+                    IngressHome::OwnTable => own.clone(),
+                };
             }
             format!(
                 "table ip operator {{ # handle 1\n\tchain x {{ # handle 1\n\t\taccept # handle 2\n\t}}\n}}\n\
@@ -732,7 +828,20 @@ esac
 
     #[test]
     fn exact_state_keeps_every_tap_up_through_recovery() {
+        // The current layout, that of the release before it, and what a
+        // downgrade and another upgrade leave.
+        for homes in [
+            &[IngressHome::Shared][..],
+            &[IngressHome::OwnTable],
+            &[IngressHome::OwnTable, IngressHome::Shared],
+        ] {
+            keeps_every_tap_up(homes);
+        }
+    }
+
+    fn keeps_every_tap_up(homes: &[IngressHome]) {
         let host = Host::new();
+        host.install(homes);
         let provisioner = NetProvisioner::new_with_tap_owners(
             host.root.join("state.json"),
             host.vms.iter().map(|vm| vm.vm_id),
@@ -760,7 +869,7 @@ esac
     fn a_changed_slot_is_contained_and_the_other_keeps_its_network() {
         type Change = fn(String) -> String;
         // The comment tail is unique to insta1's rules.
-        let ruleset: [(&str, Change); 12] = [
+        let ruleset: [(&str, Change); 16] = [
             ("a missing default deny", |text| {
                 drop_line(&text, "iifname \"insta1\" ip saddr 172.16.0.6 drop")
             }),
@@ -820,8 +929,26 @@ esac
                     &format!("iifname \"insta1\" drop comment \"taritd-egress-update-quarantine {tag}\" # handle 90"),
                 )
             }),
-            ("a missing ingress table", |text| {
-                text.replace("taritd_ingress_1 {", "taritd_ingress_9 {")
+            ("a missing ingress chain", |text| {
+                text.replace("\tchain insta1 {", "\tchain insta9 {")
+            }),
+            ("an ingress chain that lost its device", |text| {
+                text.replace(" device \"insta1\"", "")
+            }),
+            ("a missing ingress drop", |text| {
+                let chain = text.find("\tchain insta1 {").unwrap();
+                text[..chain].to_owned() + &drop_line(&text[chain..], "ip daddr 169.254.0.0/16")
+            }),
+            ("an extra ingress accept", |text| {
+                let chain = text.find("\tchain insta1 {").unwrap();
+                text[..chain].to_owned() + &repeat_line(&text[chain..], "ether type ip accept")
+            }),
+            ("the ingress chain of the slot's previous VM", |text| {
+                let chain = text.find("\tchain insta1 {").unwrap();
+                let (_, rest) = text[chain..].split_once(" vm=").unwrap();
+                let vm = rest.split(' ').next().unwrap();
+                text[..chain].to_owned()
+                    + &text[chain..].replace(vm, "6f0f7f7e-0d0c-4d5e-9d0f-1f7f6e0c0a01")
             }),
             ("an ingress chain that accepts by default", |text| {
                 text.replace(
@@ -834,6 +961,26 @@ esac
             let host = Host::new();
             host.edit("ruleset", change);
             assert_eq!(host.verified(), ["insta0"], "{name}");
+        }
+        // One home that enforces the policy does not make up for another that
+        // has something else.
+        for (homes, from, to) in [
+            (
+                &[IngressHome::OwnTable][..],
+                "table netdev taritd_ingress_1 {",
+                "table netdev taritd_ingress_9 {",
+            ),
+            (
+                &[IngressHome::OwnTable, IngressHome::Shared],
+                "device \"insta1\" priority filter; policy drop;",
+                "device \"insta1\" priority filter; policy accept;",
+            ),
+        ] {
+            let host = Host::new();
+            host.install(homes);
+            assert_eq!(host.verified(), ["insta0", "insta1"], "{homes:?}");
+            host.edit("ruleset", |text| replace_last(&text, from, to));
+            assert_eq!(host.verified(), ["insta0"], "{homes:?}");
         }
         let other: [(&str, &str, Change); 9] = [
             ("a TAP that is down", "addr", |text| {
@@ -897,7 +1044,7 @@ esac
     #[test]
     fn a_wrong_shared_ruleset_contains_every_tap() {
         type Change = fn(String) -> String;
-        let changes: [(&str, Change); 10] = [
+        let changes: [(&str, Change); 13] = [
             ("an operator's accept", |text| {
                 insert_first(&text, "vm_egress", "accept # handle 90")
             }),
@@ -927,6 +1074,18 @@ esac
                     "hook input priority filter",
                     "hook input priority filter + 1",
                 )
+            }),
+            ("a dormant ingress table", |text| {
+                text.replace(
+                    "table netdev taritd_ingress { # handle 3\n",
+                    "table netdev taritd_ingress { # handle 3\n\tflags dormant\n",
+                )
+            }),
+            ("an operator's chain among the ingress chains", |text| {
+                text.replace("\tchain insta0 {", "\tchain x {\n\t}\n\n\tchain insta0 {")
+            }),
+            ("a missing ingress table", |text| {
+                text.replace("table netdev taritd_ingress {", "table netdev other {")
             }),
             ("a missing chain", |text| {
                 let start = text.find("\tchain vm_input {").unwrap();
@@ -1183,11 +1342,15 @@ esac
             "ip link set insta3 mtu 1400",
             "sysctl -qw net.ipv4.conf.insta3.arp_ignore=1",
             "sysctl -qw net.ipv4.conf.insta3.rp_filter=2",
+            "sysctl -qw net.ipv4.conf.insta3.rp_filter=1 net.ipv4.conf.insta3.arp_ignore=1",
             "nft add set ip taritd_nat blocked",
             "nft add chain ip taritd_nat extra",
             "nft add rule ip other vm_egress drop comment \"x\"",
             "nft add rule ip taritd_nat extra drop comment \"x\"",
-            "nft add rule netdev taritd_ingress_4 ingress drop comment \"x\"",
+            "nft add rule netdev taritd_ingress insta4 drop comment \"x\"",
+            "nft add rule netdev other insta3 drop comment \"x\"",
+            "nft flush chain netdev taritd_ingress insta4",
+            "nft flush table netdev taritd_ingress",
             "tc qdisc replace dev insta3 root tbf",
         ] {
             let mut later = known.clone();
@@ -1197,7 +1360,7 @@ esac
         // A new rule in a known chain changes what is expected instead.
         let mut later = known.clone();
         later.push(
-            "nft add rule netdev taritd_ingress_3 ingress ip ttl 1 drop comment \"x\""
+            "nft add rule netdev taritd_ingress insta3 ip ttl 1 drop comment \"x\""
                 .split(' ')
                 .map(String::from)
                 .collect(),
