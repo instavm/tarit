@@ -26,6 +26,7 @@ use crate::api::{
 use crate::api::{LifecycleFault, LifecyclePause, LifecyclePauseControl};
 use crate::cluster;
 use crate::image;
+use crate::net::CommittedEgress;
 use crate::supervisor::{
     OwnedTaskControl, PublicationFailure, ShutdownSummary, SpawnPurpose, VmDataVolumeConfig,
     VmSpawnConfig, VmmSupervisor, WarmClaimOutcome,
@@ -2863,6 +2864,7 @@ async fn restore_local_owned(
         rootfs_path: snapshot.rootfs_path.clone().map(Into::into),
         cmdline: cmdline.clone(),
         read_only: restored_rootfs_read_only(snapshot.rootfs_read_only),
+        egress_declared: Vec::new(),
         egress_allowlist: Vec::new(),
         egress_allow_existing: false,
         data_volumes: Vec::new(),
@@ -4233,6 +4235,7 @@ async fn restore_hibernated_vm(
         store
             .get_egress_policy(&owner_key, id)
             .map_err(crate::api::store_err)?
+            .map(|policy| CommittedEgress::enforceable(&policy))
     };
     let hibernation = state
         .store
@@ -4282,6 +4285,10 @@ async fn restore_hibernated_vm(
     let data_volumes = attached_volume_spawn_config(state, &owner_key, id).await?;
     // The network is provisioned with the policy already in place, so host
     // names are resolved to addresses before the VM is started.
+    let declared_egress = desired_egress
+        .as_ref()
+        .map(|policy| policy.allowlist.clone())
+        .unwrap_or_default();
     let effective_egress = match desired_egress.as_ref() {
         Some(policy) => {
             let names = Arc::clone(&state.egress_names);
@@ -4301,6 +4308,7 @@ async fn restore_hibernated_vm(
         rootfs_path: snapshot.rootfs_path.clone().map(Into::into),
         cmdline: cmdline.clone(),
         read_only: restored_rootfs_read_only(snapshot.rootfs_read_only),
+        egress_declared: declared_egress.clone(),
         egress_allowlist: effective_egress.clone(),
         egress_allow_existing: desired_egress
             .as_ref()
@@ -4396,6 +4404,7 @@ async fn restore_hibernated_vm(
                 rootfs_path: publication_record.rootfs_path.clone().map(Into::into),
                 cmdline: publication_record.cmdline.clone(),
                 read_only: publication_record.rootfs_read_only,
+                egress_declared: declared_egress,
                 egress_allowlist: effective_egress,
                 egress_allow_existing: desired_egress
                     .as_ref()
@@ -5929,6 +5938,7 @@ pub(crate) async fn refresh_egress_names_local(
     }
     let operation = lock_live_operation_gate(state, id).await?;
     let policy = get_egress_policy_local(state, id, owner_key)?;
+    let policy = CommittedEgress::enforceable(&policy);
     let effective = state.egress_names.expand(&policy.allowlist);
     // Without a provisioned network there are no rules to follow the names.
     let Some(applied) = state.supervisor.applied_egress(id) else {
@@ -5942,7 +5952,7 @@ pub(crate) async fn refresh_egress_names_local(
     tokio::task::spawn_blocking(move || {
         let _activation = activation_guard;
         let _operation = operation;
-        supervisor.update_egress(id, effective, allow_existing)
+        supervisor.update_egress(id, &policy.allowlist, effective, allow_existing)
     })
     .await
     .map_err(|join| OrchError::Internal(format!("egress refresh join: {join}")))??;
@@ -5958,12 +5968,18 @@ pub fn get_egress_policy_local(
     if vm.owner_key.as_deref() != Some(owner_key) {
         return Err(OrchError::Forbidden("VM belongs to another tenant".into()));
     }
-    let policy = state
+    let stored = state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .get_egress_policy(owner_key, id)
+        .read_egress_policy(owner_key, id)
         .map_err(crate::api::store_err)?;
+    let policy = stored.map(|(policy, damage)| {
+        if let Some(damage) = damage {
+            tracing::error!(vm = %id, %damage, "the VM's stored egress policy is damaged; it reads as deny all until a policy is set");
+        }
+        policy
+    });
     Ok(policy.unwrap_or(EgressPolicyRecord {
         vm_id: id,
         owner_key: owner_key.to_string(),
@@ -6029,9 +6045,12 @@ pub async fn put_egress_policy_local(
                 // The stored policy keeps host names; the host is given the
                 // addresses they resolve to (this thread may block on DNS).
                 |rules, existing| {
-                    state
-                        .supervisor
-                        .update_egress(id, state.egress_names.resolve(rules), existing)
+                    state.supervisor.update_egress(
+                        id,
+                        rules,
+                        state.egress_names.resolve(rules),
+                        existing,
+                    )
                 },
                 || {
                     state
@@ -6129,9 +6148,11 @@ fn apply_and_commit_egress(
         ) => return Err(refused),
         applied => applied.and_then(|_| persist()),
     };
+    // A damaged policy cannot be applied again: back to the VM being blocked.
+    let committed = CommittedEgress::enforceable(current);
     match result {
         Ok(policy) => Ok(policy),
-        Err(error) => match apply(&current.allowlist, current.allow_existing) {
+        Err(error) => match apply(&committed.allowlist, committed.allow_existing) {
             Ok(_) => Err(error),
             Err(rollback) => Err(OrchError::Internal(format!(
                 "egress update failed: {error}; restoring committed revision {} also failed: {rollback}; host containment remains required; policy update was not committed",
@@ -10621,6 +10642,7 @@ mod tests {
             rootfs_path: Some(PathBuf::from("rootfs")),
             cmdline: "console=ttyS0".into(),
             read_only: false,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
@@ -10689,6 +10711,7 @@ mod tests {
             rootfs_path: Some(PathBuf::from("rootfs")),
             cmdline: "console=ttyS0".into(),
             read_only: false,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
@@ -10903,6 +10926,7 @@ mod tests {
             rootfs_path: Some(PathBuf::from("rootfs")),
             cmdline: "console=ttyS0".into(),
             read_only: false,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
@@ -11178,6 +11202,7 @@ mod tests {
                 std::iter::empty(),
                 &[],
                 Arc::clone(&scheduler),
+                &std::collections::HashMap::new(),
                 &std::collections::HashMap::new(),
             )
             .unwrap(),
@@ -11908,6 +11933,37 @@ mod tests {
         let stored = get_egress_policy_local(&state, id, "test").unwrap();
         assert_eq!(stored.revision, 1);
         assert!(stored.allowlist.is_empty());
+    }
+
+    #[test]
+    fn a_failed_repair_of_a_damaged_policy_goes_back_to_blocking() {
+        for damaged in [&["1.1.1.1", "10.0.0.0/99"][..], &["1.1.1.1", "a.example:0"]] {
+            let current = EgressPolicyRecord {
+                vm_id: Uuid::new_v4(),
+                owner_key: "test".into(),
+                revision: 2,
+                allowlist: damaged.iter().map(ToString::to_string).collect(),
+                allow_existing: true,
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
+            };
+            let applied = std::cell::RefCell::new(Vec::new());
+            apply_and_commit_egress(
+                &current,
+                &["8.8.8.8".to_owned()],
+                true,
+                |rules, existing| {
+                    applied.borrow_mut().push((rules.to_vec(), existing));
+                    Ok(rules.len())
+                },
+                || Err(OrchError::Internal("injected store failure".into())),
+            )
+            .unwrap_err();
+            assert_eq!(
+                *applied.borrow(),
+                [(vec!["8.8.8.8".to_owned()], true), (vec![], false)]
+            );
+        }
     }
 
     #[test]
