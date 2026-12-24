@@ -10,8 +10,28 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `TARIT_LOG_FORMAT=json` makes taritd write one JSON object per log event. The
+  default stays text. HTTP request spans now carry the route template and a
+  known method instead of the raw URL. (#258)
+- New metrics `taritd_node_cordoned` and `taritd_reap_on_shutdown`, and
+  `scripts/upgrade-preflight.py`, a read-only check of two VMM binaries and
+  chosen snapshots before an upgrade. (#258)
+
 ### Fixed
 
+- Creates and execs no longer stop for seconds during a burst while the
+  filesystem is busy. Store checkpoints and WAL resets moved to their own
+  connection, queued store writes are committed together off the async workers,
+  and a restore no longer syncs its scratch disk or an unchanged death journal.
+  taritd adds a small `wal_keeper` table to its SQLite database, which older
+  versions ignore. (#244)
+- A restore reserves space for its private disk before copying it, so a refill
+  on a nearly full disk fails at once instead of part way. (#244)
+- A node keeps at most 4,096 request budgets for tenants acting through service
+  keys. When all are in use, a new tenant gets HTTP 429 with `Retry-After: 1`.
+  (#257)
 - taritd starts again after it was killed while creating a VM. If it died
   between saving the VM's network slot and creating its TAP, every later start
   failed with `Cannot find device "instaN"` and left all VMs on the node without
