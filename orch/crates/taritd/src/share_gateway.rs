@@ -1388,7 +1388,10 @@ async fn verify_share_vm_owner(
                 _ => GatewayError::Unavailable,
             })?
     } else {
-        ops::get_local(state, share.vm_id).map_err(|_| GatewayError::NotFound)?
+        ops::get_local_view(state, share.vm_id).map_err(|error| match error {
+            OrchError::Unavailable(_) => GatewayError::Unavailable,
+            _ => GatewayError::NotFound,
+        })?
     };
     if vm.owner_key.as_deref() != Some(share.owner_key.as_str()) {
         return Err(GatewayError::NotFound);

@@ -3726,7 +3726,13 @@ async fn finish_hibernation(state: &AppState, id: Uuid) -> Result<(), OrchError>
 }
 
 pub async fn resume_local(state: &AppState, id: Uuid, tenant: &str) -> Result<VmRecord, OrchError> {
-    if vm_get(state, id)?.status == VmStatus::Hibernated {
+    // A hibernation in progress has its VM's gate, and ends with a VM to wake.
+    if vm_get(state, id)?.status == VmStatus::Hibernated
+        || matches!(
+            lifecycle_state(state, id)?,
+            Some(LifecycleState::Hibernating { .. })
+        )
+    {
         return resume_hibernated_local(state, id, tenant, false).await;
     }
     vm_op(state, id, |sup, id| sup.resume_vm(id), VmStatus::Running).await
@@ -6150,6 +6156,12 @@ pub fn get_local(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
 /// [`get_local`] refuses both, which made a client polling a sandbox that
 /// hibernated itself fail with 503. A transition that could not be observed
 /// still refuses: no record is known to be true.
+///
+/// It also authorizes requests that make the VM run before they use it (exec,
+/// files, terminals, shares, resume). They are not refused during a
+/// hibernation either: they queue on the activation gate it holds and then
+/// wake the VM. Such a caller must go on through [`ensure_active_local_as`] or
+/// the like, which checks the record again under that gate.
 pub fn get_local_view(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
     match lifecycle_state(state, id)? {
         Some(LifecycleState::Reconciling { .. }) => Err(OrchError::Unavailable(format!(
@@ -8143,6 +8155,64 @@ mod tests {
         });
         server.join().unwrap();
         assert!(!socket.exists());
+    }
+
+    /// DELETE waits for the VM's lifecycle worker. When that one is refused,
+    /// the refusal is its own caller's answer and the VM is still deleted.
+    #[test]
+    fn a_delete_does_not_answer_with_the_refusal_of_the_operation_it_waited_for() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes); // Exercise direct durable fallback instead of an unconsumed queue.
+        let id = insert_running_vm(&state);
+        let initial = vm_get(&state, id).unwrap();
+        state.store.lock().unwrap().insert_vm(&initial).unwrap();
+        mark_running(&state, initial).unwrap();
+        state
+            .scheduler
+            .reserve_existing(id, crate::scheduler::ResourceShape::new(1, 256))
+            .unwrap();
+        let socket = std::env::temp_dir().join(format!("refused-{id}.sock"));
+        state
+            .supervisor
+            .install_test_control_runtime(id, socket.clone());
+        test_runtime().block_on(async {
+            let other = state
+                .supervisor
+                .operation_gate(id)
+                .unwrap()
+                .lock_owned()
+                .await;
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let hibernating = tokio::spawn({
+                let state = state.clone();
+                let identity = crate::config::ApiIdentity {
+                    tenant: "test".into(),
+                    role: ApiRole::User,
+                    max_vms: None,
+                    api_key_id: "test".into(),
+                };
+                async move {
+                    let worker_state = state.clone();
+                    run_supervised_lifecycle(&state, id, move |task| async move {
+                        started_tx.send(()).unwrap();
+                        while !task.is_cancelled() {
+                            tokio::task::yield_now().await;
+                        }
+                        let refused =
+                            hibernate_local_owned(&worker_state, id, &identity, &task, None).await;
+                        drop(other);
+                        refused
+                    })
+                    .await
+                }
+            });
+            started.await.unwrap();
+            stop_local(&state, id).await.unwrap();
+            let refused = hibernating.await.unwrap().unwrap_err();
+            assert_eq!(refused.code(), Some("busy"), "{refused}");
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
+        });
+        let _ = std::fs::remove_file(socket);
     }
 
     /// What asks for the hibernation under test.

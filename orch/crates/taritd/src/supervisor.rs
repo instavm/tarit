@@ -3315,6 +3315,12 @@ impl OwnedTaskControl {
     }
 
     fn wait_for_completion(&self) -> Result<(), OrchError> {
+        self.wait_for_outcome()?.map_err(OrchError::Internal)
+    }
+
+    /// Wait for the worker to end: `Err` when that could not be observed,
+    /// otherwise how its operation ended.
+    fn wait_for_outcome(&self) -> Result<Result<(), String>, OrchError> {
         let mut completed = self
             .completion
             .0
@@ -3326,13 +3332,9 @@ impl OwnedTaskControl {
                     OrchError::Internal("owned task completion lock poisoned".into())
                 })?;
         }
-        let completed = completed.as_ref().ok_or_else(|| {
+        completed.clone().ok_or_else(|| {
             OrchError::Internal("owned task completion disappeared after wait".into())
-        })?;
-        match completed {
-            Ok(()) => Ok(()),
-            Err(error) => Err(OrchError::Internal(error.clone())),
-        }
+        })
     }
 }
 
@@ -3628,6 +3630,15 @@ impl Drop for WarmClaim<'_> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.id);
     }
+}
+
+/// Why a VM's VMM is no longer there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeEnd {
+    /// taritd stopped or replaced it.
+    Withdrawn,
+    /// It exited on its own.
+    Died,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5697,6 +5708,14 @@ impl VmmSupervisor {
         }
     }
 
+    /// Cancel the VM's lifecycle worker, if it has one, and wait for it to
+    /// end. Returns whether it left the VM terminal.
+    ///
+    /// How the worker's own operation ended is that request's answer, not the
+    /// caller's: a rollback refused because the VM is busy must not fail the
+    /// DELETE that waited for it. Once the worker is gone its gates are free,
+    /// and what it left is for the caller to find under them, as a second
+    /// DELETE would.
     pub(crate) fn cancel_and_wait_owned_task(&self, id: Uuid) -> Result<bool, OrchError> {
         let control = self
             .owned_tasks
@@ -5709,7 +5728,9 @@ impl VmmSupervisor {
         };
         control.request_cancellation();
         self.request_boot_cancellation(id);
-        control.wait_for_completion()?;
+        if let Err(error) = control.wait_for_outcome()? {
+            tracing::info!(vm = %id, %error, "the lifecycle operation a delete waited for had failed");
+        }
         Ok(control.terminal_converged())
     }
 
@@ -9171,6 +9192,12 @@ impl VmmSupervisor {
             .insert(id, RunningVm::new(process.pid, socket_path, process, None));
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_runtime_pid(&self, id: Uuid) -> Option<u32> {
+        let running = self.running.lock().unwrap();
+        running.get(&id).map(|vm| vm.process.pid)
+    }
+
     /// Live VMM status (state/uptime/vcpus/mem/config/vcpu_alive) for a running VM.
     pub fn status_vm(&self, id: Uuid) -> Result<tarit_vmm_client::VmStatus, OrchError> {
         let client = self.client_for(id)?.with_request_timeout(STATUS_OP_TIMEOUT);
@@ -9761,6 +9788,36 @@ impl VmmSupervisor {
             .lock()
             .map(|g| g.contains_key(&id))
             .unwrap_or(false)
+    }
+
+    /// How the VMM `pid` of VM `id` ended, if it has, or does within `grace`.
+    /// Blocks for up to that long.
+    pub(crate) fn runtime_end_within(
+        &self,
+        id: Uuid,
+        pid: Option<u32>,
+        grace: Duration,
+    ) -> Option<RuntimeEnd> {
+        let deadline = Instant::now() + grace;
+        loop {
+            let process = self
+                .running
+                .lock()
+                .ok()?
+                .get(&id)
+                .filter(|vm| pid.is_none_or(|pid| pid == vm.pid))
+                .map(|vm| vm.process.clone());
+            let Some(process) = process else {
+                return Some(RuntimeEnd::Withdrawn);
+            };
+            if !matches!(process.try_exit(), Ok(None)) {
+                return Some(RuntimeEnd::Died);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub(crate) fn has_retained_boot(&self, id: Uuid) -> bool {
