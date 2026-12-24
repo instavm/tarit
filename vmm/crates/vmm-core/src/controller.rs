@@ -3275,10 +3275,7 @@ impl VmmController {
                 .as_ref()
                 .ok_or_else(|| VmmError::InvalidConfig("no VM (boot first)".into()))?;
             if vm.state != VmState::Running {
-                return Err(VmmError::InvalidConfig(format!(
-                    "agent sessions need a running VM (state: {:?})",
-                    vm.state
-                )));
+                return Err(VmmError::NotRunning(format!("state {:?}", vm.state)));
             }
             vm.running.as_ref().and_then(|r| r.vsock_pty.clone())
         }

@@ -4,6 +4,9 @@ use thiserror::Error;
 pub enum VmmError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+    /// The request needs a running VM, and this one is paused or suspended.
+    #[error("the VM is not running: {0}")]
+    NotRunning(String),
     #[error("kvm error: {0}")]
     Kvm(String),
     #[error("memory error: {0}")]
