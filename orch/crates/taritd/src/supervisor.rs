@@ -2311,9 +2311,16 @@ fn seed_restore_overlay(
     chunk_size: u64,
     cancellation: &OverlaySeedCancellation,
 ) -> Result<(), OrchError> {
-    copy_private_artifact_owned_checked(source, destination, unsafe { libc::geteuid() }, &|| {
-        cancellation.check()
-    })
+    // This upper is deleted with its VMM and never outlives a host crash;
+    // hibernate and snapshot copy it to synced files of their own. The source
+    // was synced when its snapshot was published.
+    copy_private_artifact_owned_checked(
+        source,
+        destination,
+        unsafe { libc::geteuid() }, // SAFETY: takes no arguments and cannot fail.
+        ArtifactDurability::Ephemeral,
+        &|| cancellation.check(),
+    )
     .map_err(|error| OrchError::Internal(format!("seed private restore disk upper: {error}")))?;
     cancellation
         .check()
@@ -3731,6 +3738,14 @@ pub struct VmmSupervisor {
     /// succeeds, so registry-to-registry lifecycle handoffs cannot expose a GC
     /// deletion gap.
     artifact_owners: Mutex<HashMap<Uuid, Instant>>,
+    /// A death boundary was removed but the journal directory's sync failed,
+    /// so the next clear syncs it even if it removes nothing.
+    death_journal_unsynced: AtomicBool,
+    #[cfg(test)]
+    death_journal_clears: AtomicUsize,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    before_death_publish: Mutex<Option<Box<dyn FnOnce(&VmmSupervisor) + Send>>>,
     network_leases: Mutex<HashMap<Uuid, NetworkLeaseState>>,
     booting: Mutex<HashMap<Uuid, BootingVm>>,
     /// Orders VMM spawn registration and lifecycle publication against
@@ -3985,6 +4000,11 @@ impl VmmSupervisor {
             running: Mutex::new(HashMap::new()),
             runtime_deaths: Mutex::new(HashMap::new()),
             artifact_owners: Mutex::new(artifact_owners),
+            death_journal_unsynced: AtomicBool::new(false),
+            #[cfg(test)]
+            death_journal_clears: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_death_publish: Mutex::new(None),
             network_leases: Mutex::new(HashMap::new()),
             booting: Mutex::new(HashMap::new()),
             boot_gate: tokio::sync::RwLock::new(()),
@@ -4062,28 +4082,28 @@ impl VmmSupervisor {
         use std::io::Write;
         // Serialize against UUID reuse. A delayed cleanup retains its original
         // monotonic death observation and cannot freeze a newer runtime.
-        let owners = self
-            .artifact_owners
-            .lock()
-            .map_err(|_| OrchError::Internal("artifact ownership registry poisoned".into()))?;
-        if owners
-            .get(&id)
-            .is_some_and(|started| observation.1 < *started)
-        {
-            return Ok(());
-        }
-        let observed = self.runtime_stopped_at(id)?.unwrap_or(observation.0);
-        // Retain the first boundary even when the disk is unavailable: the
-        // periodic meter must stop immediately, and a retry persists this value.
-        let mut deaths = self
-            .runtime_deaths
-            .lock()
-            .map_err(|_| OrchError::Internal("runtime death registry poisoned".into()))?;
-        let end = *deaths.entry(id).or_insert(observed);
+        let superseded = |owners: &HashMap<Uuid, Instant>| {
+            owners
+                .get(&id)
+                .is_some_and(|started| observation.1 < *started)
+        };
+        let end = {
+            let owners = self.lock_artifact_owners()?;
+            if superseded(&owners) {
+                return Ok(());
+            }
+            let observed = self.runtime_stopped_at(id)?.unwrap_or(observation.0);
+            // Retain the first boundary even when the disk is unavailable: the
+            // periodic meter must stop immediately, and a retry persists this
+            // value.
+            *self.lock_runtime_deaths()?.entry(id).or_insert(observed)
+        };
+        // Every boot registers under the ownership lock, so the disk syncs run
+        // outside it. Only naming the file needs it, and is skipped if a
+        // runtime that started meanwhile has cleared the boundary.
         let dir = self.config.socket_dir.join("runtime-deaths");
-        let path = dir.join(id.to_string());
         let temporary = dir.join(format!(".{id}-{}", Uuid::new_v4()));
-        let result = (|| -> std::io::Result<()> {
+        let written = (|| -> std::io::Result<()> {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -4091,10 +4111,34 @@ impl VmmSupervisor {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&temporary)?;
             file.write_all(end.to_rfc3339().as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, path)?;
-            File::open(&dir)?.sync_all()
+            file.sync_all()
         })();
+        #[cfg(test)]
+        self.run_before_death_publish_hook();
+        let result = written
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                let owners = self
+                    .lock_artifact_owners()
+                    .map_err(|error| error.to_string())?;
+                let current = self
+                    .lock_runtime_deaths()
+                    .map_err(|error| error.to_string())?
+                    .get(&id)
+                    == Some(&end);
+                if superseded(&owners) || !current {
+                    return Ok(false);
+                }
+                std::fs::rename(&temporary, dir.join(id.to_string()))
+                    .map(|()| true)
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|named| {
+                if named {
+                    sync_directory(&dir).map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            });
         let _ = std::fs::remove_file(temporary);
         result.map_err(|error| {
             OrchError::Internal(format!("persist runtime death boundary for {id}: {error}"))
@@ -4103,16 +4147,50 @@ impl VmmSupervisor {
 
     pub(crate) fn clear_runtime_stopped(&self, id: Uuid) -> Result<(), OrchError> {
         let dir = self.config.socket_dir.join("runtime-deaths");
-        remove_file_if_present(&dir.join(id.to_string()))
-            .and_then(|()| File::open(dir)?.sync_all())
-            .map_err(|error| {
-                OrchError::Internal(format!("clear runtime death boundary for {id}: {error}"))
-            })?;
+        let failed = |error: std::io::Error| {
+            OrchError::Internal(format!("clear runtime death boundary for {id}: {error}"))
+        };
+        let removed = match std::fs::remove_file(dir.join(id.to_string())) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(failed(error)),
+        };
+        // Every boot comes through here, nearly always with nothing to clear,
+        // and holds the ownership lock: sync only a removal, or one whose
+        // earlier sync failed.
+        if removed || self.death_journal_unsynced.load(Ordering::Acquire) {
+            self.death_journal_unsynced.store(true, Ordering::Release);
+            #[cfg(test)]
+            self.death_journal_clears.fetch_add(1, Ordering::SeqCst);
+            sync_directory(&dir).map_err(failed)?;
+            self.death_journal_unsynced.store(false, Ordering::Release);
+        }
+        self.lock_runtime_deaths()?.remove(&id);
+        Ok(())
+    }
+
+    fn lock_artifact_owners(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<Uuid, Instant>>, OrchError> {
+        self.artifact_owners
+            .lock()
+            .map_err(|_| OrchError::Internal("artifact ownership registry poisoned".into()))
+    }
+
+    fn lock_runtime_deaths(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<Uuid, tarit_types::Timestamp>>, OrchError> {
         self.runtime_deaths
             .lock()
-            .map_err(|_| OrchError::Internal("runtime death registry poisoned".into()))?
-            .remove(&id);
-        Ok(())
+            .map_err(|_| OrchError::Internal("runtime death registry poisoned".into()))
+    }
+
+    #[cfg(test)]
+    fn run_before_death_publish_hook(&self) {
+        let hook = self.before_death_publish.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
 
     fn socket_path_for(&self, id: Uuid) -> PathBuf {
@@ -9839,6 +9917,10 @@ fn boot_can_publish(control: &BootControl, shutting_down: bool) -> bool {
     !shutting_down && !control.is_cancelled()
 }
 
+fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
 fn remove_file_if_present(path: &Path) -> Result<(), std::io::Error> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -10155,13 +10237,27 @@ fn copy_private_artifact_owned(
     destination_path: &Path,
     expected_uid: u32,
 ) -> std::io::Result<OwnedArtifact> {
-    copy_private_artifact_owned_checked(source_path, destination_path, expected_uid, &|| Ok(()))
+    copy_private_artifact_owned_checked(
+        source_path,
+        destination_path,
+        expected_uid,
+        ArtifactDurability::Synced,
+        &|| Ok(()),
+    )
+}
+
+/// Whether a copied artifact must survive a host crash once the copy returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactDurability {
+    Synced,
+    Ephemeral,
 }
 
 fn copy_private_artifact_owned_checked(
     source_path: &Path,
     destination_path: &Path,
     expected_uid: u32,
+    durability: ArtifactDurability,
     check: &dyn Fn() -> std::io::Result<()>,
 ) -> std::io::Result<OwnedArtifact> {
     check()?;
@@ -10192,13 +10288,17 @@ fn copy_private_artifact_owned_checked(
     // All block requests are handled synchronously on a vCPU's MMIO exit.
     // Once pause() acknowledges every vCPU, no request remains in flight; this
     // fsync pushes the completed overlay writes before we copy its upper.
-    source.sync_all()?;
+    if durability == ArtifactDurability::Synced {
+        source.sync_all()?;
+    }
 
     let destination = OwnedArtifact::create_private(destination_path)?;
     let result = (|| {
         copy_artifact_data_checked(&source, &destination._file, before.len(), check)?;
         check()?;
-        destination._file.sync_all()?;
+        if durability == ArtifactDurability::Synced {
+            destination._file.sync_all()?;
+        }
 
         let after = source.metadata()?;
         let path_metadata = std::fs::symlink_metadata(source_path)?;
@@ -10216,6 +10316,9 @@ fn copy_private_artifact_owned_checked(
             )));
         }
 
+        if durability == ArtifactDurability::Ephemeral {
+            return Ok(());
+        }
         let parent = destination_path.parent().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -10345,7 +10448,9 @@ fn copy_artifact_data_fallback_checked(
     // a large CoW file sparse instead of reading and allocating its virtual
     // data region. SEEK_DATA/SEEK_HOLE failure is fatal: silently using a dense
     // copy would make snapshot latency scale with virtual disk size.
-    const COPY_CHUNK: usize = 1024 * 1024;
+    // The buffer is small because a pool refill runs many of these at once,
+    // and every page taritd holds makes each fork that launches a VMM slower.
+    const COPY_CHUNK: usize = 128 * 1024;
     let mut cursor = 0u64;
     let mut buffer = vec![0u8; COPY_CHUNK];
     while cursor < source_len {
@@ -12425,6 +12530,72 @@ mod tests {
         assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), Some(end));
         let restarted = VmmSupervisor::new(supervisor.config.clone());
         assert_eq!(restarted.runtime_stopped_at(id).unwrap(), Some(end));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clearing_an_absent_death_boundary_does_not_sync_the_journal() {
+        let root = PathBuf::from(format!("target/death-journal-clear-{}", Uuid::new_v4()));
+        let supervisor = VmmSupervisor::new(supervisor_config(&root));
+        let syncs = || supervisor.death_journal_clears.load(Ordering::SeqCst);
+        let id = Uuid::new_v4();
+        // Every boot of a new VM: nothing to remove, nothing to sync.
+        supervisor.register_artifact_owner(id).unwrap();
+        assert_eq!(syncs(), 0);
+        supervisor.record_runtime_stopped(id).unwrap();
+        // A reused id removes the old boundary, durably.
+        supervisor.clear_runtime_stopped(id).unwrap();
+        assert_eq!(syncs(), 1);
+        assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), None);
+        supervisor.clear_runtime_stopped(id).unwrap();
+        assert_eq!(syncs(), 1);
+        // A removal whose sync failed is synced by the next clear, whoever
+        // that is for, and until one succeeds.
+        supervisor
+            .death_journal_unsynced
+            .store(true, Ordering::SeqCst);
+        supervisor.clear_runtime_stopped(Uuid::new_v4()).unwrap();
+        assert_eq!(syncs(), 2);
+        supervisor.clear_runtime_stopped(Uuid::new_v4()).unwrap();
+        assert_eq!(syncs(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_death_boundary_sync_is_retried_by_the_next_clear() {
+        let root = PathBuf::from(format!("target/death-journal-retry-{}", Uuid::new_v4()));
+        let supervisor = VmmSupervisor::new(supervisor_config(&root));
+        let dir = supervisor.config.socket_dir.join("runtime-deaths");
+        supervisor
+            .death_journal_unsynced
+            .store(true, Ordering::SeqCst);
+        std::fs::remove_dir(&dir).unwrap(); // The sync cannot open its directory.
+        assert!(supervisor.clear_runtime_stopped(Uuid::new_v4()).is_err());
+        assert!(supervisor.death_journal_unsynced.load(Ordering::SeqCst));
+        std::fs::create_dir(&dir).unwrap();
+        supervisor.clear_runtime_stopped(Uuid::new_v4()).unwrap();
+        assert!(!supervisor.death_journal_unsynced.load(Ordering::SeqCst));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_runtime_started_while_its_ids_last_death_is_written_is_not_frozen() {
+        let root = PathBuf::from(format!("target/death-journal-reuse-{}", Uuid::new_v4()));
+        let supervisor = VmmSupervisor::new(supervisor_config(&root));
+        let id = Uuid::new_v4();
+        supervisor.register_artifact_owner(id).unwrap();
+        // Runs between the synced write and the rename. It would deadlock if
+        // the ownership lock were held across the write, and boots with it.
+        *supervisor.before_death_publish.lock().unwrap() = Some(Box::new(move |supervisor| {
+            supervisor.release_artifact_owner(id).unwrap();
+            supervisor.register_artifact_owner(id).unwrap();
+        }));
+        supervisor.record_runtime_stopped(id).unwrap();
+        assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), None);
+        let restarted = VmmSupervisor::new(supervisor.config.clone());
+        assert_eq!(restarted.runtime_stopped_at(id).unwrap(), None);
+        let journal = supervisor.config.socket_dir.join("runtime-deaths");
+        assert_eq!(std::fs::read_dir(journal).unwrap().count(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -15295,25 +15466,28 @@ mod tests {
         assert_eq!(hash_checks.get(), 3, "stopped after the first hash window");
         // Actual private-copy ownership compensation also removes its new inode.
         let staged = dir.join("staged");
-        let copy_checks = std::cell::Cell::new(0);
-        assert!(copy_private_artifact_owned_checked(
-            &source_path,
-            &staged,
-            unsafe { libc::geteuid() },
-            &|| {
-                copy_checks.set(copy_checks.get() + 1);
-                if copy_checks.get() >= 2 {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "cancel",
-                    ))
-                } else {
-                    Ok(())
+        for durability in [ArtifactDurability::Synced, ArtifactDurability::Ephemeral] {
+            let copy_checks = std::cell::Cell::new(0);
+            assert!(copy_private_artifact_owned_checked(
+                &source_path,
+                &staged,
+                unsafe { libc::geteuid() }, // SAFETY: takes no arguments and cannot fail.
+                durability,
+                &|| {
+                    copy_checks.set(copy_checks.get() + 1);
+                    if copy_checks.get() >= 2 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "cancel",
+                        ))
+                    } else {
+                        Ok(())
+                    }
                 }
-            }
-        )
-        .is_err());
-        assert!(!staged.exists());
+            )
+            .is_err());
+            assert!(!staged.exists());
+        }
         assert_eq!(std::fs::read(&source_path).unwrap(), bytes);
         std::fs::remove_dir_all(dir).unwrap();
     }
