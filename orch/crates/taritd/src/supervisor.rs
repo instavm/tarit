@@ -4200,6 +4200,22 @@ impl VmmSupervisor {
         }
     }
 
+    /// Refuse at startup a directory whose VMM sockets no address can hold.
+    /// Otherwise the node serves, and every create fails after waiting for a
+    /// socket that its VMM could not bind.
+    pub(crate) fn ensure_socket_paths_fit(&self) -> Result<(), OrchError> {
+        let socket = self.socket_path_for(Uuid::nil());
+        std::os::unix::net::SocketAddr::from_pathname(&socket)
+            .map(drop)
+            .map_err(|_| {
+                OrchError::BadRequest(format!(
+                    "VMM socket paths such as {} are too long for a Unix socket; \
+                     use a shorter TARIT_SOCKET_DIR",
+                    socket.display()
+                ))
+            })
+    }
+
     fn overlay_path_for(&self, id: Uuid) -> String {
         match &self.jails {
             Some(jails) => jails.root_for(id).join("assets/rootfs.cow"),
@@ -5377,6 +5393,62 @@ impl VmmSupervisor {
         }
     }
 
+    /// [`Self::begin_boot_with_registration`] for a VM that somebody is
+    /// waiting for and that only this host can start: a restore, a fork's
+    /// child, or the wake of a hibernated VM. When the host is full, idle warm
+    /// VMs, which nobody is using, are stopped one after another until it
+    /// fits. A refill already under way parks a VM that can be stopped next,
+    /// so it is waited for, briefly.
+    ///
+    /// Creates do the same in their admission loop, but try other nodes first.
+    pub(crate) async fn begin_restore_with_registration<F, Fut>(
+        self: &Arc<Self>,
+        id: Uuid,
+        shape: ResourceShape,
+        mut on_registered: F,
+    ) -> Result<BootTicket, OrchError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), OrchError>>,
+    {
+        const REFILL_WAIT: Duration = Duration::from_secs(2);
+        const POLL: Duration = Duration::from_millis(5);
+        let deadline = Instant::now() + REFILL_WAIT;
+        let mut waiter = None;
+        loop {
+            let full = match self
+                .begin_boot_with_registration(id, SpawnPurpose::Live, shape, &mut on_registered)
+                .await
+            {
+                Err(error @ OrchError::HostCapacity { .. }) => error,
+                result => return result,
+            };
+            // Holds off new refills, which would take the room made here.
+            waiter.get_or_insert_with(|| self.wait_for_capacity());
+            let refilling = self.is_refilling();
+            let supervisor = Arc::clone(self);
+            let reclaimed = tokio::task::spawn_blocking(move || supervisor.reclaim_idle_warm())
+                .await
+                .unwrap_or(false);
+            if reclaimed {
+                continue;
+            }
+            if !refilling || Instant::now() >= deadline {
+                return Err(full);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Whether a warm-pool refill is booting or restoring a VM.
+    fn is_refilling(&self) -> bool {
+        self.booting.lock().is_ok_and(|booting| {
+            booting
+                .values()
+                .any(|boot| boot.purpose == SpawnPurpose::Refill)
+        })
+    }
+
     pub(crate) async fn begin_boot_with_registration<F, Fut>(
         &self,
         id: Uuid,
@@ -5791,7 +5863,7 @@ impl VmmSupervisor {
         self.capacity_waiters.load(Ordering::Acquire) > 0
     }
 
-    /// Count a create as waiting for host capacity until the guard drops.
+    /// Count a request as waiting for host capacity until the guard drops.
     pub(crate) fn wait_for_capacity(&self) -> CapacityWaiter<'_> {
         self.capacity_waiters.fetch_add(1, Ordering::AcqRel);
         CapacityWaiter {
@@ -15279,6 +15351,78 @@ mod tests {
         supervisor.warm_claims.lock().unwrap().remove(&claimed);
         assert!(supervisor.reclaim_idle_warm());
         assert_eq!(supervisor.warm_count(&spec), 0);
+    }
+
+    #[test]
+    fn a_socket_directory_too_long_for_a_socket_is_refused_at_startup() {
+        let mut supervisor = test_supervisor();
+        supervisor.ensure_socket_paths_fit().unwrap();
+        let config = &mut Arc::get_mut(&mut supervisor).unwrap().config;
+        config.socket_dir = PathBuf::from("/").join("s".repeat(70));
+        let error = supervisor
+            .ensure_socket_paths_fit()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("TARIT_SOCKET_DIR"), "{error}");
+    }
+
+    /// Idle pool VMs must not keep a hibernated VM asleep or a fork from
+    /// starting: on a full host they make room, and a claimed one does not.
+    #[test]
+    fn a_restore_on_a_full_host_takes_the_room_of_idle_warm_vms() {
+        let supervisor = test_supervisor();
+        let spec = spawn_config(false, Some(PathBuf::from("/images/a.ext4")));
+        let shape = ResourceShape::new(1, 1);
+        let mut warm = Vec::new();
+        loop {
+            let id = Uuid::new_v4();
+            if supervisor.scheduler.try_reserve(id, shape).is_err() {
+                break;
+            }
+            let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
+            supervisor.warm.lock().unwrap().push_back(WarmVm {
+                retiring: false,
+                retirement: WarmRetirement::default(),
+                id,
+                vm: RunningVm::new(
+                    process.pid,
+                    PathBuf::from(format!("target/taritd-supervisor-test/full-{id}")),
+                    process,
+                    None,
+                ),
+                spec: spec.clone(),
+            });
+            warm.push(id);
+        }
+        // All but the first are being handed to a create.
+        supervisor.warm_claims.lock().unwrap().extend(&warm[1..]);
+
+        test_runtime().block_on(async {
+            let mut registrations = 0;
+            let id = Uuid::new_v4();
+            let ticket = supervisor
+                .begin_restore_with_registration(id, shape, || {
+                    registrations += 1;
+                    async { Ok(()) }
+                })
+                .await
+                .unwrap();
+            assert_eq!(registrations, 1, "a refused attempt registers nothing");
+            assert!(supervisor.scheduler.is_reserved(id));
+            assert!(!supervisor.scheduler.is_reserved(warm[0]));
+
+            let refused = supervisor
+                .begin_restore_with_registration(Uuid::new_v4(), shape, || async { Ok(()) })
+                .await;
+            assert!(matches!(refused, Err(OrchError::HostCapacity { .. })));
+            assert!(warm[1..]
+                .iter()
+                .all(|id| supervisor.scheduler.is_reserved(*id)));
+            assert!(!supervisor.creates_waiting_for_capacity());
+            supervisor.abort_unstarted_boot(&ticket).await;
+        });
+        supervisor.warm_claims.lock().unwrap().clear();
+        while supervisor.reclaim_idle_warm() {}
     }
 
     #[test]

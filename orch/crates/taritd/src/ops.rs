@@ -2902,18 +2902,12 @@ async fn restore_local_owned(
     let result = async {
         let creating_state = state.clone();
         let creating_record = record.clone();
-        let ticket =
-            state
-                .supervisor
-                .begin_boot_with_registration(
-                    id,
-                    crate::supervisor::SpawnPurpose::Live,
-                    restore_config.resource_shape(),
-                    move || async move {
-                        register_creating_record(&creating_state, creating_record).await
-                    },
-                )
-                .await;
+        let ticket = state
+            .supervisor
+            .begin_restore_with_registration(id, restore_config.resource_shape(), || {
+                register_creating_record(&creating_state, creating_record.clone())
+            })
+            .await;
         let ticket = match ticket {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -2923,16 +2917,6 @@ async fn restore_local_owned(
         };
         let boot = ticket.identity();
         task.attach_boot(boot.clone());
-        if task.is_cancelled() {
-            return cancel_unstarted_lifecycle(
-                state,
-                id,
-                &ticket,
-                task,
-                lifecycle_cancelled_error(state, id),
-            )
-            .await;
-        }
         if task.is_cancelled() {
             return cancel_unstarted_lifecycle(
                 state,
@@ -4309,12 +4293,7 @@ async fn restore_hibernated_vm(
     };
     let ticket = match state
         .supervisor
-        .begin_boot_with_registration(
-            id,
-            SpawnPurpose::Live,
-            restore_config.resource_shape(),
-            || async { Ok(()) },
-        )
+        .begin_restore_with_registration(id, restore_config.resource_shape(), || async { Ok(()) })
         .await
     {
         Ok(ticket) => ticket,

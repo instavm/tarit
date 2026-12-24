@@ -608,6 +608,7 @@ async fn run_server(
         .context("initialize fail-closed network recovery")?,
     );
     preflight_taps.release();
+    supervisor.ensure_socket_paths_fit()?;
     reconcile_legacy_creating_records(&config, &store, &supervisor, &mut persisted_vms)
         .context("reconcile legacy Creating VMs before runtime-layout backfill")?;
     backfill_legacy_runtime_layouts(&config, &store, &mut persisted_vms)
