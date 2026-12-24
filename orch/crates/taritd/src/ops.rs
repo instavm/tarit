@@ -2863,6 +2863,7 @@ async fn restore_local_owned(
         rootfs_path: snapshot.rootfs_path.clone().map(Into::into),
         cmdline: cmdline.clone(),
         read_only: restored_rootfs_read_only(snapshot.rootfs_read_only),
+        egress_declared: Vec::new(),
         egress_allowlist: Vec::new(),
         egress_allow_existing: false,
         data_volumes: Vec::new(),
@@ -4282,6 +4283,10 @@ async fn restore_hibernated_vm(
     let data_volumes = attached_volume_spawn_config(state, &owner_key, id).await?;
     // The network is provisioned with the policy already in place, so host
     // names are resolved to addresses before the VM is started.
+    let declared_egress = desired_egress
+        .as_ref()
+        .map(|policy| policy.allowlist.clone())
+        .unwrap_or_default();
     let effective_egress = match desired_egress.as_ref() {
         Some(policy) => {
             let names = Arc::clone(&state.egress_names);
@@ -4301,6 +4306,7 @@ async fn restore_hibernated_vm(
         rootfs_path: snapshot.rootfs_path.clone().map(Into::into),
         cmdline: cmdline.clone(),
         read_only: restored_rootfs_read_only(snapshot.rootfs_read_only),
+        egress_declared: declared_egress.clone(),
         egress_allowlist: effective_egress.clone(),
         egress_allow_existing: desired_egress
             .as_ref()
@@ -4396,6 +4402,7 @@ async fn restore_hibernated_vm(
                 rootfs_path: publication_record.rootfs_path.clone().map(Into::into),
                 cmdline: publication_record.cmdline.clone(),
                 read_only: publication_record.rootfs_read_only,
+                egress_declared: declared_egress,
                 egress_allowlist: effective_egress,
                 egress_allow_existing: desired_egress
                     .as_ref()
@@ -5942,7 +5949,7 @@ pub(crate) async fn refresh_egress_names_local(
     tokio::task::spawn_blocking(move || {
         let _activation = activation_guard;
         let _operation = operation;
-        supervisor.update_egress(id, effective, allow_existing)
+        supervisor.update_egress(id, &policy.allowlist, effective, allow_existing)
     })
     .await
     .map_err(|join| OrchError::Internal(format!("egress refresh join: {join}")))??;
@@ -6029,9 +6036,12 @@ pub async fn put_egress_policy_local(
                 // The stored policy keeps host names; the host is given the
                 // addresses they resolve to (this thread may block on DNS).
                 |rules, existing| {
-                    state
-                        .supervisor
-                        .update_egress(id, state.egress_names.resolve(rules), existing)
+                    state.supervisor.update_egress(
+                        id,
+                        rules,
+                        state.egress_names.resolve(rules),
+                        existing,
+                    )
                 },
                 || {
                     state
@@ -10621,6 +10631,7 @@ mod tests {
             rootfs_path: Some(PathBuf::from("rootfs")),
             cmdline: "console=ttyS0".into(),
             read_only: false,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
@@ -10689,6 +10700,7 @@ mod tests {
             rootfs_path: Some(PathBuf::from("rootfs")),
             cmdline: "console=ttyS0".into(),
             read_only: false,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
@@ -10903,6 +10915,7 @@ mod tests {
             rootfs_path: Some(PathBuf::from("rootfs")),
             cmdline: "console=ttyS0".into(),
             read_only: false,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
@@ -11178,6 +11191,7 @@ mod tests {
                 std::iter::empty(),
                 &[],
                 Arc::clone(&scheduler),
+                &std::collections::HashMap::new(),
                 &std::collections::HashMap::new(),
             )
             .unwrap(),

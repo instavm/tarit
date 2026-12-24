@@ -176,6 +176,7 @@ impl NetProvisioner {
         live_vm_ids: impl IntoIterator<Item = Uuid>,
         quota: VmNetQuotaConfig,
     ) -> Result<Self, OrchError> {
+        let state_path_for_policies = state_path.clone();
         Self::new_with_tap_owners(
             state_path,
             live_vm_ids,
@@ -184,9 +185,14 @@ impl NetProvisioner {
             &[],
             &BTreeMap::new(),
             &HashMap::new(),
+            &tests::saved_as_committed(&state_path_for_policies),
         )
     }
 
+    /// `committed_egress` is what the database has for the live VMs, and is
+    /// what they get: the saved state may hold a policy whose update never
+    /// finished. A VM without an entry has no stored policy: deny all.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_tap_owners(
         state_path: PathBuf,
         live_vm_ids: impl IntoIterator<Item = Uuid>,
@@ -195,6 +201,7 @@ impl NetProvisioner {
         deny_egress_cidrs: &[Ipv4Net],
         egress_exits: &BTreeMap<String, std::net::Ipv4Addr>,
         stored_exits: &HashMap<Uuid, String>,
+        committed_egress: &HashMap<Uuid, CommittedEgress>,
     ) -> Result<Self, OrchError> {
         let live_vm_ids = live_vm_ids.into_iter().collect::<HashSet<_>>();
         // Verify the dependency before changing live networking. Once that
@@ -216,12 +223,14 @@ impl NetProvisioner {
                     live_vm_ids: live_vm_ids.clone(),
                     tap_owners: recovered_tap_owners.clone(),
                     stored_exits: stored_exits.clone(),
+                    committed_egress: committed_egress.clone(),
                 }),
             },
         )?;
         let uplink = default_uplink()?;
         let entries = load_state(&state_path, &live_vm_ids)?;
-        let allocator = SlotAllocator::from_entries(entries)?;
+        let mut allocator = SlotAllocator::from_entries(entries)?;
+        allocator.adopt_committed_egress(&live_vm_ids, committed_egress)?;
         let provisioner = Self {
             inner: Mutex::new(allocator),
             network_transactions: NetworkTransactionLock::default(),
@@ -552,7 +561,7 @@ impl NetProvisioner {
         vm_id: Uuid,
         owner: Option<(u32, u32)>,
     ) -> Result<NetAlloc, OrchError> {
-        self.provision_with_owner_and_policy(vm_id, owner, &[], false)
+        self.provision_with_owner_and_policy(vm_id, owner, &[], &[], false)
     }
 
     /// Provision networking with the durable desired egress policy already
@@ -563,18 +572,21 @@ impl NetProvisioner {
         &self,
         vm_id: Uuid,
         owner: Option<(u32, u32)>,
+        declared: &[String],
         allowlist: &[String],
         allow_existing: bool,
     ) -> Result<NetAlloc, OrchError> {
         let allowlist = normalize_egress_allowlist(allowlist)?;
+        let declared = declared_if_named(declared);
         self.network_transactions
-            .run(|| self.provision_locked(vm_id, owner, allowlist, allow_existing))?
+            .run(|| self.provision_locked(vm_id, owner, declared, allowlist, allow_existing))?
     }
 
     fn provision_locked(
         &self,
         vm_id: Uuid,
         owner: Option<(u32, u32)>,
+        declared: Option<Vec<String>>,
         allowlist: Vec<String>,
         allow_existing: bool,
     ) -> Result<NetAlloc, OrchError> {
@@ -592,6 +604,7 @@ impl NetProvisioner {
                     allowlist,
                     allow_existing,
                     exit,
+                    declared,
                 },
             )?;
             if let Err(error) = persist_allocator(&self.state_path, &inner) {
@@ -664,19 +677,23 @@ impl NetProvisioner {
     /// merely validated. An empty allowlist is deny-all (only established and
     /// related return traffic survives when `allow_existing` is set). Returns
     /// the number of allow rules programmed.
+    /// `declared` is the policy as stored, which may name hosts; `allowlist`
+    /// is the addresses it stands for now.
     pub fn apply_egress(
         &self,
         alloc: &NetAlloc,
+        declared: &[String],
         allowlist: &[String],
         allow_existing: bool,
     ) -> Result<usize, OrchError> {
         self.network_transactions
-            .run(|| self.apply_egress_locked(alloc, allowlist, allow_existing))?
+            .run(|| self.apply_egress_locked(alloc, declared, allowlist, allow_existing))?
     }
 
     fn apply_egress_locked(
         &self,
         alloc: &NetAlloc,
+        declared: &[String],
         allowlist: &[String],
         allow_existing: bool,
     ) -> Result<usize, OrchError> {
@@ -687,6 +704,7 @@ impl NetProvisioner {
             allowlist: allowlist.to_vec(),
             allow_existing,
             exit: self.egress_policy_for(alloc)?.exit,
+            declared: declared_if_named(declared),
         };
         egress_policy_argv(alloc, allowlist, allow_existing)?;
         if let Err(error) = self.install_egress_update_quarantine(alloc) {
@@ -1815,6 +1833,75 @@ struct EgressPolicy {
     /// exit. The uplink's own address (masquerade) when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit: Option<std::net::Ipv4Addr>,
+    /// The stored policy `allowlist` was resolved from, if it names hosts.
+    /// Addresses alone do not say which names they came from. Absent in state
+    /// written by older releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared: Option<Vec<String>>,
+}
+
+/// A VM's egress policy as the database has it, which is what the API returns.
+#[derive(Debug, Clone, Default)]
+pub struct CommittedEgress {
+    /// Addresses and host names, as declared.
+    pub allowlist: Vec<String>,
+    pub allow_existing: bool,
+}
+
+impl CommittedEgress {
+    /// The entries that are addresses, as the host rules hold them.
+    fn addresses(&self) -> Result<Vec<String>, OrchError> {
+        normalize_egress_allowlist(
+            &self
+                .allowlist
+                .iter()
+                .filter(|entry| crate::egress_names::parse_domain_rule(entry).is_none())
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Whether `saved` is this policy. Unclear means no.
+    fn is_saved_as(&self, saved: &EgressPolicy) -> bool {
+        saved.allow_existing == self.allow_existing && self.has_destinations_of(saved)
+    }
+
+    /// Whether the addresses in `saved` are what this policy allows.
+    fn has_destinations_of(&self, saved: &EgressPolicy) -> bool {
+        match declared_if_named(&self.allowlist) {
+            Some(declared) => saved.declared == Some(declared),
+            None => match (
+                self.addresses(),
+                normalize_egress_allowlist(&saved.allowlist),
+            ) {
+                (Ok(committed), Ok(saved)) => committed == saved,
+                _ => false,
+            },
+        }
+    }
+
+    /// This policy as it is enforced after a restart. The saved addresses are
+    /// used only if they are this policy's. Otherwise host names allow nothing
+    /// until they are resolved again: the addresses may be of other names.
+    fn recovered(&self, saved: &EgressPolicy) -> Result<EgressPolicy, OrchError> {
+        Ok(EgressPolicy {
+            allowlist: if self.has_destinations_of(saved) {
+                saved.allowlist.clone()
+            } else {
+                self.addresses()?
+            },
+            allow_existing: self.allow_existing,
+            exit: saved.exit,
+            declared: declared_if_named(&self.allowlist),
+        })
+    }
+}
+
+fn declared_if_named(declared: &[String]) -> Option<Vec<String>> {
+    declared
+        .iter()
+        .any(|entry| crate::egress_names::parse_domain_rule(entry).is_some())
+        .then(|| declared.to_vec())
 }
 
 impl SlotAllocator {
@@ -1854,6 +1941,32 @@ impl SlotAllocator {
             }
         }
         Ok(allocator)
+    }
+
+    /// Replace the saved policies of live VMs with their committed ones. A
+    /// saved allocation without a policy stays refused by recovery.
+    fn adopt_committed_egress(
+        &mut self,
+        live_vm_ids: &HashSet<Uuid>,
+        committed: &HashMap<Uuid, CommittedEgress>,
+    ) -> Result<(), OrchError> {
+        let deny_all = CommittedEgress::default();
+        for (vm_id, saved) in &mut self.egress_by_vm {
+            let Some(saved) = saved.as_mut().filter(|_| live_vm_ids.contains(vm_id)) else {
+                continue;
+            };
+            let policy = committed.get(vm_id).unwrap_or(&deny_all);
+            if !policy.is_saved_as(saved) {
+                tracing::warn!(vm = %vm_id,
+                    "net: the saved egress policy is not known to be the committed one; enforcing the committed one");
+            }
+            *saved = policy.recovered(saved).map_err(|error| {
+                OrchError::Internal(format!(
+                    "net: committed egress policy of VM {vm_id}: {error}"
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     fn allocate(&mut self, vm_id: Uuid) -> Result<NetAlloc, OrchError> {
@@ -3344,8 +3457,8 @@ pub struct HeldTaps {
     kept: BTreeMap<String, Claim>,
 }
 
-/// The VM a kept TAP belongs to, and the exit address it leaves from.
-type Claim = (Uuid, Option<std::net::Ipv4Addr>);
+/// The VM a kept TAP belongs to, and the saved policy it enforces.
+type Claim = (Uuid, EgressPolicy);
 
 impl HeldTaps {
     /// Contain pre-existing strict Tarit TAPs before any database, image, or
@@ -3387,7 +3500,7 @@ impl HeldTaps {
             all: taps,
             kept: candidates
                 .iter()
-                .map(|(alloc, policy)| (alloc.tap.clone(), (alloc.vm_id, policy.exit)))
+                .map(|(alloc, policy)| (alloc.tap.clone(), (alloc.vm_id, policy.clone())))
                 .collect(),
         };
         contain_startup_taps(held.all.iter().filter(|tap| !held.kept.contains_key(*tap)))?;
@@ -3403,6 +3516,19 @@ impl HeldTaps {
         self.keep_only(|_, (vm_id, _)| live_vm_ids.contains(vm_id))
     }
 
+    /// Contain the TAPs of VMs whose saved policy is not the committed one, as
+    /// after a crash during a policy update. Recovery rebuilds them with the
+    /// committed one.
+    pub fn keep_committed_egress(
+        &mut self,
+        committed: &HashMap<Uuid, CommittedEgress>,
+    ) -> Result<(), OrchError> {
+        let deny_all = CommittedEgress::default();
+        self.keep_only(|_, (vm_id, saved)| {
+            committed.get(vm_id).unwrap_or(&deny_all).is_saved_as(saved)
+        })
+    }
+
     /// Contain every TAP if a VM's named exit is not the one it leaves from:
     /// recovery refuses to start then.
     pub fn keep_servable_exits(
@@ -3410,7 +3536,11 @@ impl HeldTaps {
         stored_exits: &HashMap<Uuid, String>,
         exits: &BTreeMap<String, std::net::Ipv4Addr>,
     ) -> Result<(), OrchError> {
-        let leaving = self.kept.values().copied().collect::<Vec<_>>();
+        let leaving = self
+            .kept
+            .values()
+            .map(|(vm_id, policy)| (*vm_id, policy.exit))
+            .collect::<Vec<_>>();
         if unservable_exits(&leaving, stored_exits, exits).is_empty() {
             Ok(())
         } else {
@@ -5350,6 +5480,198 @@ mod tests {
     static RECOVERY_TEST_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
     pub(super) static RECOVERY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// A database that agrees with the saved state.
+    pub(super) fn saved_as_committed(state_path: &Path) -> HashMap<Uuid, CommittedEgress> {
+        load_state(state_path, &HashSet::new())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| {
+                let policy = entry.egress?;
+                Some((
+                    entry.vm_id,
+                    CommittedEgress {
+                        allowlist: policy.declared.unwrap_or(policy.allowlist),
+                        allow_existing: policy.allow_existing,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn egress(allowlist: &[&str], allow_existing: bool) -> CommittedEgress {
+        CommittedEgress {
+            allowlist: allowlist.iter().map(|rule| rule.to_string()).collect(),
+            allow_existing,
+        }
+    }
+
+    #[test]
+    fn a_restart_adopts_the_committed_egress_policy() {
+        let named = &["1.1.1.1:53/udp", "api.example.com:443/tcp"][..];
+        // (saved allowlist, saved allow_existing, the names it came from),
+        // committed, addresses enforced, whether the saved rules may stay
+        type Saved = (
+            &'static [&'static str],
+            bool,
+            Option<&'static [&'static str]>,
+        );
+        let cases: [(&str, Saved, CommittedEgress, &[&str], bool); 11] = [
+            (
+                "uncommitted is looser",
+                (&["0.0.0.0/0"], false, None),
+                egress(&["1.1.1.1"], false),
+                &["1.1.1.1"],
+                false,
+            ),
+            (
+                "uncommitted is stricter",
+                (&[], false, None),
+                egress(&["1.1.1.1", "10.0.0.0/8:443"], false),
+                &["1.1.1.1", "10.0.0.0/8:443/tcp"],
+                false,
+            ),
+            (
+                "only allow_existing was switched on",
+                (&["1.1.1.1"], true, None),
+                egress(&["1.1.1.1"], false),
+                &["1.1.1.1"],
+                false,
+            ),
+            (
+                "only allow_existing was switched off",
+                (&["1.1.1.1"], false, None),
+                egress(&["1.1.1.1"], true),
+                &["1.1.1.1"],
+                false,
+            ),
+            (
+                "nothing was ever committed",
+                (&["1.1.1.1"], false, None),
+                CommittedEgress::default(),
+                &[],
+                false,
+            ),
+            (
+                "the same policy, written differently",
+                (&["1.1.1.1", "10.0.0.0/8:443/tcp"], true, None),
+                egress(&["10.0.0.0/8:443", "1.1.1.1"], true),
+                &["1.1.1.1", "10.0.0.0/8:443/tcp"],
+                true,
+            ),
+            (
+                "the same names",
+                (
+                    &["1.1.1.1:53/udp", "203.0.113.7:443/tcp"],
+                    false,
+                    Some(named),
+                ),
+                egress(named, false),
+                &["1.1.1.1:53/udp", "203.0.113.7:443/tcp"],
+                true,
+            ),
+            (
+                "addresses of another name",
+                (
+                    &["1.1.1.1:53/udp", "203.0.113.7:443/tcp"],
+                    false,
+                    Some(&["1.1.1.1:53/udp", "other.example.com:443/tcp"]),
+                ),
+                egress(named, false),
+                &["1.1.1.1:53/udp"],
+                false,
+            ),
+            (
+                "names, saved by a release that did not record them",
+                (&["1.1.1.1:53/udp", "203.0.113.7:443/tcp"], false, None),
+                egress(named, false),
+                &["1.1.1.1:53/udp"],
+                false,
+            ),
+            (
+                "names were added to a policy of addresses",
+                (
+                    &["1.1.1.1:53/udp", "203.0.113.7:443/tcp"],
+                    false,
+                    Some(named),
+                ),
+                egress(&["1.1.1.1:53/udp"], false),
+                &["1.1.1.1:53/udp"],
+                false,
+            ),
+            (
+                "the same names but not allow_existing",
+                (
+                    &["1.1.1.1:53/udp", "203.0.113.7:443/tcp"],
+                    true,
+                    Some(named),
+                ),
+                egress(named, false),
+                &["1.1.1.1:53/udp", "203.0.113.7:443/tcp"],
+                false,
+            ),
+        ];
+        for (name, (allowlist, allow_existing, declared), committed, enforced, stays) in cases {
+            let vm_id = Uuid::new_v4();
+            let exit = Some(std::net::Ipv4Addr::new(192, 0, 2, 9));
+            let saved = EgressPolicy {
+                allowlist: allowlist.iter().map(|rule| rule.to_string()).collect(),
+                allow_existing,
+                exit,
+                declared: declared.map(|rules| rules.iter().map(|r| r.to_string()).collect()),
+            };
+            assert_eq!(committed.is_saved_as(&saved), stays, "{name}");
+            let mut allocator = SlotAllocator::empty();
+            let alloc = allocator.allocate(vm_id).unwrap();
+            allocator.replace_egress_policy(&alloc, saved).unwrap();
+            let database = HashMap::from([(vm_id, committed.clone())]);
+            allocator
+                .adopt_committed_egress(&HashSet::from([vm_id]), &database)
+                .unwrap();
+            let policy = allocator.egress_policy_for(&alloc).unwrap();
+            assert_eq!(policy.allowlist, enforced, "{name}");
+            assert_eq!(policy.allow_existing, committed.allow_existing, "{name}");
+            assert_eq!(policy.exit, exit, "{name}");
+            // Another restart finds nothing left to correct.
+            assert!(committed.is_saved_as(&policy), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_committed_policy_that_cannot_be_applied_is_not_replaced_by_the_saved_one() {
+        let mut allocator = SlotAllocator::empty();
+        let vm_id = Uuid::new_v4();
+        let alloc = allocator.allocate(vm_id).unwrap();
+        allocator
+            .replace_egress_policy(
+                &alloc,
+                EgressPolicy {
+                    allowlist: vec!["0.0.0.0/0".into()],
+                    ..EgressPolicy::default()
+                },
+            )
+            .unwrap();
+        let broken = HashMap::from([(vm_id, egress(&["10.0.0.0/99"], false))]);
+        let live = HashSet::from([vm_id]);
+        assert!(allocator.adopt_committed_egress(&live, &broken).is_err());
+        // The policy of a VM that is not live is left for its cleanup.
+        allocator
+            .adopt_committed_egress(&HashSet::new(), &broken)
+            .unwrap();
+        // Saved without a policy: recovery still refuses it.
+        allocator.egress_by_vm.insert(vm_id, None);
+        allocator.adopt_committed_egress(&live, &broken).unwrap();
+        assert!(allocator.egress_policy_for(&alloc).is_err());
+    }
+
+    #[test]
+    fn the_declared_policy_is_optional_in_saved_state() {
+        // As v0.2.2 writes it.
+        let old = r#"{"allowlist":["1.1.1.1"],"allow_existing":false}"#;
+        let policy: EgressPolicy = serde_json::from_str(old).unwrap();
+        assert_eq!(policy.declared, None);
+        assert_eq!(serde_json::to_string(&policy).unwrap(), old);
+    }
+
     #[test]
     fn alloc_addressing_is_a_slash30() {
         let a = NetAlloc::for_idx(0);
@@ -5887,7 +6209,7 @@ esac
         ));
         // Provisioning refuses before it allocates anything.
         assert!(provisioner
-            .provision_with_owner_and_policy(vm, None, &[], false)
+            .provision_with_owner_and_policy(vm, None, &[], &[], false)
             .is_err());
         assert!(provisioner.inner.lock().unwrap().by_vm.is_empty());
         provisioner.set_desired_exit(vm, Some(exit));
@@ -7054,6 +7376,7 @@ esac
             allowlist: vec!["0.0.0.0/0".into()],
             allow_existing: true,
             exit: None,
+            declared: None,
         };
         let (nat, forward, input) = complete_policy_listings(&alloc, &policy);
         let legacy_forward = forward
@@ -8831,6 +9154,7 @@ esac
                 .unwrap(),
             allow_existing: true,
             exit: None,
+            declared: None,
         };
         // The namespace has only loopback, which stands in for the uplink.
         ensure_host_networking().unwrap();
@@ -8875,6 +9199,7 @@ esac
                 allowlist: vec!["198.51.100.10:443".into()],
                 allow_existing: true,
                 exit: None,
+                declared: None,
             },
             &listing,
         )
@@ -9191,6 +9516,7 @@ esac
         std::env::set_var("TARIT_TEST_VM_ID", vm_id.to_string());
         let result = provisioner.apply_egress(
             &NetAlloc::for_slot(vm_id, 7).unwrap(),
+            &[],
             &["198.51.100.10:443".into()],
             true,
         );
@@ -9255,6 +9581,7 @@ esac
         );
         let failure = provisioner.apply_egress(
             &NetAlloc::for_slot(vm_id, 7).unwrap(),
+            &[],
             &["203.0.113.10:443".into()],
             true,
         );
@@ -9447,6 +9774,7 @@ esac
                 allowlist: Vec::new(),
                 allow_existing: false,
                 exit: None,
+                declared: None,
             },
             &listing,
         )
@@ -9541,6 +9869,7 @@ esac
             allowlist: normalize_egress_allowlist(&["0.0.0.0/0".into()]).unwrap(),
             allow_existing: true,
             exit: None,
+            declared: None,
         };
         let listings = |denied: &[Ipv4Net]| {
             let mut plan = tap_provision_argv(&alloc, "eth0", None, denied);
@@ -9623,6 +9952,7 @@ esac
             allowlist: vec!["198.51.100.10:443".into(), "203.0.113.20:53/udp".into()],
             allow_existing: true,
             exit: None,
+            declared: None,
         };
         let (nat, forward, input) = complete_policy_listings(&alloc, &policy);
         assert!(validate_complete_effective_security_policies(
@@ -9803,6 +10133,7 @@ esac
             allowlist: vec!["198.51.100.10:443".into()],
             allow_existing: true,
             exit: None,
+            declared: None,
         };
         let (nat, forward, input) = complete_policy_listings(&alloc, &policy);
         let wrong_guard_uplink = forward.replace("oifname != \"eth0\"", "oifname != \"wlan0\"");
@@ -10454,7 +10785,9 @@ esac
 
         // Neither a policy change nor its containment may touch the host.
         for error in [
-            provisioner.apply_egress(&alloc, &[], false).unwrap_err(),
+            provisioner
+                .apply_egress(&alloc, &[], &[], false)
+                .unwrap_err(),
             provisioner
                 .apply_exit(&alloc, Some([192, 0, 2, 9].into()))
                 .unwrap_err(),

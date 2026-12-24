@@ -511,6 +511,34 @@ fn readopt_vm_volume_configs(
     Ok(volumes)
 }
 
+/// The egress policy the API returns for each live VM. A VM without a stored
+/// policy, or without a tenant, has no entry: it is denied everything.
+fn committed_egress(
+    store: &Store,
+    vms: &[tarit_types::VmRecord],
+    live_vm_ids: &[Uuid],
+) -> anyhow::Result<std::collections::HashMap<Uuid, net::CommittedEgress>> {
+    let mut committed = std::collections::HashMap::new();
+    for vm in vms.iter().filter(|vm| live_vm_ids.contains(&vm.id)) {
+        let Some(owner) = vm.owner_key.as_deref() else {
+            continue;
+        };
+        if let Some(policy) = store
+            .get_egress_policy(owner, vm.id)
+            .with_context(|| format!("egress policy of VM {}", vm.id))?
+        {
+            committed.insert(
+                vm.id,
+                net::CommittedEgress {
+                    allowlist: policy.allowlist,
+                    allow_existing: policy.allow_existing,
+                },
+            );
+        }
+    }
+    Ok(committed)
+}
+
 async fn run_server(
     mut config: Config,
     mut preflight_taps: net::HeldTaps,
@@ -578,6 +606,14 @@ async fn run_server(
     preflight_taps
         .keep_live(&live_vm_ids)
         .context("contain the networks of VMs that are not live")?;
+    // A policy update writes the host's rules before the database. If taritd
+    // was killed in between, the rules are of a policy that was never
+    // committed: recovery installs the committed one.
+    let committed_egress = committed_egress(&store, &persisted_vms, &live_vm_ids)
+        .context("read committed egress policies before network recovery")?;
+    preflight_taps
+        .keep_committed_egress(&committed_egress)
+        .context("contain networks whose egress policy was not committed")?;
     // Recovery checks each surviving VM's exit by the name it was granted,
     // not only by address, before any recovered network forwards again.
     let stored_exits = store
@@ -604,6 +640,7 @@ async fn run_server(
             &preflight_taps.all,
             Arc::clone(&scheduler),
             &stored_exits,
+            &committed_egress,
         )
         .context("initialize fail-closed network recovery")?,
     );
@@ -2742,6 +2779,7 @@ mod tests {
                 rootfs_path: vm.rootfs_path.as_ref().map(PathBuf::from),
                 cmdline: vm.cmdline.clone(),
                 read_only: vm.rootfs_read_only,
+                egress_declared: Vec::new(),
                 egress_allowlist: Vec::new(),
                 egress_allow_existing: false,
                 data_volumes: Vec::new(),
@@ -3212,6 +3250,44 @@ mod tests {
         assert!(!overlay_path.exists());
         drop(supervisor);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn network_recovery_reads_the_policy_the_api_returns_for_each_live_vm() {
+        let config = test_config();
+        let store = Store::open(":memory:").unwrap();
+        let rules = vec!["1.1.1.1:443/tcp".to_string()];
+        let mut vms = Vec::new();
+        for (owner, policy) in [
+            (Some("tenant-a"), true),
+            (Some("tenant-a"), false),
+            (None, false),
+            (Some("tenant-a"), true),
+        ] {
+            let id = Uuid::new_v4();
+            let mut vm = legacy_active_record(&config, id, format!("/tmp/{id}.sock").into(), None);
+            vm.owner_key = owner.map(Into::into);
+            store.insert_vm(&vm).unwrap();
+            if policy {
+                store
+                    .update_egress_policy(
+                        "tenant-a",
+                        id,
+                        1,
+                        &rules,
+                        true,
+                        tarit_types::Timestamp::now(),
+                    )
+                    .unwrap();
+            }
+            vms.push(vm);
+        }
+        let live = vms[..3].iter().map(|vm| vm.id).collect::<Vec<_>>();
+        let committed = committed_egress(&store, &vms, &live).unwrap();
+        // Not the VMs without a stored policy, nor the one that is not live.
+        assert_eq!(committed.keys().collect::<Vec<_>>(), [&vms[0].id]);
+        assert_eq!(committed[&vms[0].id].allowlist, rules);
+        assert!(committed[&vms[0].id].allow_existing);
     }
 
     #[test]

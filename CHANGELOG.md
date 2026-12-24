@@ -19,6 +19,17 @@ versions may contain breaking changes.
   running VM whose TAP was deleted stays up without a network instead of
   blocking the node.
 
+- After taritd is killed during an egress policy update, the next start enforces
+  the policy the API returns. The update writes the host rules and
+  `net-state.json` before the database, and startup used to trust
+  `net-state.json`, so a policy that was never committed stayed in force. A VM
+  whose saved policy is not the committed one is now contained when the database
+  is read, and rebuilt with the committed policy before its traffic is released.
+  For a policy with host names, `net-state.json` now also records the names. A
+  file from an earlier release does not have them, so on the first start after
+  the upgrade the names of such a policy allow nothing until taritd has resolved
+  them again, right after it starts.
+
 ### Changed
 
 - Restarting taritd no longer interrupts the network of running VMs. taritd

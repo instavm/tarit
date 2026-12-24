@@ -29,6 +29,7 @@ pub(super) struct Identity {
     pub live_vm_ids: HashSet<Uuid>,
     pub tap_owners: HashMap<Uuid, (u32, u32)>,
     pub stored_exits: HashMap<Uuid, String>,
+    pub committed_egress: HashMap<Uuid, CommittedEgress>,
 }
 
 /// The whole check reads local state and normally takes well under a second.
@@ -45,8 +46,8 @@ const CHAINS: [&str; 3] = [NFT_CHAIN, NFT_FWD_CHAIN, NFT_INPUT_CHAIN];
 /// A saved allocation and its policy.
 pub(super) type Candidate = (NetAlloc, EgressPolicy);
 
-/// Allocations the state file assigns to a VM that may still be live. Only
-/// these can be verified. Reads nothing but the state file.
+/// Allocations the state file assigns to a VM that may still be live, with
+/// the committed policy once that is known. Only these can be verified. Reads nothing but the state file.
 pub(super) fn candidates(expected: &Expected, deadline: Instant) -> Vec<Candidate> {
     let expected = expected.clone();
     before(deadline, move || saved_candidates(&expected)).unwrap_or_else(|error| {
@@ -77,12 +78,19 @@ fn before<T: Send + 'static>(
 
 fn saved_candidates(expected: &Expected) -> Result<Vec<Candidate>, OrchError> {
     let no_vms = HashSet::new();
+    let deny_all = CommittedEgress::default();
     let live = expected.identity.as_ref().map(|id| &id.live_vm_ids);
     load_state(&expected.state_path, live.unwrap_or(&no_vms))?
         .into_iter()
         .filter(|entry| !entry.quarantined && !entry.cleanup_pending)
         .filter(|entry| live.is_none_or(|live| live.contains(&entry.vm_id)))
         .filter_map(|entry| Some((entry.slot, entry.vm_id, entry.egress?)))
+        .filter(|(_, vm_id, policy)| {
+            expected.identity.as_ref().is_none_or(|id| {
+                let committed = id.committed_egress.get(vm_id);
+                committed.unwrap_or(&deny_all).is_saved_as(policy)
+            })
+        })
         .map(|(slot, vm_id, policy)| Ok((NetAlloc::for_slot(vm_id, slot)?, policy)))
         .collect()
 }
@@ -487,6 +495,7 @@ mod tests {
         owners: HashMap<Uuid, (u32, u32)>,
         exits: BTreeMap<String, std::net::Ipv4Addr>,
         stored_exits: HashMap<Uuid, String>,
+        committed_egress: HashMap<Uuid, CommittedEgress>,
     }
 
     const COMMAND: &str = r#"#!/bin/sh
@@ -542,6 +551,7 @@ esac
                 owners: HashMap::from([(vms[0].vm_id, (200, 200)), (vms[1].vm_id, (201, 201))]),
                 exits: BTreeMap::new(),
                 stored_exits: HashMap::new(),
+                committed_egress: vms.iter().map(|vm| (vm.vm_id, Self::committed())).collect(),
                 vms,
             };
             host.write_state(NET_STATE_VERSION, "");
@@ -576,6 +586,14 @@ esac
                 allowlist: vec!["198.51.100.10:443".into(), "192.0.2.0/24".into()],
                 allow_existing: true,
                 exit: None,
+                declared: None,
+            }
+        }
+
+        fn committed() -> CommittedEgress {
+            CommittedEgress {
+                allowlist: Self::policy().allowlist,
+                allow_existing: Self::policy().allow_existing,
             }
         }
 
@@ -680,6 +698,7 @@ esac
                     live_vm_ids: self.vms.iter().map(|vm| vm.vm_id).collect(),
                     tap_owners: self.owners.clone(),
                     stored_exits: self.stored_exits.clone(),
+                    committed_egress: self.committed_egress.clone(),
                 }),
             }
         }
@@ -741,6 +760,7 @@ esac
             &[],
             &BTreeMap::new(),
             &HashMap::new(),
+            &host.committed_egress,
         )
         .unwrap();
         assert_eq!(provisioner.all_allocations().unwrap(), host.vms);
@@ -1011,6 +1031,7 @@ esac
             &[],
             &BTreeMap::new(),
             &HashMap::new(),
+            &host.committed_egress,
         );
         assert!(recovery.is_err_and(|error| error.to_string().contains("conntrack")));
         assert!(!host.log().contains("ip link set"), "{}", host.log());
@@ -1082,6 +1103,30 @@ esac
             .unwrap_err();
         assert!(format!("{error:#}").contains("open store"), "{error:#}");
         assert!(host.lowered("insta0") && host.lowered("insta1"));
+    }
+
+    #[test]
+    fn rules_of_a_policy_that_was_never_committed_are_contained() {
+        // taritd was killed after it wrote insta1's rules and saved state, and
+        // before it committed the update: only allow_existing differs.
+        let mut host = Host::new();
+        host.committed_egress
+            .get_mut(&host.vms[1].vm_id)
+            .unwrap()
+            .allow_existing = false;
+
+        // As soon as the database is read, before anything slow.
+        let mut held = HeldTaps::before_discovery(&host.config()).unwrap();
+        assert_eq!(held.kept.len(), 2);
+        held.keep_committed_egress(&host.committed_egress).unwrap();
+        assert!(host.lowered("insta1") && !host.lowered("insta0"));
+        held.release();
+
+        // Recovery checks for itself, without inspecting that TAP's rules.
+        assert_eq!(host.verified(), ["insta0"]);
+        // A VM without a stored policy is denied everything.
+        host.committed_egress.remove(&host.vms[0].vm_id);
+        assert!(host.verified().is_empty());
     }
 
     #[test]

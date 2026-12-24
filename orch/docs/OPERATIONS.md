@@ -400,6 +400,15 @@ egress rules in one nft transaction, verify the effective stateful-return,
 allow, and final default-deny ordering, durably persist, and only then release.
 Updates are serialized across the host-owned nft/state transaction.
 
+An egress update reaches the host rules and the saved network state before it is
+committed to the database. The database decides after a restart: once it is
+open, startup contains each live VM whose saved allowlist, host names or
+`allow_existing` are not the committed ones, and recovery programs the committed
+policy before that VM's traffic is released. VMs whose saved policy matches are
+not touched. Host names in a policy installed this way allow nothing until they
+are resolved again, which starts as soon as `taritd` serves. If a committed
+policy cannot be read or is invalid, startup fails with every TAP contained.
+
 A containment or reconciliation failure cleans partial policy and keeps every
 TAP down or quarantined. If quarantine installation fails, `taritd` also
 best-effort lowers/deletes every strict Tarit TAP and disables IPv4 and IPv6

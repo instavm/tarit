@@ -977,6 +977,9 @@ pub struct VmSpawnConfig {
     pub read_only: bool,
     /// Desired host-enforced egress policy, installed before a cold boot
     /// starts and, for a restore, only after identity repair succeeds.
+    /// The stored egress policy, which may name hosts, and the addresses it
+    /// stands for.
+    pub egress_declared: Vec<String>,
     pub egress_allowlist: Vec<String>,
     pub egress_allow_existing: bool,
     pub data_volumes: Vec<VmDataVolumeConfig>,
@@ -1024,6 +1027,7 @@ impl VmSpawnConfig {
             rootfs_path,
             cmdline,
             read_only: config.rootfs_read_only,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
@@ -1049,6 +1053,7 @@ impl VmSpawnConfig {
             rootfs_path,
             cmdline: DEFAULT_CMDLINE.to_string(),
             read_only: config.rootfs_read_only,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
@@ -3865,8 +3870,15 @@ impl VmmSupervisor {
     #[cfg(test)]
     pub fn new(config: Config) -> Self {
         let scheduler = Arc::new(Scheduler::new(config.clone()));
-        Self::new_with_live_vms(config, std::iter::empty(), &[], scheduler, &HashMap::new())
-            .expect("test supervisor networking setup must succeed")
+        Self::new_with_live_vms(
+            config,
+            std::iter::empty(),
+            &[],
+            scheduler,
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("test supervisor networking setup must succeed")
     }
 
     pub fn new_with_live_vms(
@@ -3875,6 +3887,7 @@ impl VmmSupervisor {
         preflight_taps: &[String],
         scheduler: Arc<Scheduler>,
         stored_exits: &HashMap<Uuid, String>,
+        committed_egress: &HashMap<Uuid, crate::net::CommittedEgress>,
     ) -> Result<Self, OrchError> {
         std::fs::create_dir_all(&config.socket_dir)
             .map_err(|error| OrchError::Internal(format!("create runtime directory: {error}")))?;
@@ -3929,6 +3942,7 @@ impl VmmSupervisor {
                 &config.deny_egress_cidrs,
                 &config.egress_exits,
                 stored_exits,
+                committed_egress,
             )?;
             tracing::info!(uplink = provisioner.uplink(), "per-VM networking enabled");
             Some(provisioner)
@@ -4195,6 +4209,7 @@ impl VmmSupervisor {
             rootfs_path: record.rootfs_path.as_ref().map(PathBuf::from),
             cmdline: record.cmdline.clone(),
             read_only: record.rootfs_read_only,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
@@ -6565,6 +6580,7 @@ impl VmmSupervisor {
                     self.jail_identity(id).map_err(|error| {
                         self.cleanup_boot_failure_without_process(id, &ticket.control, error)
                     })?,
+                    &vm_config.egress_declared,
                     &vm_config.egress_allowlist,
                     vm_config.egress_allow_existing,
                 ) {
@@ -6799,7 +6815,7 @@ impl VmmSupervisor {
                 };
                 // The guest runs before its repair is acknowledged, so it
                 // starts with no egress, as a fork child does.
-                match provisioner.provision_with_owner_and_policy(id, owner, &[], false) {
+                match provisioner.provision_with_owner_and_policy(id, owner, &[], &[], false) {
                     Ok(allocation) => Some(allocation),
                     Err(error) => {
                         drop(seeding.take());
@@ -6913,7 +6929,12 @@ impl VmmSupervisor {
             self.net.as_ref(),
             booted.vm.net.as_ref(),
         ) {
-            if let Err(error) = provisioner.apply_egress(allocation, allowlist, allow_existing) {
+            if let Err(error) = provisioner.apply_egress(
+                allocation,
+                &vm_config.egress_declared,
+                allowlist,
+                allow_existing,
+            ) {
                 return Err(self.cleanup_boot_failure(
                     booted.id,
                     &booted.control,
@@ -9358,6 +9379,7 @@ impl VmmSupervisor {
     pub fn update_egress(
         &self,
         id: Uuid,
+        declared: &[String],
         allowlist: Vec<String>,
         allow_existing: bool,
     ) -> Result<usize, OrchError> {
@@ -9382,7 +9404,7 @@ impl VmmSupervisor {
                 "VM has no orchestrator-provisioned network to enforce egress on".into(),
             ));
         };
-        provisioner.apply_egress(&alloc, &allowlist, allow_existing)
+        provisioner.apply_egress(&alloc, declared, &allowlist, allow_existing)
     }
 
     /// `still_authorised` runs after the live runtime is looked up and again
@@ -11654,6 +11676,7 @@ mod tests {
             rootfs_path,
             cmdline: DEFAULT_CMDLINE.to_string(),
             read_only,
+            egress_declared: Vec::new(),
             egress_allowlist: Vec::new(),
             egress_allow_existing: false,
             data_volumes: Vec::new(),
