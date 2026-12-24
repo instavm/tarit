@@ -1094,8 +1094,25 @@ mod tests {
             };
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
+                // The request to attach, then the OPEN frame. Both are read whole:
+                // closing a socket that still holds unread bytes resets it, and
+                // the client writes each of them in more than one piece.
+                let mut read = |header: usize| {
+                    let mut bytes = vec![0; header];
+                    stream.read_exact(&mut bytes).ok()?;
+                    let length = u32::from_be_bytes(bytes[header - 4..].try_into().unwrap());
+                    bytes.resize(length as usize, 0);
+                    stream.read_exact(&mut bytes).ok().map(|()| bytes)
+                };
+                let request = read(4).unwrap_or_default();
+                if !matches!(
+                    serde_json::from_slice(&request),
+                    Ok(tarit_proto::ApiRequest::AttachAgent)
+                ) {
+                    continue; // The end of the test stops the VM.
+                }
+                read(5).unwrap();
                 let nth = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = stream.read(&mut [0; 4096]).unwrap();
                 if nth < refusals {
                     let refusal = SessionError::encode(ERRNO_VM_NOT_RUNNING, "state Paused");
                     frame(&mut stream, FRAME_ERROR, &refusal);
