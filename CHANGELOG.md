@@ -82,7 +82,8 @@ versions may contain breaking changes.
   pool class's memory image, instead of getting copies of their own that taritd
   also waited for the disk to store. Pooled VMs in jails start sooner and need
   little disk of their own. Guests still share no memory: a jailed VMM reads
-  the image of its pool class into its own. See
+  the image of its pool class into its own, so an idle VM of a jailed pool uses
+  more memory than before. See
   [orch/docs/ISOLATION.md](orch/docs/ISOLATION.md).
 - Guests boot an ext4 root with `rootflags=noinit_itable`, and a golden VM sets
   its resolver and runs `sync` before its snapshot. Idle clones then write almost

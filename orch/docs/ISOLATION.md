@@ -81,10 +81,13 @@ it opened for that VM. Unjailed development VMs use the configured host
   copy belongs to taritd's user with mode 0444, so a VMM can read it but not
   change it. Guests never share memory through it. The VMM reads a golden's
   image into memory of its own, and any image that it may map as guest memory
-  is a private copy in the jail. As without jails, reads of a shared disk image
-  come from one host page cache, so their timing can tell a guest whether
-  another VM on the host read the same part recently. Unused copies are removed
-  after `TARIT_ARTIFACT_GC_MIN_AGE_SECS`. taritd pre-opens `/dev/kvm` outside the jail and rewrites the
+  is a private copy in the jail. A jailed pool VM therefore holds all the
+  memory its golden had touched from the start, while one without a jail shares
+  the pages it does not write: plan host memory for that. As without jails,
+  reads of a shared disk image come from one host page cache, so their timing
+  can tell a guest whether another VM on the host read the same part recently.
+  Unused copies are removed after `TARIT_ARTIFACT_GC_MIN_AGE_SECS`. taritd
+  pre-opens `/dev/kvm` outside the jail and rewrites the
   control socket, disk, and snapshot paths for the new root. VM processes
   enter the configured cgroup before running guest code.
 
