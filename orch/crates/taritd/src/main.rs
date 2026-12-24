@@ -1726,6 +1726,9 @@ fn spawn_http_server(
     app: axum::Router,
     shutdown_rx: watch::Receiver<Option<&'static str>>,
 ) -> ServerHandle {
+    // Served as a bare `Router`, axum copies every route and its middleware
+    // for each accepted connection, one connection at a time.
+    let app = app.into_make_service();
     tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -2345,6 +2348,75 @@ mod tests {
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
+
+    /// Counts how often the service it wraps is cloned.
+    struct CloneCounter<S>(S, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: Clone> Clone for CloneCounter<S> {
+        fn clone(&self) -> Self {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Self(self.0.clone(), Arc::clone(&self.1))
+        }
+    }
+
+    impl<S: tower::Service<R>, R> tower::Service<R> for CloneCounter<S> {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = S::Future;
+
+        fn poll_ready(
+            &mut self,
+            context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), S::Error>> {
+            self.0.poll_ready(context)
+        }
+
+        fn call(&mut self, request: R) -> S::Future {
+            self.0.call(request)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_does_not_copy_the_routes_it_does_not_use() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const ROUTES: usize = 100;
+        const CONNECTIONS: usize = 5;
+        let clones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = axum::Router::new();
+        for route in 0..ROUTES {
+            app = app.route(&format!("/{route}"), axum::routing::get(|| async { "ok" }));
+        }
+        let counted = Arc::clone(&clones);
+        let app = app.layer(tower::layer::layer_fn(move |service| {
+            CloneCounter(service, Arc::clone(&counted))
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown, shutdown_rx) = watch::channel(None);
+        let server = spawn_http_server(listener, app, shutdown_rx);
+        let get = || async {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(b"GET /7 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        };
+        get().await;
+        let before = clones.load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..CONNECTIONS {
+            get().await;
+        }
+        let copied = clones.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(
+            copied < ROUTES,
+            "{CONNECTIONS} connections cloned {copied} routes"
+        );
+        shutdown.send(Some("test")).unwrap();
+        server.await.unwrap().unwrap();
+    }
 
     #[test]
     fn a_store_batch_answers_each_write_with_its_own_result() {
