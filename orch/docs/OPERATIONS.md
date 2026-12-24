@@ -433,6 +433,12 @@ Requirements:
 
 Every rootfs base is opened immutably and attached through a private per-VM CoW overlay, so guests never share writable filesystem state. `TARIT_ROOTFS_READONLY=true` additionally requests read-only guest mount semantics by rewriting the common `root=/dev/vda rw` fragment to `root=/dev/vda ro`.
 
+For an ext4 root image, `taritd` adds `rootflags=noinit_itable` after
+`root=/dev/vda` when the VM boots, unless the command line already has
+`rootflags=`. The guest kernel would otherwise zero the inode tables that `mkfs`
+left uninitialized, in the overlay of every VM and clone. ext4 initializes a
+table itself when it first uses it.
+
 ## PostgreSQL and RDS
 
 The fleet store creates tables automatically. For AWS RDS, `deploy/provision-rds.sh` provisions an isolated PostgreSQL 16 `db.t4g.micro`, writes credentials to `$HOME/.taritd/cp-rds.env`, downloads the RDS global CA bundle, and sets:

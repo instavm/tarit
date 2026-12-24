@@ -6882,13 +6882,16 @@ impl VmmSupervisor {
             return Err(self.cleanup_boot_failure(id, &ticket.control, &vm, self.shutdown_error()));
         }
 
-        let vmm_config = build_vmm_config(
+        let mut vmm_config = build_vmm_config(
             &runtime.vm_config,
             vm.net.as_ref(),
             &self.config.guest_dns,
             runtime.guest_overlay.clone(),
             &runtime.data_volumes,
         );
+        if let Some(rootfs) = &vm_config.rootfs_path {
+            skip_inode_table_init(&mut vmm_config.kernel.cmdline, rootfs);
+        }
         let client = VmmClient::new(&vm.socket_path);
         if let Err(e) = client.create(vmm_config) {
             return Err(self.cleanup_boot_failure(
@@ -7363,6 +7366,39 @@ impl VmmSupervisor {
         .await
     }
 
+    /// Have a golden write to its disk what every clone would otherwise write
+    /// and flush again after its restore, a whole pool at once: the resolver
+    /// file that the network repair of a clone sets, which an image with its
+    /// own does not get at boot, and what the guest still holds back, such as
+    /// the access times of the files its boot read. The golden is correct
+    /// without either, for example if the image has no `sync`.
+    async fn write_guest_disk(&self, vm: &RunningVm, id: Uuid) {
+        let socket_path = vm.socket_path.clone();
+        let network = vm
+            .net
+            .clone()
+            .filter(|_| !self.config.guest_dns.is_empty())
+            .map(|net| (net, self.config.guest_dns.clone()));
+        let written = tokio::task::spawn_blocking(move || {
+            if let Some((net, dns)) = network {
+                rebind_restored_guest_network(&socket_path, &net, &dns)?;
+            }
+            match VmmClient::new(&socket_path)
+                .with_request_timeout(LIFECYCLE_OP_TIMEOUT)
+                .exec("sync", GOLDEN_PREWARM_TIMEOUT_MS)
+            {
+                Ok((0, ..)) => Ok(()),
+                Ok((code, ..)) => Err(OrchError::Vmm(format!("guest sync exited {code}"))),
+                Err(error) => Err(OrchError::Vmm(format!("guest sync: {error}"))),
+            }
+        })
+        .await
+        .unwrap_or_else(|error| Err(OrchError::Internal(format!("golden disk task: {error}"))));
+        if let Err(error) = written {
+            tracing::info!(%id, %error, "clones of this golden will repeat some disk writes");
+        }
+    }
+
     async fn create_golden_owned(
         self: Arc<Self>,
         id: Uuid,
@@ -7466,6 +7502,7 @@ impl VmmSupervisor {
         if let Some(error) = prewarm_error {
             return Err(self.cleanup_boot_failure(id, &booted.control, &booted.vm, error));
         }
+        self.write_guest_disk(&booted.vm, id).await;
         let _reservation = match self.reserve_snapshot_space(
             id,
             spec.memory_mib,
@@ -11385,6 +11422,55 @@ fn verify_restored_guest_connectivity(_allocation: &NetAlloc) -> Result<(), Orch
     ))
 }
 
+/// Keep the guest from zeroing the inode tables that mkfs left for later.
+///
+/// ext4 does that from a kernel thread after a mount. A root disk is a private
+/// overlay on an image that never changes, so every VM would do it again, and
+/// so would every clone and fork of a VM that was captured before it finished:
+/// 10 MiB in 2600 writes for an image of 768 MiB, and a flush that holds up
+/// the host's own writes. Nothing needs it: ext4 initializes the tables that
+/// it starts to use by itself.
+fn skip_inode_table_init(cmdline: &mut String, rootfs: &Path) {
+    const ROOT: &str = "root=/dev/vda";
+    let kernel_end = cmdline.find(" -- ").unwrap_or(cmdline.len());
+    let kernel_args = &cmdline[..kernel_end];
+    if kernel_args.contains("rootflags=") || !ext4_defers_inode_tables(rootfs) {
+        return;
+    }
+    let root_end = kernel_args.match_indices(ROOT).find_map(|(start, _)| {
+        let end = start + ROOT.len();
+        let separate = |c: Option<char>| c.is_none_or(char::is_whitespace);
+        (separate(kernel_args[..start].chars().next_back())
+            && separate(kernel_args[end..].chars().next()))
+        .then_some(end)
+    });
+    if let Some(end) = root_end {
+        cmdline.insert_str(end, " rootflags=noinit_itable");
+    }
+}
+
+/// Whether a disk holds an ext4 file system of the kind whose inode tables
+/// can be left uninitialized, which is what its group checksums are for.
+fn ext4_defers_inode_tables(disk: &Path) -> bool {
+    const SUPERBLOCK: u64 = 1024;
+    const GDT_CSUM: u32 = 0x10;
+    const METADATA_CSUM: u32 = 0x400;
+    let mut superblock = [0u8; 0x68];
+    if !std::fs::File::open(disk)
+        .and_then(|file| file.read_exact_at(&mut superblock, SUPERBLOCK))
+        .is_ok_and(|()| superblock[0x38..0x3a] == [0x53, 0xef])
+    {
+        return false;
+    }
+    let features = u32::from_le_bytes([
+        superblock[0x64],
+        superblock[0x65],
+        superblock[0x66],
+        superblock[0x67],
+    ]);
+    features & (GDT_CSUM | METADATA_CSUM) != 0
+}
+
 fn build_vmm_config(
     cfg: &VmSpawnConfig,
     net: Option<&NetAlloc>,
@@ -13398,6 +13484,62 @@ mod tests {
             &[],
         );
         assert!(rw_config.kernel.cmdline.contains("root=/dev/vda rw"));
+    }
+
+    #[test]
+    fn a_root_disk_is_mounted_without_inode_table_initialization_only_if_it_has_any() {
+        let dir = std::env::temp_dir().join(format!("tarit-itable-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = |name: &str, magic: u16, ro_compat: u32| {
+            let mut bytes = vec![0u8; 4096];
+            bytes[1024 + 0x38..1024 + 0x3a].copy_from_slice(&magic.to_le_bytes());
+            bytes[1024 + 0x64..1024 + 0x68].copy_from_slice(&ro_compat.to_le_bytes());
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let boot = |cmdline: &str, disk: &Path| {
+            let mut cmdline = cmdline.to_string();
+            skip_inode_table_init(&mut cmdline, disk);
+            cmdline
+        };
+        let ext4 = disk("ext4", 0xef53, 0x400);
+        let flags = "root=/dev/vda rootflags=noinit_itable";
+
+        let default = boot(DEFAULT_CMDLINE, &ext4);
+        assert_eq!(default, DEFAULT_CMDLINE.replace("root=/dev/vda", flags));
+        assert_eq!(
+            boot("ro root=/dev/vda", &disk("gdt", 0xef53, 0x10)),
+            format!("ro {flags}")
+        );
+        // Arguments of the guest's init are not kernel options.
+        assert_eq!(
+            boot("root=/dev/vda ro -- root=/dev/vda", &ext4),
+            format!("{flags} ro -- root=/dev/vda")
+        );
+        for unchanged in [
+            "console=ttyS0 panic=1",
+            "root=/dev/vda1 rw",
+            "root=/dev/vdab",
+            "xroot=/dev/vda",
+            "root=/dev/vda rootflags=noatime rw",
+            "console=ttyS0 -- root=/dev/vda",
+            "",
+        ] {
+            assert_eq!(boot(unchanged, &ext4), unchanged);
+        }
+        // Another file system would refuse the option and not mount at all.
+        let short = dir.join("short");
+        std::fs::write(&short, b"x").unwrap();
+        for other in [
+            disk("ext2", 0xef53, 0x1),
+            disk("xfs", 0, 0x400),
+            short,
+            dir.join("missing"),
+        ] {
+            assert_eq!(boot(DEFAULT_CMDLINE, &other), DEFAULT_CMDLINE);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

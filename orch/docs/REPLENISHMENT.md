@@ -16,6 +16,10 @@ golden can still require a cold boot.
 - Each class has a hard floor, low watermark, target and high watermark.
   Refill starts below the low watermark and aims for the target. The default
   class targets eight VMs. [Warm-pool settings](CONFIGURATION.md#warm-pool)
+- Before its snapshot, a golden VM sets the resolver file from `TARIT_GUEST_DNS`
+  and runs `sync`. Its clones then have nothing left to write to their overlays
+  after they are restored. If the image has no `sync`, each clone writes it
+  itself a few seconds later.
 - `TARIT_REFILL_CGROUP` and `TARIT_REFILL_CPU_WEIGHT` can place refill VMMs
   in a lower-weight CPU cgroup. The default weight is 10 when configured.
 
