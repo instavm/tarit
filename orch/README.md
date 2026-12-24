@@ -138,6 +138,13 @@ budget has its own half-sized concurrency cap. Total admitted handlers are thus
 bounded by the global authenticated cap plus the unauthenticated cap. A global
 cap of one cannot reserve simultaneous capacity for another tenant.
 
+A node also holds at most 4,096 dynamic request budgets for tenants acting
+through service keys. A new delegated tenant gets HTTP 429 with `Retry-After: 1`
+when the table is full; existing tenants retain their budgets. A sweep at most
+once per second reclaims entries unused for a full second with no active
+request. Configured tenants (including their service-key traffic) and invalid
+credentials use separate, preallocated budgets and do not consume these slots.
+
 During an exec, `GET /v1/vms/{id}/status` reads the current uptime and vCPU
 health directly from the VMM. If it observes a guest shutdown, it takes the
 operation gate and confirms the shutdown on the same runtime before recording it.
