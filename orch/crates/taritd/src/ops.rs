@@ -4819,7 +4819,11 @@ async fn snapshot_local_locked(
         .runtime_layout
         .as_ref()
         .and_then(|layout| layout.overlay_path.as_ref())
-        .map(PathBuf::from);
+        .map(|path| {
+            state
+                .supervisor
+                .live_overlay_path(id, std::path::Path::new(path))
+        });
     let memory_mib = vm.memory_mib;
     let queued = std::time::Instant::now();
     let permit = state.supervisor.snapshot_permit().await?;

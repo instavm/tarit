@@ -4248,6 +4248,44 @@ impl VmmSupervisor {
         .to_string()
     }
 
+    /// Where a VM restored from `snapshot_path` keeps its private disk.
+    ///
+    /// A pool clone has a new id, so it takes the ordinary name: its record is
+    /// written when a create claims it, by code that does not know which
+    /// snapshot it came from. A VM restored under an id it already had gets a
+    /// name of its own per snapshot.
+    fn restored_overlay_path(
+        &self,
+        purpose: SpawnPurpose,
+        id: Uuid,
+        snapshot_path: &Path,
+    ) -> String {
+        match purpose {
+            SpawnPurpose::Refill => self.overlay_path_for(id),
+            SpawnPurpose::Live => self.restore_overlay_path_for_snapshot(id, snapshot_path),
+        }
+    }
+
+    /// The private disk VM `id` runs on, given the path in its record. Pool
+    /// clones of older versions of taritd have the ordinary name recorded but
+    /// keep their disk under a per-snapshot one.
+    pub(crate) fn live_overlay_path(&self, id: Uuid, recorded: &Path) -> PathBuf {
+        if recorded.exists() {
+            return recorded.to_path_buf();
+        }
+        let mut restored = recorded
+            .parent()
+            .and_then(|directory| std::fs::read_dir(directory).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| self.is_valid_restore_overlay_path(id, path));
+        match (restored.next(), restored.next()) {
+            (Some(path), None) => path,
+            _ => recorded.to_path_buf(),
+        }
+    }
+
     fn overlay_path_for_config(&self, id: Uuid, cfg: &VmSpawnConfig) -> Option<String> {
         cfg.rootfs_path.is_some().then(|| self.overlay_path_for(id))
     }
@@ -4434,16 +4472,19 @@ impl VmmSupervisor {
         &self,
         id: Uuid,
         vm_config: &VmSpawnConfig,
-        snapshot_path: Option<&Path>,
+        restore: Option<(&Path, SpawnPurpose)>,
     ) -> Result<PreparedRuntime, OrchError> {
+        let snapshot_path = restore.map(|(snapshot, _)| snapshot);
+        let overlay_path = restore.map_or_else(
+            || self.overlay_path_for(id),
+            |(snapshot, purpose)| self.restored_overlay_path(purpose, id, snapshot),
+        );
         let data_volumes = self.prepare_data_volumes(&vm_config.data_volumes)?;
         let Some(jails) = &self.jails else {
-            let host_overlay = vm_config.rootfs_path.as_ref().map(|_| {
-                snapshot_path.map_or_else(
-                    || PathBuf::from(self.overlay_path_for(id)),
-                    |snapshot| PathBuf::from(self.restore_overlay_path_for_snapshot(id, snapshot)),
-                )
-            });
+            let host_overlay = vm_config
+                .rootfs_path
+                .as_ref()
+                .map(|_| PathBuf::from(&overlay_path));
             return Ok(PreparedRuntime {
                 host_socket: self.socket_path_for(id),
                 socket_argument: self.socket_path_for(id),
@@ -4511,16 +4552,13 @@ impl VmmSupervisor {
                     let _ = jails.release(id);
                     return Err(error);
                 }
-                let overlay_path = if let Some(snapshot_path) = snapshot_path {
+                let overlay_path = if snapshot_path.is_some() {
                     // VMM-created scratch paths are returned to taritd for an
                     // inode-identity ownership handoff. Keep every jailed VMM
                     // path absolute so host_path_for_vmm maps it back beneath
                     // this VM's jail root; a relative `assets/...` path would
                     // incorrectly resolve against taritd's working directory.
-                    jail_guest_path(
-                        &lease.root,
-                        Path::new(&self.restore_overlay_path_for_snapshot(id, snapshot_path)),
-                    )?
+                    jail_guest_path(&lease.root, Path::new(&overlay_path))?
                 } else {
                     JAIL_OVERLAY_PATH.to_string()
                 };
@@ -4949,7 +4987,10 @@ impl VmmSupervisor {
                 .map(|jail| Path::new(jail).join(JAIL_ROOTFS_PATH.trim_start_matches('/')))
                 .unwrap_or_else(|| PathBuf::from(rootfs))
         });
-        let overlay = layout.overlay_path.as_deref().map(PathBuf::from);
+        let overlay = layout
+            .overlay_path
+            .as_deref()
+            .map(|path| self.live_overlay_path(record.id, Path::new(path)));
         // The surviving VMM holds the writer lock. Reopening an attachment
         // would conflict with that lock even when the backing is healthy.
         let metadata = volumes.iter().filter_map(|volume| {
@@ -6880,7 +6921,8 @@ impl VmmSupervisor {
         let id = ticket.id;
         debug_assert_eq!(ticket.shape, shape);
         debug_assert_eq!(vm_config.resource_shape(), shape);
-        let runtime = match self.prepare_runtime(id, vm_config, Some(Path::new(snapshot_path))) {
+        let restore = (Path::new(snapshot_path), ticket.purpose);
+        let runtime = match self.prepare_runtime(id, vm_config, Some(restore)) {
             Ok(runtime) => runtime,
             Err(error) => {
                 return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
@@ -13383,6 +13425,117 @@ mod tests {
                 "jails/tarit-{id}/elsewhere/restored-rootfs-{id}-0123456789abcdef.cow"
             ))
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A supervisor over a fresh directory, jailed or not.
+    fn supervisor_with_overlays(name: &str, jailed: bool) -> (PathBuf, VmmSupervisor) {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/{name}-{}", Uuid::new_v4()));
+        let mut config = supervisor_config(&root);
+        config.disk_pressure.artifact_min_age_secs = 0;
+        config.vm_jail = jailed.then(|| crate::config::VmJailConfig {
+            base_dir: root.join("jails"),
+            uid_base: 20_000,
+            gid_base: 30_000,
+            id_count: 4,
+            profile: crate::config::SUPPORTED_VM_JAIL_PROFILE.into(),
+            seccomp: true,
+            pid_namespace: false,
+            network_namespace: false,
+        });
+        (root, VmmSupervisor::new(config))
+    }
+
+    #[test]
+    fn a_pool_clone_keeps_its_disk_where_its_record_says() {
+        for jailed in [false, true] {
+            let (root, supervisor) = supervisor_with_overlays("clone-disk", jailed);
+            let id = Uuid::new_v4();
+            let cfg = spawn_config(false, Some(PathBuf::from("/rootfs.ext4")));
+            let snapshot = Path::new("/snapshots/golden.ram");
+            // What a create that claims the clone records, and what a restart
+            // expects of that record.
+            let recorded = supervisor.runtime_layout_for_config(id, &cfg);
+            assert_eq!(
+                Some(supervisor.restored_overlay_path(SpawnPurpose::Refill, id, snapshot)),
+                recorded.overlay_path
+            );
+            let restored = supervisor.runtime_layout_for_snapshot_restore(id, &cfg, snapshot);
+            assert_eq!(
+                Some(supervisor.restored_overlay_path(SpawnPurpose::Live, id, snapshot)),
+                restored.overlay_path
+            );
+            if !jailed {
+                for (purpose, layout) in [
+                    (SpawnPurpose::Refill, recorded),
+                    (SpawnPurpose::Live, restored),
+                ] {
+                    let runtime = supervisor
+                        .prepare_runtime(id, &cfg, Some((snapshot, purpose)))
+                        .unwrap();
+                    assert_eq!(runtime.guest_overlay, layout.overlay_path);
+                }
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_disk_an_older_taritd_named_after_its_snapshot_is_still_found() {
+        let (root, supervisor) = supervisor_with_overlays("older-clone-disk", false);
+        let (id, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let recorded = PathBuf::from(supervisor.overlay_path_for(id));
+        let restored = |id, snapshot: &str| {
+            PathBuf::from(supervisor.restore_overlay_path_for_snapshot(id, Path::new(snapshot)))
+        };
+        std::fs::write(restored(other, "golden"), b"another VM's").unwrap();
+        assert_eq!(supervisor.live_overlay_path(id, &recorded), recorded);
+        std::fs::write(restored(id, "golden"), b"its own").unwrap();
+        assert_eq!(
+            supervisor.live_overlay_path(id, &recorded),
+            restored(id, "golden")
+        );
+        // Two candidates: never guess which disk belongs in a snapshot.
+        std::fs::write(restored(id, "newer"), b"ambiguous").unwrap();
+        assert_eq!(supervisor.live_overlay_path(id, &recorded), recorded);
+        std::fs::write(&recorded, b"as recorded").unwrap();
+        assert_eq!(supervisor.live_overlay_path(id, &recorded), recorded);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_sweep_removes_a_dead_restored_vms_disk_and_keeps_a_live_ones() {
+        let (root, supervisor) = supervisor_with_overlays("restored-disk-gc", false);
+        let (dead, live, recorded) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let disk = |id| {
+            let path = PathBuf::from(
+                supervisor.restore_overlay_path_for_snapshot(id, Path::new("golden")),
+            );
+            std::fs::write(&path, b"upper").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+        let paths = [disk(dead), disk(live), disk(recorded)];
+        // One is protected by this process's registry, one by its record.
+        supervisor.register_artifact_owner(live).unwrap();
+        let references = || ArtifactReferences {
+            active_vm_ids: HashSet::from([recorded]),
+            ..ArtifactReferences::default()
+        };
+        let report = supervisor.sweep_owned_artifacts(references()).unwrap();
+        assert_eq!(report.removed_files, 1);
+        assert_eq!(
+            paths.each_ref().map(|path| path.exists()),
+            [false, true, true]
+        );
+        supervisor.release_artifact_owner(live).unwrap();
+        supervisor.sweep_owned_artifacts(references()).unwrap();
+        assert_eq!(
+            paths.each_ref().map(|path| path.exists()),
+            [false, false, true]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
