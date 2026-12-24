@@ -2006,28 +2006,46 @@ impl Store {
         owner_key: &str,
         vm_id: Uuid,
     ) -> Result<Option<EgressPolicyRecord>, StoreError> {
+        Ok(self
+            .read_egress_policy(owner_key, vm_id)?
+            .map(|(policy, _)| policy))
+    }
+
+    /// [`Self::get_egress_policy`], with what is wrong with the stored row if
+    /// it is damaged. A damaged policy reads as deny all, and the next update
+    /// replaces it.
+    pub fn read_egress_policy(
+        &self,
+        owner_key: &str,
+        vm_id: Uuid,
+    ) -> Result<Option<(EgressPolicyRecord, Option<String>)>, StoreError> {
         self.conn
             .query_row(
                 "SELECT vm_id, owner_key, revision, allowlist_json, allow_existing,
                         created_at, updated_at
                  FROM vm_egress_policies WHERE vm_id = ?1 AND owner_key = ?2",
                 params![vm_id.to_string(), owner_key],
-                row_to_egress_policy,
+                row_to_egress_policy_or_deny_all,
             )
             .optional()
             .map_err(StoreError::from)
     }
 
-    /// Every stored egress policy, of every tenant.
+    /// Every stored egress policy, of every tenant. A row that does not name
+    /// its VM and tenant is left out, so that it cannot hide the others.
     pub fn list_egress_policies(&self) -> Result<Vec<EgressPolicyRecord>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT vm_id, owner_key, revision, allowlist_json, allow_existing,
                     created_at, updated_at
              FROM vm_egress_policies",
         )?;
-        let rows = statement.query_map([], row_to_egress_policy)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StoreError::from)
+        let rows = statement.query_map([], |row| Ok(row_to_egress_policy_or_deny_all(row).ok()))?;
+        Ok(rows
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .map(|(policy, _)| policy)
+            .collect())
     }
 
     /// Insert or replace a tenant's secret. The version starts at 1 and goes
@@ -2399,9 +2417,21 @@ impl Store {
                         created_at, updated_at
                  FROM vm_egress_policies WHERE vm_id = ?1 AND owner_key = ?2",
                 params![vm_id.to_string(), owner_key],
-                row_to_egress_policy,
+                row_to_egress_policy_or_deny_all,
             )
             .optional()?;
+        let current = match current {
+            Some((policy, Some(_damage))) => {
+                // Nothing in the row can be relied on, the revision that the
+                // update below compares included.
+                tx.execute(
+                    "DELETE FROM vm_egress_policies WHERE vm_id = ?1 AND owner_key = ?2",
+                    params![vm_id.to_string(), owner_key],
+                )?;
+                Some(policy)
+            }
+            current => current.map(|(policy, _)| policy),
+        };
         let current_revision = current.as_ref().map_or(1, |policy| policy.revision);
         if current_revision != expected_revision {
             return Err(StoreError::Conflict(format!(
@@ -5314,6 +5344,43 @@ fn row_to_egress_policy(row: &rusqlite::Row<'_>) -> Result<EgressPolicyRecord, r
         created_at: parse_ts(&created_at)?,
         updated_at: parse_ts(&updated_at)?,
     })
+}
+
+/// The revision of a policy whose own is unreadable: one no client can hold
+/// from before, so that an update made for an older policy is still refused.
+const UNREADABLE_EGRESS_REVISION: u64 = 1 << 32;
+
+/// A damaged row denies everything, under its own revision if that is still
+/// readable, so that it can be shown and replaced. Also returns the damage.
+fn row_to_egress_policy_or_deny_all(
+    row: &rusqlite::Row<'_>,
+) -> Result<(EgressPolicyRecord, Option<String>), rusqlite::Error> {
+    let damage = match row_to_egress_policy(row) {
+        Ok(policy) => return Ok((policy, None)),
+        Err(error) => error,
+    };
+    let vm_id: String = row.get(0)?;
+    let epoch = parse_ts("1970-01-01T00:00:00Z")?;
+    let time = |column| {
+        row.get::<_, String>(column)
+            .and_then(|text| parse_ts(&text))
+            .unwrap_or(epoch)
+    };
+    let policy = EgressPolicyRecord {
+        vm_id: parse_uuid_col(&vm_id, 0)?,
+        owner_key: row.get(1)?,
+        revision: row
+            .get::<_, i64>(2)
+            .ok()
+            .and_then(|revision| u64::try_from(revision).ok())
+            .filter(|revision| *revision > 0)
+            .unwrap_or(UNREADABLE_EGRESS_REVISION),
+        allowlist: Vec::new(),
+        allow_existing: false,
+        created_at: time(5),
+        updated_at: time(6),
+    };
+    Ok((policy, Some(damage.to_string())))
 }
 
 fn row_to_artifact(row: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Error> {
@@ -9465,6 +9532,81 @@ mod tests {
             .unwrap();
         assert_eq!(first, ("PEM-A".to_owned(), key(1)));
         assert_eq!(second, first);
+    }
+
+    #[test]
+    fn a_damaged_egress_policy_reads_as_deny_all_and_can_be_replaced() {
+        let rules = vec!["1.1.1.1".to_string()];
+        for (column, value, revision) in [
+            ("allowlist_json", "'not json'", 2),
+            ("allowlist_json", "'{}'", 2),
+            ("allowlist_json", "x'ff'", 2),
+            ("allow_existing", "'maybe'", 2),
+            ("updated_at", "'never'", 2),
+            ("revision", "'two'", UNREADABLE_EGRESS_REVISION),
+        ] {
+            let store = Store::open(":memory:").unwrap();
+            let [damaged, intact] = [Uuid::new_v4(), Uuid::new_v4()];
+            for id in [damaged, intact] {
+                store
+                    .update_egress_policy("tenant-a", id, 1, &rules, true, Timestamp::now())
+                    .unwrap();
+            }
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE vm_egress_policies SET {column} = {value} WHERE vm_id = ?1"),
+                    params![damaged.to_string()],
+                )
+                .unwrap();
+            let (read, damage) = store
+                .read_egress_policy("tenant-a", damaged)
+                .unwrap()
+                .unwrap();
+            assert!(damage.is_some(), "{column}");
+            assert!(read.allowlist.is_empty() && !read.allow_existing);
+            assert_eq!(read.revision, revision, "{column}");
+            // One damaged row does not hide the others, even if it does not
+            // say whose it is.
+            store
+                .conn
+                .execute(
+                    "INSERT INTO vm_egress_policies
+                     SELECT ?1, x'ff', revision, allowlist_json, allow_existing, created_at,
+                            updated_at
+                     FROM vm_egress_policies WHERE vm_id = ?2",
+                    params![Uuid::new_v4().to_string(), intact.to_string()],
+                )
+                .unwrap();
+            assert_eq!(store.list_egress_policies().unwrap().len(), 2);
+            let (_, damage) = store
+                .read_egress_policy("tenant-a", intact)
+                .unwrap()
+                .unwrap();
+            assert_eq!(damage, None);
+
+            // Replaced like any other, by its owner and at its revision.
+            for (owner, expected) in [("tenant-a", revision + 1), ("tenant-b", revision)] {
+                assert!(store
+                    .update_egress_policy(owner, damaged, expected, &rules, true, Timestamp::now())
+                    .is_err());
+            }
+            let set = store
+                .update_egress_policy(
+                    "tenant-a",
+                    damaged,
+                    revision,
+                    &rules,
+                    true,
+                    Timestamp::now(),
+                )
+                .unwrap();
+            assert_eq!(set.revision, revision + 1);
+            assert_eq!(
+                store.read_egress_policy("tenant-a", damaged).unwrap(),
+                Some((set, None))
+            );
+        }
     }
 
     #[test]

@@ -1149,7 +1149,7 @@ async fn handle(
             let allowlist = store
                 .get_egress_policy(&owner, context.vm_id)
                 .map_err(|_| ())?
-                .map(|policy| policy.allowlist)
+                .map(|policy| crate::net::CommittedEgress::enforceable(&policy).allowlist)
                 .unwrap_or_default();
             Ok((secret, bound, allowlist))
         });

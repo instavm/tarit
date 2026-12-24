@@ -2437,6 +2437,7 @@ mod tests {
                 &[],
                 Arc::clone(&scheduler),
                 &std::collections::HashMap::new(),
+                &std::collections::HashMap::new(),
             )
             .unwrap(),
         );

@@ -1,6 +1,6 @@
 //! The provisioner against `fake_host.sh`, a stateful stand-in for the host's
 //! networking tools.
-use super::tests::RECOVERY_TEST_LOCK;
+use super::tests::{saved_as_committed, RECOVERY_TEST_LOCK};
 use super::*;
 use std::sync::MutexGuard;
 
@@ -79,11 +79,25 @@ impl FakeHost {
     }
 
     /// A provisioner that recovers what is on disk, as a restarted taritd does.
+    /// The database has the policies that are on disk.
     fn restart(&self, live: &[Uuid]) -> Result<NetProvisioner, OrchError> {
-        NetProvisioner::new(
+        self.restart_with(live, &saved_as_committed(&self.state_path()))
+    }
+
+    fn restart_with(
+        &self,
+        live: &[Uuid],
+        committed_egress: &HashMap<Uuid, CommittedEgress>,
+    ) -> Result<NetProvisioner, OrchError> {
+        NetProvisioner::new_with_tap_owners(
             self.state_path(),
             live.iter().copied(),
             VmNetQuotaConfig::default(),
+            HashMap::new(),
+            &[],
+            &BTreeMap::new(),
+            &HashMap::new(),
+            committed_egress,
         )
     }
 
@@ -304,6 +318,7 @@ fn a_tap_comes_up_with_its_whole_policy_and_leaves_nothing_behind() {
             vm,
             Some((20_009, 30_009)),
             &["198.51.100.10:443".into()],
+            &["198.51.100.10:443".into()],
             true,
         )
         .unwrap();
@@ -362,7 +377,12 @@ fn many_vms_set_up_update_and_tear_down_together() {
                     let alloc = provisioner.provision(vm).unwrap();
                     if index % 2 == 0 {
                         provisioner
-                            .apply_egress(&alloc, &[format!("198.51.100.{index}:443")], true)
+                            .apply_egress(
+                                &alloc,
+                                &[format!("198.51.100.{index}:443")],
+                                &[format!("198.51.100.{index}:443")],
+                                true,
+                            )
                             .unwrap();
                     }
                     if index % 4 == 1 {
@@ -504,7 +524,7 @@ fn a_tap_stays_down_while_an_unknown_rule_is_in_a_closed_chain() {
     assert!(provisioner.allocation_for_vm(refused).unwrap().is_none());
     assert!(host.state_file().allocations[1].quarantined);
     // An egress change is refused too, and takes its TAP down.
-    assert!(provisioner.apply_egress(&running, &[], true).is_err());
+    assert!(provisioner.apply_egress(&running, &[], &[], true).is_err());
     assert_eq!(host.tap("insta0").as_deref(), Some("down"));
     // Teardown never depends on what else is in the chain.
     provisioner.teardown(&running).unwrap();
@@ -535,7 +555,12 @@ fn an_egress_update_is_closed_until_it_is_recorded() {
     let alloc = provisioner.provision(Uuid::new_v4()).unwrap();
     host.clear_log();
     provisioner
-        .apply_egress(&alloc, &["198.51.100.10:443".into()], true)
+        .apply_egress(
+            &alloc,
+            &["198.51.100.10:443".into()],
+            &["198.51.100.10:443".into()],
+            true,
+        )
         .unwrap();
     let log = host.log();
     assert_eq!(host.count("nft -f -"), 2, "{log}");
@@ -572,7 +597,12 @@ fn an_egress_update_is_closed_until_it_is_recorded() {
     // nft refuses the next one: the old policy stays, the TAP goes down.
     host.fail("203.0.113.10");
     let error = provisioner
-        .apply_egress(&alloc, &["203.0.113.10:443".into()], true)
+        .apply_egress(
+            &alloc,
+            &["203.0.113.10:443".into()],
+            &["203.0.113.10:443".into()],
+            true,
+        )
         .unwrap_err();
     assert!(error.to_string().contains("simulated failure"), "{error}");
     assert_eq!(host.tap("insta0").as_deref(), Some("down"));
@@ -595,7 +625,12 @@ fn an_egress_update_that_cannot_be_recorded_changes_nothing() {
     host.clear_log();
     host.break_state(true);
     assert!(provisioner
-        .apply_egress(&alloc, &["198.51.100.10:443".into()], true)
+        .apply_egress(
+            &alloc,
+            &["198.51.100.10:443".into()],
+            &["198.51.100.10:443".into()],
+            true
+        )
         .is_err());
     host.break_state(false);
     assert_eq!(host.log(), "");
@@ -611,10 +646,15 @@ fn an_egress_update_that_cannot_be_recorded_changes_nothing() {
 /// cannot be checked.
 fn fail_the_check_of_an_egress_update(host: &FakeHost, net: &NetProvisioner, alloc: &NetAlloc) {
     // The rules as they are now, so that only the check has to list them.
-    net.apply_egress(alloc, &[], true).unwrap();
+    net.apply_egress(alloc, &[], &[], true).unwrap();
     host.fail("nft -a list table ip taritd_nat");
     let error = net
-        .apply_egress(alloc, &["198.51.100.10:443".into()], true)
+        .apply_egress(
+            alloc,
+            &["198.51.100.10:443".into()],
+            &["198.51.100.10:443".into()],
+            true,
+        )
         .unwrap_err();
     host.heal();
     assert!(error.to_string().contains("check the rules"), "{error}");
@@ -641,7 +681,7 @@ fn an_egress_update_that_cannot_be_checked_contains_only_its_vm() {
     // The rules differ from it, but only this VM is affected.
     provisioner.provision(Uuid::new_v4()).unwrap();
     // A later update settles it.
-    provisioner.apply_egress(&alloc, &[], false).unwrap();
+    provisioner.apply_egress(&alloc, &[], &[], false).unwrap();
     assert_eq!(host.tap("insta0").as_deref(), Some("up"));
     provisioner.validate_complete_effective_policies().unwrap();
     assert!(!host.rules("vm_egress").contains("quarantine"));
@@ -710,27 +750,37 @@ fn an_egress_update_that_succeeds_brings_a_contained_vm_back() {
     let allowlist = ["198.51.100.10:443".to_owned()];
     // An update that does not concern a contained VM leaves the link alone.
     host.clear_log();
-    provisioner.apply_egress(&alloc, &allowlist, true).unwrap();
+    provisioner
+        .apply_egress(&alloc, &allowlist, &allowlist, true)
+        .unwrap();
     assert!(!host.log().contains("ip link set"));
 
     fail_the_check_of_an_egress_update(&host, &provisioner, &alloc);
     assert_eq!(host.tap("insta0").as_deref(), Some("down"));
     // If it cannot be raised, the update failed and the next one tries again.
     host.fail("ip link set insta0 up");
-    assert!(provisioner.apply_egress(&alloc, &allowlist, true).is_err());
+    assert!(provisioner
+        .apply_egress(&alloc, &allowlist, &allowlist, true)
+        .is_err());
     assert_eq!(host.tap("insta0").as_deref(), Some("down"));
     host.heal();
-    provisioner.apply_egress(&alloc, &allowlist, true).unwrap();
+    provisioner
+        .apply_egress(&alloc, &allowlist, &allowlist, true)
+        .unwrap();
     assert_eq!(host.tap("insta0").as_deref(), Some("up"));
     provisioner.validate_complete_effective_policies().unwrap();
 
     // Which exit is right is not for an egress update to settle, not even
     // after another one failed.
     provisioner.contain(&alloc, OrchError::Internal("exit".into()));
-    provisioner.apply_egress(&alloc, &allowlist, true).unwrap();
+    provisioner
+        .apply_egress(&alloc, &allowlist, &allowlist, true)
+        .unwrap();
     assert_eq!(host.tap("insta0").as_deref(), Some("down"));
     fail_the_check_of_an_egress_update(&host, &provisioner, &alloc);
-    provisioner.apply_egress(&alloc, &allowlist, true).unwrap();
+    provisioner
+        .apply_egress(&alloc, &allowlist, &allowlist, true)
+        .unwrap();
     assert_eq!(host.tap("insta0").as_deref(), Some("down"));
 }
 
@@ -745,7 +795,7 @@ fn an_exit_change_never_hides_which_rules_are_installed() {
     let error = provisioner.apply_exit(&alloc, exit).unwrap_err();
     assert!(matches!(error, OrchError::Conflict(_)), "{error}");
     provisioner.provision(Uuid::new_v4()).unwrap();
-    provisioner.apply_egress(&alloc, &[], true).unwrap();
+    provisioner.apply_egress(&alloc, &[], &[], true).unwrap();
     provisioner.apply_exit(&alloc, exit).unwrap();
     provisioner.validate_complete_effective_policies().unwrap();
 
@@ -764,7 +814,7 @@ fn an_exit_change_never_hides_which_rules_are_installed() {
     assert!(error.to_string().contains("taken down"), "{error}");
     assert_eq!(host.tap("insta0").as_deref(), Some("down"));
     let other = provisioner.provision(Uuid::new_v4()).unwrap();
-    provisioner.apply_egress(&other, &[], true).unwrap();
+    provisioner.apply_egress(&other, &[], &[], true).unwrap();
     provisioner.teardown(&alloc).unwrap();
     provisioner.validate_complete_effective_policies().unwrap();
 }
@@ -782,7 +832,12 @@ fn a_transaction_that_failed_after_it_was_applied_can_be_repeated() {
         provisioner.validate_complete_effective_policies().unwrap();
         host.fail_late("add rule");
         provisioner
-            .apply_egress(&alloc, &["198.51.100.10:443".into()], true)
+            .apply_egress(
+                &alloc,
+                &["198.51.100.10:443".into()],
+                &["198.51.100.10:443".into()],
+                true,
+            )
             .unwrap();
         assert!(!host.root.join("late").exists());
         host.fail_late("delete chain netdev");
@@ -1435,7 +1490,7 @@ fn running(host: &FakeHost) -> (NetProvisioner, Vec<NetAlloc>) {
         &["192.0.2.0/24".to_owned()],
     ] {
         provisioner
-            .apply_egress(&allocations[1], allowlist, true)
+            .apply_egress(&allocations[1], allowlist, allowlist, true)
             .unwrap();
     }
     (provisioner, allocations)
@@ -1461,7 +1516,12 @@ fn a_restart_changes_nothing_about_networks_that_carry_their_policy() {
     );
     // They are this process's to change and to remove.
     provisioner
-        .apply_egress(&allocations[0], &["198.51.100.11:443".into()], false)
+        .apply_egress(
+            &allocations[0],
+            &["198.51.100.11:443".into()],
+            &["198.51.100.11:443".into()],
+            false,
+        )
         .unwrap();
     for alloc in &allocations {
         assert_eq!(host.tap(&alloc.tap).as_deref(), Some("up"));
@@ -1485,7 +1545,12 @@ fn an_upgrade_from_the_previous_release_keeps_networks_up_and_can_remove_them() 
     assert_eq!(host.rule_set(), before);
     assert!(!host.log().contains("ip link set"), "{}", host.log());
     provisioner
-        .apply_egress(&allocations[0], &["198.51.100.11:443".into()], false)
+        .apply_egress(
+            &allocations[0],
+            &["198.51.100.11:443".into()],
+            &["198.51.100.11:443".into()],
+            false,
+        )
         .unwrap();
     // A new VM's policy goes into the shared table next to theirs.
     let new = provisioner.provision(Uuid::new_v4()).unwrap();
@@ -1499,33 +1564,48 @@ fn an_upgrade_from_the_previous_release_keeps_networks_up_and_can_remove_them() 
     assert!(host.ingress_is_complete(&new));
 }
 
+/// The policy is recorded, then installed, then committed to the database.
 #[test]
-fn a_crash_between_recording_and_installing_a_policy_rebuilds_that_network_only() {
-    let host = FakeHost::new();
-    let (provisioner, allocations) = running(&host);
-    {
-        let mut inner = provisioner.inner.lock().unwrap();
-        let mut policy = inner.egress_policy_for(&allocations[1]).unwrap();
-        policy.allowlist = vec!["203.0.113.7".into()];
-        inner
-            .replace_egress_policy(&allocations[1], policy)
-            .unwrap();
-        persist_allocator(&host.state_path(), &inner).unwrap();
-    }
-    drop(provisioner);
-    host.clear_log();
-    let provisioner = host.restart(&vm_ids(&allocations)).unwrap();
-    provisioner.validate_complete_effective_policies().unwrap();
-    let forward = host.rules(NFT_FWD_CHAIN);
-    assert!(forward.contains("ip daddr 203.0.113.7") && !forward.contains("192.0.2.0/24"));
-    assert!(host.count("ip link set insta1 down") > 0);
-    for (untouched, alloc) in [(true, 0), (false, 1), (true, 2)] {
-        let tap = &allocations[alloc].tap;
-        assert_eq!(host.tap(tap).as_deref(), Some("up"));
-        assert_eq!(
-            !host.log().contains(&format!("ip link set {tap}")),
-            untouched
-        );
+fn a_crash_during_an_egress_update_rebuilds_that_network_only() {
+    for (installed, committed) in [(false, false), (true, false), (false, true)] {
+        let host = FakeHost::new();
+        let (provisioner, allocations) = running(&host);
+        let mut database = saved_as_committed(&host.state_path());
+        let new = vec!["203.0.113.7".to_string()];
+        if installed {
+            provisioner
+                .apply_egress(&allocations[1], &new, &new, true)
+                .unwrap();
+        } else {
+            let mut inner = provisioner.inner.lock().unwrap();
+            let mut policy = inner.egress_policy_for(&allocations[1]).unwrap();
+            policy.allowlist = new.clone();
+            policy.declared = Some(new.clone());
+            inner
+                .replace_egress_policy(&allocations[1], policy)
+                .unwrap();
+            persist_allocator(&host.state_path(), &inner).unwrap();
+        }
+        if committed {
+            database.get_mut(&allocations[1].vm_id).unwrap().allowlist = new;
+        }
+        drop(provisioner);
+        host.clear_log();
+        let provisioner = host.restart_with(&vm_ids(&allocations), &database).unwrap();
+        provisioner.validate_complete_effective_policies().unwrap();
+        let forward = host.rules(NFT_FWD_CHAIN);
+        assert_eq!(forward.contains("ip daddr 203.0.113.7"), committed);
+        let rules = host.rules_of(allocations[1].vm_id).concat();
+        assert_eq!(rules.contains("192.0.2.0/24"), !committed, "{rules}");
+        assert!(host.count("ip link set insta1 down") > 0);
+        for (untouched, alloc) in [(true, 0), (false, 1), (true, 2)] {
+            let tap = &allocations[alloc].tap;
+            assert_eq!(host.tap(tap).as_deref(), Some("up"));
+            assert_eq!(
+                !host.log().contains(&format!("ip link set {tap}")),
+                untouched
+            );
+        }
     }
 }
 
@@ -1571,7 +1651,9 @@ fn a_slot_persisted_without_its_tap_does_not_stop_startup() {
 
     // Neither a policy change nor its containment may touch the host.
     for error in [
-        provisioner.apply_egress(&alloc, &[], false).unwrap_err(),
+        provisioner
+            .apply_egress(&alloc, &[], &[], false)
+            .unwrap_err(),
         provisioner
             .apply_exit(&alloc, Some([192, 0, 2, 9].into()))
             .unwrap_err(),
@@ -1581,14 +1663,16 @@ fn a_slot_persisted_without_its_tap_does_not_stop_startup() {
     provisioner.contain(&alloc, OrchError::Internal("undo failed".into()));
     assert!(!host.log().contains("ip_forward=0"));
     // The networks around it can still change.
-    provisioner.apply_egress(&healthy[0], &[], true).unwrap();
+    provisioner
+        .apply_egress(&healthy[0], &[], &[], true)
+        .unwrap();
     let another = provisioner.provision(Uuid::new_v4()).unwrap();
     assert_ne!(another.idx, alloc.idx);
 
     // Setting its network up again makes it whole.
     provisioner.provision(vm_id).unwrap();
     assert!(!provisioner.is_tap_lost(&alloc).unwrap());
-    provisioner.apply_egress(&alloc, &[], true).unwrap();
+    provisioner.apply_egress(&alloc, &[], &[], true).unwrap();
     provisioner.teardown_vm_id(vm_id).unwrap();
     assert_eq!(host.state_file().allocations.len(), 4);
 }
@@ -1699,11 +1783,17 @@ mod isolated {
                     scope.spawn(move || {
                         start.wait();
                         let alloc = provisioner
-                            .provision_with_owner_and_policy(Uuid::new_v4(), None, broad, true)
+                            .provision_with_owner_and_policy(
+                                Uuid::new_v4(),
+                                None,
+                                broad,
+                                broad,
+                                true,
+                            )
                             .unwrap();
-                        let own = format!("198.51.100.{index}:443");
+                        let own = [format!("198.51.100.{index}:443")];
                         provisioner
-                            .apply_egress(&alloc, &[own], index % 2 == 0)
+                            .apply_egress(&alloc, &own, &own, index % 2 == 0)
                             .unwrap();
                         if index % 3 == 0 {
                             provisioner.teardown(&alloc).unwrap();

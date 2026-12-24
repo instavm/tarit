@@ -293,7 +293,7 @@ impl VirtioNetMmio {
         self.activated.store(false, Ordering::SeqCst);
     }
 
-    fn is_failed(&self) -> bool {
+    pub(super) fn is_failed(&self) -> bool {
         self.status.load(Ordering::SeqCst) & (status_bits::DEVICE_NEEDS_RESET | status_bits::FAILED)
             != 0
     }
