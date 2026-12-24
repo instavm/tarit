@@ -19,6 +19,11 @@ versions may contain breaking changes.
   running VM whose TAP was deleted stays up without a network instead of
   blocking the node.
 
+- A running VM whose TAP is deleted no longer uses a full CPU core. The VMM's
+  network thread was woken for the dead TAP over and over; it now stops watching
+  it and keeps serving the VM, which has no network until it is resumed from
+  hibernation, as before.
+
 ### Changed
 
 - Restarting taritd no longer interrupts the network of running VMs. taritd
