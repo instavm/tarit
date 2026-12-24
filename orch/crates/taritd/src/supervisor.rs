@@ -2213,38 +2213,38 @@ enum RestoreOverlay {
     Seeded(PathBuf),
 }
 
-/// A restore's private disk upper being seeded from its snapshot (copied,
-/// handed to the jail's uid, and checked against the snapshot manifest) on
-/// a thread of its own. Dropping it unfinished requests cancellation, joins
-/// the writer, and removes its output before runtime/jail cleanup proceeds.
-struct OverlaySeeding {
+/// A private file of a restore, its disk upper or its jail's copy of the
+/// memory image, being copied from the snapshot on a thread of its own.
+/// Dropping it unfinished requests cancellation, joins the writer, and removes
+/// its output before runtime/jail cleanup proceeds.
+struct FileSeeding {
     destination: PathBuf,
     thread: Option<std::thread::JoinHandle<Result<(), OrchError>>>,
     spawn_error: Option<OrchError>,
     keep: bool,
-    cancellation: Arc<OverlaySeedCancellation>,
+    cancellation: Arc<SeedCancellation>,
 }
 
-struct OverlaySeedCancellation {
+struct SeedCancellation {
     requested: AtomicBool,
     boot: Option<Arc<BootControl>>,
 }
 
-impl OverlaySeedCancellation {
+impl SeedCancellation {
     fn check(&self) -> std::io::Result<()> {
         if self.requested.load(Ordering::Acquire)
             || self.boot.as_ref().is_some_and(|boot| boot.is_cancelled())
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
-                "restore disk seeding cancelled",
+                "copying a restore file was cancelled",
             ));
         }
         Ok(())
     }
 }
 
-impl OverlaySeeding {
+impl FileSeeding {
     fn start(
         source: PathBuf,
         destination: PathBuf,
@@ -2253,24 +2253,33 @@ impl OverlaySeeding {
         chunk_size: u64,
         boot: Option<Arc<BootControl>>,
     ) -> Self {
-        let cancellation = Arc::new(OverlaySeedCancellation {
+        let target = destination.clone();
+        Self::spawn(destination, boot, move |cancellation| {
+            seed_restore_overlay(
+                &source,
+                &target,
+                jail_owner,
+                integrity.as_ref(),
+                chunk_size,
+                cancellation,
+            )
+        })
+    }
+
+    /// Run `write`, which creates `destination`.
+    fn spawn(
+        destination: PathBuf,
+        boot: Option<Arc<BootControl>>,
+        write: impl FnOnce(&SeedCancellation) -> Result<(), OrchError> + Send + 'static,
+    ) -> Self {
+        let cancellation = Arc::new(SeedCancellation {
             requested: AtomicBool::new(false),
             boot,
         });
         let worker_cancellation = Arc::clone(&cancellation);
-        let target = destination.clone();
         let spawned = std::thread::Builder::new()
-            .name("seed-overlay".into())
-            .spawn(move || {
-                seed_restore_overlay(
-                    &source,
-                    &target,
-                    jail_owner,
-                    integrity.as_ref(),
-                    chunk_size,
-                    &worker_cancellation,
-                )
-            });
+            .name("seed-restore".into())
+            .spawn(move || write(&worker_cancellation));
         let (thread, spawn_error) = match spawned {
             Ok(thread) => {
                 #[cfg(test)]
@@ -2280,7 +2289,7 @@ impl OverlaySeeding {
             Err(error) => (
                 None,
                 Some(OrchError::Internal(format!(
-                    "start seeding the restore disk upper: {error}"
+                    "start copying a restore file: {error}"
                 ))),
             ),
         };
@@ -2293,7 +2302,7 @@ impl OverlaySeeding {
         }
     }
 
-    /// Wait for the seeding and return how it went; a seeded upper is kept.
+    /// Wait for the copy and return how it went; a complete one is kept.
     fn finish(mut self) -> Result<(), OrchError> {
         if let Some(error) = self.spawn_error.take() {
             return Err(error);
@@ -2306,18 +2315,16 @@ impl OverlaySeeding {
         let result = match joined {
             Some(Ok(result)) => result,
             Some(Err(_)) => Err(OrchError::Internal(
-                "seeding the restore disk upper panicked".into(),
+                "copying a restore file panicked".into(),
             )),
-            None => Err(OrchError::Internal(
-                "restore disk upper was not seeded".into(),
-            )),
+            None => Err(OrchError::Internal("a restore file was not copied".into())),
         };
         self.keep = result.is_ok();
         result
     }
 }
 
-impl Drop for OverlaySeeding {
+impl Drop for FileSeeding {
     fn drop(&mut self) {
         self.cancellation.requested.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
@@ -2330,7 +2337,7 @@ impl Drop for OverlaySeeding {
                 tracing::warn!(
                     path = %self.destination.display(),
                     %error,
-                    "remove unused restore disk upper"
+                    "remove unused restore file"
                 );
             }
         }
@@ -2343,7 +2350,7 @@ fn seed_restore_overlay(
     jail_owner: Option<(u32, u32)>,
     integrity: Option<&tarit_proto::ArtifactIntegrity>,
     chunk_size: u64,
-    cancellation: &OverlaySeedCancellation,
+    cancellation: &SeedCancellation,
 ) -> Result<(), OrchError> {
     // This upper is deleted with its VMM and never outlives a host crash;
     // hibernate and snapshot copy it to synced files of their own. The source
@@ -4626,47 +4633,30 @@ impl VmmSupervisor {
             .jails
             .as_ref()
             .ok_or_else(|| OrchError::Internal("VM jails are not configured".into()))?;
-        // Reserve every copy on the jail file system while it is written, so
-        // concurrent launches cannot all pass admission and then exhaust
-        // space. Once written, a copy counts as used space. Copies keep
-        // sparseness, so count allocated blocks.
-        let reserve = |sources: &[&Path]| {
-            let allocated = |path: &&Path| {
-                std::fs::metadata(path).map_or(0, |metadata| metadata.blocks().saturating_mul(512))
-            };
-            self.disk_pressure.reserve_growth(
-                "VM jail staging",
-                [PathGrowth {
-                    path: lease.root.clone(),
-                    bytes: sources.iter().map(allocated).fold(0, u64::saturating_add),
-                    inodes: sources.len() as u64,
-                }],
-            )
-        };
-        let vmm = configured_vmm_path(&self.config.vmm_bin).ok();
-        let private_image = snapshot
-            .filter(|(_, policy)| *policy != RestoreMemoryPolicy::Eager)
-            .map(|(image, _)| image);
-        let private = [vmm.as_deref(), private_image];
-        let private = private.into_iter().flatten().collect::<Vec<_>>();
+        let reserve = |source: &Path| self.reserve_jail_copy(&lease.root, source);
         let mut timer = PhaseTimer::start();
-        let _staging = reserve(&private)?;
         prepare_jail_layout(lease)?;
         timer.mark("layout");
-        let vmm_directory = stage_jail_vmm(&self.config.vmm_bin, &lease.root, &jails.assets)?;
+        let vmm_directory = {
+            let _staging = configured_vmm_path(&self.config.vmm_bin)
+                .ok()
+                .map(|vmm| reserve(&vmm))
+                .transpose()?;
+            stage_jail_vmm(&self.config.vmm_bin, &lease.root, &jails.assets)?
+        };
         timer.mark("vmm");
         let share = |source: &Path, in_jail: &str, immutable: bool| {
             let destination = lease.root.join(in_jail.trim_start_matches('/'));
             let linked = jails
                 .assets
                 .link(source, &destination, immutable, |from, to, length| {
-                    let _staging = reserve(&[source])?;
+                    let _staging = reserve(source)?;
                     copy_artifact_data(from, to, length).map_err(JailLinkError::from)
                 })
                 .map_err(|error| error.describe(source))?;
             if !linked {
-                let _staging = reserve(&[source])?;
-                copy_jail_asset(source, &destination, lease.uid, lease.gid)?;
+                let _staging = reserve(source)?;
+                copy_jail_asset(source, &destination, lease.uid, lease.gid, &|| Ok(()))?;
             }
             Ok::<_, OrchError>(())
         };
@@ -4675,19 +4665,54 @@ impl VmmSupervisor {
             share(rootfs, JAIL_ROOTFS_PATH, false)?;
         }
         timer.mark("shared");
-        match snapshot {
-            Some((image, RestoreMemoryPolicy::Eager)) => share(image, JAIL_RESTORE_PATH, true)?,
-            // The VMM may map this one as guest memory, so it is a copy of its
-            // own: guests of different tenants must not share physical pages.
-            Some((image, _)) => {
-                let destination = lease.root.join(JAIL_RESTORE_PATH.trim_start_matches('/'));
-                copy_jail_asset(image, &destination, lease.uid, lease.gid)?;
-            }
-            None => {}
+        // Only an image that the VMM reads into its own memory is shared:
+        // guests of different tenants must not share physical pages. The jail
+        // gets its own copy of any other from `seed_jail_memory`.
+        if let Some((image, RestoreMemoryPolicy::Eager)) = snapshot {
+            share(image, JAIL_RESTORE_PATH, true)?;
         }
         timer.mark("memory");
         timer.log("jail", id);
         Ok(vmm_directory)
+    }
+
+    /// Reserve the space of a copy of `source` in the jail while it is written,
+    /// so concurrent launches cannot all pass admission and then exhaust space.
+    /// Once written, a copy counts as used space. Copies keep sparseness, so
+    /// count allocated blocks.
+    fn reserve_jail_copy(&self, root: &Path, source: &Path) -> Result<DiskReservation, OrchError> {
+        let bytes =
+            std::fs::metadata(source).map_or(0, |metadata| metadata.blocks().saturating_mul(512));
+        self.disk_pressure.reserve_growth(
+            "VM jail staging",
+            [PathGrowth {
+                path: root.to_path_buf(),
+                bytes,
+                inodes: 1,
+            }],
+        )
+    }
+
+    /// Start copying the memory image of a snapshot into the jail that is
+    /// restored from it.
+    fn seed_jail_memory(
+        &self,
+        jail: &JailLease,
+        image: &Path,
+        boot: Arc<BootControl>,
+    ) -> Result<FileSeeding, OrchError> {
+        let staging = self.reserve_jail_copy(&jail.root, image)?;
+        let destination = jail.root.join(JAIL_RESTORE_PATH.trim_start_matches('/'));
+        let (image, target) = (image.to_path_buf(), destination.clone());
+        let (uid, gid) = (jail.uid, jail.gid);
+        Ok(FileSeeding::spawn(
+            destination,
+            Some(boot),
+            move |cancellation| {
+                let _staging = staging;
+                copy_jail_asset(&image, &target, uid, gid, &|| cancellation.check())
+            },
+        ))
     }
 
     fn prepare_runtime(
@@ -6738,18 +6763,18 @@ impl VmmSupervisor {
         runtime: &PreparedRuntime,
         net_alloc: Option<NetAlloc>,
     ) -> Result<RunningVm, OrchError> {
-        self.spawn_server_for_boot_with_writer(ticket, runtime, net_alloc, &mut None)
+        self.spawn_server_for_boot_with_writer(ticket, runtime, net_alloc, &mut Vec::new())
     }
 
-    /// `overlay_writer` is a restore's disk seeding, still running alongside
-    /// the spawn. Every failure cleanup below cancels and joins it first, so
-    /// jail/overlay removal never races a live writer.
+    /// `writers` are the private files of a restore that are still being copied
+    /// alongside the spawn. Every failure cleanup below cancels and joins them
+    /// first, so jail/overlay removal never races a live writer.
     fn spawn_server_for_boot_with_writer(
         &self,
         ticket: &BootTicket,
         runtime: &PreparedRuntime,
         net_alloc: Option<NetAlloc>,
-        overlay_writer: &mut Option<OverlaySeeding>,
+        writers: &mut Vec<FileSeeding>,
     ) -> Result<RunningVm, OrchError> {
         let id = ticket.id;
         let socket_path = runtime.host_socket.clone();
@@ -6759,7 +6784,7 @@ impl VmmSupervisor {
         let cgroup_args = match self.cgroup_args(id, ticket.shape, runtime) {
             Ok(args) => args,
             Err(error) => {
-                drop(overlay_writer.take());
+                writers.clear();
                 return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
             }
         };
@@ -6794,7 +6819,7 @@ impl VmmSupervisor {
         }
         if self.is_shutting_down() || ticket.control.is_cancelled() {
             drop(boot_gate);
-            drop(overlay_writer.take());
+            writers.clear();
             return Err(self.cleanup_boot_failure_without_process(
                 id,
                 &ticket.control,
@@ -6804,7 +6829,7 @@ impl VmmSupervisor {
         #[cfg(target_os = "linux")]
         if let Err(error) = close_range_cloexec_supported() {
             drop(boot_gate);
-            drop(overlay_writer.take());
+            writers.clear();
             return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
         }
         let program = match (&runtime.jail, &runtime.vmm_directory) {
@@ -6820,7 +6845,7 @@ impl VmmSupervisor {
             ),
             Err(error) => {
                 drop(boot_gate);
-                drop(overlay_writer.take());
+                writers.clear();
                 return Err(self.cleanup_boot_failure_without_process(
                     id,
                     &ticket.control,
@@ -6863,7 +6888,7 @@ impl VmmSupervisor {
             Ok(fd) => fd,
             Err(error) => {
                 drop(boot_gate);
-                drop(overlay_writer.take());
+                writers.clear();
                 return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
             }
         };
@@ -6873,7 +6898,7 @@ impl VmmSupervisor {
                 Ok(file) => Some(file),
                 Err(error) => {
                     drop(boot_gate);
-                    drop(overlay_writer.take());
+                    writers.clear();
                     return Err(self.cleanup_boot_failure_without_process(
                         id,
                         &ticket.control,
@@ -6915,7 +6940,7 @@ impl VmmSupervisor {
             Ok(child) => child,
             Err(error) => {
                 drop(boot_gate);
-                drop(overlay_writer.take());
+                writers.clear();
                 return Err(self.cleanup_boot_failure_without_process(
                     id,
                     &ticket.control,
@@ -6963,7 +6988,7 @@ impl VmmSupervisor {
         unregistered.0 = None;
         let vm = RunningVm::new(pid, socket_path, process, net_alloc);
         if let Err(error) = attached {
-            drop(overlay_writer.take());
+            writers.clear();
             return Err(self.cleanup_boot_failure(id, &ticket.control, &vm, error));
         }
         Ok(vm)
@@ -7163,8 +7188,8 @@ impl VmmSupervisor {
         debug_assert_eq!(ticket.shape, shape);
         debug_assert_eq!(vm_config.resource_shape(), shape);
         let mut timer = PhaseTimer::start();
-        let snapshot = Path::new(snapshot_path);
-        let overlay_path = self.restored_overlay_path(ticket.purpose, id, snapshot);
+        let image = Path::new(snapshot_path);
+        let overlay_path = self.restored_overlay_path(ticket.purpose, id, image);
         // The clones of a golden all start from one memory image. Unjailed VMMs
         // map it. Jailed ones each read it into memory of their own, which
         // spares a copy of the image per jail and keeps tenants apart.
@@ -7173,7 +7198,7 @@ impl VmmSupervisor {
         } else {
             RestoreMemoryPolicy::Auto
         };
-        let snapshot = Some((snapshot, memory_policy));
+        let snapshot = Some((image, memory_policy));
         let runtime = match self.prepare_runtime(id, vm_config, overlay_path, snapshot) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -7192,6 +7217,7 @@ impl VmmSupervisor {
                         &destination,
                         jail.uid,
                         jail.gid,
+                        &|| Ok(()),
                     ) {
                         return Err(self.cleanup_boot_failure_without_process(
                             id,
@@ -7214,26 +7240,43 @@ impl VmmSupervisor {
             }
             None => (None, None, 0),
         };
-        // Seeding the private disk upper needs nothing from the VMM, so it
-        // overlaps network provisioning, the VMM spawn and socket readiness.
-        // It is cancelled with the boot, and every failure cleanup below (and
-        // inside spawn_server_for_boot_with_writer) cancels and joins it first,
-        // so jail/overlay removal never races a live writer.
-        let mut seeding = match &overlay {
+        // Copying the private files needs nothing from the VMM, so it overlaps
+        // network provisioning, the VMM spawn and socket readiness. The copies
+        // are cancelled with the boot, and every failure cleanup below (and
+        // inside spawn_server_for_boot_with_writer) cancels and joins them
+        // first, so jail/overlay removal never races a live writer.
+        let mut seeding = Vec::new();
+        if let (Some(jail), true) = (&runtime.jail, memory_policy != RestoreMemoryPolicy::Eager) {
+            match self.seed_jail_memory(jail, image, Arc::clone(&ticket.control)) {
+                Ok(writer) => seeding.push(writer),
+                Err(error) => {
+                    return Err(self.cleanup_boot_failure_without_process(
+                        id,
+                        &ticket.control,
+                        error,
+                    ));
+                }
+            }
+        }
+        let overlay = match overlay {
             RestoreOverlay::None => None,
             RestoreOverlay::Seeded(source) => {
                 let destination = runtime
                     .host_overlay
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(self.overlay_path_for(id)));
-                Some(OverlaySeeding::start(
-                    source.clone(),
-                    destination,
+                seeding.push(FileSeeding::start(
+                    source,
+                    destination.clone(),
                     runtime.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
                     overlay_integrity.clone(),
                     integrity_chunk_size,
                     Some(Arc::clone(&ticket.control)),
-                ))
+                ));
+                runtime
+                    .guest_overlay
+                    .clone()
+                    .or_else(|| Some(destination.display().to_string()))
             }
         };
         let net_alloc = match &self.net {
@@ -7241,7 +7284,7 @@ impl VmmSupervisor {
                 let owner = match self.jail_identity(id) {
                     Ok(owner) => owner,
                     Err(error) => {
-                        drop(seeding.take());
+                        seeding.clear();
                         return Err(self.cleanup_boot_failure_without_process(
                             id,
                             &ticket.control,
@@ -7254,7 +7297,7 @@ impl VmmSupervisor {
                 match provisioner.provision_with_owner_and_policy(id, owner, &[], &[], false) {
                     Ok(allocation) => Some(allocation),
                     Err(error) => {
-                        drop(seeding.take());
+                        seeding.clear();
                         return Err(self.cleanup_boot_failure_without_process(
                             id,
                             &ticket.control,
@@ -7272,7 +7315,7 @@ impl VmmSupervisor {
         if let Err(error) =
             self.wait_for_socket_or_cancellation(&base_vm.socket_path, &ticket.control)
         {
-            drop(seeding.take());
+            seeding.clear();
             return Err(self.cleanup_boot_failure(id, &ticket.control, &base_vm, error));
         }
         timer.mark("socket");
@@ -7280,12 +7323,12 @@ impl VmmSupervisor {
         // refill CPU weight or warm replenishment competes with leased VMs.
         if ticket.purpose == SpawnPurpose::Refill {
             if let Err(error) = self.configure_refill_cgroup(id, base_vm.pid) {
-                drop(seeding.take());
+                seeding.clear();
                 return Err(self.cleanup_boot_failure(id, &ticket.control, &base_vm, error));
             }
         }
         if !boot_can_publish(&ticket.control, self.is_shutting_down()) {
-            drop(seeding.take());
+            seeding.clear();
             return Err(self.cleanup_boot_failure(
                 id,
                 &ticket.control,
@@ -7298,19 +7341,10 @@ impl VmmSupervisor {
         // durable snapshot this destination is seeded from SnapshotRecord's
         // owned disk artifact; the source overlay path serialized in RAM state
         // is never reopened.
-        let overlay = match seeding.take() {
-            None => None,
-            Some(seeding) => {
-                let destination = seeding.destination.clone();
-                if let Err(error) = seeding.finish() {
-                    return Err(self.cleanup_boot_failure(id, &ticket.control, &base_vm, error));
-                }
-                runtime
-                    .guest_overlay
-                    .clone()
-                    .or_else(|| Some(destination.display().to_string()))
-            }
-        };
+        let copied = seeding.drain(..).try_for_each(FileSeeding::finish);
+        if let Err(error) = copied {
+            return Err(self.cleanup_boot_failure(id, &ticket.control, &base_vm, error));
+        }
         timer.mark("seed_wait");
 
         let vm = base_vm;
@@ -10415,12 +10449,12 @@ fn stage_jail_vmm(
     // did not change. A copy of a VMM installed a moment ago is checked.
     let expected = match shared {
         Some(shared) => {
-            write_jail_asset(&shared, &source, &destination, euid, egid)?;
+            write_jail_asset(&shared, &source, &destination, euid, egid, &|| Ok(()))?;
             None
         }
         None => {
             let expected = digest(&source)?;
-            copy_jail_asset(&source, &destination, euid, egid)?;
+            copy_jail_asset(&source, &destination, euid, egid, &|| Ok(()))?;
             Some(expected)
         }
     };
@@ -10524,6 +10558,7 @@ fn copy_jail_asset(
     destination_path: &Path,
     uid: u32,
     gid: u32,
+    check: &dyn Fn() -> std::io::Result<()>,
 ) -> Result<(), OrchError> {
     let mut source_options = OpenOptions::new();
     source_options
@@ -10535,7 +10570,7 @@ fn copy_jail_asset(
             source_path.display()
         ))
     })?;
-    write_jail_asset(&source, source_path, destination_path, uid, gid)
+    write_jail_asset(&source, source_path, destination_path, uid, gid, check)
 }
 
 /// Write the contents of `source`, which was opened for `source_path`, to a new
@@ -10546,6 +10581,7 @@ fn write_jail_asset(
     destination_path: &Path,
     uid: u32,
     gid: u32,
+    check: &dyn Fn() -> std::io::Result<()>,
 ) -> Result<(), OrchError> {
     let metadata = source.metadata().map_err(|error| {
         OrchError::Internal(format!(
@@ -10572,7 +10608,7 @@ fn write_jail_asset(
                 destination_path.display()
             ))
         })?;
-    if let Err(error) = copy_artifact_data(source, &destination, metadata.len()) {
+    if let Err(error) = copy_artifact_data_checked(source, &destination, metadata.len(), check) {
         let _ = std::fs::remove_file(destination_path);
         return Err(OrchError::Internal(format!(
             "copy jail asset {} to {}: {error}",
@@ -12082,6 +12118,47 @@ mod tests {
         install(b"version 2");
         stage("c", b"version 2");
         assert_eq!(shared(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_memory_copy_of_a_jail_is_private_and_ends_with_its_boot() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/jail-memory-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("jail/assets")).unwrap();
+        let image = root.join("snapshot.ram");
+        std::fs::write(&image, vec![5u8; 512 * 1024]).unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let supervisor = test_supervisor();
+        // SAFETY: neither call has preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let jail = JailLease {
+            root: root.join("jail"),
+            uid,
+            gid,
+        };
+        let copy = jail.root.join(JAIL_RESTORE_PATH.trim_start_matches('/'));
+        let boot = Arc::new(BootControl::new(SpawnPurpose::Refill));
+        supervisor
+            .seed_jail_memory(&jail, &image, Arc::clone(&boot))
+            .unwrap()
+            .finish()
+            .unwrap();
+        let metadata = std::fs::metadata(&copy).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o400);
+        assert_ne!(metadata.ino(), std::fs::metadata(&image).unwrap().ino());
+        assert_eq!(std::fs::read(&copy).unwrap(), vec![5u8; 512 * 1024]);
+
+        std::fs::remove_file(&copy).unwrap();
+        boot.request_cancellation();
+        let error = supervisor
+            .seed_jail_memory(&jail, &image, boot)
+            .unwrap()
+            .finish()
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(!copy.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -16327,7 +16404,7 @@ mod tests {
         let dir = PathBuf::from(format!("target/overlay-join-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let destination = dir.join("disk.cow");
-        let cancellation = Arc::new(OverlaySeedCancellation {
+        let cancellation = Arc::new(SeedCancellation {
             requested: AtomicBool::new(false),
             boot: None,
         });
@@ -16345,7 +16422,7 @@ mod tests {
             worker_stopped.store(true, Ordering::Release);
             Err(OrchError::Internal("cancelled".into()))
         });
-        let seeding = OverlaySeeding {
+        let seeding = FileSeeding {
             destination: destination.clone(),
             thread: Some(thread),
             spawn_error: None,
@@ -16369,7 +16446,7 @@ mod tests {
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
         let boot = Arc::new(BootControl::new(SpawnPurpose::Refill));
         boot.request_cancellation();
-        let error = OverlaySeeding::start(
+        let error = FileSeeding::start(
             source.clone(),
             destination.clone(),
             None,
@@ -16405,7 +16482,7 @@ mod tests {
         .unwrap();
 
         let kept = dir.join("kept.cow");
-        let seeding = OverlaySeeding::start(
+        let seeding = FileSeeding::start(
             source.clone(),
             kept.clone(),
             None,
@@ -16418,7 +16495,7 @@ mod tests {
 
         // An abandoned restore leaves nothing behind.
         let dropped = dir.join("dropped.cow");
-        drop(OverlaySeeding::start(
+        drop(FileSeeding::start(
             source.clone(),
             dropped.clone(),
             None,
@@ -16432,7 +16509,7 @@ mod tests {
         let mut wrong = manifest;
         wrong.chunk_hashes[1] = [0u8; 32];
         let damaged = dir.join("damaged.cow");
-        let error = OverlaySeeding::start(source, damaged.clone(), None, Some(wrong), chunk, None)
+        let error = FileSeeding::start(source, damaged.clone(), None, Some(wrong), chunk, None)
             .finish()
             .unwrap_err();
         assert!(error.to_string().contains("integrity"), "{error}");
