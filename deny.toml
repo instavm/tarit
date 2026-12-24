@@ -1,10 +1,10 @@
 # cargo-deny configuration for the Tarit repository.
 #
 # The repo holds three independent cargo workspaces (proto/, vmm/, orch/).
-# CI runs `cargo deny check --config deny.toml` once per workspace from the
+# CI runs `cargo deny --config deny.toml check` once per workspace from the
 # repo root; see .github/workflows/security.yml. Run it locally the same way:
 #
-#   cargo deny --manifest-path orch/Cargo.toml check --config deny.toml
+#   cargo deny --manifest-path orch/Cargo.toml --config deny.toml check
 #
 # This file uses the cargo-deny v2 config schema.
 

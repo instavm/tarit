@@ -33,7 +33,8 @@ jobs:
         with:
           command: check
           manifest-path: ${{ matrix.workspace }}/Cargo.toml
-          command-arguments: --config deny.toml
+          # Current cargo-deny takes --config before the subcommand.
+          arguments: --all-features --config deny.toml
 
   scorecard:
     name: openssf scorecard
