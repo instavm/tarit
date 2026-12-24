@@ -62,6 +62,12 @@ versions may contain breaking changes.
 - The warm pool fills, drains and shuts down with networking on as many VMs at a
   time as with it off, and refill waits up to one second while a burst of
   creates is being served.
+- VM jails share one read-only copy of the kernel, of each disk image and of a
+  pool class's memory image, instead of getting copies of their own that taritd
+  also waited for the disk to store. Pooled VMs in jails start sooner and need
+  little disk of their own. Guests still share no memory: a jailed VMM reads
+  the image of its pool class into its own. See
+  [orch/docs/ISOLATION.md](orch/docs/ISOLATION.md).
 - Guests boot an ext4 root with `rootflags=noinit_itable`, and a golden VM sets
   its resolver and runs `sync` before its snapshot. Idle clones then write almost
   nothing to their disk overlays; each used to write megabytes.

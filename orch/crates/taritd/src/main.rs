@@ -16,6 +16,7 @@ mod gateway;
 mod idle;
 mod image;
 mod internal;
+mod jail_assets;
 mod labels;
 mod metrics;
 mod net;

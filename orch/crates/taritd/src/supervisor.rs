@@ -24,8 +24,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tarit_types::{OrchError, VmRecord, VmRuntimeLayout, VmStatus};
 use tarit_vmm_client::{
-    KernelConfig, MemoryConfig, NetConfig, ScratchIdentity, VcpuConfig, VmConfig, VmmClient,
-    VolumeConfig,
+    KernelConfig, MemoryConfig, NetConfig, RestoreMemoryPolicy, ScratchIdentity, VcpuConfig,
+    VmConfig, VmmClient, VolumeConfig,
 };
 use tarit_volume::{AccessMode, PreparedBlockAttachment};
 use tokio::sync::Mutex as AsyncMutex;
@@ -1274,6 +1274,7 @@ struct JailLeaseState {
 
 struct JailManager {
     config: crate::config::VmJailConfig,
+    assets: crate::jail_assets::JailAssets,
     state: Mutex<JailLeaseState>,
 }
 
@@ -1367,8 +1368,15 @@ impl JailManager {
                 },
             );
         }
+        let assets = crate::jail_assets::JailAssets::open(&config.base_dir).map_err(|error| {
+            OrchError::Internal(format!(
+                "prepare shared files in VM jail base {}: {error}",
+                config.base_dir.display()
+            ))
+        })?;
         Ok(Self {
             config,
+            assets,
             state: Mutex::new(state),
         })
     }
@@ -1378,12 +1386,15 @@ impl JailManager {
     }
 
     fn lease(&self, id: Uuid) -> Result<JailLease, OrchError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| OrchError::Internal("VM jail lease lock poisoned".into()))?;
+        let poisoned = |_| OrchError::Internal("VM jail lease lock poisoned".into());
+        let mut state = self.state.lock().map_err(poisoned)?;
         if let Some(lease) = state.by_vm.get(&id) {
             return Ok(lease.clone());
+        }
+        if state.by_slot.values().any(|owner| *owner == id) {
+            return Err(OrchError::Conflict(format!(
+                "VM jail of {id} is already being created"
+            )));
         }
         let slot = (0..self.config.id_count)
             .find(|slot| !state.by_slot.contains_key(slot))
@@ -1401,6 +1412,28 @@ impl JailManager {
             .gid_base
             .checked_add(slot)
             .ok_or_else(|| OrchError::Internal("VM jail GID lease overflow".into()))?;
+        // The slot is taken from here on. Publishing the jail waits for the
+        // disk, which other launches need not do.
+        state.by_slot.insert(slot, id);
+        drop(state);
+        let published = self.publish_root(id, uid, gid);
+        let mut state = self.state.lock().map_err(poisoned)?;
+        match published {
+            Ok(root) => {
+                let lease = JailLease { root, uid, gid };
+                state.by_vm.insert(id, lease.clone());
+                Ok(lease)
+            }
+            Err(error) => {
+                state.by_slot.remove(&slot);
+                Err(error)
+            }
+        }
+    }
+
+    /// Create the directory of a new jail with its marker, durably: a restart
+    /// after a crash of the host reads the markers of all jails it finds.
+    fn publish_root(&self, id: Uuid, uid: u32, gid: u32) -> Result<PathBuf, OrchError> {
         let root = self.root_for(id);
         if root.exists() {
             return Err(OrchError::Internal(format!(
@@ -1454,10 +1487,7 @@ impl JailManager {
                 root.display()
             )));
         }
-        let lease = JailLease { root, uid, gid };
-        state.by_slot.insert(slot, id);
-        state.by_vm.insert(id, lease.clone());
-        Ok(lease)
+        Ok(root)
     }
 
     fn identity(&self, id: Uuid) -> Result<Option<(u32, u32)>, OrchError> {
@@ -4568,12 +4598,89 @@ impl VmmSupervisor {
             .join(format!(".stage-{}.ram", Uuid::new_v4()))
     }
 
+    /// Fill a new jail with what its VMM opens, and return the directory of
+    /// the VMM to execute. The caller releases the jail if this fails.
+    fn stage_jail_files(
+        &self,
+        id: Uuid,
+        lease: &JailLease,
+        vm_config: &VmSpawnConfig,
+        snapshot: Option<(&Path, RestoreMemoryPolicy)>,
+    ) -> Result<File, OrchError> {
+        let jails = self
+            .jails
+            .as_ref()
+            .ok_or_else(|| OrchError::Internal("VM jails are not configured".into()))?;
+        // Reserve every copy on the jail file system while it is written, so
+        // concurrent launches cannot all pass admission and then exhaust
+        // space. Once written, a copy counts as used space. Copies keep
+        // sparseness, so count allocated blocks.
+        let reserve = |sources: &[&Path]| {
+            let allocated = |path: &&Path| {
+                std::fs::metadata(path).map_or(0, |metadata| metadata.blocks().saturating_mul(512))
+            };
+            self.disk_pressure.reserve_growth(
+                "VM jail staging",
+                [PathGrowth {
+                    path: lease.root.clone(),
+                    bytes: sources.iter().map(allocated).fold(0, u64::saturating_add),
+                    inodes: sources.len() as u64,
+                }],
+            )
+        };
+        let vmm = configured_vmm_path(&self.config.vmm_bin).ok();
+        let private_image = snapshot
+            .filter(|(_, policy)| *policy != RestoreMemoryPolicy::Eager)
+            .map(|(image, _)| image);
+        let private = [vmm.as_deref(), private_image];
+        let private = private.into_iter().flatten().collect::<Vec<_>>();
+        let mut timer = PhaseTimer::start();
+        let _staging = reserve(&private)?;
+        prepare_jail_layout(lease)?;
+        timer.mark("layout");
+        let vmm_directory = stage_jail_vmm(&self.config.vmm_bin, &lease.root)?;
+        timer.mark("vmm");
+        let share = |source: &Path, in_jail: &str, immutable: bool| {
+            let destination = lease.root.join(in_jail.trim_start_matches('/'));
+            let linked = jails
+                .assets
+                .link(source, &destination, immutable, |from, to, length| {
+                    let _staging = reserve(&[source])?;
+                    copy_artifact_data(from, to, length).map_err(JailLinkError::from)
+                })
+                .map_err(|error| error.describe(source))?;
+            if !linked {
+                let _staging = reserve(&[source])?;
+                copy_jail_asset(source, &destination, lease.uid, lease.gid)?;
+            }
+            Ok::<_, OrchError>(())
+        };
+        share(&vm_config.kernel_path, JAIL_KERNEL_PATH, false)?;
+        if let Some(rootfs) = &vm_config.rootfs_path {
+            share(rootfs, JAIL_ROOTFS_PATH, false)?;
+        }
+        timer.mark("shared");
+        match snapshot {
+            Some((image, RestoreMemoryPolicy::Eager)) => share(image, JAIL_RESTORE_PATH, true)?,
+            // The VMM may map this one as guest memory, so it is a copy of its
+            // own: guests of different tenants must not share physical pages.
+            Some((image, _)) => {
+                let destination = lease.root.join(JAIL_RESTORE_PATH.trim_start_matches('/'));
+                copy_jail_asset(image, &destination, lease.uid, lease.gid)?;
+            }
+            None => {}
+        }
+        timer.mark("memory");
+        timer.log("jail", id);
+        Ok(vmm_directory)
+    }
+
     fn prepare_runtime(
         &self,
         id: Uuid,
         vm_config: &VmSpawnConfig,
         overlay_path: String,
-        snapshot_path: Option<&Path>,
+        snapshot: Option<(&Path, RestoreMemoryPolicy)>,
     ) -> Result<PreparedRuntime, OrchError> {
         let data_volumes = self.prepare_data_volumes(&vm_config.data_volumes)?;
         let Some(jails) = &self.jails else {
@@ -4588,89 +4695,35 @@ impl VmmSupervisor {
                 host_rootfs: vm_config.rootfs_path.clone(),
                 guest_overlay: host_overlay.as_ref().map(|path| path.display().to_string()),
                 host_overlay,
-                guest_snapshot: snapshot_path.map(|path| path.display().to_string()),
+                guest_snapshot: snapshot.map(|(path, _)| path.display().to_string()),
                 data_volumes,
                 jail: None,
                 vmm_directory: None,
             });
         };
         let lease = jails.lease(id)?;
-        // Reserve the VMM, kernel, rootfs and snapshot copies on the jail
-        // filesystem while they are written, so concurrent launches cannot
-        // all pass admission and then exhaust space. Once written, the copies
-        // count as used space. Copies keep sparseness, so count allocated blocks.
-        let allocated = |path: &Path| {
-            std::fs::metadata(path).map_or(0, |metadata| metadata.blocks().saturating_mul(512))
-        };
-        let copies = [
-            configured_vmm_path(&self.config.vmm_bin).ok(),
-            Some(vm_config.kernel_path.clone()),
-            vm_config.rootfs_path.clone(),
-            snapshot_path.map(Path::to_path_buf),
-        ];
-        let copies = copies.iter().flatten();
-        let _staging = match self.disk_pressure.reserve_growth(
-            "VM jail staging",
-            [PathGrowth {
-                path: lease.root.clone(),
-                bytes: copies
-                    .clone()
-                    .fold(0_u64, |sum, path| sum.saturating_add(allocated(path))),
-                inodes: copies.count() as u64,
-            }],
-        ) {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                let _ = jails.release(id);
-                return Err(error);
-            }
-        };
-        let vmm_directory = match prepare_jail_layout(&lease)
-            .and_then(|()| stage_jail_vmm(&self.config.vmm_bin, &lease.root))
-        {
+        let staged = self.stage_jail_files(id, &lease, vm_config, snapshot);
+        let vmm_directory = match staged {
             Ok(directory) => directory,
             Err(error) => {
                 let _ = jails.release(id);
                 return Err(error);
             }
         };
-        let kernel_host = lease.root.join(JAIL_KERNEL_PATH.trim_start_matches('/'));
-        if let Err(error) =
-            copy_jail_asset(&vm_config.kernel_path, &kernel_host, lease.uid, lease.gid)
-        {
-            let _ = jails.release(id);
-            return Err(error);
-        }
-        let (rootfs_path, host_overlay, guest_overlay) =
-            if let Some(rootfs) = &vm_config.rootfs_path {
-                let rootfs_host = lease.root.join(JAIL_ROOTFS_PATH.trim_start_matches('/'));
-                if let Err(error) = copy_jail_asset(rootfs, &rootfs_host, lease.uid, lease.gid) {
-                    let _ = jails.release(id);
-                    return Err(error);
-                }
-                // VMM-created scratch paths are returned to taritd for an
-                // inode-identity ownership handoff. Keep every jailed VMM
-                // path absolute so host_path_for_vmm maps it back beneath
-                // this VM's jail root; a relative `assets/...` path would
-                // incorrectly resolve against taritd's working directory.
-                let overlay_path = jail_guest_path(&lease.root, Path::new(&overlay_path))?;
-                (
-                    Some(PathBuf::from(JAIL_ROOTFS_PATH)),
-                    Some(lease.root.join(overlay_path.trim_start_matches('/'))),
-                    Some(overlay_path),
-                )
-            } else {
-                (None, None, None)
-            };
-        let guest_snapshot = if let Some(snapshot_path) = snapshot_path {
-            let host = lease.root.join(JAIL_RESTORE_PATH.trim_start_matches('/'));
-            if let Err(error) = copy_jail_asset(snapshot_path, &host, lease.uid, lease.gid) {
-                let _ = jails.release(id);
-                return Err(error);
-            }
-            Some(JAIL_RESTORE_PATH.to_string())
+        let (rootfs_path, host_overlay, guest_overlay) = if vm_config.rootfs_path.is_some() {
+            // VMM-created scratch paths are returned to taritd for an
+            // inode-identity ownership handoff. Keep every jailed VMM
+            // path absolute so host_path_for_vmm maps it back beneath
+            // this VM's jail root; a relative `assets/...` path would
+            // incorrectly resolve against taritd's working directory.
+            let overlay_path = jail_guest_path(&lease.root, Path::new(&overlay_path))?;
+            (
+                Some(PathBuf::from(JAIL_ROOTFS_PATH)),
+                Some(lease.root.join(overlay_path.trim_start_matches('/'))),
+                Some(overlay_path),
+            )
         } else {
-            None
+            (None, None, None)
         };
         Ok(PreparedRuntime {
             host_socket: lease.root.join(JAIL_SOCKET_PATH.trim_start_matches('/')),
@@ -4682,7 +4735,7 @@ impl VmmSupervisor {
                 .map(|_| lease.root.join(JAIL_ROOTFS_PATH.trim_start_matches('/'))),
             host_overlay,
             guest_overlay,
-            guest_snapshot,
+            guest_snapshot: snapshot.map(|_| JAIL_RESTORE_PATH.to_string()),
             data_volumes,
             jail: Some(lease),
             vmm_directory: Some(vmm_directory),
@@ -5359,6 +5412,7 @@ impl VmmSupervisor {
         )?;
         if let Some(jails) = &self.jails {
             jails.reconcile_present()?;
+            jails.assets.sweep(self.disk_pressure.artifact_min_age());
         }
         self.disk_pressure.record_sweep(&report);
         self.disk_pressure.refresh()?;
@@ -7095,7 +7149,16 @@ impl VmmSupervisor {
         let mut timer = PhaseTimer::start();
         let snapshot = Path::new(snapshot_path);
         let overlay_path = self.restored_overlay_path(ticket.purpose, id, snapshot);
-        let runtime = match self.prepare_runtime(id, vm_config, overlay_path, Some(snapshot)) {
+        // The clones of a golden all start from one memory image. Unjailed VMMs
+        // map it. Jailed ones each read it into memory of their own, which
+        // spares a copy of the image per jail and keeps tenants apart.
+        let memory_policy = if self.jails.is_some() && integrity.is_none() {
+            RestoreMemoryPolicy::Eager
+        } else {
+            RestoreMemoryPolicy::Auto
+        };
+        let snapshot = Some((snapshot, memory_policy));
+        let runtime = match self.prepare_runtime(id, vm_config, overlay_path, snapshot) {
             Ok(runtime) => runtime,
             Err(error) => {
                 return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
@@ -7254,7 +7317,7 @@ impl VmmSupervisor {
             overlay.clone(),
             Some(net_override),
             Some(volume_override),
-            tarit_vmm_client::RestoreMemoryPolicy::Auto,
+            memory_policy,
             memory_integrity,
             vm_config.target_memory_mib,
             Some(if self.config.require_post_fork_hook {
@@ -10379,6 +10442,39 @@ fn staged_vmm_program(directory: &File) -> PathBuf {
     ))
 }
 
+/// Why a file could not be shared with a jail: refused by taritd, such as for
+/// lack of disk space, or by the system.
+enum JailLinkError {
+    Refused(OrchError),
+    Io(std::io::Error),
+}
+
+impl From<OrchError> for JailLinkError {
+    fn from(error: OrchError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<std::io::Error> for JailLinkError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl JailLinkError {
+    fn describe(self, source: &Path) -> OrchError {
+        match self {
+            Self::Refused(error) => error,
+            Self::Io(error) => OrchError::Internal(format!(
+                "share jail asset source {}: {error}",
+                source.display()
+            )),
+        }
+    }
+}
+
+/// Copy a file into a jail. A jail does not outlive a crash of the host, so
+/// nothing waits for the copy to reach the disk.
 fn copy_jail_asset(
     source_path: &Path,
     destination_path: &Path,
@@ -10420,9 +10516,7 @@ fn copy_jail_asset(
                 destination_path.display()
             ))
         })?;
-    let copied = copy_artifact_data(&source, &destination, metadata.len())
-        .and_then(|_| destination.sync_all());
-    if let Err(error) = copied {
+    if let Err(error) = copy_artifact_data(&source, &destination, metadata.len()) {
         let _ = std::fs::remove_file(destination_path);
         return Err(OrchError::Internal(format!(
             "copy jail asset {} to {}: {error}",

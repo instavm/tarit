@@ -655,8 +655,8 @@ fn validate_sha256_digest(digest: &str) -> Result<()> {
 /// Identity of a file's contents as far as the kernel reports it. Any write
 /// moves mtime and ctime, and ctime cannot be set from userspace without
 /// changing the clock (root, who can defeat any check here anyway).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileIdentity {
     dev: u64,
     ino: u64,
     size: u64,
@@ -665,7 +665,7 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn of(metadata: &std::fs::Metadata) -> Self {
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
             dev: metadata.dev(),
@@ -679,7 +679,7 @@ impl FileIdentity {
     /// Timestamps come from a coarse clock, so a write in the same tick as the
     /// last change would leave them unchanged. Only files that have been
     /// quiet for longer than any tick are safe to remember.
-    fn settled(&self) -> bool {
+    pub(crate) fn settled(&self) -> bool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs() as i64)

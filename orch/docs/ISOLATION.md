@@ -75,7 +75,16 @@ it opened for that VM. Unjailed development VMs use the configured host
   A lower inherited soft limit is kept, not raised. Each PTY session holds
   about seven descriptors, so a VM can serve several hundred sessions.
 - The jail contains staged boot assets and VM-owned runtime and scratch
-  directories. taritd pre-opens `/dev/kvm` outside the jail and rewrites the
+  directories. Jails share one copy of the kernel, of each disk image and of
+  the memory image of each warm-pool golden: taritd keeps it in
+  `<TARIT_VM_JAIL_BASE>/.tarit-shared` and hard-links it into the jails. The
+  copy belongs to taritd's user with mode 0444, so a VMM can read it but not
+  change it. Guests never share memory through it. The VMM reads a golden's
+  image into memory of its own, and any image that it may map as guest memory
+  is a private copy in the jail. As without jails, reads of a shared disk image
+  come from one host page cache, so their timing can tell a guest whether
+  another VM on the host read the same part recently. Unused copies are removed
+  after `TARIT_ARTIFACT_GC_MIN_AGE_SECS`. taritd pre-opens `/dev/kvm` outside the jail and rewrites the
   control socket, disk, and snapshot paths for the new root. VM processes
   enter the configured cgroup before running guest code.
 
