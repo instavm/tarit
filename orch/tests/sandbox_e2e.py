@@ -31,6 +31,8 @@ import argparse
 import hashlib
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +43,8 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
+
+import httpx
 
 from tarit_sdk.high_level import PtyData, PtyExit, TaritApiError, TaritClient
 from tarit_sdk.sandbox import (
@@ -71,6 +75,18 @@ class Run:
         self.failures: list[str] = []
         self.stage = ""
         self.checks = 0
+        # Every answer of the server: (stage, method, path, status).
+        self.answers: list[tuple[str, str, str, int]] = []
+        http = client.raw.get_httpx_client()
+        http.event_hooks = {"response": [self.saw]}
+
+    def saw(self, response: httpx.Response) -> None:
+        request = response.request
+        self.answers.append((self.stage, request.method, request.url.path, response.status_code))
+
+    def internal_errors(self) -> list[tuple[str, str, str, int]]:
+        # 503 and 429 tell the caller to retry; any other 5xx is a fault of the server.
+        return [answer for answer in self.answers if answer[3] >= 500 and answer[3] != 503]
 
     def sandbox(self, **options: Any) -> Sandbox:
         if self.args.memory_mib is not None:
@@ -108,6 +124,11 @@ class Run:
         self.check(condition, what, detail)
         if not condition:
             raise CheckFailed(what)
+
+    def check_soon(self, condition: Callable[[], bool], seconds: float, what: str) -> bool:
+        met = wait_for(condition, seconds)
+        self.check(met, what)
+        return met
 
     def vm_count(self) -> int:
         """How many VMs the tenant has. Only meaningful when nothing else uses the server."""
@@ -1408,7 +1429,9 @@ def stage_races(run: Run) -> None:
         run.sandboxes.remove(child)
     if can_read_nft:
         rules = snat_rules()
-        left = [ip for ip in addresses.values() if f"saddr {ip} " in rules]
+        # A pool VM may already have one of their addresses, with a default rule of its own: only the exit's count.
+        left = [ip for ip in addresses.values() if any(
+            f"saddr {ip} " in line and f"snat to {address}" in line for line in rules.splitlines())]
         run.check(not left, "deleting the children removes every one of their rules", left[:4])
         run.check(f"saddr {guest_address(source)} " in rules, "and keeps the source's")
 
@@ -1450,6 +1473,306 @@ def stage_races(run: Run) -> None:
     run.check(run.vm_count() == before, "the races leave no sandbox behind", run.vm_count())
 
 
+def stage_churn(run: Run) -> None:
+    """Every lifecycle operation against every other on the same sandbox, then a delete in the middle of it.
+
+    Losing a race is fine. Being told so with an internal error, or ending up with a sandbox that answers
+    wrongly, is not.
+    """
+    http = run.client.raw.get_httpx_client()
+    before = run.vm_count()
+    seconds = 6.0
+    counts: dict[str, dict[int, int]] = {}
+    lock = threading.Lock()
+
+    def churn(number: int) -> None:
+        sbx = run.sandbox()
+        base = f"/v1/vms/{sbx.id}"
+        http.put(f"{base}/files", params={"path": "/marker"}, content=str(number).encode()).raise_for_status()
+        first = http.post(f"{base}/snapshot", json={}, timeout=190.0)
+        run.check(first.status_code == 200, f"sandbox {number} is snapshotted", first.text)
+        snapshot = first.json().get("snapshot_id", "")
+        made = [snapshot]
+        stop = threading.Event()
+
+        def fork() -> httpx.Response:
+            response = http.post(f"{base}/fork", json={}, timeout=190.0)
+            if response.status_code == 201:
+                child = response.json()["vm"]["id"]
+                marker = http.get(f"/v1/vms/{child}/files", params={"path": "/marker"}, timeout=60.0)
+                if marker.status_code == 200 and marker.content != str(number).encode():
+                    run.check(False, f"a fork of sandbox {number} holds its files", marker.content[:40])
+                http.delete(f"/v1/vms/{child}", timeout=190.0)
+            return response
+
+        def take_snapshot() -> httpx.Response:
+            response = http.post(f"{base}/snapshot", json={"diff": random.random() < 0.5}, timeout=190.0)
+            if response.status_code == 200:
+                made.append(response.json()["snapshot_id"])
+            return response
+
+        actions: dict[str, Callable[[], httpx.Response]] = {
+            "exec": lambda: http.post(f"{base}/exec", json={"command": "sleep 0.05; cat /marker"}, timeout=60.0),
+            "execute": lambda: http.post(
+                "/v1/execute", json={"vm_id": str(sbx.id), "command": "cat /marker", "timeout_ms": 20000}, timeout=60.0
+            ),
+            "read": lambda: http.get(f"{base}/files", params={"path": "/marker"}, timeout=60.0),
+            "write": lambda: http.put(f"{base}/files", params={"path": "/scratch"}, content=b"x" * 65536, timeout=60.0),
+            "list": lambda: http.get(f"{base}/files/list", params={"path": "/"}, timeout=60.0),
+            "status": lambda: http.get(f"{base}/status"),
+            "balloon": lambda: http.put(f"{base}/balloon", json={"target_mib": random.choice([0, 32])}),
+            "labels": lambda: http.put(f"{base}/labels", json={"labels": {"n": str(random.randrange(9))}}),
+            "pause": lambda: http.post(f"{base}/pause", timeout=60.0),
+            "resume": lambda: http.post(f"{base}/resume", timeout=60.0),
+            "suspend": lambda: http.post(f"{base}/suspend", timeout=60.0),
+            "hibernate": lambda: http.post(f"{base}/hibernate", timeout=190.0),
+            "snapshot": take_snapshot,
+            "rollback": lambda: http.post(f"{base}/rollback", json={"snapshot_id": snapshot}, timeout=190.0),
+            "fork": fork,
+        }
+
+        def work(names: list[str]) -> None:
+            while not stop.is_set():
+                name = random.choice(names)
+                try:
+                    status = actions[name]().status_code
+                except httpx.HTTPError as error:
+                    # A read whose sandbox goes away after the first byte is cut short.
+                    status = 0
+                    if name != "read":
+                        run.check(False, f"{name} is answered", repr(error))
+                with lock:
+                    tally = counts.setdefault(name, {})
+                    tally[status] = tally.get(status, 0) + 1
+
+        light = ["exec", "execute", "read", "write", "list", "status", "balloon", "labels"]
+        heavy = ["pause", "resume", "resume", "suspend", "hibernate", "snapshot", "rollback", "fork"]
+        threads = [threading.Thread(target=work, args=(names,)) for names in (light, light, light, heavy, heavy)]
+        for thread in threads:
+            thread.start()
+        time.sleep(seconds)
+        if number % 2 == 0:
+            # The first half settles, and must still work. The last operation may have been a pause, which
+            # requests already under way would otherwise wait out.
+            stop.set()
+            while any(thread.is_alive() for thread in threads):
+                http.post(f"{base}/resume", timeout=60.0)
+                time.sleep(0.2)
+
+            def answers() -> bool:
+                http.post(f"{base}/resume", timeout=60.0)
+                reply = http.get(f"{base}/files", params={"path": "/marker"}, timeout=60.0)
+                return reply.status_code == 200 and reply.content == str(number).encode()
+
+            run.check(wait_for(answers, 20), f"sandbox {number} works after it, with its own files")
+            # Which races each operation wins is chance, so every one gets a turn without any.
+            refused = {}
+            for name in ("exec", "execute", "write", "list", "snapshot", "rollback", "fork", "hibernate", "read"):
+                reply = actions[name]()
+                if not 200 <= reply.status_code < 300:
+                    refused[name] = (reply.status_code, reply.text[:120])
+            run.check(not refused, f"every operation works on sandbox {number} again", refused)
+        gone = wait_for(lambda: http.delete(base, timeout=190.0).status_code in (204, 404), 30)
+        run.check(gone, f"sandbox {number} is deleted" + ("" if stop.is_set() else " while requests are using it"))
+        if gone:
+            run.sandboxes.remove(sbx)
+        time.sleep(0.3)
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=200)
+        for name in dict.fromkeys(made):
+            http.delete(f"/v1/snapshots/{name}", timeout=190.0)
+
+    workers = [threading.Thread(target=churn, args=(number,)) for number in range(4)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    for name, tally in sorted(counts.items()):
+        run.note(f"{name}: " + " ".join(f"{status}x{count}" for status, count in sorted(tally.items())))
+    faults = [answer for answer in run.internal_errors() if answer[0] == "churn"]
+    run.check(not faults, "none was answered with an internal error", faults[:6])
+    run.check(wait_for(lambda: run.vm_count() == before, 20), "nothing is left behind", run.vm_count())
+
+
+def documented_operations(document: str) -> dict[str, tuple[str, re.Pattern[str]]]:
+    """operationId -> (method, path pattern), from the served OpenAPI document."""
+    operations: dict[str, tuple[str, re.Pattern[str]]] = {}
+    path = method = ""
+    for line in document.split("\npaths:", 1)[1].splitlines():
+        if re.match(r"[a-z]", line):
+            break
+        if found := re.match(r"  (/\S+):$", line):
+            path = found[1]
+        elif found := re.match(r"    (get|post|put|patch|delete):$", line):
+            method = found[1].upper()
+        elif found := re.match(r"      operationId: (\S+)$", line):
+            operations[found[1]] = (method, re.compile(re.sub(r"\\\{[^}]+\\\}", "[^/]+", re.escape(path)) + "$"))
+    return operations
+
+
+def stage_surface(run: Run) -> None:
+    """Every documented operation is served, and succeeds when used as documented.
+
+    Calls what no other stage does, then checks the whole run against the server's own OpenAPI document.
+    """
+    http = run.client.raw.get_httpx_client()
+
+    def call(status: int, method: str, path: str, **options: Any) -> Any:
+        options.setdefault("timeout", 190.0)
+        response = http.request(method, path, **options)
+        run.check(response.status_code == status, f"{method} {re.sub(r'[0-9a-f-]{36}', '{id}', path)}", response.text[:200])
+        kind = response.headers.get("content-type", "")
+        return response.json() if response.content and kind.startswith("application/json") else response.text
+
+    document = call(200, "GET", "/openapi.yaml")
+    for path in ("/docs", "/health", "/livez", "/startupz", "/readyz", "/metrics"):
+        call(200, "GET", path)
+    for path in ("/v1/cluster", "/v1/warm-pool", "/v1/audit", "/v1/usage", "/v1/volumes", "/v1/snapshots"):
+        call(200, "GET", path)
+
+    sbx = run.sandbox(env={"A": "1"}, labels={"stage": "surface"})
+    vm = f"/v1/vms/{sbx.id}"
+    for name in ("", "/status", "/balloon", "/idle-policy", "/env", "/labels", "/recording", "/recordings", "/snapshots"):
+        call(200, "GET", vm + name)
+    call(200, "PUT", f"{vm}/balloon", json={"target_mib": 32})
+    call(200, "PUT", f"{vm}/balloon", json={"target_mib": 0})
+    call(200, "PUT", f"{vm}/idle-policy", json={"idle_timeout_secs": 3600})
+    call(200, "PUT", f"{vm}/idle-policy", json={"idle_timeout_secs": None})
+    call(200, "PUT", f"{vm}/env", json={"env": {"B": "2"}})
+    call(200, "PUT", f"{vm}/labels", json={"labels": {"stage": "surface"}})
+    call(200, "PUT", f"{vm}/recording", json={"enabled": True})
+
+    # Commands: buffered, asynchronous and tracked.
+    done = call(200, "POST", "/v1/execute", json={"vm_id": str(sbx.id), "command": "echo $((6*7))", "timeout_ms": 20000})
+    run.check(done["stdout"].strip() == "42" and done["exit_code"] == 0, "execute returns the output", done)
+    queued = call(202, "POST", "/v1/execute_async", json={"vm_id": str(sbx.id), "command": "echo later", "timeout_ms": 20000})
+
+    def finished() -> bool:
+        return bool(http.get(f"/v1/executions/{queued['id']}").json()["status"] == "completed")
+
+    run.check(wait_for(finished, 20, 0.05), "an asynchronous execution completes")
+    started = call(200, "POST", f"{vm}/exec", json={"command": "echo out; sleep 60", "background": True})
+    command = f"{vm}/exec/{started['exec_id']}"
+    call(200, "GET", command)
+    run.check(wait_for(lambda: "out" in http.get(f"{command}/output").text, 10), "a tracked command's output is read")
+    call(204, "POST", f"{command}/kill", json={"signal": "TERM"})
+    run.check(wait_for(lambda: http.get(command, params={"wait_ms": 1000}).json()["status"] != "running", 10), "and it is killed")
+    call(204, "DELETE", command)
+    call(200, "GET", f"{vm}/exec")
+
+    # Files.
+    call(200, "PUT", f"{vm}/files", params={"path": "/data/a", "parents": True}, content=b"bytes")
+    run.check(call(200, "GET", f"{vm}/files", params={"path": "/data/a"}) == "bytes", "a file reads back")
+    call(200, "GET", f"{vm}/files/stat", params={"path": "/data/a"})
+    call(204, "POST", f"{vm}/files/mkdir", json={"path": "/data/d"})
+    call(204, "POST", f"{vm}/files/move", json={"from": "/data/a", "to": "/data/d/b"})
+    call(200, "GET", f"{vm}/files/list", params={"path": "/data/d"})
+    call(204, "DELETE", f"{vm}/files", params={"path": "/data", "recursive": True})
+
+    # Terminals.
+    with sbx.pty() as terminal:
+        attached = [item["pty_id"] for item in call(200, "GET", f"{vm}/pty/sessions")["sessions"]]
+        run.check(bool(attached), "an open terminal is listed", attached)
+        run.answers.append((run.stage, "GET", f"{vm}/pty/{terminal.pty_id}/connect", 101))
+    lease = call(201, "POST", f"{vm}/pty/sessions", json={"cols": 80, "rows": 24})["pty_id"]
+    call(200, "GET", f"{vm}/pty/sessions/{lease}")
+    call(200, "POST", f"{vm}/pty/sessions/{lease}/resize", json={"cols": 100, "rows": 30})
+    call(204, "DELETE", f"{vm}/pty/sessions/{lease}")
+
+    def recorded() -> list[Any]:
+        return list(http.get(f"{vm}/recordings").json()["recordings"])
+
+    if run.check_soon(lambda: bool(recorded()), 10, "what ran was recorded"):
+        entry = recorded()[0]["id"]
+        call(200, "GET", f"{vm}/recordings/{entry}")
+        call(204, "DELETE", f"{vm}/recordings/{entry}")
+
+    # State: pause, suspend, hibernate, snapshot, restore, rollback, fork, branches.
+    call(204, "POST", f"{vm}/files/mkdir", json={"path": "/kept"})
+    for name in ("pause", "resume", "suspend", "resume", "hibernate"):
+        call(200, "POST", f"{vm}/{name}")
+    run.check(sbx.run("test -d /kept").ok, "the sandbox kept its files through all of them")
+    snapshot = call(200, "POST", f"{vm}/snapshot", json={"name": "surface"})["snapshot_id"]
+    restored = call(201, "POST", "/v1/restore", json={"snapshot_id": snapshot})["id"]
+    call(200, "POST", f"{vm}/rollback", json={"snapshot_id": snapshot})
+    run.check(sbx.run("test -d /kept").ok, "and through a rollback")
+    forked = call(201, "POST", f"{vm}/fork", json={})
+    made = [restored, forked["vm"]["id"]]
+    for child in made:
+        body = http.get(f"/v1/vms/{child}/files/stat", params={"path": "/kept"}, timeout=60.0)
+        run.check(body.status_code == 200, "a sandbox made from the snapshot has its files", body.text)
+        call(204, "DELETE", f"/v1/vms/{child}")
+
+    # A branch points at an artifact, which only a sandbox made from an image leaves.
+    call(404, "POST", "/v1/branches", json={"name": "surface", "head_artifact_id": snapshot})
+    call(204, "DELETE", f"/v1/snapshots/{snapshot}")
+    image = os.environ.get("SANDBOX_E2E_IMAGE")
+    if image:
+        source = run.sandbox(image=image)
+        call(204, "POST", f"/v1/vms/{source.id}/files/mkdir", json={"path": "/kept"})
+        heads = [call(200, "POST", f"/v1/vms/{source.id}/snapshot", json={})["snapshot_id"] for _ in range(2)]
+        branch = call(201, "POST", "/v1/branches", json={"name": "surface", "head_artifact_id": heads[0]})
+        at = f"/v1/branches/{branch['branch_id']}"
+        call(200, "GET", "/v1/branches")
+        call(200, "GET", at)
+        call(200, "PUT", at, json={"expected_revision": branch["revision"], "head_artifact_id": heads[1]})
+        for name in ("restore", "fork"):
+            child = call(201, "POST", f"{at}/{name}", json={})["id"]
+            body = http.get(f"/v1/vms/{child}/files/stat", params={"path": "/kept"}, timeout=60.0)
+            run.check(body.status_code == 200, f"a branch {name} has the files of its head", body.text)
+            call(204, "DELETE", f"/v1/vms/{child}")
+        call(204, "DELETE", at)
+        for head in reversed(heads):
+            call(204, "DELETE", f"/v1/snapshots/{head}")
+
+    # Volumes: a copy, a write to the original, and back.
+    size = 16 * 1024 * 1024
+    volume = call(201, "POST", "/v1/volumes", json={"name": f"s-{uuid.uuid4().hex[:8]}", "size_bytes": size})
+    run.volumes.append(volume["id"])
+    copy = call(201, "POST", "/v1/volumes", json={"name": f"s-{uuid.uuid4().hex[:8]}", "source_volume_id": volume["id"]})
+    run.volumes.append(copy["id"])
+    revision = call(200, "GET", f"/v1/volumes/{volume['id']}")["revision"]
+    call(200, "POST", f"/v1/volumes/{volume['id']}/rollback", json={"source_volume_id": copy["id"], "expected_revision": revision})
+
+    # Egress policy and exits are kept, and answered, with networking off too.
+    for name in ("egress-policy", "egress-policy/resolved", "egress-exit", "secrets"):
+        call(200, "GET", f"{vm}/{name}")
+    call(200, "GET", "/v1/egress-exits")
+    call(200, "GET", "/v1/events", params={"limit": 5})
+    if run.args.net:
+        current = call(200, "GET", f"{vm}/egress-policy")["revision"]
+        call(200, "PUT", f"{vm}/egress-policy", json={"expected_revision": current, "allowlist": ["192.0.2.0/24:443"]})
+        call(200, "PATCH", f"/v1/egress/vm/{sbx.id}", json={"allowlist": []})
+
+    key = os.environ.get("SANDBOX_E2E_SSH_PUBLIC_KEY")
+    if key:
+        stored = call(201, "POST", "/v1/ssh-keys", json={"public_key": key})
+        call(200, "GET", "/v1/ssh-keys")
+        call(204, "DELETE", f"/v1/ssh-keys/{stored['id']}")
+
+    share = call(201, "POST", "/v1/shares", json={"vm_id": str(sbx.id), "guest_port": 8080, "visibility": "private"})
+    at = f"/v1/shares/{share['id']}"
+    call(200, "GET", "/v1/shares")
+    call(200, "GET", at)
+    call(200, "PATCH", at, json={"guest_port": 8081})
+    call(200, "POST", f"{at}/tokens")
+    call(204, "DELETE", at)
+
+    unused = sorted(
+        name
+        for name, (method, path) in documented_operations(document).items()
+        if not any(seen == method and status < 300 and path.match(at) for _, seen, at, status in run.answers)
+    )
+    if not image:
+        unused = [name for name in unused if "ranch" not in name]
+    whole_run = run.args.only is None and run.args.net
+    if whole_run:
+        run.check(not unused, "every documented operation succeeded at least once in this run", unused)
+    else:
+        run.note(f"documented operations that no selected stage used successfully: {', '.join(unused) or 'none'}")
+
+
 STAGES: dict[str, Callable[[Run], None]] = {
     "exec": stage_exec,
     "processes": stage_processes,
@@ -1470,11 +1793,15 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "rotation": stage_rotation,
     "tenants": stage_tenants,
     "races": stage_races,
+    "churn": stage_churn,
+    # Last: it checks what the stages before it have used.
+    "surface": stage_surface,
 }
 NET_STAGES = ("egress", "secrets", "exits", "rotation", "tenants", "races")
 
 
 def cleanup(run: Run) -> None:
+    """Delete what the run has created so far, so that no stage takes the room of a later one."""
     for sandbox in reversed(run.sandboxes):
         try:
             sandbox.delete()
@@ -1493,6 +1820,8 @@ def cleanup(run: Run) -> None:
         response = http.delete(f"/v1/secrets/{name}")
         if response.status_code not in (204, 404):
             print(f"  warning: could not delete secret {name}: HTTP {response.status_code}", flush=True)
+    for created in (run.sandboxes, run.volumes, run.checkpoints, run.secrets):
+        created.clear()
 
 
 def main() -> int:
@@ -1540,6 +1869,8 @@ def main() -> int:
                     print(f"  FAIL stage raised {type(error).__name__}: {error}", flush=True)
                     run.failures.append(f"{name}: raised {type(error).__name__}: {error}")
                 print(f"   {name} took {time.monotonic() - started:.1f}s", flush=True)
+                if not args.keep:
+                    cleanup(run)
         finally:
             if args.keep:
                 print("== kept: " + " ".join(str(sandbox.id) for sandbox in run.sandboxes), flush=True)
@@ -1547,6 +1878,9 @@ def main() -> int:
                 print("== cleanup", flush=True)
                 cleanup(run)
 
+    run.stage = "all"
+    faults = run.internal_errors()
+    run.check(not faults, f"none of {len(run.answers)} requests was answered with an internal error", faults[:6])
     if run.failures:
         print(f"SANDBOX_E2E_FAIL {len(run.failures)} of {run.checks} checks failed", flush=True)
         for failure in run.failures:
