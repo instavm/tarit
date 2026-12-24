@@ -102,6 +102,18 @@ impl DomainRule {
     }
 }
 
+/// Whether an address rule in its normal form is one that a name in `declared`
+/// could have opened.
+pub(crate) fn may_be_resolved(declared: &[String], rule: &str) -> bool {
+    let address = rule.split([':', '/']).next().unwrap_or_default();
+    address.parse::<Ipv4Addr>().is_ok_and(|address| {
+        is_public(address)
+            && domain_rules(declared)
+                .iter()
+                .any(|name| name.address_rule(address) == rule)
+    })
+}
+
 /// Parse an entry as a domain rule. `None` means the entry is an address
 /// rule (or malformed as one) and belongs to the network layer's parser.
 pub(crate) fn parse_domain_rule(entry: &str) -> Option<Result<DomainRule, OrchError>> {

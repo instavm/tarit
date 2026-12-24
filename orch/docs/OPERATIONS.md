@@ -406,8 +406,20 @@ open, startup contains each live VM whose saved allowlist, host names or
 `allow_existing` are not the committed ones, and recovery programs the committed
 policy before that VM's traffic is released. VMs whose saved policy matches are
 not touched. Host names in a policy installed this way allow nothing until they
-are resolved again, which starts as soon as `taritd` serves. If a committed
-policy cannot be read or is invalid, startup fails with every TAP contained.
+are resolved again, which starts as soon as `taritd` serves.
+
+State saved by v0.2.2 or earlier does not say which host names its addresses
+came from. On the first start after an upgrade such a VM is left alone if its
+saved rules contain every committed address rule, and any other is one public
+address on a port one of its names uses. The names are resolved as soon as
+`taritd` serves, and rules that do not match them are replaced then.
+
+A committed policy that cannot be read, or has an invalid rule, does not stop
+startup. That VM alone gets no egress, and an error in the log names it. It
+stays listed, can be deleted, and is repaired by setting a policy with
+`PUT /v1/vms/{id}/egress-policy`. An unreadable policy reads as an empty
+allowlist at its stored revision; one with an invalid rule is returned as stored,
+so that the rule can be found.
 
 A containment or reconciliation failure cleans partial policy and keeps every
 TAP down or quarantined. If quarantine installation fails, `taritd` also

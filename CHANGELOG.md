@@ -25,10 +25,12 @@ versions may contain breaking changes.
   `net-state.json`, so a policy that was never committed stayed in force. A VM
   whose saved policy is not the committed one is now contained when the database
   is read, and rebuilt with the committed policy before its traffic is released.
-  For a policy with host names, `net-state.json` now also records the names. A
-  file from an earlier release does not have them, so on the first start after
-  the upgrade the names of such a policy allow nothing until taritd has resolved
-  them again, right after it starts.
+  `net-state.json` now also records the policy as it was set, host names
+  included. A file from an earlier release does not, so on the first start after
+  the upgrade a VM with host names keeps its network if its saved rules fit its
+  names, and they are checked again right after taritd starts. A stored policy that is damaged blocks the
+  egress of its own VM only, is logged as an error, and can be replaced through
+  the API, which used to answer 500 for one that could not be read.
 
 ### Changed
 

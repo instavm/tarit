@@ -512,21 +512,31 @@ fn readopt_vm_volume_configs(
 }
 
 /// The egress policy the API returns for each live VM. A VM without a stored
-/// policy, or without a tenant, has no entry: it is denied everything.
+/// policy, or without a tenant, has no entry: it is denied everything. So is
+/// one whose policy cannot be read, which must not keep the others down.
 fn committed_egress(
     store: &Store,
     vms: &[tarit_types::VmRecord],
     live_vm_ids: &[Uuid],
-) -> anyhow::Result<std::collections::HashMap<Uuid, net::CommittedEgress>> {
+) -> std::collections::HashMap<Uuid, net::CommittedEgress> {
     let mut committed = std::collections::HashMap::new();
     for vm in vms.iter().filter(|vm| live_vm_ids.contains(&vm.id)) {
         let Some(owner) = vm.owner_key.as_deref() else {
             continue;
         };
-        if let Some(policy) = store
-            .get_egress_policy(owner, vm.id)
-            .with_context(|| format!("egress policy of VM {}", vm.id))?
-        {
+        let (policy, damage) = match store.read_egress_policy(owner, vm.id) {
+            Ok(Some(read)) => read,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::error!(vm = %vm.id, %error,
+                    "cannot read the VM's stored egress policy; its egress stays blocked until a policy is set");
+                continue;
+            }
+        };
+        if let Some(damage) = damage {
+            tracing::error!(vm = %vm.id, %damage,
+                "the VM's stored egress policy is damaged; its egress stays blocked until a policy is set");
+        } else {
             committed.insert(
                 vm.id,
                 net::CommittedEgress {
@@ -536,7 +546,7 @@ fn committed_egress(
             );
         }
     }
-    Ok(committed)
+    committed
 }
 
 async fn run_server(
@@ -609,8 +619,7 @@ async fn run_server(
     // A policy update writes the host's rules before the database. If taritd
     // was killed in between, the rules are of a policy that was never
     // committed: recovery installs the committed one.
-    let committed_egress = committed_egress(&store, &persisted_vms, &live_vm_ids)
-        .context("read committed egress policies before network recovery")?;
+    let committed_egress = committed_egress(&store, &persisted_vms, &live_vm_ids);
     preflight_taps
         .keep_committed_egress(&committed_egress)
         .context("contain networks whose egress policy was not committed")?;
@@ -3283,7 +3292,7 @@ mod tests {
             vms.push(vm);
         }
         let live = vms[..3].iter().map(|vm| vm.id).collect::<Vec<_>>();
-        let committed = committed_egress(&store, &vms, &live).unwrap();
+        let committed = committed_egress(&store, &vms, &live);
         // Not the VMs without a stored policy, nor the one that is not live.
         assert_eq!(committed.keys().collect::<Vec<_>>(), [&vms[0].id]);
         assert_eq!(committed[&vms[0].id].allowlist, rules);

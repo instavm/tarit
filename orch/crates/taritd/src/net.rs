@@ -230,7 +230,7 @@ impl NetProvisioner {
         let uplink = default_uplink()?;
         let entries = load_state(&state_path, &live_vm_ids)?;
         let mut allocator = SlotAllocator::from_entries(entries)?;
-        allocator.adopt_committed_egress(&live_vm_ids, committed_egress)?;
+        allocator.adopt_committed_egress(&live_vm_ids, committed_egress);
         let provisioner = Self {
             inner: Mutex::new(allocator),
             network_transactions: NetworkTransactionLock::default(),
@@ -577,7 +577,6 @@ impl NetProvisioner {
         allow_existing: bool,
     ) -> Result<NetAlloc, OrchError> {
         let allowlist = normalize_egress_allowlist(allowlist)?;
-        let declared = declared_if_named(declared);
         self.network_transactions
             .run(|| self.provision_locked(vm_id, owner, declared, allowlist, allow_existing))?
     }
@@ -586,7 +585,7 @@ impl NetProvisioner {
         &self,
         vm_id: Uuid,
         owner: Option<(u32, u32)>,
-        declared: Option<Vec<String>>,
+        declared: &[String],
         allowlist: Vec<String>,
         allow_existing: bool,
     ) -> Result<NetAlloc, OrchError> {
@@ -604,7 +603,7 @@ impl NetProvisioner {
                     allowlist,
                     allow_existing,
                     exit,
-                    declared,
+                    declared: Some(declared.to_vec()),
                 },
             )?;
             if let Err(error) = persist_allocator(&self.state_path, &inner) {
@@ -704,7 +703,7 @@ impl NetProvisioner {
             allowlist: allowlist.to_vec(),
             allow_existing,
             exit: self.egress_policy_for(alloc)?.exit,
-            declared: declared_if_named(declared),
+            declared: Some(declared.to_vec()),
         };
         egress_policy_argv(alloc, allowlist, allow_existing)?;
         if let Err(error) = self.install_egress_update_quarantine(alloc) {
@@ -1833,9 +1832,9 @@ struct EgressPolicy {
     /// exit. The uplink's own address (masquerade) when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit: Option<std::net::Ipv4Addr>,
-    /// The stored policy `allowlist` was resolved from, if it names hosts.
-    /// Addresses alone do not say which names they came from. Absent in state
-    /// written by older releases.
+    /// The stored policy `allowlist` was resolved from. Addresses alone do not
+    /// say which host names they came from. Absent in state written by older
+    /// releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared: Option<Vec<String>>,
 }
@@ -1849,16 +1848,43 @@ pub struct CommittedEgress {
 }
 
 impl CommittedEgress {
-    /// The entries that are addresses, as the host rules hold them.
+    /// The entries that are addresses, as the host rules hold them. An error
+    /// if any entry is invalid, address or host name.
     fn addresses(&self) -> Result<Vec<String>, OrchError> {
-        normalize_egress_allowlist(
-            &self
-                .allowlist
-                .iter()
-                .filter(|entry| crate::egress_names::parse_domain_rule(entry).is_none())
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
+        // Only this many rules are enforced, host names included.
+        if self.allowlist.len() > MAX_EGRESS_RULES {
+            return Err(OrchError::BadRequest(format!(
+                "egress allowlist exceeds {MAX_EGRESS_RULES} rules"
+            )));
+        }
+        let mut addresses = Vec::new();
+        for entry in &self.allowlist {
+            match crate::egress_names::parse_domain_rule(entry) {
+                None => addresses.push(entry.clone()),
+                Some(name) => drop(name?),
+            }
+        }
+        normalize_egress_allowlist(&addresses)
+    }
+
+    /// Whether the policy can be enforced as it is stored. The API accepts no
+    /// other, so one that cannot is damaged.
+    fn is_valid(&self) -> bool {
+        self.addresses().is_ok()
+    }
+
+    /// What is enforced of a stored policy: all of it, or nothing if any rule
+    /// is invalid. Never the rest of a damaged one.
+    pub(crate) fn enforceable(policy: &tarit_types::EgressPolicyRecord) -> Self {
+        let stored = Self {
+            allowlist: policy.allowlist.clone(),
+            allow_existing: policy.allow_existing,
+        };
+        if stored.is_valid() {
+            stored
+        } else {
+            Self::default()
+        }
     }
 
     /// Whether `saved` is this policy. Unclear means no.
@@ -1868,15 +1894,29 @@ impl CommittedEgress {
 
     /// Whether the addresses in `saved` are what this policy allows.
     fn has_destinations_of(&self, saved: &EgressPolicy) -> bool {
-        match declared_if_named(&self.allowlist) {
-            Some(declared) => saved.declared == Some(declared),
-            None => match (
-                self.addresses(),
-                normalize_egress_allowlist(&saved.allowlist),
-            ) {
-                (Ok(committed), Ok(saved)) => committed == saved,
-                _ => false,
-            },
+        let Ok(addresses) = self.addresses() else {
+            return false;
+        };
+        let Ok(enforced) = normalize_egress_allowlist(&saved.allowlist) else {
+            return false;
+        };
+        if crate::egress_names::domain_rules(&self.allowlist).is_empty() {
+            return enforced == addresses;
+        }
+        match &saved.declared {
+            Some(declared) => *declared == self.allowlist,
+            // Saved by an older release. Taking every such policy for another
+            // one would cut off all VMs with host names at the first start
+            // after an upgrade. What else is allowed must look like an answer
+            // for one of these names; it is checked against the names as soon
+            // as taritd serves.
+            None => {
+                addresses.iter().all(|rule| enforced.contains(rule))
+                    && enforced.iter().all(|rule| {
+                        addresses.contains(rule)
+                            || crate::egress_names::may_be_resolved(&self.allowlist, rule)
+                    })
+            }
         }
     }
 
@@ -1884,24 +1924,23 @@ impl CommittedEgress {
     /// used only if they are this policy's. Otherwise host names allow nothing
     /// until they are resolved again: the addresses may be of other names.
     fn recovered(&self, saved: &EgressPolicy) -> Result<EgressPolicy, OrchError> {
+        let (allowlist, declared) = if self.has_destinations_of(saved) {
+            // Not known to be of these names yet: do not record that they are.
+            let known = saved.declared.is_some();
+            (
+                saved.allowlist.clone(),
+                known.then(|| self.allowlist.clone()),
+            )
+        } else {
+            (self.addresses()?, Some(self.allowlist.clone()))
+        };
         Ok(EgressPolicy {
-            allowlist: if self.has_destinations_of(saved) {
-                saved.allowlist.clone()
-            } else {
-                self.addresses()?
-            },
+            allowlist,
             allow_existing: self.allow_existing,
             exit: saved.exit,
-            declared: declared_if_named(&self.allowlist),
+            declared,
         })
     }
-}
-
-fn declared_if_named(declared: &[String]) -> Option<Vec<String>> {
-    declared
-        .iter()
-        .any(|entry| crate::egress_names::parse_domain_rule(entry).is_some())
-        .then(|| declared.to_vec())
 }
 
 impl SlotAllocator {
@@ -1943,13 +1982,14 @@ impl SlotAllocator {
         Ok(allocator)
     }
 
-    /// Replace the saved policies of live VMs with their committed ones. A
-    /// saved allocation without a policy stays refused by recovery.
+    /// Replace the saved policies of live VMs with their committed ones. One
+    /// that cannot be enforced leaves that VM, and no other, with nothing
+    /// allowed. A saved allocation without a policy stays refused by recovery.
     fn adopt_committed_egress(
         &mut self,
         live_vm_ids: &HashSet<Uuid>,
         committed: &HashMap<Uuid, CommittedEgress>,
-    ) -> Result<(), OrchError> {
+    ) {
         let deny_all = CommittedEgress::default();
         for (vm_id, saved) in &mut self.egress_by_vm {
             let Some(saved) = saved.as_mut().filter(|_| live_vm_ids.contains(vm_id)) else {
@@ -1960,13 +2000,15 @@ impl SlotAllocator {
                 tracing::warn!(vm = %vm_id,
                     "net: the saved egress policy is not known to be the committed one; enforcing the committed one");
             }
-            *saved = policy.recovered(saved).map_err(|error| {
-                OrchError::Internal(format!(
-                    "net: committed egress policy of VM {vm_id}: {error}"
-                ))
-            })?;
+            *saved = policy.recovered(saved).unwrap_or_else(|error| {
+                tracing::error!(vm = %vm_id, %error,
+                    "net: the committed egress policy is invalid; the VM's egress stays blocked until a policy is set");
+                EgressPolicy {
+                    exit: saved.exit,
+                    ..EgressPolicy::default()
+                }
+            });
         }
-        Ok(())
     }
 
     fn allocate(&mut self, vm_id: Uuid) -> Result<NetAlloc, OrchError> {
@@ -3503,7 +3545,10 @@ impl HeldTaps {
                 .map(|(alloc, policy)| (alloc.tap.clone(), (alloc.vm_id, policy.clone())))
                 .collect(),
         };
+        let started = std::time::Instant::now();
         contain_startup_taps(held.all.iter().filter(|tap| !held.kept.contains_key(*tap)))?;
+        // Lowering many TAPs must not leave the check of the others no time.
+        let deadline = deadline + started.elapsed();
         if !held.kept.is_empty() {
             let verified = verify::verified_taps(expected, candidates, deadline);
             held.keep_only(|tap, _| verified.contains(tap))?;
@@ -4247,11 +4292,12 @@ fn parse_egress_entry(entry: &str) -> Result<(String, u16, Option<&'static str>)
     Ok((cidr, port, Some(proto)))
 }
 
+const MAX_EGRESS_RULES: usize = 256;
+
 /// Validate and canonicalize a durable policy before it is persisted. Keeping
 /// one representation makes CAS results stable and prevents duplicate rules
 /// from consuming unbounded nftables state.
 pub(crate) fn normalize_egress_allowlist(entries: &[String]) -> Result<Vec<String>, OrchError> {
-    const MAX_EGRESS_RULES: usize = 256;
     if entries.len() > MAX_EGRESS_RULES {
         return Err(OrchError::BadRequest(format!(
             "egress allowlist exceeds {MAX_EGRESS_RULES} rules"
@@ -5515,7 +5561,7 @@ mod tests {
             bool,
             Option<&'static [&'static str]>,
         );
-        let cases: [(&str, Saved, CommittedEgress, &[&str], bool); 11] = [
+        let cases: [(&str, Saved, CommittedEgress, &[&str], bool); 17] = [
             (
                 "uncommitted is looser",
                 (&["0.0.0.0/0"], false, None),
@@ -5582,7 +5628,53 @@ mod tests {
             ),
             (
                 "names, saved by a release that did not record them",
-                (&["1.1.1.1:53/udp", "203.0.113.7:443/tcp"], false, None),
+                (&["1.1.1.1:53/udp", "8.8.4.4:443/tcp"], false, None),
+                egress(named, false),
+                &["1.1.1.1:53/udp", "8.8.4.4:443/tcp"],
+                true,
+            ),
+            (
+                "the same release, but an address rule is missing",
+                (&["8.8.4.4:443/tcp"], false, None),
+                egress(named, false),
+                &["1.1.1.1:53/udp"],
+                false,
+            ),
+            (
+                "the same release, but a port that no name has",
+                (&["1.1.1.1:53/udp", "8.8.4.4:22/tcp"], false, None),
+                egress(named, false),
+                &["1.1.1.1:53/udp"],
+                false,
+            ),
+            (
+                "the same release, but a range",
+                (&["1.1.1.1:53/udp", "8.8.4.0/24:443/tcp"], false, None),
+                egress(named, false),
+                &["1.1.1.1:53/udp"],
+                false,
+            ),
+            (
+                "the same release, but an address no name may open",
+                (&["1.1.1.1:53/udp", "10.0.0.1:443/tcp"], false, None),
+                egress(named, false),
+                &["1.1.1.1:53/udp"],
+                false,
+            ),
+            (
+                "the same release, but allow_existing",
+                (&["1.1.1.1:53/udp", "8.8.4.4:443/tcp"], true, None),
+                egress(named, false),
+                &["1.1.1.1:53/udp", "8.8.4.4:443/tcp"],
+                false,
+            ),
+            (
+                "names replaced a policy of addresses, which looks like an answer",
+                (
+                    &["1.1.1.1:53/udp", "8.8.4.4:443/tcp"],
+                    false,
+                    Some(&["1.1.1.1:53/udp", "8.8.4.4:443/tcp"]),
+                ),
                 egress(named, false),
                 &["1.1.1.1:53/udp"],
                 false,
@@ -5624,9 +5716,7 @@ mod tests {
             let alloc = allocator.allocate(vm_id).unwrap();
             allocator.replace_egress_policy(&alloc, saved).unwrap();
             let database = HashMap::from([(vm_id, committed.clone())]);
-            allocator
-                .adopt_committed_egress(&HashSet::from([vm_id]), &database)
-                .unwrap();
+            allocator.adopt_committed_egress(&HashSet::from([vm_id]), &database);
             let policy = allocator.egress_policy_for(&alloc).unwrap();
             assert_eq!(policy.allowlist, enforced, "{name}");
             assert_eq!(policy.allow_existing, committed.allow_existing, "{name}");
@@ -5637,30 +5727,48 @@ mod tests {
     }
 
     #[test]
-    fn a_committed_policy_that_cannot_be_applied_is_not_replaced_by_the_saved_one() {
-        let mut allocator = SlotAllocator::empty();
-        let vm_id = Uuid::new_v4();
-        let alloc = allocator.allocate(vm_id).unwrap();
-        allocator
-            .replace_egress_policy(
-                &alloc,
-                EgressPolicy {
+    fn an_invalid_committed_policy_blocks_only_its_own_vm() {
+        let mut too_many = vec!["1.1.1.1"; MAX_EGRESS_RULES];
+        too_many.push("example.com:443");
+        for rules in [
+            &["1.1.1.1", "10.0.0.0/99"][..],
+            &["1.1.1.1", "example.com:0"],
+            &["example.com:443", "10.0.0.0/99"],
+            &too_many,
+        ] {
+            let mut allocator = SlotAllocator::empty();
+            let ids = [Uuid::new_v4(), Uuid::new_v4()];
+            let [broken, healthy] = ids.map(|id| allocator.allocate(id).unwrap());
+            for alloc in [&broken, &healthy] {
+                let saved = EgressPolicy {
                     allowlist: vec!["0.0.0.0/0".into()],
+                    allow_existing: true,
                     ..EgressPolicy::default()
-                },
-            )
-            .unwrap();
-        let broken = HashMap::from([(vm_id, egress(&["10.0.0.0/99"], false))]);
-        let live = HashSet::from([vm_id]);
-        assert!(allocator.adopt_committed_egress(&live, &broken).is_err());
-        // The policy of a VM that is not live is left for its cleanup.
-        allocator
-            .adopt_committed_egress(&HashSet::new(), &broken)
-            .unwrap();
-        // Saved without a policy: recovery still refuses it.
-        allocator.egress_by_vm.insert(vm_id, None);
-        allocator.adopt_committed_egress(&live, &broken).unwrap();
-        assert!(allocator.egress_policy_for(&alloc).is_err());
+                };
+                allocator.replace_egress_policy(alloc, saved).unwrap();
+            }
+            let committed = HashMap::from([
+                (ids[0], egress(rules, true)),
+                (ids[1], egress(&["0.0.0.0/0"], true)),
+            ]);
+            assert!(!committed[&ids[0]].is_valid() && committed[&ids[1]].is_valid());
+            // The policy of a VM that is not live is left for its cleanup.
+            allocator.adopt_committed_egress(&HashSet::new(), &committed);
+            let policy = allocator.egress_policy_for(&broken).unwrap();
+            assert_eq!(policy.allowlist, ["0.0.0.0/0"]);
+
+            allocator.adopt_committed_egress(&HashSet::from(ids), &committed);
+            let blocked = allocator.egress_policy_for(&broken).unwrap();
+            assert_eq!(blocked, EgressPolicy::default(), "{rules:?}");
+            let policy = allocator.egress_policy_for(&healthy).unwrap();
+            assert_eq!(policy.allowlist, ["0.0.0.0/0"]);
+            assert!(policy.allow_existing);
+
+            // Saved without a policy: recovery still refuses it.
+            allocator.egress_by_vm.insert(ids[0], None);
+            allocator.adopt_committed_egress(&HashSet::from(ids), &committed);
+            assert!(allocator.egress_policy_for(&broken).is_err());
+        }
     }
 
     #[test]

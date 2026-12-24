@@ -1130,6 +1130,24 @@ esac
     }
 
     #[test]
+    fn slow_containment_leaves_the_check_of_the_others_its_time() {
+        let mut host = Host::new();
+        host.committed_egress.remove(&host.vms[1].vm_id);
+        host.replace_command(
+            "ip",
+            &COMMAND.replace(
+                "case \"${0##*/}:$*\" in",
+                "[ \"$*\" = \"link set insta1 down\" ] && sleep 5.5\ncase \"${0##*/}:$*\" in",
+            ),
+        );
+        let started = Instant::now();
+        let mut held = host.hold(host.expected());
+        assert!(started.elapsed() > CHECK_TIMEOUT);
+        assert!(host.lowered("insta1") && !host.lowered("insta0"));
+        held.release();
+    }
+
+    #[test]
     fn known_taps_are_contained_even_if_links_cannot_be_listed() {
         let host = Host::new();
         let held = host.hold(host.expected());
