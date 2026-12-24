@@ -188,6 +188,18 @@ default, and
 client headers. A platform relaying to its own agent through a share should
 build a fresh request carrying only the headers that agent needs.
 
+## Check the VM jail on a host
+
+`orch/tests/e2e_jail_pool.sh` starts a throwaway taritd with VM jails on and
+fills a warm pool. It checks that each VMM runs as its own user without
+capabilities, that jails share only read-only files that no VMM maps, and that
+every VM has its own disk. It then snapshots, rolls back, forks and hibernates
+pooled VMs, and kills and restarts taritd under them. Run it as root:
+
+```sh
+TARIT_KERNEL=... TARIT_ROOTFS=... orch/tests/e2e_jail_pool.sh
+```
+
 ## Verified (bare metal, c8i.metal-48xl)
 
 - VM A writes `/iso.txt`; `test -w /` → exit 0 (writable).
