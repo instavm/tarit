@@ -22,8 +22,8 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | `TARIT_VMM_AGENT` | path | first that exists: `guest/agent/vmm-agent` in the source tree of `TARIT_VMM_BIN`, `<prefix>/libexec/tarit/vmm-agent` next to it, `/usr/local/libexec/tarit/vmm-agent`, `/usr/libexec/tarit/vmm-agent` | Guest agent that `taritd image build` injects into new images. `~/` is expanded. |
 | `TARIT_KERNEL` | path | `/tmp/vmlinux.microvm` | Default guest kernel path used when a create request omits `kernel_path`. `make guest` writes the release kernel to `guest-assets/vmlinux`. `~/` is expanded. |
 | `TARIT_ROOTFS` | path | `/tmp/debian-rootfs.ext4` | Default rootfs path used when a create request omits `rootfs_path`. `~/` is expanded. |
-| `TARIT_ROOTFS_READONLY` | bool | `false` | Request read-only guest mount semantics (`ro` kernel cmdline). The host base is always immutable and every VM gets a private CoW overlay. |
 | `TARIT_SOCKET_DIR` | path | `~/.taritd/sockets` | Directory for per-VM VMM Unix domain sockets. `~/` is expanded. |
+| `TARIT_ROOTFS_READONLY` | bool | `false` | Request read-only guest mount semantics (`ro` kernel cmdline). The host base is always immutable and every VM gets a private CoW overlay. The guest agent then mounts a file from `/run` over `/etc/resolv.conf` to set `TARIT_GUEST_DNS`; an image without that file gets no resolver. |
 | `TARIT_DB` | path | `~/.taritd/fleet.db` | Node-local SQLite database path. `~/` is expanded. |
 | `TARIT_IMAGES_DIR` | path | `~/.taritd/images` | Directory for registered rootfs images. `~/` is expanded. |
 | `TARIT_CONFIG` | path | `~/.taritd/config.toml` | Optional TOML config file. Missing file is allowed. The default path expands `~/`; a path supplied in `TARIT_CONFIG` is used as given. |
