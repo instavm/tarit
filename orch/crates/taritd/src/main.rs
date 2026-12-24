@@ -105,6 +105,15 @@ fn write_store_batch(
     let mut pending: Vec<(Uuid, Completion, Result<(), tarit_types::OrchError>)> = Vec::new();
     let committed = s.write_batch(|s| {
         for op in batch {
+            if !s.write_batch_open() {
+                // The batch is lost; the outbox events are counted below.
+                if let api::StoreWrite::VmDurable(rec, completion) = op {
+                    let lost =
+                        tarit_types::OrchError::Internal("store write batch was lost".into());
+                    pending.push((rec.id, completion, Err(lost)));
+                }
+                continue;
+            }
             match op {
                 api::StoreWrite::VmDurable(rec, completion) => {
                     let result = s.insert_vm(&rec).map_err(api::store_err);
@@ -1514,6 +1523,8 @@ const WAL_KEEPER_TICK: Duration = Duration::from_secs(1);
 const WAL_KEEPER_QUIET: Duration = Duration::from_secs(5);
 /// The keeper leaves a shorter WAL alone; it is reused rather than reset.
 const WAL_RESET_AFTER_BYTES: u64 = 16 << 20;
+/// The keeper starts a WAL this long over even if it is still growing.
+const WAL_MAX_BYTES: u64 = 256 << 20;
 
 /// Checkpoint the store's WAL in the background. If the keeper fails, hand
 /// checkpoints back to the store connection so the WAL cannot grow unbounded.
@@ -1535,7 +1546,7 @@ fn spawn_wal_keeper(
                 _ = interval.tick() => {}
             }
             let ticked = tokio::task::spawn_blocking(move || {
-                let result = keeper.tick(WAL_KEEPER_QUIET, WAL_RESET_AFTER_BYTES);
+                let result = keeper.tick(WAL_KEEPER_QUIET, WAL_RESET_AFTER_BYTES, WAL_MAX_BYTES);
                 (keeper, result)
             })
             .await;

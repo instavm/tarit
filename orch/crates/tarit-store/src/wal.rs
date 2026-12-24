@@ -145,14 +145,31 @@ impl WalKeeper {
     }
 
     /// Checkpoint new WAL frames, or start the WAL over once it is at least
-    /// `reset_after_bytes` long and has not grown for `quiet`. Call it about
-    /// once a second from a thread that may block on disk.
+    /// `reset_after_bytes` long and has not grown for `quiet`. A WAL of
+    /// `max_bytes` or more is started over without waiting for quiet, because
+    /// on a node that is never quiet it would grow until the disk is full; a
+    /// store commit may then pay for the reset's sync. A store write that lands
+    /// during the reset leaves the WAL as it is, and the next tick tries again.
+    /// Call it about once a second from a thread that may block on disk.
     pub fn tick(
         &mut self,
         quiet: Duration,
         reset_after_bytes: u64,
+        max_bytes: u64,
     ) -> Result<WalKeeperTick, StoreError> {
         let len = self.wal_len();
+        if len >= max_bytes {
+            // Copy most frames while the WAL is still pinned, so the reset has
+            // little left to do.
+            self.repin()?;
+            self.checkpoint()?;
+            self.reset()?;
+            self.last_growth = Instant::now();
+            return Ok(WalKeeperTick {
+                checkpointed: true,
+                reset: self.checkpointed_len < len,
+            });
+        }
         if len > self.checkpointed_len {
             self.last_growth = Instant::now();
             // Frames past the last checkpoint exist, so the new snapshot is
@@ -222,7 +239,7 @@ mod tests {
         let mut checkpoints = 0;
         for _ in 0..5 {
             write(&store, 200);
-            let tick = keeper.tick(Duration::from_secs(3600), 0).unwrap();
+            let tick = keeper.tick(Duration::from_secs(3600), 0, u64::MAX).unwrap();
             assert!(tick.checkpointed && !tick.reset);
             checkpoints += 1;
             // Every frame so far has been copied; with no keeper this is
@@ -272,10 +289,15 @@ mod tests {
             .unwrap();
         let mut keeper = WalKeeper::open(&path).unwrap();
         write(&store, 500);
-        assert!(keeper.tick(Duration::ZERO, 1).unwrap().checkpointed);
+        assert!(
+            keeper
+                .tick(Duration::ZERO, 1, u64::MAX)
+                .unwrap()
+                .checkpointed
+        );
         let before = keeper.wal_len();
         let salt = wal_salt(&path);
-        let tick = keeper.tick(Duration::ZERO, 1).unwrap();
+        let tick = keeper.tick(Duration::ZERO, 1, u64::MAX).unwrap();
         assert!(tick.reset);
         assert_ne!(wal_salt(&path), salt, "the keeper started the WAL over");
         assert!(keeper.wal_len() < before, "the reset truncated the WAL");
@@ -283,5 +305,34 @@ mod tests {
         let salt = wal_salt(&path);
         write(&store, 10);
         assert_eq!(wal_salt(&path), salt);
+    }
+
+    #[test]
+    fn a_wal_that_never_stops_growing_is_still_bounded() {
+        let path = temp_db();
+        let store = Store::open(&path).unwrap();
+        store.set_wal_autocheckpoint(0).unwrap();
+        store
+            .conn
+            .execute_batch("CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        let mut keeper = WalKeeper::open(&path).unwrap();
+        // Every tick sees new frames, so the WAL is never quiet.
+        let quiet = Duration::from_secs(3600);
+        let max = 512 * 1024;
+        let mut resets = 0;
+        for _ in 0..12 {
+            write(&store, 100);
+            resets += u32::from(keeper.tick(quiet, 1, max).unwrap().reset);
+            assert!(keeper.wal_len() < max, "WAL is {} bytes", keeper.wal_len());
+        }
+        assert!(resets >= 2, "{resets} resets");
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM kv", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1200
+        );
     }
 }

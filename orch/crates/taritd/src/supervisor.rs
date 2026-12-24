@@ -18,7 +18,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Condvar, Mutex, RwLock, RwLockReadGuard,
 };
 use std::time::{Duration, Instant};
@@ -3695,9 +3695,11 @@ pub struct VmmSupervisor {
     config: Config,
     running: Mutex<HashMap<Uuid, RunningVm>>,
     runtime_deaths: Mutex<HashMap<Uuid, tarit_types::Timestamp>>,
-    /// A death-journal removal whose directory sync failed; the next clear
-    /// syncs the directory even if it removes nothing.
-    runtime_death_sync_pending: AtomicBool,
+    /// Death-journal removals so far, and how many of them a directory sync
+    /// has covered. While a sync is owed (one failed), the next clear syncs the
+    /// directory even if it removes nothing.
+    runtime_death_removals: AtomicU64,
+    runtime_death_removals_synced: AtomicU64,
     /// Authoritative ownership for UUID-scoped runtime artifacts. An id enters
     /// before any jail/overlay can be created and leaves only after teardown
     /// succeeds, so registry-to-registry lifecycle handoffs cannot expose a GC
@@ -3952,7 +3954,8 @@ impl VmmSupervisor {
             config,
             running: Mutex::new(HashMap::new()),
             runtime_deaths: Mutex::new(HashMap::new()),
-            runtime_death_sync_pending: AtomicBool::new(false),
+            runtime_death_removals: AtomicU64::new(0),
+            runtime_death_removals_synced: AtomicU64::new(0),
             artifact_owners: Mutex::new(artifact_owners),
             network_leases: Mutex::new(HashMap::new()),
             booting: Mutex::new(HashMap::new()),
@@ -4084,16 +4087,20 @@ impl VmmSupervisor {
         // Every restore clears the boundary of a VM id that has none, and
         // the sync is an ext4 journal commit: under write load it takes
         // seconds, and callers hold the artifact-owner lock across it.
-        if removed || self.runtime_death_sync_pending.load(Ordering::Acquire) {
-            self.runtime_death_sync_pending
-                .store(true, Ordering::Release);
+        if removed {
+            self.runtime_death_removals.fetch_add(1, Ordering::AcqRel);
+        }
+        // Only removals counted before the sync starts are covered by it: a
+        // concurrent clear whose own sync fails still leaves one owed.
+        let removals = self.runtime_death_removals.load(Ordering::Acquire);
+        if self.runtime_death_removals_synced.load(Ordering::Acquire) < removals {
             File::open(&dir)
                 .and_then(|dir| dir.sync_all())
                 .map_err(|error| {
                     OrchError::Internal(format!("clear runtime death boundary for {id}: {error}"))
                 })?;
-            self.runtime_death_sync_pending
-                .store(false, Ordering::Release);
+            self.runtime_death_removals_synced
+                .fetch_max(removals, Ordering::AcqRel);
         }
         self.runtime_deaths
             .lock()
@@ -12394,9 +12401,15 @@ mod tests {
         let supervisor = VmmSupervisor::new(supervisor_config(&root));
         // A fresh VM id has no boundary: nothing to remove, nothing to sync.
         supervisor.clear_runtime_stopped(Uuid::new_v4()).unwrap();
-        assert!(!supervisor
-            .runtime_death_sync_pending
-            .load(Ordering::Acquire));
+        let counts = || {
+            (
+                supervisor.runtime_death_removals.load(Ordering::Acquire),
+                supervisor
+                    .runtime_death_removals_synced
+                    .load(Ordering::Acquire),
+            )
+        };
+        assert_eq!(counts(), (0, 0));
 
         let id = Uuid::new_v4();
         supervisor.record_runtime_stopped(id).unwrap();
@@ -12404,16 +12417,16 @@ mod tests {
         assert_eq!(supervisor.runtime_stopped_at(id).unwrap(), None);
         let restarted = VmmSupervisor::new(supervisor.config.clone());
         assert_eq!(restarted.runtime_stopped_at(id).unwrap(), None);
+        assert_eq!(counts(), (1, 1));
 
         // A removal whose directory sync failed is synced by the next clear,
         // even one that removes nothing.
         supervisor
-            .runtime_death_sync_pending
-            .store(true, Ordering::Release);
+            .runtime_death_removals
+            .fetch_add(1, Ordering::AcqRel);
+        assert_eq!(counts(), (2, 1));
         supervisor.clear_runtime_stopped(Uuid::new_v4()).unwrap();
-        assert!(!supervisor
-            .runtime_death_sync_pending
-            .load(Ordering::Acquire));
+        assert_eq!(counts(), (2, 2));
         std::fs::remove_dir_all(root).unwrap();
     }
 

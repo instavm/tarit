@@ -1007,6 +1007,14 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the transaction of a running [`Self::write_batch`] is still
+    /// open. SQLite rolls it back by itself on some errors (a full disk, an
+    /// I/O error); a write after that would commit alone while its batch is
+    /// reported as failed, so `writes` must stop.
+    pub fn write_batch_open(&self) -> bool {
+        !self.conn.is_autocommit()
+    }
+
     /// Run `writes` inside one write transaction, so a group of independent
     /// writes costs one commit instead of one each.
     ///
