@@ -10,8 +10,42 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Upgrading from 0.2.2
+
+- Replace `taritd`, `vmm` and `vmm-agent` on each node. The agent protocol, the
+  snapshot format and the database schema are unchanged, and running VMs keep
+  their networks. Images hold their own copy of the agent: import an image again
+  to give it the new one, which the read-only root fix below needs.
+
+### Added
+
+- `prewarm_clones` under `[warm_pool]` (or `TARIT_WARM_POOL_PREWARM_CLONES=1`)
+  also runs a class's prewarm command in every pooled VM, not only in the golden
+  VM they are restored from. The first command in a sandbox is then faster; each
+  pooled VM keeps the memory the command touched. Off by default.
+
 ### Fixed
 
+- Checkpoint, fork, hibernate and usage requests for a VM that came from the
+  warm pool no longer fail with 500.
+- An exec or file request that meets a VM being deleted, paused, hibernated or
+  snapshotted waits, or gets 404, 409, 429 or 503 with a reason, instead of 500.
+  `DELETE` of a VM another request is changing no longer returns 500 either.
+- Forks, restores and wakes no longer get 429 while idle pool VMs hold the
+  node's last slots; the pool gives them up.
+- A configured pool class for an image runs that image's prewarm command unless
+  it sets its own.
+- A VM whose egress update failed comes back with the next update that
+  succeeds. It used to stay offline until its network was set up again.
+- With `TARIT_ROOTFS_READONLY` and `TARIT_GUEST_DNS` both set, forks failed, the
+  warm pool never filled and a woken VM could not be used. The guest agent now
+  mounts a file over `/etc/resolv.conf` when the root is read-only.
+- A create cancelled while it claimed a pooled VM no longer leaves that VM
+  running, and the disk overlay of a killed VMM is removed.
+- taritd refuses to start with a `TARIT_SOCKET_DIR` too long for a Unix socket
+  path, instead of failing every create.
+- Deleting a VM whose VMM had already died took about 4 s; it now takes about
+  0.1 s.
 - taritd starts again after it was killed while creating a VM. If it died
   between saving the VM's network slot and creating its TAP, every later start
   failed with `Cannot find device "instaN"` and left all VMs on the node without
@@ -21,6 +55,16 @@ versions may contain breaking changes.
 
 ### Changed
 
+- Creates, deletes and egress updates that arrive together share their nftables
+  transactions, conntrack scans and state writes instead of queueing for one
+  host-wide lock. All VMs now share one netdev table, `taritd_ingress`, with a
+  chain per TAP, because nft reads every table on the host for each change.
+- The warm pool fills, drains and shuts down with networking on as many VMs at a
+  time as with it off, and refill waits up to one second while a burst of
+  creates is being served.
+- Guests boot an ext4 root with `rootflags=noinit_itable`, and a golden VM sets
+  its resolver and runs `sync` before its snapshot. Idle clones then write almost
+  nothing to their disk overlays; each used to write megabytes.
 - Restarting taritd no longer interrupts the network of running VMs. taritd
   used to take every TAP down at start and rebuild its rules one VM after
   another. It now first compares each TAP and its nftables rules with the saved
