@@ -49,6 +49,8 @@ const TEARDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// failed: doubles from the initial delay up to the cap.
 const WARM_CLEANUP_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const WARM_CLEANUP_RETRY_MAX: Duration = Duration::from_secs(300);
+/// VMs torn down at a time when taritd stops.
+const SHUTDOWN_TEARDOWNS: usize = 16;
 /// Upper bound for VMM ops that copy guest RAM (suspend, snapshot) or fault it
 /// back in (a suspend right after resume). These are silent on the socket for
 /// the whole copy, so they get a generous request deadline instead of the
@@ -248,6 +250,7 @@ fn graceful_stop_vmm(socket_path: &Path) {
     }
 
     let _ = VmmClient::new(socket_path)
+        .of_started_vmm()
         .with_request_timeout(TEARDOWN_STOP_TIMEOUT)
         .stop();
 }
@@ -3062,6 +3065,7 @@ impl ManagedProcess {
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pause = Duration::from_millis(1);
         loop {
             if child
                 .try_wait()
@@ -3076,7 +3080,8 @@ impl ManagedProcess {
                     child.id()
                 )));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(10));
         }
     }
 
@@ -5678,9 +5683,6 @@ impl VmmSupervisor {
             })
         }) {
             return Ok(false);
-        }
-        if !vm.process.death_confirmed() {
-            graceful_stop_vmm(&vm.socket_path);
         }
         if let Err(error) = self.teardown_vm(id, vm) {
             self.record_failed_warm_cleanup(id, vm, &error);
@@ -8678,9 +8680,6 @@ impl VmmSupervisor {
             return Ok(());
         };
 
-        if !running.execution_cancelled_for_delete() {
-            graceful_stop_vmm(&running.socket_path);
-        }
         if let Err(error) = self.teardown_vm(id, &running) {
             self.running
                 .lock()
@@ -9534,16 +9533,16 @@ impl VmmSupervisor {
             }
         }
         let mut retained_running = Vec::new();
-        for (id, vm) in running {
-            graceful_stop_vmm(&vm.socket_path);
-            if !transitions.running(id, self.teardown_vm(id, &vm)) {
+        let stopped = self.teardown_all(running.iter().map(|(id, vm)| (*id, vm)));
+        for ((id, vm), result) in running.into_iter().zip(stopped) {
+            if !transitions.running(id, result) {
                 retained_running.push((id, vm));
             }
         }
         let mut retained_warm = Vec::new();
-        for warm_vm in warm {
-            graceful_stop_vmm(&warm_vm.vm.socket_path);
-            if !transitions.warm(warm_vm.id, self.teardown_vm(warm_vm.id, &warm_vm.vm)) {
+        let stopped = self.teardown_all(warm.iter().map(|warm_vm| (warm_vm.id, &warm_vm.vm)));
+        for (warm_vm, result) in warm.into_iter().zip(stopped) {
+            if !transitions.warm(warm_vm.id, result) {
                 retained_warm.push(warm_vm);
             }
         }
@@ -9571,12 +9570,45 @@ impl VmmSupervisor {
         transitions.finish()
     }
 
+    /// Tear VMs down several at a time. Returns their results in order.
+    fn teardown_all<'a>(
+        &self,
+        vms: impl Iterator<Item = (Uuid, &'a RunningVm)>,
+    ) -> Vec<Result<(), OrchError>> {
+        let vms = vms.collect::<Vec<_>>();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results = vms.iter().map(|_| Mutex::new(None)).collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            for _ in 0..vms.len().min(SHUTDOWN_TEARDOWNS) {
+                scope.spawn(|| {
+                    while let Some((index, (id, vm))) = {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        vms.get(index).map(|vm| (index, vm))
+                    } {
+                        let result = self.teardown_vm(*id, vm);
+                        if let Ok(mut slot) = results[index].lock() {
+                            *slot = Some(result);
+                        }
+                    }
+                });
+            }
+        });
+        results
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner().ok().flatten().unwrap_or_else(|| {
+                    Err(OrchError::Internal("VM teardown did not finish".into()))
+                })
+            })
+            .collect()
+    }
+
     fn teardown_vm(&self, id: Uuid, vm: &RunningVm) -> Result<(), OrchError> {
         let mut failures = Vec::new();
         // The VMM RPC loop is synchronous: while guest exec runs it cannot
         // answer Stop, even after its client socket closes. DELETE has already
         // fenced exec and awaited the host worker; kill/reap directly here.
-        if !vm.execution_cancelled_for_delete() {
+        if !vm.execution_cancelled_for_delete() && !vm.process.death_confirmed() {
             graceful_stop_vmm(&vm.socket_path);
         }
         let process_exited = match vm.process.kill_wait() {
@@ -12659,11 +12691,31 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_vmm_that_died_is_deleted_without_waiting_for_it() {
+        // Its socket file outlives it, and nobody listens there any more.
+        let supervisor = test_supervisor();
+        let socket = supervisor.config.socket_dir.join("dead.sock");
+        std::fs::create_dir_all(&supervisor.config.socket_dir).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let id = Uuid::new_v4();
+        supervisor.install_test_control_runtime(id, socket.clone());
+        let started = Instant::now();
+        supervisor.stop_vm(id).unwrap();
+        assert!(
+            started.elapsed() < TEARDOWN_STOP_TIMEOUT / 2,
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!socket.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn teardown_stops_are_bounded_when_the_vmm_never_answers() {
-        // Every teardown path must give up within TEARDOWN_STOP_TIMEOUT per
-        // Stop instead of the VMM client's 30 s default request budget. Each
-        // path sends at most two Stops: its own and teardown_vm's.
-        let bound = TEARDOWN_STOP_TIMEOUT * 2 + Duration::from_secs(5);
+        // Every teardown path must send one Stop and give up on it within
+        // TEARDOWN_STOP_TIMEOUT instead of the VMM client's 30 s default
+        // request budget.
+        let bound = TEARDOWN_STOP_TIMEOUT + Duration::from_millis(1500);
         let supervisor = test_supervisor();
 
         let (delete_socket, release_delete, delete_server) = hung_vmm_socket();
@@ -12694,8 +12746,8 @@ mod tests {
             shutdown_elapsed < bound,
             "shutdown of a hung VMM took {shutdown_elapsed:?}"
         );
-        assert!(delete_stops >= 1, "delete sent no Stop to the hung VMM");
-        assert!(shutdown_stops >= 1, "shutdown sent no Stop to the hung VMM");
+        assert_eq!(delete_stops, 1);
+        assert_eq!(shutdown_stops, 1);
         assert!(!supervisor.is_running(deleted));
         assert!(!supervisor.is_running(shut_down));
         assert!(summary.running_ids.contains(&shut_down));
