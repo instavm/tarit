@@ -3572,6 +3572,42 @@ struct LearnedClass {
 /// Prefix of the error a boot gets when the host has no capacity for it.
 pub(crate) const HOST_CAPACITY_EXHAUSTED: &str = "host resource capacity exhausted";
 
+/// Log target for opt-in lifecycle timings (`RUST_LOG=taritd_perf_diag=debug`),
+/// the counterpart of the VMM's `vmm_perf_diag`.
+pub(crate) const PERF_DIAG_TARGET: &str = "taritd_perf_diag";
+
+/// Microseconds spent in each named phase, in order. Diagnostic only: does
+/// nothing unless [`PERF_DIAG_TARGET`] is enabled when it starts.
+pub(crate) struct PhaseTimer(Option<(Instant, String)>);
+
+impl PhaseTimer {
+    pub(crate) fn start() -> Self {
+        Self(
+            tracing::enabled!(target: PERF_DIAG_TARGET, tracing::Level::DEBUG)
+                .then(|| (Instant::now(), String::new())),
+        )
+    }
+
+    pub(crate) fn mark(&mut self, phase: &str) {
+        use std::fmt::Write as _;
+        if let Some((last, phases)) = &mut self.0 {
+            let now = Instant::now();
+            let _ = write!(
+                phases,
+                " {phase}_us={}",
+                now.duration_since(*last).as_micros()
+            );
+            *last = now;
+        }
+    }
+
+    pub(crate) fn log(&self, what: &str, id: Uuid) {
+        if let Some((_, phases)) = &self.0 {
+            tracing::debug!(target: PERF_DIAG_TARGET, %id, "perfdiag {what}{phases}");
+        }
+    }
+}
+
 /// Run a warm class's prewarm command, or `true` without one, in the VM at
 /// `socket_path`. `what` names the VM in errors.
 async fn run_prewarm(socket_path: &Path, class: &WarmClass, what: &str) -> Result<(), OrchError> {
@@ -7044,6 +7080,7 @@ impl VmmSupervisor {
         let id = ticket.id;
         debug_assert_eq!(ticket.shape, shape);
         debug_assert_eq!(vm_config.resource_shape(), shape);
+        let mut timer = PhaseTimer::start();
         let restore = (Path::new(snapshot_path), ticket.purpose);
         let runtime = match self.prepare_runtime(id, vm_config, Some(restore)) {
             Ok(runtime) => runtime,
@@ -7051,6 +7088,7 @@ impl VmmSupervisor {
                 return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
             }
         };
+        timer.mark("prepare");
         let (memory_integrity, overlay_integrity, integrity_chunk_size) = match integrity {
             Some(integrity) => {
                 let manifest_path = if let Some(jail) = &runtime.jail {
@@ -7135,14 +7173,17 @@ impl VmmSupervisor {
             }
             None => None,
         };
+        timer.mark("network");
         let base_vm =
             self.spawn_server_for_boot_with_writer(&ticket, &runtime, net_alloc, &mut seeding)?;
+        timer.mark("spawn");
         if let Err(error) =
             self.wait_for_socket_or_cancellation(&base_vm.socket_path, &ticket.control)
         {
             drop(seeding.take());
             return Err(self.cleanup_boot_failure(id, &ticket.control, &base_vm, error));
         }
+        timer.mark("socket");
         // Same readiness boundary as boot_vm: restore-based refills must run at
         // refill CPU weight or warm replenishment competes with leased VMs.
         if ticket.purpose == SpawnPurpose::Refill {
@@ -7178,6 +7219,7 @@ impl VmmSupervisor {
                     .or_else(|| Some(destination.display().to_string()))
             }
         };
+        timer.mark("seed_wait");
 
         let vm = base_vm;
         let net_override = vm
@@ -7215,6 +7257,7 @@ impl VmmSupervisor {
                 OrchError::Vmm(format!("restore vm: {e}")),
             ));
         }
+        timer.mark("restore_rpc");
         if !boot_can_publish(&ticket.control, self.is_shutting_down()) {
             return Err(self.cleanup_boot_failure(id, &ticket.control, &vm, self.shutdown_error()));
         }
@@ -7227,6 +7270,8 @@ impl VmmSupervisor {
             control: ticket.control,
             completion: ticket.completion,
         })?;
+        timer.mark("ready");
+        timer.log("restore", id);
         // Repair is acknowledged and the guest network verified: only now
         // may a wake regain its saved egress. A failure tears the restore
         // down, leaving the VM to its caller's retry, like a failed repair.
@@ -10017,12 +10062,14 @@ impl VmmSupervisor {
 
     fn teardown_vm(&self, id: Uuid, vm: &RunningVm) -> Result<(), OrchError> {
         let mut failures = Vec::new();
+        let mut timer = PhaseTimer::start();
         // The VMM RPC loop is synchronous: while guest exec runs it cannot
         // answer Stop, even after its client socket closes. DELETE has already
         // fenced exec and awaited the host worker; kill/reap directly here.
         if !vm.execution_cancelled_for_delete() && !vm.process.death_confirmed() {
             graceful_stop_vmm(&vm.socket_path);
         }
+        timer.mark("stop");
         let process_exited = match vm.process.kill_wait() {
             Ok(()) => true,
             Err(error) => {
@@ -10030,6 +10077,7 @@ impl VmmSupervisor {
                 false
             }
         };
+        timer.mark("exit");
         if process_exited {
             let observation = vm
                 .process
@@ -10071,6 +10119,7 @@ impl VmmSupervisor {
                 failures.push(format!("remove VM jail: {error}"));
             }
         }
+        timer.mark("files");
         if let (Some(p), Some(a)) = (&self.net, &vm.net) {
             match self.defer_network_teardown(id, a.clone()) {
                 Ok(Some(allocation)) => {
@@ -10082,6 +10131,8 @@ impl VmmSupervisor {
                 Err(error) => failures.push(format!("defer network teardown: {error}")),
             }
         }
+        timer.mark("network");
+        timer.log("teardown", id);
         if failures.is_empty() {
             self.release_artifact_owner(id)?;
             Ok(())

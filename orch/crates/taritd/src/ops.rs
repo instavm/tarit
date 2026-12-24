@@ -2254,6 +2254,7 @@ async fn create_local_owned(
         // is served at restore speed. A concurrent create may claim that
         // clone first, hence the retries before the cold boot.
         let mut restores = 0;
+        let mut timer = crate::supervisor::PhaseTimer::start();
         loop {
             let lifecycle_id = Arc::new(std::sync::Mutex::new(id));
             let publication_state = state.clone();
@@ -2320,8 +2321,10 @@ async fn create_local_owned(
                     },
                 )
                 .await;
+            timer.mark("claim");
             match taken? {
                 WarmClaimOutcome::Published(record) => {
+                    timer.log("create", record.id);
                     if task.is_cancelled() {
                         return finish_cancelled_lifecycle(
                             state,
@@ -2338,7 +2341,9 @@ async fn create_local_owned(
                 }
                 WarmClaimOutcome::NoMatch => {
                     if restores < ON_DEMAND_WARM_RESTORES && !task.is_cancelled() {
-                        match restore_warm_on_demand(state, &warm_cfg).await {
+                        let restored = restore_warm_on_demand(state, &warm_cfg).await;
+                        timer.mark("restore");
+                        match restored {
                             OnDemandRestore::Restored => {
                                 restores += 1;
                                 continue;
