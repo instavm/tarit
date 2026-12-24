@@ -1238,7 +1238,6 @@ const JAIL_VMM_BINARY: &str = "vmm";
 const JAIL_SOCKET_PATH: &str = "/run/vmm.sock";
 const JAIL_KERNEL_PATH: &str = "/assets/kernel";
 const JAIL_ROOTFS_PATH: &str = "/assets/rootfs";
-const JAIL_OVERLAY_PATH: &str = "/assets/rootfs.cow";
 const JAIL_RESTORE_PATH: &str = "/assets/restore.ram";
 const JAIL_RESTORE_INTEGRITY_PATH: &str = "/assets/restore.integrity";
 
@@ -4303,6 +4302,21 @@ impl VmmSupervisor {
         .to_string()
     }
 
+    /// Where a golden keeps its disk while it is built. Its snapshot saves this
+    /// path as the VMM sees it, and the VMM refuses to restore a clone onto the
+    /// saved path. In a jail every VM sees the same ordinary path, so a golden
+    /// needs another name there.
+    fn golden_overlay_path_for(&self, id: Uuid) -> String {
+        match &self.jails {
+            Some(jails) => jails
+                .root_for(id)
+                .join("assets/golden-rootfs.cow")
+                .display()
+                .to_string(),
+            None => self.overlay_path_for(id),
+        }
+    }
+
     fn restore_overlay_path_for(&self, id: Uuid) -> String {
         match &self.jails {
             Some(jails) => jails
@@ -4374,10 +4388,6 @@ impl VmmSupervisor {
             (Some(path), None) => path,
             _ => recorded.to_path_buf(),
         }
-    }
-
-    fn overlay_path_for_config(&self, id: Uuid, cfg: &VmSpawnConfig) -> Option<String> {
-        cfg.rootfs_path.is_some().then(|| self.overlay_path_for(id))
     }
 
     pub(crate) fn runtime_layout_for_config(
@@ -4562,13 +4572,9 @@ impl VmmSupervisor {
         &self,
         id: Uuid,
         vm_config: &VmSpawnConfig,
-        restore: Option<(&Path, SpawnPurpose)>,
+        overlay_path: String,
+        snapshot_path: Option<&Path>,
     ) -> Result<PreparedRuntime, OrchError> {
-        let snapshot_path = restore.map(|(snapshot, _)| snapshot);
-        let overlay_path = restore.map_or_else(
-            || self.overlay_path_for(id),
-            |(snapshot, purpose)| self.restored_overlay_path(purpose, id, snapshot),
-        );
         let data_volumes = self.prepare_data_volumes(&vm_config.data_volumes)?;
         let Some(jails) = &self.jails else {
             let host_overlay = vm_config
@@ -4642,16 +4648,12 @@ impl VmmSupervisor {
                     let _ = jails.release(id);
                     return Err(error);
                 }
-                let overlay_path = if snapshot_path.is_some() {
-                    // VMM-created scratch paths are returned to taritd for an
-                    // inode-identity ownership handoff. Keep every jailed VMM
-                    // path absolute so host_path_for_vmm maps it back beneath
-                    // this VM's jail root; a relative `assets/...` path would
-                    // incorrectly resolve against taritd's working directory.
-                    jail_guest_path(&lease.root, Path::new(&overlay_path))?
-                } else {
-                    JAIL_OVERLAY_PATH.to_string()
-                };
+                // VMM-created scratch paths are returned to taritd for an
+                // inode-identity ownership handoff. Keep every jailed VMM
+                // path absolute so host_path_for_vmm maps it back beneath
+                // this VM's jail root; a relative `assets/...` path would
+                // incorrectly resolve against taritd's working directory.
+                let overlay_path = jail_guest_path(&lease.root, Path::new(&overlay_path))?;
                 (
                     Some(PathBuf::from(JAIL_ROOTFS_PATH)),
                     Some(lease.root.join(overlay_path.trim_start_matches('/'))),
@@ -6905,8 +6907,18 @@ impl VmmSupervisor {
         ticket: BootTicket,
         vm_config: &VmSpawnConfig,
     ) -> Result<BootedVm, OrchError> {
+        let overlay_path = self.overlay_path_for(ticket.id);
+        self.boot_vm_with_overlay(ticket, vm_config, overlay_path)
+    }
+
+    fn boot_vm_with_overlay(
+        &self,
+        ticket: BootTicket,
+        vm_config: &VmSpawnConfig,
+        overlay_path: String,
+    ) -> Result<BootedVm, OrchError> {
         let id = ticket.id;
-        let runtime = match self.prepare_runtime(id, vm_config, None) {
+        let runtime = match self.prepare_runtime(id, vm_config, overlay_path, None) {
             Ok(runtime) => runtime,
             Err(error) => {
                 return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
@@ -7081,8 +7093,9 @@ impl VmmSupervisor {
         debug_assert_eq!(ticket.shape, shape);
         debug_assert_eq!(vm_config.resource_shape(), shape);
         let mut timer = PhaseTimer::start();
-        let restore = (Path::new(snapshot_path), ticket.purpose);
-        let runtime = match self.prepare_runtime(id, vm_config, Some(restore)) {
+        let snapshot = Path::new(snapshot_path);
+        let overlay_path = self.restored_overlay_path(ticket.purpose, id, snapshot);
+        let runtime = match self.prepare_runtime(id, vm_config, overlay_path, Some(snapshot)) {
             Ok(runtime) => runtime,
             Err(error) => {
                 return Err(self.cleanup_boot_failure_without_process(id, &ticket.control, error));
@@ -7516,8 +7529,13 @@ impl VmmSupervisor {
         }
         let worker = Arc::clone(&self);
         let worker_spec = spec.clone();
-        let booted =
-            tokio::task::spawn_blocking(move || worker.boot_vm(ticket, &worker_spec)).await;
+        let overlay = self.golden_overlay_path_for(id);
+        let boot_overlay = overlay.clone();
+        let booted = tokio::task::spawn_blocking(move || {
+            worker.boot_vm_with_overlay(ticket, &worker_spec, boot_overlay)
+        })
+        .await;
+        let overlay = spec.rootfs_path.is_some().then_some(overlay);
         let booted = match booted {
             Ok(Ok(booted)) => booted,
             Ok(Err(error)) => {
@@ -7582,9 +7600,7 @@ impl VmmSupervisor {
         let _reservation = match self.reserve_snapshot_space(
             id,
             spec.memory_mib,
-            self.overlay_path_for_config(id, &spec)
-                .as_deref()
-                .map(Path::new),
+            overlay.as_deref().map(Path::new),
         ) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -7644,7 +7660,7 @@ impl VmmSupervisor {
                 OrchError::Internal(format!("copy golden RAM snapshot: {error}")),
             )
         })?;
-        let durable_overlay = match self.overlay_path_for_config(id, &spec) {
+        let durable_overlay = match overlay {
             Some(source) => {
                 let staging = self.snapshot_overlay_staging_path();
                 let destination = self.snapshot_overlay_path();
@@ -13597,7 +13613,7 @@ mod tests {
         let expected = supervisor.overlay_path_for(id);
 
         assert_eq!(
-            supervisor.overlay_path_for_config(id, &cfg),
+            supervisor.runtime_layout_for_config(id, &cfg).overlay_path,
             Some(expected.clone())
         );
 
@@ -13609,14 +13625,18 @@ mod tests {
 
         let configured_rw = spawn_config(false, Some(PathBuf::from("/rootfs.ext4")));
         assert_eq!(
-            supervisor.overlay_path_for_config(id, &configured_rw),
+            supervisor
+                .runtime_layout_for_config(id, &configured_rw)
+                .overlay_path,
             Some(supervisor.overlay_path_for(id))
         );
         let rw_config = build_vmm_config(
             &configured_rw,
             None,
             &[],
-            supervisor.overlay_path_for_config(id, &configured_rw),
+            supervisor
+                .runtime_layout_for_config(id, &configured_rw)
+                .overlay_path,
             &[],
         );
         assert!(rw_config.kernel.cmdline.contains("root=/dev/vda rw"));
@@ -13709,7 +13729,7 @@ mod tests {
         });
 
         let runtime = supervisor
-            .prepare_runtime(Uuid::new_v4(), &cfg, None)
+            .prepare_runtime(Uuid::new_v4(), &cfg, "/unused.cow".into(), None)
             .unwrap();
         assert_eq!(runtime.data_volumes.len(), 1);
         let raw_fd = runtime.data_volumes[0].file.as_raw_fd();
@@ -13817,17 +13837,44 @@ mod tests {
                 Some(supervisor.restored_overlay_path(SpawnPurpose::Live, id, snapshot)),
                 restored.overlay_path
             );
-            if !jailed {
-                for (purpose, layout) in [
-                    (SpawnPurpose::Refill, recorded),
-                    (SpawnPurpose::Live, restored),
-                ] {
-                    let runtime = supervisor
-                        .prepare_runtime(id, &cfg, Some((snapshot, purpose)))
-                        .unwrap();
-                    assert_eq!(runtime.guest_overlay, layout.overlay_path);
-                }
-            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn no_vmm_is_asked_to_restore_onto_the_disk_path_its_snapshot_saved() {
+        let cfg = spawn_config(false, Some(PathBuf::from("/rootfs.ext4")));
+        let snapshot = Path::new("/snapshots/golden.ram");
+        for jailed in [false, true] {
+            let (root, supervisor) = supervisor_with_overlays("golden-disk", jailed);
+            let (golden, id) = (Uuid::new_v4(), Uuid::new_v4());
+            // The VMM knows only the path it sees, which in a jail starts at
+            // the root of that jail.
+            let seen = |vm: Uuid, path: String| match &supervisor.jails {
+                Some(jails) => jail_guest_path(&jails.root_for(vm), Path::new(&path)).unwrap(),
+                None => path,
+            };
+            let clone = seen(
+                id,
+                supervisor.restored_overlay_path(SpawnPurpose::Refill, id, snapshot),
+            );
+            assert_ne!(
+                clone,
+                seen(golden, supervisor.golden_overlay_path_for(golden))
+            );
+            // A VM started from a snapshot of that clone, or of a cold boot.
+            let restored = supervisor.restored_overlay_path(SpawnPurpose::Live, id, snapshot);
+            assert_ne!(seen(id, restored), clone);
+            assert_eq!(
+                clone,
+                seen(
+                    id,
+                    supervisor
+                        .runtime_layout_for_config(id, &cfg)
+                        .overlay_path
+                        .unwrap()
+                )
+            );
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -13916,7 +13963,9 @@ mod tests {
         let supervisor = VmmSupervisor::new(config);
         let id = Uuid::new_v4();
         let spawn_cfg = spawn_config(false, Some(root.join("rootfs")));
-        let runtime = supervisor.prepare_runtime(id, &spawn_cfg, None).unwrap();
+        let runtime = supervisor
+            .prepare_runtime(id, &spawn_cfg, supervisor.overlay_path_for(id), None)
+            .unwrap();
         for (vcpus, memory_mib, cpu, memory) in [
             (1, 256, "1000m", "640M"),
             (2, 512, "2000m", "1024M"),
@@ -14273,7 +14322,9 @@ mod tests {
         let id = Uuid::parse_str("018f9f4d-07f5-7cc6-a1fd-222222222222").unwrap();
 
         assert_eq!(
-            supervisor.overlay_path_for_config(id, &spawn_config(true, None)),
+            supervisor
+                .runtime_layout_for_config(id, &spawn_config(true, None))
+                .overlay_path,
             None
         );
     }
@@ -14715,7 +14766,12 @@ mod tests {
         let worker_cfg = spawn_config(false, Some(supervisor.config.rootfs.clone()));
         let worker = thread::spawn(move || {
             let runtime = worker_supervisor
-                .prepare_runtime(id, &worker_cfg, None)
+                .prepare_runtime(
+                    id,
+                    &worker_cfg,
+                    worker_supervisor.overlay_path_for(id),
+                    None,
+                )
                 .unwrap();
             done_tx
                 .send(worker_supervisor.spawn_server_for_boot(&ticket, &runtime, None))
