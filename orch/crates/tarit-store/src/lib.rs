@@ -239,6 +239,45 @@ const UNBOUND_HIBERNATION_SNAPSHOTS_QUERY: &str = "SELECT path, overlay_path, ho
              WHERE ephemeral_owner_vm_id = ?1 AND vm_id = ?1
                AND NOT EXISTS (SELECT 1 FROM hibernations h WHERE h.snapshot_path = s.path)";
 
+/// Pages in the write-ahead log worth a background checkpoint: SQLite's own
+/// default for checkpointing inline.
+const CHECKPOINT_PAGES: i64 = 1000;
+/// Pages in the log at which a commit checkpoints it after all (64 MiB).
+const CHECKPOINT_BACKSTOP_PAGES: i64 = 16_384;
+
+/// Checkpoints a store's write-ahead log over its own connection. Its syncs
+/// then hold no lock that readers or writers of the store need.
+pub struct Checkpointer {
+    conn: Connection,
+}
+
+impl Checkpointer {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0;")?;
+        Ok(Self { conn })
+    }
+
+    /// Move the log into the database if enough has gathered. Returns whether
+    /// it did.
+    pub fn run_if_due(&self) -> Result<bool, StoreError> {
+        let pages = |mode: &str| {
+            self.conn
+                .query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |row| {
+                    Ok((row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+                })
+        };
+        let (logged, checkpointed) = pages("NOOP")?;
+        if logged - checkpointed < CHECKPOINT_PAGES {
+            return Ok(false);
+        }
+        // Passive: works alongside readers and writers and waits for neither.
+        pages("PASSIVE")?;
+        Ok(true)
+    }
+}
+
 impl Store {
     /// Test hook: hand each SQL statement this connection runs to `sink`
     /// when it finishes, or stop with `None`.
@@ -996,9 +1035,38 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// Leave checkpoints to a [`Checkpointer`]. By default SQLite checkpoints
+    /// inside the commit that fills the write-ahead log, which then syncs the
+    /// log and the database while its caller holds the store. That stays as a
+    /// backstop at a size the checkpointer normally keeps the log well below.
+    pub fn defer_checkpoints(&self) -> Result<(), StoreError> {
+        self.conn
+            .pragma_update(None, "wal_autocheckpoint", CHECKPOINT_BACKSTOP_PAGES)?;
+        Ok(())
+    }
+
+    /// Run `writes`, each one statement, in a single transaction: one commit
+    /// for all of them instead of one each. A write that fails by itself
+    /// leaves the others in place. On `Err` none of them is stored.
+    pub fn in_one_transaction<T>(&self, writes: impl FnOnce(&Self) -> T) -> Result<T, StoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let result = writes(self);
+        // Running out of disk or memory makes SQLite roll the whole
+        // transaction back by itself, including writes that had succeeded.
+        if self.conn.is_autocommit() {
+            return Err(StoreError::Conflict(
+                "SQLite rolled back a batch of writes".into(),
+            ));
+        }
+        transaction.commit()?;
+        Ok(result)
+    }
+
     pub fn insert_vm(&self, vm: &VmRecord) -> Result<(), StoreError> {
-        let changed = self.conn.execute(
-            "INSERT INTO vms (
+        let changed = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO vms (
               id, host_id, owner_key, api_key_id, status, revision, startup_path, memory_mib,
               vcpus, kernel_path, rootfs_path, rootfs_read_only, cmdline, runtime_overlay_path,
               runtime_jail_path, runtime_artifact_paths, socket_path, pid, created_at, updated_at
@@ -1024,7 +1092,8 @@ impl Store {
              WHERE vms.host_id = excluded.host_id
                AND vms.created_at = excluded.created_at
                AND vms.revision < excluded.revision",
-            params![
+            )?
+            .execute(params![
                 vm.id.to_string(),
                 vm.host_id,
                 vm.owner_key,
@@ -1055,8 +1124,7 @@ impl Store {
                 vm.pid,
                 vm.created_at.to_rfc3339(),
                 vm.updated_at.to_rfc3339(),
-            ],
-        )?;
+            ])?;
         if changed == 0 {
             let current = self.get_vm(vm.id)?;
             if current.host_id != vm.host_id || current.created_at != vm.created_at {
@@ -4529,12 +4597,14 @@ impl Store {
     }
 
     pub fn enqueue_usage(&self, e: &UsageEvent) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO usage_outbox (
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO usage_outbox (
                id, api_key_id, owner_key, host_id, vm_id, kind, seconds, duration_ms,
                window_start, window_end, created_at, memory_mib, vcpus
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
+            )?
+            .execute(params![
                 e.id.to_string(),
                 e.api_key_id,
                 e.owner_key,
@@ -4548,8 +4618,7 @@ impl Store {
                 e.created_at.to_rfc3339(),
                 e.memory_mib.map(u64_to_sql_i64).transpose()?,
                 e.vcpus,
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
@@ -4570,11 +4639,13 @@ impl Store {
     }
 
     pub fn enqueue_audit(&self, e: &AuditEvent) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO audit_outbox (
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO audit_outbox (
                id, api_key_id, owner_key, host_id, vm_id, action, outcome, detail, created_at
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![
+            )?
+            .execute(params![
                 e.id.to_string(),
                 e.api_key_id,
                 e.owner_key,
@@ -4584,8 +4655,7 @@ impl Store {
                 e.outcome,
                 e.detail,
                 e.created_at.to_rfc3339(),
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
@@ -8302,6 +8372,86 @@ mod tests {
             .get_active_ssh_key_for_owner("owner-a", "SHA256:test")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn batched_writes_commit_together_and_a_refused_one_spares_the_rest() {
+        let store = Store::open(":memory:").unwrap();
+        let (first, second) = (
+            test_vm(Uuid::new_v4(), "owner-a"),
+            test_vm(Uuid::new_v4(), "owner-a"),
+        );
+        // The same revision with other contents is refused.
+        let mut conflicting = first.clone();
+        conflicting.vcpus += 1;
+        let results = store
+            .in_one_transaction(|store| {
+                assert!(!store.conn.is_autocommit());
+                [&first, &conflicting, &second].map(|vm| store.insert_vm(vm))
+            })
+            .unwrap();
+        assert!(results[0].is_ok() && results[2].is_ok());
+        assert!(matches!(results[1], Err(StoreError::Conflict(_))));
+        assert_eq!(store.get_vm(first.id).unwrap().vcpus, first.vcpus);
+        assert!(store.get_vm(second.id).is_ok());
+        assert!(store.conn.is_autocommit());
+    }
+
+    #[test]
+    fn a_batch_sqlite_rolls_back_is_an_error_and_can_be_written_again() {
+        let store = Store::open(":memory:").unwrap();
+        let vm = test_vm(Uuid::new_v4(), "owner-a");
+        let rolled_back = store.in_one_transaction(|store| {
+            store.insert_vm(&vm).unwrap();
+            // As SQLite does by itself when the disk or memory runs out.
+            store.conn.execute_batch("ROLLBACK").unwrap();
+        });
+        assert!(rolled_back.is_err());
+        assert!(matches!(store.get_vm(vm.id), Err(StoreError::NotFound)));
+        store.insert_vm(&vm).unwrap();
+        assert!(store.get_vm(vm.id).is_ok());
+    }
+
+    #[test]
+    fn the_checkpointer_empties_the_log_beside_a_store_in_use() {
+        let dir = std::env::temp_dir().join(format!("tarit-checkpoint-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let store = Store::open(&path).unwrap();
+        store.defer_checkpoints().unwrap();
+        let checkpointer = Checkpointer::open(&path).unwrap();
+        while checkpointer.run_if_due().unwrap() {}
+        assert!(!checkpointer.run_if_due().unwrap(), "nothing is due yet");
+        let mut ids = Vec::new();
+        let logged = |store: &Store| -> i64 {
+            store
+                .conn
+                .query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| {
+                    Ok(row.get::<_, i64>(1)? - row.get::<_, i64>(2)?)
+                })
+                .unwrap()
+        };
+        while logged(&store) < CHECKPOINT_PAGES {
+            let vm = test_vm(Uuid::new_v4(), "owner-a");
+            store.insert_vm(&vm).unwrap();
+            ids.push(vm.id);
+        }
+        // An uncommitted write neither blocks the checkpoint nor is lost.
+        let late = test_vm(Uuid::new_v4(), "owner-a");
+        store
+            .in_one_transaction(|store| {
+                store.insert_vm(&late).unwrap();
+                assert!(checkpointer.run_if_due().unwrap());
+            })
+            .unwrap();
+        ids.push(late.id);
+        assert!(logged(&store) < CHECKPOINT_PAGES);
+        drop((store, checkpointer));
+        let reopened = Store::open(&path).unwrap();
+        for id in ids {
+            assert!(reopened.get_vm(id).is_ok());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

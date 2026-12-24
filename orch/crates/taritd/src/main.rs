@@ -1003,42 +1003,20 @@ async fn run_server(
                 let Some(op) = op else {
                     break;
                 };
-                match store.lock() {
-                    Ok(s) => match op {
-                        api::StoreWrite::VmDurable(rec, completion) => {
-                            let result = s.insert_vm(&rec).map_err(api::store_err);
-                            if let Err(error) = &result {
-                                metrics.inc_store_write_failure();
-                                tracing::error!(vm = %rec.id, %error, "persist durable VM record");
-                            }
-                            let _ = completion.send(result);
-                        }
-                        api::StoreWrite::Usage(ev) => {
-                            if let Err(error) = s.enqueue_usage(&ev) {
-                                metrics.inc_store_write_failure();
-                                tracing::error!(event = %ev.id, %error, "persist usage outbox event");
-                            }
-                        }
-                        api::StoreWrite::Audit(ev) => {
-                            if let Err(error) = s.enqueue_audit(&ev) {
-                                metrics.inc_store_write_failure();
-                                tracing::error!(event = %ev.id, %error, "persist audit outbox event");
-                            }
-                        }
-                    },
-                    Err(_) => {
-                        metrics.inc_store_write_failure();
-                        tracing::error!("store lock poisoned in persistence worker");
-                        if let api::StoreWrite::VmDurable(_, completion) = op {
-                            let _ = completion.send(Err(tarit_types::OrchError::Internal(
-                                "store lock poisoned during shutdown persistence".into(),
-                            )));
-                        }
+                // Whatever queued up behind the last commit shares the next
+                // one, so a burst of creates does not pay for a commit each.
+                let mut batch = vec![op];
+                while batch.len() < STORE_BATCH_MAX {
+                    match store_rx.try_recv() {
+                        Ok(op) => batch.push(op),
+                        Err(_) => break,
                     }
                 }
+                write_store_batch(&store, &metrics, batch);
             }
         })
     };
+    let _store_checkpointer = spawn_store_checkpointer(&state, shutdown_rx.clone())?;
     let warm_pool = warmpool::spawn_replenisher(
         Arc::clone(&supervisor),
         config.clone(),
@@ -1215,6 +1193,113 @@ fn artifact_references(
         active_vm_ids,
         snapshot_paths,
         runtime_paths,
+    }
+}
+
+/// How often to look whether the store's write-ahead log is due a checkpoint.
+const STORE_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Checkpoint the store in the background, so that no create waits for the
+/// disk syncs of a checkpoint.
+fn spawn_store_checkpointer(
+    state: &AppState,
+    shutdown_rx: watch::Receiver<Option<&'static str>>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let checkpointer = tarit_store::Checkpointer::open(&state.config.db_path)
+        .context("open the store's checkpoint connection")?;
+    state
+        .store
+        .lock()
+        .map_err(|_| anyhow::anyhow!("store lock poisoned"))?
+        .defer_checkpoints()
+        .context("defer store checkpoints")?;
+    let checkpointer = Arc::new(std::sync::Mutex::new(checkpointer));
+    Ok(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(STORE_CHECKPOINT_INTERVAL) => {}
+                _ = wait_for_shutdown(shutdown_rx.clone()) => break,
+            }
+            let checkpointer = Arc::clone(&checkpointer);
+            let result = tokio::task::spawn_blocking(move || {
+                checkpointer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .run_if_due()
+            })
+            .await;
+            // The store still checkpoints itself once its log grows large.
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "store checkpoint failed"),
+                Err(error) => tracing::warn!(%error, "store checkpoint task failed"),
+            }
+        }
+    }))
+}
+
+/// Most queued store writes committed together. Bounds how long one commit
+/// keeps the store lock.
+const STORE_BATCH_MAX: usize = 32;
+
+/// Store queued writes in one transaction and answer the ones waiting for it.
+/// If the transaction as a whole fails, each write is stored on its own;
+/// repeating a write is harmless.
+fn write_store_batch(
+    store: &std::sync::Mutex<tarit_store::Store>,
+    metrics: &metrics::Metrics,
+    batch: Vec<api::StoreWrite>,
+) {
+    let write = |store: &tarit_store::Store, op: &api::StoreWrite| match op {
+        api::StoreWrite::VmDurable(record, _) => store.insert_vm(record),
+        api::StoreWrite::Usage(event) => store.enqueue_usage(event),
+        api::StoreWrite::Audit(event) => store.enqueue_audit(event),
+    };
+    let results = match store.lock() {
+        Ok(store) => {
+            let write_all =
+                |store: &tarit_store::Store| batch.iter().map(|op| write(store, op)).collect();
+            let results: Vec<Result<(), tarit_store::StoreError>> = if batch.len() == 1 {
+                write_all(&store)
+            } else {
+                store.in_one_transaction(write_all).unwrap_or_else(|error| {
+                    tracing::warn!(writes = batch.len(), %error,
+                        "batched store commit failed; storing each write on its own");
+                    write_all(&store)
+                })
+            };
+            results
+                .into_iter()
+                .map(|result| result.map_err(api::store_err))
+                .collect::<Vec<_>>()
+        }
+        Err(_) => batch
+            .iter()
+            .map(|_| {
+                Err(tarit_types::OrchError::Internal(
+                    "store lock poisoned during shutdown persistence".into(),
+                ))
+            })
+            .collect(),
+    };
+    for (op, result) in batch.into_iter().zip(results) {
+        if let Err(error) = &result {
+            metrics.inc_store_write_failure();
+            match &op {
+                api::StoreWrite::VmDurable(record, _) => {
+                    tracing::error!(vm = %record.id, %error, "persist durable VM record");
+                }
+                api::StoreWrite::Usage(event) => {
+                    tracing::error!(event = %event.id, %error, "persist usage outbox event");
+                }
+                api::StoreWrite::Audit(event) => {
+                    tracing::error!(event = %event.id, %error, "persist audit outbox event");
+                }
+            }
+        }
+        if let api::StoreWrite::VmDurable(_, completion) = op {
+            let _ = completion.send(result);
+        }
     }
 }
 
@@ -2260,6 +2345,66 @@ mod tests {
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
+
+    #[test]
+    fn a_store_batch_answers_each_write_with_its_own_result() {
+        let store = std::sync::Mutex::new(tarit_store::Store::open(":memory:").unwrap());
+        let now = tarit_types::Timestamp::now();
+        let vm = |vcpus: u8, id: Uuid| tarit_types::VmRecord {
+            id,
+            host_id: "host-a".into(),
+            owner_key: Some("tenant-a".into()),
+            api_key_id: None,
+            status: tarit_types::VmStatus::Running,
+            revision: 1,
+            startup_path: None,
+            memory_mib: 256,
+            vcpus,
+            kernel_path: "/kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: false,
+            cmdline: "quiet".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let audit = tarit_types::AuditEvent {
+            id: Uuid::new_v4(),
+            api_key_id: "key".into(),
+            owner_key: "tenant-a".into(),
+            host_id: "host-a".into(),
+            vm_id: None,
+            action: "create".into(),
+            outcome: "ok".into(),
+            detail: None,
+            created_at: now,
+        };
+        let (first, last) = (Uuid::new_v4(), Uuid::new_v4());
+        // The second write repeats a revision with other contents, which the
+        // store refuses. Its neighbours must still be stored and answered.
+        let mut answers = Vec::new();
+        let mut batch = Vec::new();
+        for record in [vm(1, first), vm(2, first), vm(1, last)] {
+            let (completion, answer) = tokio::sync::oneshot::channel();
+            answers.push(answer);
+            batch.push(api::StoreWrite::VmDurable(record, completion));
+        }
+        batch.insert(1, api::StoreWrite::Audit(audit.clone()));
+        write_store_batch(&store, &metrics::Metrics::default(), batch);
+        let answers: Vec<bool> = answers
+            .iter_mut()
+            .map(|answer| answer.try_recv().expect("every write is answered").is_ok())
+            .collect();
+        assert_eq!(answers, [true, false, true]);
+        let store = store.lock().unwrap();
+        assert_eq!(store.get_vm(first).unwrap().vcpus, 1);
+        assert!(store.get_vm(last).is_ok());
+        let audits = store.list_unsent_audit(10).unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].id, audit.id);
+    }
 
     /// A fresh, healthy worker that heartbeats as v0.2.0 does stops startup;
     /// a stale or unhealthy one, a current one, or this host's own row do not.
