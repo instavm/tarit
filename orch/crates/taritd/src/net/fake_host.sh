@@ -21,9 +21,12 @@ fail() {
 if [ -s "$D/fail" ] && printf '%s\n' "$entry" | grep -F -q -f "$D/fail"; then
   fail 'simulated failure'
 fi
+# The shell creates the lock file itself, and only if there is none. Not mkdir:
+# that of uutils coreutils (Ubuntu 26.04) also succeeds when another process
+# makes the directory at the same moment.
 lock() {
-  until mkdir "$D/lock" 2>/dev/null; do sleep 0.01; done
-  trap 'rmdir "$D/lock"' EXIT
+  until (set -C; : > "$D/lock") 2>/dev/null; do sleep 0.01; done
+  trap 'rm "$D/lock"' EXIT
 }
 
 # The rule set is one file: "H" the last handle, then "T" tables, "C" chains
