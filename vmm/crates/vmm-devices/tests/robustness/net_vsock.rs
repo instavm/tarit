@@ -180,7 +180,6 @@ proptest! {
         vnet_hdr in any::<bool>(),
         packets in prop::collection::vec(frame(), 0..4),
         vnet_frames in prop::collection::vec(frame(), 0..4),
-        good_rx in prop::collection::vec((BUFFERS..R1.0, 1u32..4096), 1..=8),
     ) {
         let dev = VirtioNetMmio::new(7, [2, 0, 0, 0, 0, 1]);
         let mem = Arc::new(guest_memory());
@@ -188,29 +187,9 @@ proptest! {
         dev.set_vnet_hdr(vnet_hdr);
         let (rx_rings, tx_rings) = rings_pair(0);
         let features = if accept_all { dev.host_features() | extra_features } else { extra_features };
-        // Finding 1 (findings.rs): with MRG_RXBUF and EVENT_IDX both on, a
-        // receive ring the walker cannot fully take makes RX spin forever.
-        // Keep that pair (Linux negotiates it) but give it a well-formed
-        // receive ring: single writable buffers, published once.
-        let rx = if crate::findings::net_rx_may_spin(features) {
-            let table: Vec<Descriptor> = good_rx
-                .iter()
-                .map(|&(addr, len)| Descriptor { addr, len, flags: desc_flags::WRITE, next: 0 })
-                .collect();
-            let heads = (0..table.len() as u16).collect();
-            Scenario {
-                rings: Rings { size: 8, ..rx_rings },
-                table,
-                start: rx.start,
-                heads,
-                avail_idx: None,
-                event_idx: true,
-                used_event: rx.used_event,
-                fixed: false,
-            }
-        } else {
-            place(rx, rx_rings)
-        };
+        // Finding 1 (findings.rs) is fixed: an RX ring the walker cannot
+        // fully take no longer spins, so the fuzzed ring is used as-is.
+        let rx = place(rx, rx_rings);
         let tx = place(tx, tx_rings);
         lay_out(&mem, &rx);
         lay_out(&mem, &tx);
