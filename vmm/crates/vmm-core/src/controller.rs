@@ -3275,10 +3275,7 @@ impl VmmController {
                 .as_ref()
                 .ok_or_else(|| VmmError::InvalidConfig("no VM (boot first)".into()))?;
             if vm.state != VmState::Running {
-                return Err(VmmError::InvalidConfig(format!(
-                    "agent sessions need a running VM (state: {:?})",
-                    vm.state
-                )));
+                return Err(VmmError::NotRunning(format!("state {:?}", vm.state)));
             }
             vm.running.as_ref().and_then(|r| r.vsock_pty.clone())
         }
@@ -6711,7 +6708,40 @@ fn region_crc(
     len: u64,
     buffer: &mut [u8],
 ) -> std::io::Result<RegionCrc> {
+    read_region(file, offset, len, RegionInto::Buffer(buffer))
+}
+
+/// Where [`read_region`] puts the bytes it reads.
+#[cfg(any(
+    all(test, target_os = "linux"),
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+enum RegionInto<'a> {
+    /// A buffer that is reused; only the CRC is wanted.
+    Buffer(&'a mut [u8]),
+    /// Memory as long as the region that reads as zero. Holes of the region
+    /// are not written: that would commit memory a guest may never touch.
+    ZeroedMemory(&'a mut [u8]),
+}
+
+/// Read a region of `file` and return the CRC of the bytes read.
+#[cfg(any(
+    all(test, target_os = "linux"),
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn read_region(
+    file: &std::fs::File,
+    offset: u64,
+    len: u64,
+    mut into: RegionInto<'_>,
+) -> std::io::Result<RegionCrc> {
     use std::os::unix::fs::FileExt;
+
+    // Small enough that the CRC finds what was just read in the CPU's cache.
+    const MEMORY_CHUNK_BYTES: usize = 256 * 1024;
+    if matches!(&into, RegionInto::ZeroedMemory(memory) if memory.len() as u64 != len) {
+        return Err(std::io::Error::other("memory is not as long as its image"));
+    }
 
     // Reading scattered extents one at a time leaves a cold disk idle between
     // them, so extents are found and their reads started this far ahead.
@@ -6741,9 +6771,20 @@ fn region_crc(
         combine_zeros(&mut crc, start - pos);
         let mut at = start;
         while at < end {
-            let n = ((end - at) as usize).min(buffer.len());
-            file.read_exact_at(&mut buffer[..n], offset + at)?;
-            crc.update(&buffer[..n]);
+            let left = (end - at) as usize;
+            let chunk = match &mut into {
+                RegionInto::Buffer(buffer) => {
+                    let n = left.min(buffer.len());
+                    &mut buffer[..n]
+                }
+                RegionInto::ZeroedMemory(memory) => {
+                    let at = at as usize;
+                    &mut memory[at..at + left.min(MEMORY_CHUNK_BYTES)]
+                }
+            };
+            let n = chunk.len();
+            file.read_exact_at(chunk, offset + at)?;
+            crc.update(chunk);
             at += n as u64;
         }
         data_bytes += end - start;
@@ -7961,13 +8002,18 @@ fn verify_ram_crc(
         &mut vec![0u8; 1024 * 1024],
     )
     .map_err(|e| VmmError::Snapshot(format!("read mem in {path_display}: {e}")))?;
-    if actual.crc != expected_crc {
+    check_ram_crc(actual.crc, expected_crc, path_display)?;
+    Ok(actual.data_bytes)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+fn check_ram_crc(actual: u32, expected: u32, path_display: &str) -> Result<()> {
+    if actual != expected {
         return Err(VmmError::Snapshot(format!(
-            "memory CRC mismatch in {path_display}: got {:#010x}, expected {expected_crc:#010x}",
-            actual.crc
+            "memory CRC mismatch in {path_display}: got {actual:#010x}, expected {expected:#010x}"
         )));
     }
-    Ok(actual.data_bytes)
+    Ok(())
 }
 
 /// Identity of one version of a snapshot file's RAM or page data: device,
@@ -8141,7 +8187,7 @@ fn read_snapshot_with(
     snapshot_root: &Path,
     ram_load: RamLoad,
 ) -> Result<SnapshotContent> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Read, Seek};
 
     let path_display = path.display().to_string();
     let mut file = open_snapshot_input(path)?;
@@ -8179,15 +8225,15 @@ fn read_snapshot_with(
                 version: header.version,
             });
         }
-        verify_ram_crc(&file, &path_display, &layout, header.mem_crc)?;
         let mem = allocate_snapshot_memory(layout.mem_len, &state)?;
         let mem_slice: &mut [u8] = {
             // SAFETY: `mem` was just allocated with `mem_len` bytes and is owned here.
             unsafe { std::slice::from_raw_parts_mut(mem.as_ptr() as *mut u8, mem_len) }
         };
-        file.seek(SeekFrom::Start(layout.mem_offset))
-            .map_err(|e| VmmError::Snapshot(format!("seek mem in {path_display}: {e}")))?;
-        rd(&mut file, mem_slice, "read mem")?;
+        let image = RegionInto::ZeroedMemory(mem_slice);
+        let read = read_region(&file, layout.mem_offset, layout.mem_len, image)
+            .map_err(|e| VmmError::Snapshot(format!("read mem in {path_display}: {e}")))?;
+        check_ram_crc(read.crc, header.mem_crc, &path_display)?;
         Ok(SnapshotContent::Full {
             mem,
             state,
@@ -12105,6 +12151,14 @@ mod tests {
                 );
                 assert!(region.data_bytes <= len, "window {offset}+{len}");
             }
+            let mut memory = vec![0u8; len as usize];
+            let into = RegionInto::ZeroedMemory(&mut memory);
+            let region = read_region(file, offset, len, into).unwrap();
+            assert_eq!(region.crc, expected, "window {offset}+{len} into memory");
+            assert!(
+                memory == bytes[offset as usize..][..len as usize],
+                "window {offset}+{len} into memory"
+            );
         }
     }
 
@@ -12129,6 +12183,15 @@ mod tests {
             "holes must not be read: read {} of {LEN} bytes",
             whole.data_bytes
         );
+        // Nor may memory be touched for them.
+        let mut memory = vec![0xee; LEN as usize];
+        read_region(&file, 0, LEN, RegionInto::ZeroedMemory(&mut memory)).unwrap();
+        assert!(memory[30 * 4096..60 * 4096]
+            .iter()
+            .all(|byte| *byte == 0xee));
+        assert_eq!(memory[8 * 4096..10 * 4096], [0x22; 2 * 4096]);
+        let short = RegionInto::ZeroedMemory(&mut memory[1..]);
+        assert!(read_region(&file, 0, LEN, short).is_err());
         assert_region_crcs_match_reads(
             &file,
             &[

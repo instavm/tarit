@@ -4,7 +4,7 @@ Two kinds of fact are checked against what taritd's database says is live:
 
 * exact facts: VMM and taritd processes, per-VM jail directories
   (<jail base>/tarit-<vm id>, supervisor.rs Jails::root_for), TAP devices and
-  nft ingress tables. Something that existed at the baseline is ignored;
+  their nft ingress chains. Something that existed at the baseline is ignored;
   anything else not accounted for by a live database row is a suspect, and a
   suspect seen by two checks in a row (or by the final check) is a leak. The
   two-sightings rule keeps an operation taritd runs on its own (an idle
@@ -19,7 +19,7 @@ Two kinds of fact are checked against what taritd's database says is live:
   against the baseline taken before the first phase ran, with bounds the
   operator can set.
 
-TAPs and nft tables are host-global, so they are compared with the baseline,
+TAPs and nft chains are host-global, so they are compared with the baseline,
 not with zero. Reading /proc of jailed processes and the database needs root.
 
 Everything that touches the host goes through `HostView`, so the parsing and
@@ -39,7 +39,7 @@ from typing import Callable
 RESIDENT = {"running", "paused", "suspended", "creating"}
 TAP = re.compile(r"^insta[0-9]+$")
 JAIL = re.compile(r"^tarit-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
-INGRESS_TABLE = re.compile(r"^taritd_ingress_[0-9]+$")
+INGRESS_TABLE = re.compile(r"^taritd_ingress(_[0-9]+)?$")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
@@ -70,7 +70,7 @@ class Sample:
     taritd_fds: int | None
     taritd_rss: int | None
     taps: set[str] | None
-    ingress_tables: set[str] | None
+    ingress_chains: set[str] | None
     jails: set[str] | None
     runtime_files: dict[str, int]            # path -> bytes, under overlays/ and snapshots/
     referenced: str                          # every path-like database value, joined
@@ -95,14 +95,16 @@ def parse_rss_bytes(status: dict[str, str]) -> int | None:
     return int(number) * scale
 
 
-def parse_netdev_tables(listing: str) -> set[str]:
-    """`nft list tables netdev` -> the taritd ingress table names."""
+def parse_ingress_chains(listing: str) -> set[str]:
+    """`nft list chains netdev` -> the taritd ingress chains, as "table chain"."""
     names = set()
+    table = None
     for line in listing.splitlines():
         words = line.split()
-        if len(words) == 3 and words[0] == "table" and words[1] == "netdev":
-            if INGRESS_TABLE.fullmatch(words[2]):
-                names.add(words[2])
+        if words[:2] == ["table", "netdev"]:
+            table = words[2] if INGRESS_TABLE.fullmatch(words[2]) else None
+        elif words[:1] == ["chain"] and table:
+            names.add(f"{table} {words[1]}")
     return names
 
 
@@ -203,9 +205,9 @@ class HostView:
         except OSError:
             return None
 
-    def ingress_tables(self) -> set[str] | None:
-        listing = self.run(["nft", "list", "tables", "netdev"])
-        return None if listing is None else parse_netdev_tables(listing)
+    def ingress_chains(self) -> set[str] | None:
+        listing = self.run(["nft", "list", "chains", "netdev"])
+        return None if listing is None else parse_ingress_chains(listing)
 
     @staticmethod
     def listdir(path: str) -> set[str] | None:
@@ -345,7 +347,7 @@ class HostMonitor:
             taritd_fds=None if taritd_pid is None else self.view.fd_count(taritd_pid),
             taritd_rss=None if taritd_pid is None else self.view.rss_bytes(taritd_pid),
             taps=self.view.taps(),
-            ingress_tables=self.view.ingress_tables() if self.net else None,
+            ingress_chains=self.view.ingress_chains() if self.net else None,
             jails=self.view.listdir(self.jail_base),
             runtime_files=runtime_files,
             referenced=references,
@@ -358,7 +360,7 @@ class HostMonitor:
         self.log(
             f"HOST_BASELINE taritd_pid={base.taritd_pid} fds={base.taritd_fds} "
             f"rss={base.taritd_rss} taps={len(base.taps or ())} "
-            f"ingress_tables={len(base.ingress_tables or ())} free={base.free_bytes} "
+            f"ingress_chains={len(base.ingress_chains or ())} free={base.free_bytes} "
             f"resident={len(base.resident)}"
         )
         return base
@@ -435,7 +437,7 @@ class HostMonitor:
                         "database row"
                     )
 
-        # TAPs and ingress tables: the baseline plus one per resident networked VM.
+        # TAPs and ingress chains: the baseline plus one per resident networked VM.
         expected_net = len(now.resident) if self.net else 0
         if now.taps is not None and base.taps is not None:
             extra = now.taps - base.taps
@@ -446,11 +448,11 @@ class HostMonitor:
                 )
             if final and extra:
                 suspects["taps"] = f"TAPs left after teardown: {sorted(extra)}"
-        if now.ingress_tables is not None and base.ingress_tables is not None:
-            extra = now.ingress_tables - base.ingress_tables
+        if now.ingress_chains is not None and base.ingress_chains is not None:
+            extra = now.ingress_chains - base.ingress_chains
             if len(extra) > expected_net or (final and extra):
-                suspects["ingress-tables"] = (
-                    f"nft ingress tables beyond the baseline: {sorted(extra)} "
+                suspects["ingress-chains"] = (
+                    f"nft ingress chains beyond the baseline: {sorted(extra)} "
                     f"for {expected_net} live networked VMs"
                 )
 
@@ -500,7 +502,7 @@ class HostMonitor:
             f"HOST_CHECK label={label} final={int(final)} resident={len(now.resident)} "
             f"processes_taritd_tree={len(descendants(now.processes, {now.taritd_pid})) if now.taritd_pid else 0} "
             f"fds={now.taritd_fds} rss={now.taritd_rss} taps={len(now.taps or ())} "
-            f"ingress_tables={len(now.ingress_tables or ())} jails={len(now.jails or ())} "
+            f"ingress_chains={len(now.ingress_chains or ())} jails={len(now.jails or ())} "
             f"runtime_files={len(now.runtime_files)} "
             f"runtime_bytes={sum(now.runtime_files.values())} free={now.free_bytes} "
             f"suspects={len(pending)} leaks={len(confirmed) + len(failures)}"

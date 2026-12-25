@@ -910,7 +910,9 @@ Status codes:
 A branch is a named pointer to a snapshot that can be moved. Snapshots are
 immutable and identified by UUID; a branch gives one a stable name ("main",
 "after-setup") and lets a client advance that name to a newer snapshot without
-changing what it restores from. `head_artifact_id` is a `snapshot_id`.
+changing what it restores from. `head_artifact_id` is a `snapshot_id` of a VM
+that was created from an `image`. A snapshot of a VM booted from a plain rootfs
+has no replicated artifact record, and a branch at it is refused with `404`.
 
 | Method and path | Does |
 | --- | --- |

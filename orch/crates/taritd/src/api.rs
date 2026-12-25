@@ -4468,7 +4468,7 @@ async fn resume_vm(
             ops::recover_hibernated_on_stale_owner(&state, id, &identity).await?
         }
         Err(error) => return Err(error.into()),
-        Ok(Owner::Local) => match ops::get_local(&state, id) {
+        Ok(Owner::Local) => match ops::get_local_view(&state, id) {
             Ok(vm) => {
                 ensure_vm_access(&identity, &vm)?;
                 ops::resume_local(&state, id, &identity.tenant).await?
@@ -5170,7 +5170,7 @@ async fn authorize_vm_action(
 ) -> Result<VmRecord, ApiError> {
     match owner {
         Owner::Local => {
-            let vm = ops::get_local(state, vm_id)?;
+            let vm = ops::get_local_view(state, vm_id)?;
             ensure_vm_access(identity, &vm)?;
             Ok(vm)
         }

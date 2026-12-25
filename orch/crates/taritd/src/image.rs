@@ -318,6 +318,11 @@ fn resolve_warm_pool_image_refs_with_policy(
                 .with_context(|| format!("admit warm-pool image {}", image_ref.label()))?;
         }
         class.rootfs = Some(PathBuf::from(image.rootfs_path));
+        // A class of its own beats the image's learned class, so it must not
+        // be colder than that one.
+        if class.prewarm.is_none() {
+            class.prewarm = image.prewarm;
+        }
     }
     Ok(())
 }
@@ -650,8 +655,8 @@ fn validate_sha256_digest(digest: &str) -> Result<()> {
 /// Identity of a file's contents as far as the kernel reports it. Any write
 /// moves mtime and ctime, and ctime cannot be set from userspace without
 /// changing the clock (root, who can defeat any check here anyway).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileIdentity {
     dev: u64,
     ino: u64,
     size: u64,
@@ -660,7 +665,7 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn of(metadata: &std::fs::Metadata) -> Self {
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
             dev: metadata.dev(),
@@ -674,7 +679,7 @@ impl FileIdentity {
     /// Timestamps come from a coarse clock, so a write in the same tick as the
     /// last change would leave them unchanged. Only files that have been
     /// quiet for longer than any tick are safe to remember.
-    fn settled(&self) -> bool {
+    pub(crate) fn settled(&self) -> bool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs() as i64)
@@ -1215,6 +1220,30 @@ mod tests {
         );
         assert!(parse_image_ref("node:").is_err());
         assert!(parse_image_ref("node:20:extra").is_err());
+    }
+
+    #[test]
+    fn a_class_for_an_image_takes_its_prewarm_unless_it_sets_one() {
+        let store = Store::open(":memory:").unwrap();
+        let mut record = image("node", "22", "/images/node.ext4", Timestamp::now());
+        record.prewarm = Some("node -v".into());
+        store.upsert_image(&record).unwrap();
+        let class = |prewarm: Option<&str>| {
+            let mut class = crate::config::WarmClass::learned(1, 256, None, 1, None);
+            class.image = Some("node:22".into());
+            class.prewarm = prewarm.map(str::to_owned);
+            class
+        };
+        let mut pool = WarmPoolConfig {
+            classes: vec![class(None), class(Some("node -e 0"))],
+            ..WarmPoolConfig::default()
+        };
+        resolve_warm_pool_image_refs(&mut pool, &store).unwrap();
+        let prewarms = pool.classes.iter().map(|class| class.prewarm.as_deref());
+        assert_eq!(
+            prewarms.collect::<Vec<_>>(),
+            [Some("node -v"), Some("node -e 0")]
+        );
     }
 
     #[test]

@@ -599,17 +599,10 @@ raise SystemExit(0 if any(link.get("ifname") == tap for link in links) else 1)
 ' "$tap" <<<"$links"
 }
 
-ingress_table_exists() {
-  local slot=$1 table tables
-  table="taritd_ingress_$slot"
-  tables=$(nft list tables netdev) || return 2
-  awk -v table="$table" '$0 == "table netdev " table { found = 1 } END { exit !found }' <<<"$tables"
-}
-
-assert_managed_ingress_table() {
+assert_managed_ingress() {
   local vm_id=$1 tap=$2 slot=${2#insta} listing
   [ "$slot" != "$tap" ] && [ "$slot" -ge 0 ] 2>/dev/null || return 1
-  listing=$(nft -a list table netdev "taritd_ingress_$slot") || return 1
+  listing=$(nft -a list chain netdev taritd_ingress "$tap") || return 1
   python3 -c '
 import ipaddress
 import re
@@ -669,7 +662,7 @@ while index + 4 < len(tokens):
         del tokens[index + 1:index + 5]
     index += 1
 
-comment = f"\"taritd-ingress slot={slot} vm={vm_id} tap={tap}\""
+comment = f"\"taritd-tap-ingress slot={slot} vm={vm_id} tap={tap}\""
 # The destinations every TAP drops before routing or DNAT: the built-in ranges
 # plus TARIT_DENY_EGRESS_CIDRS, in the order taritd programs them (by address,
 # then prefix length), a /32 listed as a bare address.
@@ -684,8 +677,8 @@ denied = sorted(
 host_ip = str(ipaddress.IPv4Address("172.16.0.0") + int(slot) * 4 + 1)
 guest_ip = str(ipaddress.IPv4Address("172.16.0.0") + int(slot) * 4 + 2)
 expected = [
-    ["table", "netdev", f"taritd_ingress_{slot}", "{"],
-    ["chain", "ingress", "{"],
+    ["table", "netdev", "taritd_ingress", "{"],
+    ["chain", tap, "{"],
     ["type", "filter", "hook", "ingress", "device", f"\"{tap}\"", "priority", "filter", ";", "policy", "drop", ";"],
     ["ether", "type", "arp", "accept", "comment", comment],
     ["ip", "saddr", "!=", guest_ip, "counter", "drop", "comment", comment],
@@ -870,13 +863,13 @@ cleanup_tap_policy() {
     if ! grep -F -- "$tag" <<<"$listing" >/dev/null; then
       continue
     fi
-    if [ "$table" != "taritd_ingress_$slot" ] ||
-      ! assert_managed_ingress_table "$vm_id" "$tap"; then
+    if [ "$table" != taritd_ingress ] ||
+      ! assert_managed_ingress "$vm_id" "$tap"; then
       echo "WARN: retained netdev policy for $tap because its full managed shape did not validate" >&2
       cleanup_failed=1
       continue
     fi
-    nft delete table netdev "$table" >/dev/null 2>&1 || {
+    nft delete chain netdev "$table" "$tap" >/dev/null 2>&1 || {
       echo "WARN: could not remove exact ingress policy for $tap" >&2
       cleanup_failed=1
     }
@@ -1388,7 +1381,7 @@ assert_recovered_policy() {
   local uplink=$4
   [ "$(sysctl -n "net.ipv6.conf.$tap.disable_ipv6")" = 1 ] ||
     fail "recovered TAP permits IPv6: $tap"
-  assert_managed_ingress_table "$vm_id" "$tap" ||
+  assert_managed_ingress "$vm_id" "$tap" ||
     fail "recovered TAP ingress policy is not the exact managed policy: $tap"
   forward=$(nft -a list chain ip taritd_nat vm_egress)
   assert_closed_tarit_chain_for_tap "$forward" vm_egress "$tap" "$vm_id" "$guest" "$uplink"
@@ -1418,7 +1411,7 @@ assert_recovered_policy() {
 
 forged_source_drop_packets() {
   local tap=$1 guest=$2 packets
-  packets=$(nft -a list table netdev "taritd_ingress_${tap#insta}" |
+  packets=$(nft -a list chain netdev taritd_ingress "$tap" |
     awk -v guest="$guest" '
       $0 ~ ("ip saddr != " guest " counter ") {
         for (i = 1; i <= NF; i++) {
@@ -1536,9 +1529,9 @@ expect_guest_success "$VM_B" "ip -6 route get $IPV6_GUEST_A | grep -F 'via $IPV6
 ip -6 route get "$IPV6_GUEST_B" from "$IPV6_HOST_A" |
   grep -F "dev $TAP_B" >/dev/null ||
   fail "host lacks a routed IPv6 path from $TAP_A to $TAP_B"
-assert_managed_ingress_table "$VM_A" "$TAP_A" ||
+assert_managed_ingress "$VM_A" "$TAP_A" ||
   fail "missing exact IPv6 netdev default-deny policy on $TAP_A"
-assert_managed_ingress_table "$VM_B" "$TAP_B" ||
+assert_managed_ingress "$VM_B" "$TAP_B" ||
   fail "missing exact IPv6 netdev default-deny policy on $TAP_B"
 expect_guest_denial "$VM_A" "ping -6 -I eth0 -c 1 -W 3 $IPV6_GUEST_B"
 
@@ -1694,8 +1687,8 @@ delete_vm "$VM_A"
 OLD_VM_A=$VM_A
 VM_A=
 ! ip link show "$TAP_A" >/dev/null 2>&1 || fail "deleted TAP leaked: $TAP_A"
-! nft list table netdev "taritd_ingress_${TAP_A#insta}" >/dev/null 2>&1 ||
-  fail "deleted ingress table leaked: $TAP_A"
+! nft list chain netdev taritd_ingress "$TAP_A" >/dev/null 2>&1 ||
+  fail "deleted ingress chain leaked: $TAP_A"
 ! nft -a list table ip taritd_nat | grep -F "tap=$TAP_A" >/dev/null ||
   fail "deleted nft rules leaked: $TAP_A"
 

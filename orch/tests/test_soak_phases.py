@@ -219,10 +219,10 @@ class DriverTests(unittest.TestCase):
 
 
 class FakeView(host.HostView):
-    def __init__(self, processes, taps=frozenset(), tables=frozenset(), jails=frozenset(),
+    def __init__(self, processes, taps=frozenset(), chains=frozenset(), jails=frozenset(),
                  files=None, fds=10, rss=100 << 20, free=10 << 30, environ=None) -> None:
         super().__init__(proc_root="/nonexistent", sys_net="/nonexistent")
-        self.state = dict(processes=processes, taps=set(taps), tables=set(tables),
+        self.state = dict(processes=processes, taps=set(taps), chains=set(chains),
                           jails=set(jails), files=dict(files or {}), fds=fds, rss=rss,
                           free=free, environ=environ or {})
 
@@ -241,8 +241,8 @@ class FakeView(host.HostView):
     def taps(self):
         return set(self.state["taps"])
 
-    def ingress_tables(self):
-        return set(self.state["tables"])
+    def ingress_chains(self):
+        return set(self.state["chains"])
 
     def listdir(self, path):
         return set(self.state["jails"])
@@ -279,8 +279,10 @@ class HostTests(unittest.TestCase):
         status = host.parse_status("Name:\ttaritd\nPPid:\t1\nVmRSS:\t  2048 kB\n")
         self.assertEqual(status["PPid"], "1")
         self.assertEqual(host.parse_rss_bytes(status), 2048 * 1024)
-        listing = "table netdev taritd_ingress_3\ntable netdev other\ntable ip taritd_nat\n"
-        self.assertEqual(host.parse_netdev_tables(listing), {"taritd_ingress_3"})
+        listing = ("table netdev taritd_ingress {\n\tchain insta3 {\n\t\ttype filter hook ingress\n\t}\n}\n"
+                   "table netdev other {\n\tchain insta4 {\n\t}\n}\ntable netdev taritd_ingress_5 {\n\tchain ingress {\n\t}\n}\n")
+        self.assertEqual(host.parse_ingress_chains(listing),
+                         {"taritd_ingress insta3", "taritd_ingress_5 ingress"})
         procs = self.processes(extra=[host.Process(201, 200, "/opt/vmm", "vmm child")])
         self.assertEqual(host.descendants(procs, {200}), {200, 201})
         self.assertEqual(host.ancestors(procs, 50), {50, 40})
@@ -330,9 +332,9 @@ class HostTests(unittest.TestCase):
         monitor.check("a")
         self.assertEqual(monitor.check("b"), [])
 
-    def test_files_jails_taps_tables_and_trends(self) -> None:
+    def test_files_jails_taps_chains_and_trends(self) -> None:
         facts = [({}, set(), "")]
-        view = FakeView(self.processes(vmm_pids=()), taps={"insta0"}, tables={"taritd_ingress_0"},
+        view = FakeView(self.processes(vmm_pids=()), taps={"insta0"}, chains={"taritd_ingress insta0"},
                         environ={100: {"TARIT_DB": f"{self.RUN}/fleet.db"}})
         monitor = self.monitor(view, facts, net=True)
         monitor.baseline()
@@ -340,12 +342,12 @@ class HostTests(unittest.TestCase):
         stage = f"{self.RUN}/sockets/snapshots/.stage-1.cow"
         view.state.update(
             files={snap: 10, stage: 5}, jails={"tarit-22222222-2222-4222-8222-222222222222"},
-            taps={"insta0", "insta1"}, tables={"taritd_ingress_0", "taritd_ingress_1"},
+            taps={"insta0", "insta1"}, chains={"taritd_ingress insta0", "taritd_ingress insta1"},
             fds=10 + 64 + 1, rss=(100 << 20) + (300 << 20), free=1,
         )
         leaks = monitor.check("final", final=True)
         text = "\n".join(leaks)
-        for expected in ("abc.cow", ".stage-1.cow", "jail", "TAPs", "ingress tables",
+        for expected in ("abc.cow", ".stage-1.cow", "jail", "TAPs", "ingress chains",
                          "open descriptors", "resident memory", "bytes free"):
             self.assertIn(expected, text)
         self.assertNotIn("insta0", text)

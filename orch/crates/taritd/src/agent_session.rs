@@ -10,23 +10,36 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tarit_proto::agent::{
-    decode_u32, decode_u64, SessionError, SessionOp, SessionOpen, FIELD_ARG, FIELD_COMMAND,
-    FIELD_CWD, FIELD_ENV, FIELD_EXEC_ID, FIELD_FLAGS, FIELD_GID, FIELD_PATH, FIELD_UID,
-    FLAG_DETACH, FLAG_STDIN, FRAME_DATA, FRAME_END, FRAME_ERR, FRAME_ERROR, FRAME_EXIT, FRAME_OK,
-    FRAME_OPEN, FRAME_OUT, FRAME_STARTED, MAX_SESSION_FRAME_LEN, SESSION_CHUNK_LEN,
+    decode_u32, decode_u64, SessionError, SessionOp, SessionOpen, ERRNO_VM_NOT_RUNNING, FIELD_ARG,
+    FIELD_COMMAND, FIELD_CWD, FIELD_ENV, FIELD_EXEC_ID, FIELD_FLAGS, FIELD_GID, FIELD_PATH,
+    FIELD_UID, FLAG_DETACH, FLAG_STDIN, FRAME_DATA, FRAME_END, FRAME_ERR, FRAME_ERROR, FRAME_EXIT,
+    FRAME_OK, FRAME_OPEN, FRAME_OUT, FRAME_STARTED, MAX_SESSION_FRAME_LEN, SESSION_CHUNK_LEN,
 };
-use tarit_types::{OrchError, VmRecord};
+use tarit_types::{OrchError, VmRecord, VmStatus};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
 use crate::activity::ActivityGuard;
 use crate::api::AppState;
+use crate::supervisor::RuntimeEnd;
 
 /// How long a file operation may go without the guest sending or accepting
 /// anything before it is abandoned. A paused or wedged guest would otherwise
 /// hold the request, and its session slot, indefinitely.
 pub(crate) const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to wait for a VMM that broke a session to turn out to have exited:
+/// its sockets close shortly before its exit can be observed.
+const EXIT_GRACE: Duration = Duration::from_millis(200);
+
+/// How long to wait for the operation that ended a VM's runtime to record what
+/// became of the VM.
+const SETTLE_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long a request waits for a VM that is paused under a running record.
+/// taritd pauses a VM like that while it captures a snapshot of it.
+const PAUSE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Events buffered between the session and whoever consumes them. A slow
 /// consumer fills it, which stops the session reading and so applies
@@ -54,6 +67,8 @@ const ELOOP: u32 = 40;
 
 pub(crate) struct SessionReader {
     half: OwnedReadHalf,
+    /// The VM this session was opened on. `None` for a session of a test.
+    vm: Option<Box<(AppState, VmRecord)>>,
 }
 
 pub(crate) struct SessionWriter {
@@ -66,6 +81,12 @@ pub(crate) struct AgentSession {
     pub(crate) reader: SessionReader,
     pub(crate) writer: SessionWriter,
     guard: Option<ActivityGuard>,
+    /// The `OPEN` payload, until the session has been answered or has sent
+    /// anything more. Up to then a refused session can be opened again.
+    reopen: Option<Vec<u8>>,
+    /// Why the `OPEN` frame could not be sent. A VMM that refuses the session
+    /// may close it first; its refusal is then still there to be read.
+    unsent: Option<std::io::Error>,
 }
 
 impl SessionWriter {
@@ -128,15 +149,60 @@ impl SessionReader {
         Ok(Some((header[0], payload)))
     }
 
-    /// [`Self::recv`], failing if the guest stays silent for `limit`.
-    pub(crate) async fn recv_within(
-        &mut self,
-        limit: Duration,
-    ) -> Result<Option<(u8, Vec<u8>)>, OrchError> {
-        tokio::time::timeout(limit, self.recv())
-            .await
-            .map_err(|_| unresponsive())?
+    /// What `error`, which ended this session, means to the caller.
+    pub(crate) async fn explain(&self, error: OrchError) -> OrchError {
+        match self.vm.as_deref() {
+            Some((state, vm)) => explain(state, vm, error).await,
+            None => error,
+        }
     }
+}
+
+/// A session breaks when its VM is deleted, hibernated or rolled back, or when
+/// its VMM dies. None of those is a fault in the request or in taritd, so say
+/// what became of the VM. An error on a VM that is still there is returned as
+/// it is.
+async fn explain(state: &AppState, authorised: &VmRecord, error: OrchError) -> OrchError {
+    let grace = match &error {
+        OrchError::Vmm(_) => EXIT_GRACE,
+        // The guest never answered. Each of the operations above withdraws the
+        // runtime before it touches the VMM, so there is nothing to wait for.
+        OrchError::Unprocessable(_) => Duration::ZERO,
+        _ => return error,
+    };
+    let (id, pid) = (authorised.id, authorised.pid);
+    let supervisor = Arc::clone(&state.supervisor);
+    let ended = tokio::task::spawn_blocking(move || supervisor.runtime_end_within(id, pid, grace));
+    let stopped = || {
+        OrchError::Conflict(format!(
+            "VM {id} was stopped while the request was using it"
+        ))
+    };
+    match ended.await {
+        Ok(Some(RuntimeEnd::Withdrawn)) => {}
+        // Its record follows when the exit is reconciled.
+        Ok(Some(RuntimeEnd::Died)) => return stopped(),
+        Ok(None) | Err(_) => return error,
+    }
+    let settled_by = Instant::now() + SETTLE_LIMIT;
+    while Instant::now() < settled_by {
+        match crate::ops::get_local_view(state, id) {
+            Ok(vm)
+                if vm.owner_key != authorised.owner_key
+                    || vm.created_at != authorised.created_at
+                    || vm.status == VmStatus::Stopped =>
+            {
+                return OrchError::NotFound(format!("vm {id} not found"));
+            }
+            Err(OrchError::NotFound(_)) => {
+                return OrchError::NotFound(format!("vm {id} not found"));
+            }
+            Ok(vm) if vm.status != VmStatus::Running || vm.pid != pid => break,
+            // Still the record of the runtime that ended.
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    stopped()
 }
 
 fn truncated() -> OrchError {
@@ -185,18 +251,28 @@ pub(crate) fn guest_error(payload: &[u8]) -> OrchError {
         },
         ENOTDIR | EISDIR | EINVAL | ENAMETOOLONG | E2BIG | ELOOP => OrchError::BadRequest(message),
         ENOSPC | ENOSYS => OrchError::Unprocessable(message),
+        ERRNO_VM_NOT_RUNNING => OrchError::Overloaded {
+            message: "the VM is paused; retry when it runs again".into(),
+            retry_after_secs: 1,
+        },
         // No errno: the VMM or the agent refused the session itself.
         _ => OrchError::Vmm(format!("guest agent session failed: {error}")),
     }
 }
 
 impl AgentSession {
-    fn from_stream(stream: tokio::net::UnixStream, guard: Option<ActivityGuard>) -> Self {
+    fn from_stream(
+        stream: tokio::net::UnixStream,
+        guard: Option<ActivityGuard>,
+        vm: Option<Box<(AppState, VmRecord)>>,
+    ) -> Self {
         let (read, write) = stream.into_split();
         Self {
-            reader: SessionReader { half: read },
+            reader: SessionReader { half: read, vm },
             writer: SessionWriter { half: write },
             guard,
+            reopen: None,
+            unsent: None,
         }
     }
 
@@ -208,12 +284,81 @@ impl AgentSession {
         authorised: &VmRecord,
         request: SessionOpen,
     ) -> Result<Self, OrchError> {
-        let vm_id = authorised.id;
         let payload = request
             .finish()
             .map_err(|error| OrchError::BadRequest(error.to_string()))?;
-        let guard = state.activity.begin_session(vm_id)?;
+        let guard = state.activity.begin_session(authorised.id)?;
+        match Self::connect(state, authorised, &payload).await {
+            Ok(mut session) => {
+                session.guard = Some(guard);
+                session.reopen = Some(payload);
+                Ok(session)
+            }
+            Err(error) => Err(explain(state, authorised, error).await),
+        }
+    }
+
+    /// The next frame. A session the VMM refused because the VM was paused for
+    /// a moment is opened again once it runs; a VM its owner paused is not
+    /// waited for.
+    pub(crate) async fn recv(&mut self) -> Result<Option<(u8, Vec<u8>)>, OrchError> {
+        let started = Instant::now();
+        loop {
+            let frame = self.reader.recv().await?;
+            if let (None, Some(error)) = (&frame, self.unsent.take()) {
+                return Err(stream_error(error));
+            }
+            let refused = matches!(&frame, Some((FRAME_ERROR, payload))
+                if SessionError::decode(payload).errno == ERRNO_VM_NOT_RUNNING);
+            let Some((state, vm)) = self.reader.vm.as_deref().filter(|_| refused) else {
+                self.reopen = None;
+                return Ok(frame);
+            };
+            if let Ok(vm) = crate::ops::get_local_view(state, vm.id) {
+                if !matches!(vm.status, VmStatus::Running | VmStatus::Stopped) {
+                    return Err(OrchError::Conflict(format!(
+                        "VM {} is {}; resume it first",
+                        vm.id,
+                        vm.status.as_str()
+                    )));
+                }
+            }
+            let Some(payload) = self.reopen.as_deref() else {
+                return Ok(frame);
+            };
+            if started.elapsed() >= PAUSE_LIMIT {
+                return Ok(frame);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let again = Self::connect(state, vm, payload).await?;
+            (self.reader, self.writer, self.unsent) = (again.reader, again.writer, again.unsent);
+        }
+    }
+
+    /// [`Self::recv`], failing if the guest stays silent for `limit`.
+    pub(crate) async fn recv_within(
+        &mut self,
+        limit: Duration,
+    ) -> Result<Option<(u8, Vec<u8>)>, OrchError> {
+        tokio::time::timeout(limit, self.recv())
+            .await
+            .map_err(|_| unresponsive())?
+    }
+
+    /// Send `data` to a guest that reads it as a file's contents.
+    pub(crate) async fn send_data(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.reopen = None;
+        self.writer.send_data(data).await
+    }
+
+    async fn connect(
+        state: &AppState,
+        authorised: &VmRecord,
+        payload: &[u8],
+    ) -> Result<Self, OrchError> {
+        let vm_id = authorised.id;
         let supervisor = Arc::clone(&state.supervisor);
+        let vm = Box::new((state.clone(), authorised.clone()));
         let check_state = state.clone();
         let authorised = authorised.clone();
         let stream = tokio::task::spawn_blocking(move || {
@@ -225,22 +370,25 @@ impl AgentSession {
         .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
         stream.set_nonblocking(true).map_err(stream_error)?;
         let stream = tokio::net::UnixStream::from_std(stream).map_err(stream_error)?;
-        let mut session = Self::from_stream(stream, Some(guard));
+        let mut session = Self::from_stream(stream, None, Some(vm));
         crate::api::ensure_command_requested()?;
-        session
-            .writer
-            .send(FRAME_OPEN, &payload)
-            .await
-            .map_err(stream_error)?;
+        session.unsent = session.writer.send(FRAME_OPEN, payload).await.err();
         Ok(session)
     }
 
     /// Read to the end of a file operation. Returns the count the agent
     /// reported and every `OUT` payload, which must fit in `out_limit`.
     pub(crate) async fn finish(&mut self, out_limit: usize) -> Result<(u64, Vec<u8>), OrchError> {
+        match self.read_reply(out_limit).await {
+            Ok(reply) => Ok(reply),
+            Err(error) => Err(self.reader.explain(error).await),
+        }
+    }
+
+    async fn read_reply(&mut self, out_limit: usize) -> Result<(u64, Vec<u8>), OrchError> {
         let mut out = Vec::new();
         loop {
-            match self.reader.recv_within(SESSION_IDLE_TIMEOUT).await? {
+            match self.recv_within(SESSION_IDLE_TIMEOUT).await? {
                 Some((FRAME_OUT, payload)) => {
                     if out.len() + payload.len() > out_limit {
                         return Err(OrchError::Unprocessable(
@@ -357,7 +505,7 @@ pub(crate) enum ExecEvent {
 /// channel. Dropping the receiver, or running past `timeout`, closes the
 /// session, and the agent kills the command's process group.
 pub(crate) fn spawn_exec(
-    session: AgentSession,
+    mut session: AgentSession,
     spec: &ExecSpec,
     timeout: Duration,
 ) -> mpsc::Receiver<ExecEvent> {
@@ -370,14 +518,23 @@ pub(crate) fn spawn_exec(
     let background = spec.background;
     let tracked = spec.background && spec.exec_id.is_some();
     tokio::spawn(async move {
+        let started = Instant::now();
+        let elapsed = |started: Instant| started.elapsed().as_millis() as u64;
+        let deadline = tokio::time::Instant::now() + timeout;
+        // The agent answers before it reads any input, so nothing is lost by
+        // sending the input only to a session that was not refused.
+        let mut first = tokio::select! {
+            frame = session.recv() => Some(frame),
+            () = tokio::time::sleep_until(deadline) => None,
+            () = tx.closed() => return,
+        };
         let AgentSession {
             mut reader,
             mut writer,
             guard,
+            ..
         } = session;
         let _guard = guard;
-        let started = Instant::now();
-        let elapsed = |started: Instant| started.elapsed().as_millis() as u64;
         // The writer must outlive the command even when there is no input:
         // closing its half would look like a hangup to the agent.
         let input = tokio::spawn(async move {
@@ -389,11 +546,15 @@ pub(crate) fn spawn_exec(
             }
             writer
         });
-        let deadline = tokio::time::Instant::now() + timeout;
         let mut got_reply = false;
         let last = loop {
             let frame = tokio::select! {
-                frame = reader.recv() => frame,
+                frame = async {
+                    match first.take() {
+                        Some(frame) => frame,
+                        None => reader.recv().await,
+                    }
+                } => frame,
                 () = tokio::time::sleep_until(deadline) => {
                     break Some(ExecEvent::TimedOut { duration_ms: elapsed(started) });
                 }
@@ -438,6 +599,10 @@ pub(crate) fn spawn_exec(
             if tx.send(event).await.is_err() {
                 break None;
             }
+        };
+        let last = match last {
+            Some(ExecEvent::Failed(error)) => Some(ExecEvent::Failed(reader.explain(error).await)),
+            last => last,
         };
         if let Some(event) = last {
             let _ = tx.send(event).await;
@@ -498,8 +663,8 @@ pub(crate) mod testing {
     pub(crate) fn pair() -> (AgentSession, AgentSession) {
         let (host, guest) = tokio::net::UnixStream::pair().expect("socket pair");
         (
-            AgentSession::from_stream(host, None),
-            AgentSession::from_stream(guest, None),
+            AgentSession::from_stream(host, None, None),
+            AgentSession::from_stream(guest, None, None),
         )
     }
 }
@@ -813,5 +978,197 @@ mod tests {
             "the rebound VM's runtime must receive nothing, not the attach request"
         );
         let _ = std::fs::remove_file(&socket);
+    }
+
+    /// Runs a command on a VM whose session breaks after `ends` has changed
+    /// the VM, and returns what the caller is told.
+    fn a_command_cut_short(
+        started: bool,
+        ends: impl FnOnce(&AppState, uuid::Uuid) + Send + 'static,
+    ) -> OrchError {
+        let (state, _writes) = crate::api::tests::test_state_with_audit();
+        let id = uuid::Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", VmStatus::Running);
+        state
+            .supervisor
+            .install_test_control_runtime(id, format!("/tmp/tarit-cut-{id}.sock").into());
+        let pid = state.supervisor.test_runtime_pid(id);
+        let set = |change: &dyn Fn(&mut VmRecord)| {
+            change(state.vm_cache.write().unwrap().get_mut(&id).unwrap());
+        };
+        set(&|vm| vm.pid = pid);
+        let authorised = state.vm_cache.read().unwrap()[&id].clone();
+        let error = crate::api::tests::test_runtime().block_on(async {
+            let (host, guest) = tokio::net::UnixStream::pair().unwrap();
+            let vm = Box::new((state.clone(), authorised));
+            let host = AgentSession::from_stream(host, None, Some(vm));
+            let mut guest = AgentSession::from_stream(guest, None, None);
+            let spec = ExecSpec {
+                command: Some("sleep 60".into()),
+                ..ExecSpec::default()
+            };
+            let rx = spawn_exec(host, &spec, Duration::from_secs(30));
+            if started {
+                let pid = 1u32.to_be_bytes();
+                guest.writer.send(FRAME_STARTED, &pid).await.unwrap();
+            }
+            // Stopping a VM blocks, which a runtime thread must not.
+            std::thread::scope(|scope| scope.spawn(|| ends(&state, id)).join().unwrap());
+            drop(guest);
+            match events(rx).await.pop() {
+                Some(ExecEvent::Failed(error)) => error,
+                other => panic!("{other:?}"),
+            }
+        });
+        let _ = state.supervisor.stop_vm(id);
+        error
+    }
+
+    #[test]
+    fn a_command_whose_vm_goes_away_is_told_so_and_not_an_internal_error() {
+        for started in [false, true] {
+            // DELETE withdraws the runtime, stops the VMM, then removes the record.
+            let deleted = a_command_cut_short(started, |state, id| {
+                state.supervisor.stop_vm(id).unwrap();
+                let cache = Arc::clone(&state.vm_cache);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(60));
+                    cache.write().unwrap().get_mut(&id).unwrap().status = VmStatus::Stopped;
+                });
+            });
+            assert_eq!(deleted.http_status(), 404, "{deleted}");
+            let hibernated = a_command_cut_short(started, |state, id| {
+                state.supervisor.stop_vm(id).unwrap();
+                let mut cache = state.vm_cache.write().unwrap();
+                let vm = cache.get_mut(&id).unwrap();
+                (vm.status, vm.pid) = (VmStatus::Hibernated, None);
+            });
+            assert_eq!(hibernated.http_status(), 409, "{hibernated}");
+            // A rollback leaves the VM running under another VMM.
+            let rolled_back = a_command_cut_short(started, |state, id| {
+                state.supervisor.stop_vm(id).unwrap();
+                state
+                    .supervisor
+                    .install_test_control_runtime(id, format!("/tmp/tarit-cut-{id}.sock").into());
+                state.vm_cache.write().unwrap().get_mut(&id).unwrap().pid =
+                    state.supervisor.test_runtime_pid(id);
+            });
+            assert_eq!(rolled_back.http_status(), 409, "{rolled_back}");
+        }
+        // The VMM is killed, and dies only after its socket has closed.
+        let crashed = a_command_cut_short(true, |state, id| {
+            let pid = state.supervisor.test_runtime_pid(id).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(40));
+                // SAFETY: signals the `sleep` this test runs as the VMM. It lives
+                // until it is killed here, so the PID is still its own.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            });
+        });
+        assert_eq!(crashed.http_status(), 409, "{crashed}");
+    }
+
+    /// Runs a command on a VM whose VMM refuses the first `refusals` sessions
+    /// because the VM is paused, while its record says `recorded`. Returns the
+    /// last event and how many sessions the VMM was asked for.
+    fn a_command_on_a_paused_vm(refusals: usize, recorded: VmStatus) -> (ExecEvent, usize) {
+        use std::io::{Read, Write};
+        let (state, _writes) = crate::api::tests::test_state_with_audit();
+        let id = uuid::Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, id, "tenant-a", VmStatus::Running);
+        let socket = std::path::PathBuf::from(format!("/tmp/tarit-paused-{id}.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        state
+            .supervisor
+            .install_test_control_runtime(id, socket.clone());
+        let authorised = state.vm_cache.read().unwrap()[&id].clone();
+        state.vm_cache.write().unwrap().get_mut(&id).unwrap().status = recorded;
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            let frame = |stream: &mut std::os::unix::net::UnixStream, kind: u8, payload: &[u8]| {
+                let mut bytes = vec![kind];
+                bytes.extend((payload.len() as u32).to_be_bytes());
+                bytes.extend(payload);
+                stream.write_all(&bytes).unwrap();
+            };
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                // The request to attach, then the OPEN frame. Both are read whole:
+                // closing a socket that still holds unread bytes resets it, and
+                // the client writes each of them in more than one piece.
+                let mut read = |header: usize| {
+                    let mut bytes = vec![0; header];
+                    stream.read_exact(&mut bytes).ok()?;
+                    let length = u32::from_be_bytes(bytes[header - 4..].try_into().unwrap());
+                    bytes.resize(length as usize, 0);
+                    stream.read_exact(&mut bytes).ok().map(|()| bytes)
+                };
+                let request = read(4).unwrap_or_default();
+                if !matches!(
+                    serde_json::from_slice(&request),
+                    Ok(tarit_proto::ApiRequest::AttachAgent)
+                ) {
+                    continue; // The end of the test stops the VM.
+                }
+                read(5).unwrap();
+                let nth = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if nth < refusals {
+                    let refusal = SessionError::encode(ERRNO_VM_NOT_RUNNING, "state Paused");
+                    frame(&mut stream, FRAME_ERROR, &refusal);
+                } else {
+                    frame(&mut stream, FRAME_STARTED, &9u32.to_be_bytes());
+                    frame(&mut stream, FRAME_EXIT, &0u32.to_be_bytes());
+                }
+            }
+        });
+        let last = crate::api::tests::test_runtime().block_on(async {
+            let spec = ExecSpec {
+                command: Some("true".into()),
+                ..ExecSpec::default()
+            };
+            let session = AgentSession::open(&state, &authorised, spec.to_open())
+                .await
+                .unwrap();
+            let rx = spawn_exec(session, &spec, Duration::from_secs(20));
+            events(rx).await.pop().unwrap()
+        });
+        let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = state.supervisor.stop_vm(id);
+        let _ = std::fs::remove_file(&socket);
+        (last, asked)
+    }
+
+    #[test]
+    fn a_command_waits_out_the_pause_of_a_snapshot_and_runs_once() {
+        let (last, asked) = a_command_on_a_paused_vm(3, VmStatus::Running);
+        assert!(
+            matches!(last, ExecEvent::Exited { exit_code: 0, .. }),
+            "{last:?}"
+        );
+        assert_eq!(asked, 4);
+    }
+
+    #[test]
+    fn a_command_does_not_wait_for_a_vm_its_owner_paused() {
+        for status in [VmStatus::Paused, VmStatus::Suspended, VmStatus::Hibernated] {
+            let (last, asked) = a_command_on_a_paused_vm(usize::MAX, status);
+            assert!(
+                matches!(&last, ExecEvent::Failed(error) if error.http_status() == 409),
+                "{last:?}"
+            );
+            assert_eq!(asked, 1);
+        }
+    }
+
+    #[test]
+    fn a_session_that_breaks_on_a_live_vm_keeps_its_own_error() {
+        let broken = a_command_cut_short(true, |_, _| {});
+        assert!(matches!(broken, OrchError::Vmm(_)), "{broken}");
+        let old_agent = a_command_cut_short(false, |_, _| {});
+        assert!(
+            matches!(&old_agent, OrchError::Unprocessable(why) if why.contains("current agent")),
+            "{old_agent}"
+        );
     }
 }

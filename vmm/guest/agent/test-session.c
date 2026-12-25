@@ -5,6 +5,9 @@
 #include "vmm-agent.c"
 #undef main
 #include <assert.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 struct session {
     int fd;
@@ -772,6 +775,117 @@ static void test_bad_requests(void) {
     assert(o->exited && strcmp(o->out, "ok\n") == 0);
 }
 
+static void resolver_is(const char *path, const char *expected) {
+    char text[512] = "";
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    ssize_t n = read(fd, text, sizeof(text) - 1);
+    assert(n >= 0 && (size_t)n == strlen(expected) && strcmp(text, expected) == 0);
+    close(fd);
+}
+
+static bool resolver_written(const char *path, char dns[][64], size_t count) {
+    /* A change time that no write of this test can produce by itself. */
+    struct timespec old[2] = { { .tv_sec = 1000 }, { .tv_sec = 1000 } };
+    struct stat st;
+    assert(utimensat(AT_FDCWD, path, old, 0) == 0);
+    assert(write_resolver_file(path, dns, count) == 0);
+    assert(stat(path, &st) == 0);
+    return st.st_mtim.tv_sec != 1000;
+}
+
+static void test_resolver_file(const char *dir) {
+    char path[PATH_MAX], link[PATH_MAX];
+    char one[1][64] = { "10.0.0.1" }, two[2][64] = { "10.0.0.1", "10.0.0.2" };
+    char other[1][64] = { "10.0.0.9" };
+    const char *first = "nameserver 10.0.0.1\n";
+    snprintf(path, sizeof(path), "%s/resolv.conf", dir);
+    snprintf(link, sizeof(link), "%s/resolv.link", dir);
+
+    assert(write_resolver_file(path, one, 1) == 0);
+    resolver_is(path, first);
+    /* The same content is not written again, also not through a link. */
+    assert(!resolver_written(path, one, 1));
+    assert(symlink("resolv.conf", link) == 0);
+    assert(!resolver_written(link, one, 1));
+    /* Nor does looking at it change its access time, which is older here than
+     * its last change, the case in which a read would. */
+    struct timespec times[2] = { { .tv_sec = 1000 }, { .tv_nsec = UTIME_OMIT } };
+    struct stat st;
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+    assert(write_resolver_file(path, one, 1) == 0);
+    assert(stat(path, &st) == 0 && st.st_atim.tv_sec == 1000);
+    /* Same length, longer, shorter: all of them are real changes. */
+    assert(resolver_written(path, other, 1));
+    resolver_is(path, "nameserver 10.0.0.9\n");
+    assert(resolver_written(path, two, 2));
+    resolver_is(path, "nameserver 10.0.0.1\nnameserver 10.0.0.2\n");
+    assert(resolver_written(link, one, 1));
+    resolver_is(path, first);
+    /* A file cut short by a crash is completed. */
+    assert(truncate(path, 5) == 0);
+    assert(resolver_written(path, one, 1));
+    resolver_is(path, first);
+    /* What cannot be written is reported. */
+    assert(write_resolver_file(dir, one, 1) == -1);
+    assert(unlink(link) == 0 && unlink(path) == 0);
+}
+
+#ifdef __linux__
+static bool write_proc(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    bool written = fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+    if (fd >= 0) close(fd);
+    return written;
+}
+
+/* Become root of a user and a mount namespace of our own. */
+static bool enter_private_namespaces(void) {
+    char uids[64], gids[64];
+    snprintf(uids, sizeof(uids), "0 %u 1", (unsigned)geteuid());
+    snprintf(gids, sizeof(gids), "0 %u 1", (unsigned)getegid());
+    return unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0 && write_proc("/proc/self/setgroups", "deny") &&
+           write_proc("/proc/self/uid_map", uids) && write_proc("/proc/self/gid_map", gids);
+}
+
+/* On a read-only root the resolver is a file on /run mounted over the image's. */
+static void test_resolver_on_a_read_only_root(const char *dir) {
+    char path[PATH_MAX], cover[PATH_MAX], missing[PATH_MAX];
+    char one[1][64] = { "10.0.0.1" }, two[2][64] = { "10.0.0.1", "10.0.0.2" };
+    snprintf(path, sizeof(path), "%s/resolv.conf", dir);
+    snprintf(missing, sizeof(missing), "%s/missing.conf", dir);
+    snprintf(cover, sizeof(cover), "%s.cover", dir);
+    fflush(stdout);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        if (!enter_private_namespaces() || mount("tmpfs", dir, "tmpfs", 0, NULL) < 0) _exit(77);
+        assert(write_resolver_file(path, one, 1) == 0);
+        assert(mount(NULL, dir, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) == 0);
+        assert(write_resolver_file(path, two, 2) == -1 && errno == EROFS);
+        /* What the image already says needs no mount. */
+        assert(set_resolver(path, cover, one, 1) == 0 && access(cover, F_OK) < 0);
+        assert(set_resolver(path, cover, two, 2) == 0);
+        resolver_is(path, "nameserver 10.0.0.1\nnameserver 10.0.0.2\n");
+        /* The next change goes through the one mount. */
+        assert(set_resolver(path, cover, one, 1) == 0);
+        resolver_is(path, "nameserver 10.0.0.1\n");
+        assert(umount(path) == 0 && umount(path) < 0);
+        /* Nothing to cover. */
+        assert(set_resolver(missing, cover, two, 2) == -1 && errno == EROFS);
+        assert(unlink(cover) == 0);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    if (WEXITSTATUS(status) == 77) {
+        puts("SKIP: resolver on a read-only root needs user namespaces");
+    } else {
+        assert(WEXITSTATUS(status) == 0);
+    }
+}
+#endif
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     char dir[] = "/tmp/tarit-session-test-XXXXXX";
@@ -789,6 +903,10 @@ int main(void) {
     test_files(dir);
     test_tracked_exec(dir);
     test_bad_requests();
+    test_resolver_file(dir);
+#ifdef __linux__
+    test_resolver_on_a_read_only_root(dir);
+#endif
     assert(rmdir(dir) == 0);
     puts("SESSION_TESTS_OK");
     return 0;

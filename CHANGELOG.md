@@ -15,15 +15,48 @@ versions may contain breaking changes.
 ### Upgrading from 0.2.2
 
 - Replace `taritd`, `vmm` and `vmm-agent` on each node and restart `taritd`. A
-  rolling upgrade works, and going back to 0.2.2 is possible. There is no
-  database schema change and no change to the HTTP API, the snapshot format or
-  the guest agent protocol. Running VMs keep their network during the upgrade
-  restart, except on nodes with a per-VM bandwidth limit.
+  rolling upgrade works. The agent protocol, the snapshot format and the
+  database schema are unchanged, and running VMs keep their networks, except on
+  nodes with a per-VM bandwidth limit.
+- Images hold their own copy of the agent: import an image again to give it the
+  new one, which the read-only root fix below needs.
 - The fix for a deleted TAP is in `vmm`, so it applies to VMs started or resumed
   after the upgrade.
+- Going back to 0.2.2 is possible. It rebuilds the networks of running VMs, which
+  interrupts them for a few seconds.
+- With VM jails on, an idle pooled VM uses more memory than before (see Changed).
+  Check the size of the warm pool against the node's memory.
+- Some requests that answered 500 now answer 404, 409, 429 or 503 (see Fixed).
+
+### Added
+
+- `prewarm_clones` under `[warm_pool]` (or `TARIT_WARM_POOL_PREWARM_CLONES=1`)
+  also runs a class's prewarm command in every pooled VM, not only in the golden
+  VM they are restored from. The first command in a sandbox is then faster; each
+  pooled VM keeps the memory the command touched. Off by default. (#293)
 
 ### Fixed
 
+- Checkpoint, fork, hibernate and usage requests for a VM that came from the
+  warm pool no longer fail with 500. (#293)
+- An exec or file request that meets a VM being deleted, paused, hibernated or
+  snapshotted waits, or gets 404, 409, 429 or 503 with a reason, instead of 500.
+  `DELETE` of a VM another request is changing no longer returns 500 either. (#293)
+- Forks, restores and wakes no longer get 429 while idle pool VMs hold the
+  node's last slots; the pool gives them up. (#293)
+- A configured pool class for an image runs that image's prewarm command unless
+  it sets its own. (#293)
+- A VM whose egress update failed comes back with the next update that
+  succeeds. It used to stay offline until its network was set up again. (#293)
+- With `TARIT_ROOTFS_READONLY` and `TARIT_GUEST_DNS` both set, forks failed, the
+  warm pool never filled and a woken VM could not be used. The guest agent now
+  mounts a file over `/etc/resolv.conf` when the root is read-only. (#293)
+- A create cancelled while it claimed a pooled VM no longer leaves that VM
+  running, and the disk overlay of a killed VMM is removed. (#293)
+- taritd refuses to start with a `TARIT_SOCKET_DIR` too long for a Unix socket
+  path, instead of failing every create. (#293)
+- Deleting a VM whose VMM had already died took about 4 s; it now takes about
+  0.1 s. (#293)
 - taritd starts again after it was killed while creating a VM. If it died
   between saving the VM's network slot and creating its TAP, every later start
   failed with `Cannot find device "instaN"` and left all VMs on the node without
@@ -50,6 +83,23 @@ versions may contain breaking changes.
 
 ### Changed
 
+- Creates, deletes and egress updates that arrive together share their nftables
+  transactions, conntrack scans and state writes instead of queueing for one
+  host-wide lock. All VMs now share one netdev table, `taritd_ingress`, with a
+  chain per TAP, because nft reads every table on the host for each change. (#293)
+- The warm pool fills, drains and shuts down with networking on as many VMs at a
+  time as with it off, and refill waits up to one second while a burst of
+  creates is being served. (#293)
+- VM jails share one read-only copy of the kernel, of each disk image and of a
+  pool class's memory image, instead of getting copies of their own that taritd
+  also waited for the disk to store. Pooled VMs in jails start sooner and need
+  little disk of their own. Guests still share no memory: a jailed VMM reads
+  the image of its pool class into its own, so an idle VM of a jailed pool uses
+  more memory than before. See
+  [orch/docs/ISOLATION.md](orch/docs/ISOLATION.md). (#293)
+- Guests boot an ext4 root with `rootflags=noinit_itable`, and a golden VM sets
+  its resolver and runs `sync` before its snapshot. Idle clones then write almost
+  nothing to their disk overlays; each used to write megabytes. (#293)
 - Restarting taritd no longer interrupts the network of running VMs. taritd
   used to take every TAP down at start and rebuild its rules one VM after
   another. It now first compares each TAP and its nftables rules with the saved
@@ -67,6 +117,8 @@ versions may contain breaking changes.
   built with, instead of whichever version is newest that day. (#295)
 - The vsock robustness test no longer fails when its generated receive buffers
   overlap. (#287)
+- The network tests no longer fail now and then on Ubuntu 26.04, whose `mkdir`
+  can let two processes take the same lock. (#296)
 
 ## [0.2.2] - 2026-12-19
 

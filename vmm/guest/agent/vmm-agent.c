@@ -1396,22 +1396,80 @@ static size_t json_get_string_array(const char *json, const char *key, char out[
     }
 }
 
-static int write_resolv_conf(char dns[][64], size_t dns_count) {
-    int fd = open("/etc/resolv.conf", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+#ifndef O_NOATIME
+#define O_NOATIME 0 /* Linux only */
+#endif
+
+/* Whether `path` is a regular file that holds exactly these bytes. Looking
+ * leaves its access time alone, which would be a write to the disk as well. */
+static bool file_holds(const char *path, const char *text, size_t len) {
+    char current[512];
+    struct stat st;
+    if (len > sizeof(current)) return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOATIME);
+    if (fd < 0) return false;
+    bool same = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == (off_t)len &&
+                read(fd, current, len) == (ssize_t)len && memcmp(current, text, len) == 0;
+    close(fd);
+    return same;
+}
+
+/* Every restore asks for the resolver again, and a clone usually has it from
+ * its snapshot. Writing it anyway would cost each clone a flush of its disk
+ * and a journal commit a few seconds later, all at the same moment for a pool
+ * that was just filled, so a file that already says this is left alone. */
+static int write_resolver_file(const char *path, char dns[][64], size_t dns_count) {
+    char text[512];
+    size_t len = 0;
+    for (size_t i = 0; i < dns_count; i++) {
+        int n = snprintf(text + len, sizeof(text) - len, "nameserver %s\n", dns[i]);
+        if (n < 0 || (size_t)n >= sizeof(text) - len) {
+            errno = EOVERFLOW;
+            return -1;
+        }
+        len += (size_t)n;
+    }
+    if (file_holds(path, text, len)) return 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
         return -1;
     }
-    for (size_t i = 0; i < dns_count; i++) {
-        if (dprintf(fd, "nameserver %s\n", dns[i]) < 0) {
+    for (size_t done = 0; done < len;) {
+        ssize_t n = write(fd, text + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
             close(fd);
             return -1;
         }
+        done += (size_t)n;
     }
     if (fsync(fd) < 0) {
         close(fd);
         return -1;
     }
     return close(fd);
+}
+
+/* Set the resolver at `path`. A read-only root cannot hold it, so there a file
+ * on /run, `cover`, is mounted over the image's. Later changes reach that file
+ * through the mount, so mounts do not stack. An image without a file to cover
+ * is left without a resolver, with errno set to EROFS. */
+static int set_resolver(const char *path, const char *cover, char dns[][64], size_t dns_count) {
+    int rc = write_resolver_file(path, dns, dns_count);
+#ifdef __linux__
+    if (rc < 0 && errno == EROFS && (rc = write_resolver_file(cover, dns, dns_count)) == 0) {
+        rc = mount(cover, path, NULL, MS_BIND, NULL);
+        if (rc < 0 && errno == ENOENT) errno = EROFS;
+    }
+#else
+    (void)cover;
+#endif
+    return rc;
+}
+
+static int write_resolv_conf(char dns[][64], size_t dns_count) {
+    if (mkdir("/run/tarit", 0700) < 0 && errno != EEXIST) return -1;
+    return set_resolver("/etc/resolv.conf", "/run/tarit/resolv.conf", dns, dns_count);
 }
 
 /* Append `token` to dns[] when it is a literal IPv4 or IPv6 address. */
@@ -1695,10 +1753,15 @@ static void run_guest_network_repair(int serial_fd, const char *json) {
         return;
     }
 
+    /* A read-only root without the file has no resolver after a boot either,
+     * so it is no reason to refuse a restore. */
     if (dns_count > 0 && write_resolv_conf(dns, dns_count) < 0) {
-        serial_printf(serial_fd, "write /etc/resolv.conf failed: %s\n", strerror(errno));
-        serial_printf(serial_fd, "VMM_REPAIR_NET_EXIT=%d\n", 74);
-        return;
+        int error = errno;
+        serial_printf(serial_fd, "write /etc/resolv.conf failed: %s\n", strerror(error));
+        if (error != EROFS) {
+            serial_printf(serial_fd, "VMM_REPAIR_NET_EXIT=%d\n", 74);
+            return;
+        }
     }
 
     serial_printf(serial_fd, "VMM_REPAIR_NET_EXIT=%d\n", 0);

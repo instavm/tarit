@@ -278,7 +278,7 @@ async fn read_reply(session: &mut AgentSession, wait: Duration) -> Result<Reply,
     let limit = SESSION_IDLE_TIMEOUT + wait;
     let mut reply = Reply::default();
     loop {
-        match session.reader.recv_within(limit).await? {
+        match session.recv_within(limit).await? {
             Some((FRAME_RECORD, payload)) => {
                 if reply.records.len() >= MAX_RECORDS {
                     return Err(OrchError::Vmm(
@@ -319,7 +319,10 @@ async fn request(
     wait: Duration,
 ) -> Result<Reply, OrchError> {
     let mut session = AgentSession::open(state, vm, open).await?;
-    read_reply(&mut session, wait).await
+    match read_reply(&mut session, wait).await {
+        Ok(reply) => Ok(reply),
+        Err(error) => Err(session.reader.explain(error).await),
+    }
 }
 
 /// The one record a request about `exec_id` answers with.

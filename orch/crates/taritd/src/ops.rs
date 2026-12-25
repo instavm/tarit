@@ -2214,7 +2214,8 @@ async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDem
     };
     let supervisor = Arc::clone(&state.supervisor);
     let restored = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(supervisor.spawn_warm_restore(class, bundle))
+        tokio::runtime::Handle::current()
+            .block_on(supervisor.spawn_warm_restore(class, bundle, false))
     })
     .await;
     match restored {
@@ -2254,6 +2255,7 @@ async fn create_local_owned(
         // is served at restore speed. A concurrent create may claim that
         // clone first, hence the retries before the cold boot.
         let mut restores = 0;
+        let mut timer = crate::supervisor::PhaseTimer::start();
         loop {
             let lifecycle_id = Arc::new(std::sync::Mutex::new(id));
             let publication_state = state.clone();
@@ -2320,8 +2322,10 @@ async fn create_local_owned(
                     },
                 )
                 .await;
+            timer.mark("claim");
             match taken? {
                 WarmClaimOutcome::Published(record) => {
+                    timer.log("create", record.id);
                     if task.is_cancelled() {
                         return finish_cancelled_lifecycle(
                             state,
@@ -2338,7 +2342,9 @@ async fn create_local_owned(
                 }
                 WarmClaimOutcome::NoMatch => {
                     if restores < ON_DEMAND_WARM_RESTORES && !task.is_cancelled() {
-                        match restore_warm_on_demand(state, &warm_cfg).await {
+                        let restored = restore_warm_on_demand(state, &warm_cfg).await;
+                        timer.mark("restore");
+                        match restored {
                             OnDemandRestore::Restored => {
                                 restores += 1;
                                 continue;
@@ -2904,18 +2910,12 @@ async fn restore_local_owned(
     let result = async {
         let creating_state = state.clone();
         let creating_record = record.clone();
-        let ticket =
-            state
-                .supervisor
-                .begin_boot_with_registration(
-                    id,
-                    crate::supervisor::SpawnPurpose::Live,
-                    restore_config.resource_shape(),
-                    move || async move {
-                        register_creating_record(&creating_state, creating_record).await
-                    },
-                )
-                .await;
+        let ticket = state
+            .supervisor
+            .begin_restore_with_registration(id, restore_config.resource_shape(), || {
+                register_creating_record(&creating_state, creating_record.clone())
+            })
+            .await;
         let ticket = match ticket {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -2925,16 +2925,6 @@ async fn restore_local_owned(
         };
         let boot = ticket.identity();
         task.attach_boot(boot.clone());
-        if task.is_cancelled() {
-            return cancel_unstarted_lifecycle(
-                state,
-                id,
-                &ticket,
-                task,
-                lifecycle_cancelled_error(state, id),
-            )
-            .await;
-        }
         if task.is_cancelled() {
             return cancel_unstarted_lifecycle(
                 state,
@@ -3744,7 +3734,13 @@ async fn finish_hibernation(state: &AppState, id: Uuid) -> Result<(), OrchError>
 }
 
 pub async fn resume_local(state: &AppState, id: Uuid, tenant: &str) -> Result<VmRecord, OrchError> {
-    if vm_get(state, id)?.status == VmStatus::Hibernated {
+    // A hibernation in progress has its VM's gate, and ends with a VM to wake.
+    if vm_get(state, id)?.status == VmStatus::Hibernated
+        || matches!(
+            lifecycle_state(state, id)?,
+            Some(LifecycleState::Hibernating { .. })
+        )
+    {
         return resume_hibernated_local(state, id, tenant, false).await;
     }
     vm_op(state, id, |sup, id| sup.resume_vm(id), VmStatus::Running).await
@@ -4317,12 +4313,7 @@ async fn restore_hibernated_vm(
     };
     let ticket = match state
         .supervisor
-        .begin_boot_with_registration(
-            id,
-            SpawnPurpose::Live,
-            restore_config.resource_shape(),
-            || async { Ok(()) },
-        )
+        .begin_restore_with_registration(id, restore_config.resource_shape(), || async { Ok(()) })
         .await
     {
         Ok(ticket) => ticket,
@@ -4828,7 +4819,11 @@ async fn snapshot_local_locked(
         .runtime_layout
         .as_ref()
         .and_then(|layout| layout.overlay_path.as_ref())
-        .map(PathBuf::from);
+        .map(|path| {
+            state
+                .supervisor
+                .live_overlay_path(id, std::path::Path::new(path))
+        });
     let memory_mib = vm.memory_mib;
     let queued = std::time::Instant::now();
     let permit = state.supervisor.snapshot_permit().await?;
@@ -6188,6 +6183,12 @@ pub fn get_local(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
 /// [`get_local`] refuses both, which made a client polling a sandbox that
 /// hibernated itself fail with 503. A transition that could not be observed
 /// still refuses: no record is known to be true.
+///
+/// It also authorizes requests that make the VM run before they use it (exec,
+/// files, terminals, shares, resume). They are not refused during a
+/// hibernation either: they queue on the activation gate it holds and then
+/// wake the VM. Such a caller must go on through [`ensure_active_local_as`] or
+/// the like, which checks the record again under that gate.
 pub fn get_local_view(state: &AppState, id: Uuid) -> Result<VmRecord, OrchError> {
     match lifecycle_state(state, id)? {
         Some(LifecycleState::Reconciling { .. }) => Err(OrchError::Unavailable(format!(
@@ -8181,6 +8182,64 @@ mod tests {
         });
         server.join().unwrap();
         assert!(!socket.exists());
+    }
+
+    /// DELETE waits for the VM's lifecycle worker. When that one is refused,
+    /// the refusal is its own caller's answer and the VM is still deleted.
+    #[test]
+    fn a_delete_does_not_answer_with_the_refusal_of_the_operation_it_waited_for() {
+        let (state, writes) = test_state_with_durable_writer();
+        drop(writes); // Exercise direct durable fallback instead of an unconsumed queue.
+        let id = insert_running_vm(&state);
+        let initial = vm_get(&state, id).unwrap();
+        state.store.lock().unwrap().insert_vm(&initial).unwrap();
+        mark_running(&state, initial).unwrap();
+        state
+            .scheduler
+            .reserve_existing(id, crate::scheduler::ResourceShape::new(1, 256))
+            .unwrap();
+        let socket = std::env::temp_dir().join(format!("refused-{id}.sock"));
+        state
+            .supervisor
+            .install_test_control_runtime(id, socket.clone());
+        test_runtime().block_on(async {
+            let other = state
+                .supervisor
+                .operation_gate(id)
+                .unwrap()
+                .lock_owned()
+                .await;
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let hibernating = tokio::spawn({
+                let state = state.clone();
+                let identity = crate::config::ApiIdentity {
+                    tenant: "test".into(),
+                    role: ApiRole::User,
+                    max_vms: None,
+                    api_key_id: "test".into(),
+                };
+                async move {
+                    let worker_state = state.clone();
+                    run_supervised_lifecycle(&state, id, move |task| async move {
+                        started_tx.send(()).unwrap();
+                        while !task.is_cancelled() {
+                            tokio::task::yield_now().await;
+                        }
+                        let refused =
+                            hibernate_local_owned(&worker_state, id, &identity, &task, None).await;
+                        drop(other);
+                        refused
+                    })
+                    .await
+                }
+            });
+            started.await.unwrap();
+            stop_local(&state, id).await.unwrap();
+            let refused = hibernating.await.unwrap().unwrap_err();
+            assert_eq!(refused.code(), Some("busy"), "{refused}");
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
+        });
+        let _ = std::fs::remove_file(socket);
     }
 
     /// What asks for the hibernation under test.

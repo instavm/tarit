@@ -417,6 +417,11 @@ impl ExecRecord {
     }
 }
 
+/// `errno` of an `ERROR` frame the VMM sends when the VM is paused or
+/// suspended (`ENOTCONN`; the agent never reports it). Nothing reached the
+/// guest, so the same session can be opened again once the VM runs.
+pub const ERRNO_VM_NOT_RUNNING: u32 = 107;
+
 /// A failure the agent reported for the operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionError {

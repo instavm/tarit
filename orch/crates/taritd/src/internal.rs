@@ -1138,7 +1138,8 @@ async fn internal_exec(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
     state.config.api_keys.ensure_native_shell(identity)?;
-    let vm = enforce_peer_vm_access(&state, id, Some(identity))?;
+    let vm = ops::get_local_view(&state, id)?;
+    ensure_vm_access(identity, &vm)?;
     // The peer waits on this request, so it is bound by the same deadline.
     let gate_deadline = ops::exec_gate_deadline(&state.config, body.timeout_ms);
     let (code, stdout, stderr, duration_ms) = ops::exec_local(
@@ -1226,7 +1227,7 @@ async fn internal_resume(
     Path(id): Path<Uuid>,
 ) -> Result<Json<InternalVmRecord>, ApiError> {
     let identity = require_peer_identity(identity.as_ref().map(|i| &i.0))?;
-    enforce_peer_vm_access(&state, id, Some(identity))?;
+    ensure_vm_access(identity, &ops::get_local_view(&state, id)?)?;
     Ok(Json(
         ops::resume_local(&state, id, &identity.tenant)
             .await?

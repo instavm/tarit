@@ -823,8 +823,14 @@ fn serve_attach_agent(stream: UnixStream, controller: std::sync::Arc<VmmControll
 
     if let Err(e) = result {
         if let Some(stream) = error_stream.as_mut() {
-            use tarit_proto::agent::{write_session_frame, SessionError, FRAME_ERROR};
-            let payload = SessionError::encode(0, &e.to_string());
+            use tarit_proto::agent::{
+                write_session_frame, SessionError, ERRNO_VM_NOT_RUNNING, FRAME_ERROR,
+            };
+            let errno = match &e {
+                vmm_core::error::VmmError::NotRunning(_) => ERRNO_VM_NOT_RUNNING,
+                _ => 0,
+            };
+            let payload = SessionError::encode(errno, &e.to_string());
             let _ = write_session_frame(stream, FRAME_ERROR, &payload);
             let _ = stream.flush();
         }
