@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acpi_tables"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "displaydoc",
  "thiserror 1.0.69",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "tarit-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -972,7 +972,7 @@ checksum = "503041e3dca68fbd5425c04e4c2ad63c57a31da5b6eb13aaafbcaaf2b9cdc74f"
 
 [[package]]
 name = "vmm"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-api"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "log",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "acpi_tables",
  "anyhow",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-devices"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "event-manager",
  "libc",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-integration"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "crc32fast",
  "env_logger",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-jailer"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "log",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-loader"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "linux-loader",
  "log",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-memory-backend"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-migration"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "log",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-net"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "log",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-snapshot"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "crc32fast",
  "log",

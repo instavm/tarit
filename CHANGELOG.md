@@ -10,6 +10,18 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-25
+
+### Upgrading from 0.2.2
+
+- Replace `taritd`, `vmm` and `vmm-agent` on each node and restart `taritd`. A
+  rolling upgrade works, and going back to 0.2.2 is possible. There is no
+  database schema change and no change to the HTTP API, the snapshot format or
+  the guest agent protocol. Running VMs keep their network during the upgrade
+  restart, except on nodes with a per-VM bandwidth limit.
+- The fix for a deleted TAP is in `vmm`, so it applies to VMs started or resumed
+  after the upgrade.
+
 ### Fixed
 
 - taritd starts again after it was killed while creating a VM. If it died
@@ -17,8 +29,7 @@ versions may contain breaking changes.
   failed with `Cannot find device "instaN"` and left all VMs on the node without
   network. Such a slot is now set aside, and only that VM is marked `error`. A
   running VM whose TAP was deleted stays up without a network instead of
-  blocking the node.
-
+  blocking the node. (#288)
 - After taritd is killed during an egress policy update, the next start enforces
   the policy the API returns. The update writes the host rules and
   `net-state.json` before the database, and startup used to trust
@@ -28,13 +39,14 @@ versions may contain breaking changes.
   `net-state.json` now also records the policy as it was set, host names
   included. A file from an earlier release does not, so on the first start after
   the upgrade a VM with host names keeps its network if its saved rules fit its
-  names, and they are checked again right after taritd starts. A stored policy that is damaged blocks the
-  egress of its own VM only, is logged as an error, and can be replaced through
-  the API, which used to answer 500 for one that could not be read.
+  names, and they are checked again right after taritd starts. A stored policy
+  that is damaged blocks the egress of its own VM only, is logged as an error,
+  and can be replaced through the API, which used to answer 500 for one that
+  could not be read. (#291)
 - A running VM whose TAP is deleted no longer uses a full CPU core. The VMM's
   network thread was woken for the dead TAP over and over; it now stops watching
   it and keeps serving the VM, which has no network until it is resumed from
-  hibernation, as before.
+  hibernation, as before. (#292)
 
 ### Changed
 
@@ -47,6 +59,14 @@ versions may contain breaking changes.
   after that check and before network recovery completes takes every TAP down. A taritd that is killed
   during startup leaves verified TAPs up under their saved policy, as a stopped
   taritd does. Nodes with a per-VM bandwidth limit keep the old behaviour.
+  (#289)
+
+### CI
+
+- Every CI workflow now uses Rust 1.100.1, the version release binaries are
+  built with, instead of whichever version is newest that day. (#295)
+- The vsock robustness test no longer fails when its generated receive buffers
+  overlap. (#287)
 
 ## [0.2.2] - 2026-12-19
 
