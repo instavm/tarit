@@ -222,9 +222,14 @@ taritd:
 ```sh
 mkdir -p /sys/fs/cgroup/tarit
 echo '+cpu +memory +pids +io' > /sys/fs/cgroup/cgroup.subtree_control
+echo '+cpu +memory +pids +io' > /sys/fs/cgroup/tarit/cgroup.subtree_control
 export TARIT_VM_CGROUP_PARENT=/sys/fs/cgroup/tarit
 export TARIT_VM_CGROUP_PIDS_MAX=256
 ```
+
+The second `echo` keeps the controllers on. systemd owns the root group and takes
+a controller away again when no unit of its own needs it, unless a group below
+uses it. The systemd unit in `orch/deploy/systemd` does all of this.
 
 See [CONFIGURATION.md](CONFIGURATION.md) for the full limit and watermark
 reference.

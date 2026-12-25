@@ -38,6 +38,13 @@ ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/tarit
 # TARIT_VM_IO_* limits and is enabled where the kernel offers it.
 ExecStartPre=/bin/sh -c 'echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control'
 ExecStartPre=/bin/sh -c 'if grep -qw io /sys/fs/cgroup/cgroup.controllers; then echo +io > /sys/fs/cgroup/cgroup.subtree_control; fi'
+# systemd owns the root group and takes a controller away from it again once no
+# unit of its own needs it, for example when another service is reloaded. Every
+# create would then fail until taritd is restarted. A controller that is on in
+# the VM parent too cannot be taken away. The first VM turns them on there as
+# well, so this covers a node that has not run one since it booted.
+ExecStartPre=-/bin/sh -c 'echo "+cpu +memory +pids" > /sys/fs/cgroup/tarit/cgroup.subtree_control'
+ExecStartPre=-/bin/sh -c 'if grep -qw io /sys/fs/cgroup/tarit/cgroup.controllers; then echo +io > /sys/fs/cgroup/tarit/cgroup.subtree_control; fi'
 ExecStart=/usr/local/bin/taritd serve
 KillMode=process
 KillSignal=SIGTERM

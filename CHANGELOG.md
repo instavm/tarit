@@ -20,6 +20,8 @@ versions may contain breaking changes.
   nodes with a per-VM bandwidth limit.
 - Images hold their own copy of the agent: import an image again to give it the
   new one, which the read-only root fix below needs.
+- Install the new `taritd.service` too, and run `systemctl daemon-reload` before
+  the restart (see the cgroup fix below).
 - The fix for a deleted TAP is in `vmm`, so it applies to VMs started or resumed
   after the upgrade.
 - Going back to 0.2.2 is possible. It rebuilds the networks of running VMs, which
@@ -76,6 +78,10 @@ versions may contain breaking changes.
   that is damaged blocks the egress of its own VM only, is logged as an error,
   and can be replaced through the API, which used to answer 500 for one that
   could not be read. (#291)
+- A node that has run no VM since it booted no longer refuses every create with
+  `cgroup v2 controller 'cpu' is not available` after another service is reloaded.
+  `taritd.service` enabled the controllers in the root cgroup only, where systemd
+  takes them away again. It now enables them in the VM parent as well. (#296)
 - A running VM whose TAP is deleted no longer uses a full CPU core. The VMM's
   network thread was woken for the dead TAP over and over; it now stops watching
   it and keeps serving the VM, which has no network until it is resumed from
@@ -115,6 +121,9 @@ versions may contain breaking changes.
 
 - Every CI workflow now uses Rust 1.100.1, the version release binaries are
   built with, instead of whichever version is newest that day. (#295)
+- CI runs the network isolation tests (`test/net-guards-isolated.sh` and
+  `test/conntrack-reuse-isolated.sh`) in their own network namespace, and the
+  device robustness tests of findings that are fixed. (#294)
 - The vsock robustness test no longer fails when its generated receive buffers
   overlap. (#287)
 - The network tests no longer fail now and then on Ubuntu 26.04, whose `mkdir`
