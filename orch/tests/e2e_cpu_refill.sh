@@ -62,7 +62,7 @@ trap cleanup EXIT
 
 echo "=== wait for warm pool (restore) to fill target=$TARGET ==="
 for i in $(seq 1 90); do
-  d=$("$TARIT" metrics 2>/dev/null | awk -F' ' '/taritd_warm_pool_depth\{class="1vcpu_512mib"\}/{print $2}')
+  d=$("$TARIT" metrics 2>/dev/null | awk '$1 ~ /^taritd_warm_pool_depth\{class="1vcpu_512mib_/ { print $2; exit }')
   [ "${d:-0}" -ge "$TARGET" ] && { echo "  filled: depth=$d"; break; }
   sleep 2
 done

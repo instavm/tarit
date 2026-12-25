@@ -113,6 +113,13 @@ impl Path {
     }
 }
 
+impl std::str::FromStr for Path {
+    type Err = AmlError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Path::new(s)
+    }
+}
+
 impl TryFrom<&str> for Path {
     type Error = AmlError;
     fn try_from(s: &str) -> Result<Self, Self::Error> {
@@ -1617,6 +1624,15 @@ mod tests {
                 .unwrap(),
             [0x2F, 0x03, 0x5F, 0x53, 0x42, 0x5F, 0x50, 0x43, 0x49, 0x30, 0x5F, 0x48, 0x49, 0x44]
         );
+    }
+
+    #[test]
+    fn a_parsed_path_is_the_same_as_a_converted_one() {
+        let mut parsed = Vec::new();
+        let path: Path = "\\_SB_.COM1".parse().unwrap();
+        path.append_aml_bytes(&mut parsed).unwrap();
+        assert_eq!(parsed, b"\\\x2e_SB_COM1");
+        assert!("_SB".parse::<Path>().is_err());
     }
 
     #[test]

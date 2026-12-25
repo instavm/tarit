@@ -500,7 +500,7 @@ pub(crate) fn sweep_owned_artifacts(
         &socket_dir.join("overlays"),
         references,
         min_age,
-        is_owned_overlay_name,
+        |name| overlay_vm_id(name).is_some_and(|id| !references.active_vm_ids.contains(&id)),
         &mut report,
     )?;
     sweep_owned_files(
@@ -520,7 +520,7 @@ fn sweep_owned_files(
     root: &Path,
     references: &ArtifactReferences,
     min_age: Duration,
-    valid_name: fn(&str) -> bool,
+    collectible: impl Fn(&str) -> bool,
     report: &mut GcReport,
 ) -> Result<(), OrchError> {
     if !root.exists() {
@@ -534,7 +534,7 @@ fn sweep_owned_files(
             .map_err(|error| OrchError::Internal(format!("scan {}: {error}", root.display())))?;
         let path = entry.path();
         let file_name = entry.file_name();
-        if !file_name.to_str().is_some_and(valid_name) {
+        if !file_name.to_str().is_some_and(&collectible) {
             continue;
         }
         if references.snapshot_paths.contains(&path)
@@ -678,10 +678,18 @@ fn old_enough(path: &Path, min_age: Duration) -> Result<bool, OrchError> {
         >= min_age)
 }
 
-fn is_owned_overlay_name(name: &str) -> bool {
-    name.strip_suffix(".cow")
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .is_some()
+/// The VM a private disk belongs to, by its file name: `<id>.cow`, or
+/// `<id>-restore-<token>.cow` for a VM restored from a snapshot.
+fn overlay_vm_id(name: &str) -> Option<Uuid> {
+    let stem = name.strip_suffix(".cow")?;
+    let id = match stem.split_once("-restore-") {
+        Some((id, token)) => {
+            let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+            (token.len() == 16 && token.bytes().all(hex)).then_some(id)?
+        }
+        None => stem,
+    };
+    Uuid::parse_str(id).ok()
 }
 
 fn is_owned_snapshot_name(name: &str) -> bool {

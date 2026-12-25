@@ -28,6 +28,7 @@ declare -A SUITE=(
   [ssh-pty]=e2e_ssh_pty.sh
   [image]=e2e_image_pipeline.sh
   [warmpool]=e2e_warmpool_restore.sh
+  [readonly-root]=e2e_readonly_root.sh
   [multitenant]=e2e_multitenant.sh
   [net]=e2e_net_scale.sh
   [lifecycle]=e2e_lifecycle.sh
@@ -36,7 +37,7 @@ declare -A SUITE=(
   [cpu-refill]=e2e_cpu_refill.sh
   [checkpoint]=e2e_checkpoint.sh
 )
-ORDER=(smoke cli ssh-pty image warmpool multitenant net lifecycle suspend snapshot-disk checkpoint cpu-refill)
+ORDER=(smoke cli ssh-pty image warmpool readonly-root multitenant net lifecycle suspend snapshot-disk checkpoint cpu-refill)
 [ "$#" -gt 0 ] && ORDER=("$@")
 
 declare -A RESULT; PASS=0; FAIL=0

@@ -107,13 +107,10 @@ impl Harness for VirtioNetMmio {
         Ok(())
     }
     fn after(&self) {
-        // Finding 1 (findings.rs): skip RX while the spinning pair is on.
-        let spin = Persist::try_save(self)
-            .map_or(true, |s| crate::findings::net_rx_may_spin(s.guest_features));
-        if !spin {
-            let _ = self.inject_rx_packet(&[0xAA; 60]);
-            let _ = self.inject_rx_vnet_frame(&[0u8; 72]);
-        }
+        // Finding 1 (findings.rs) is fixed: RX no longer spins on the
+        // MRG_RXBUF + EVENT_IDX pair, so always exercise it.
+        let _ = self.inject_rx_packet(&[0xAA; 60]);
+        let _ = self.inject_rx_vnet_frame(&[0u8; 72]);
     }
 }
 
@@ -195,11 +192,8 @@ impl Harness for VirtioBalloonMmio {
         Some(Persist::save(self))
     }
     fn restore(&mut self, state: Self::State) -> Result<(), String> {
-        // Finding 2 (findings.rs): states with fewer processor slots than
-        // queues panic on the next kick; not restored until fixed.
-        if crate::findings::balloon_state_is_short(&state) {
-            return Err("excluded: finding 2".into());
-        }
+        // Finding 2 (findings.rs) is fixed: apply_state pads a short
+        // processor list, so the short shape restores without panicking.
         Persist::restore(self, state);
         Ok(())
     }

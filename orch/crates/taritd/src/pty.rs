@@ -1020,7 +1020,7 @@ async fn ensure_local_vm_for_pty(
     state.config.api_keys.ensure_native_shell(identity)?;
     match ops::resolve_owner_for_session(state, vm_id, identity).await? {
         Owner::Local => {
-            let vm = ops::get_local(state, vm_id)?;
+            let vm = ops::get_local_view(state, vm_id)?;
             ensure_vm_access(identity, &vm)?;
             ops::ensure_active_local_as(state, &vm, &identity.tenant).await
         }

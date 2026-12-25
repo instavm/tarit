@@ -222,9 +222,14 @@ taritd:
 ```sh
 mkdir -p /sys/fs/cgroup/tarit
 echo '+cpu +memory +pids +io' > /sys/fs/cgroup/cgroup.subtree_control
+echo '+cpu +memory +pids +io' > /sys/fs/cgroup/tarit/cgroup.subtree_control
 export TARIT_VM_CGROUP_PARENT=/sys/fs/cgroup/tarit
 export TARIT_VM_CGROUP_PIDS_MAX=256
 ```
+
+The second `echo` keeps the controllers on. systemd owns the root group and takes
+a controller away again when no unit of its own needs it, unless a group below
+uses it. The systemd unit in `orch/deploy/systemd` does all of this.
 
 See [CONFIGURATION.md](CONFIGURATION.md) for the full limit and watermark
 reference.
@@ -301,14 +306,20 @@ When enabled, `taritd`:
    restart. Version-1 state with any live allocation is rejected; only an empty or
    entirely stale version-1 file is safely migrated.
 8. Adds a per-slot nftables masquerade rule tagged with an `taritd` comment.
-9. Installs per-tap guards before bringing the tap up. The tap's netdev ingress
-   chain drops, before routing or destination NAT, every packet addressed to the
-   `172.16.0.0/16` VM pool, IPv4 link-local `169.254.0.0/16` (cloud instance
-   metadata), Azure WireServer `168.63.129.16` or a range in
-   `TARIT_DENY_EGRESS_CIDRS`, whatever the allowlist; the forward chain drops
-   the same ranges again on the destination after any DNAT. The forward
-   guards let guest traffic leave only through the detected uplink and forward
-   toward the tap only replies in connections the guest opened. See [ISOLATION.md](ISOLATION.md#network-boundary).
+9. Installs per-tap guards before bringing the tap up. The tap's own chain in
+   the netdev table `taritd_ingress` drops, before routing or destination NAT,
+   every packet addressed to the `172.16.0.0/16` VM pool, IPv4 link-local
+   `169.254.0.0/16` (cloud instance metadata), Azure WireServer `168.63.129.16`
+   or a range in `TARIT_DENY_EGRESS_CIDRS`, whatever the allowlist; the forward
+   chain drops the same ranges again on the destination after any DNAT. The
+   forward guards let guest traffic leave only through the detected uplink and
+   forward toward the tap only replies in connections the guest opened. See
+   [ISOLATION.md](ISOLATION.md#network-boundary). Releases before this table
+   gave each TAP a table of its own, `taritd_ingress_<slot>`. A VM that keeps
+   its network through the upgrade keeps that table until it ends or its rules
+   are rebuilt. An older release that is started again programs its own tables
+   and leaves `taritd_ingress` behind, where a chain without its TAP does
+   nothing.
 10. Appends a Linux `ip=` kernel command-line fragment so the guest configures `eth0`.
 
 Network slot reuse requires `conntrack` from conntrack-tools (1.4.6 or later), with kernel ctnetlink and conntrack-zone support and
@@ -395,10 +406,13 @@ make recovery fail closed; no TAP is activated behind an earlier ambiguous
 accept. The completed allocator state is persisted before quarantines release
 using a mode-0600 temp file, write/flush/file sync, atomic rename, and parent
 directory sync.
-Live egress updates likewise install a top-of-chain quarantine, replace all
-egress rules in one nft transaction, verify the effective stateful-return,
-allow, and final default-deny ordering, durably persist, and only then release.
-Updates are serialized across the host-owned nft/state transaction.
+Live egress updates durably persist the policy first. One nft transaction then
+installs a top-of-chain quarantine and replaces all egress rules, `taritd`
+verifies the effective stateful-return, allow, and final default-deny ordering,
+and only then releases the quarantine. The VM's traffic is held for those three
+steps. Updates that arrive together share them. An update that cannot be
+persisted changes nothing and the VM keeps its previous policy; any later
+failure takes the TAP down until an update succeeds.
 
 An egress update reaches the host rules and the saved network state before it is
 committed to the database. The database decides after a restart: once it is
@@ -453,6 +467,12 @@ Requirements:
 ## Rootfs mode
 
 Every rootfs base is opened immutably and attached through a private per-VM CoW overlay, so guests never share writable filesystem state. `TARIT_ROOTFS_READONLY=true` additionally requests read-only guest mount semantics by rewriting the common `root=/dev/vda rw` fragment to `root=/dev/vda ro`.
+
+For an ext4 root image, `taritd` adds `rootflags=noinit_itable` after
+`root=/dev/vda` when the VM boots, unless the command line already has
+`rootflags=`. The guest kernel would otherwise zero the inode tables that `mkfs`
+left uninitialized, in the overlay of every VM and clone. ext4 initializes a
+table itself when it first uses it.
 
 ## PostgreSQL and RDS
 

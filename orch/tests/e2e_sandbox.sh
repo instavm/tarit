@@ -4,7 +4,8 @@
 #
 # Stages: exec, processes (background commands), files, checkpoints (snapshot tree and rollback), fork (one and
 # several), hibernate, idle (hibernate when unused), events, env, labels, usage, recordings,
-# volumes, and with networking, egress by host name, secrets added by the egress proxy, and a named egress exit.
+# volumes, churn (lifecycle operations racing each other and a delete), surface (every documented
+# operation), and with networking, egress by host name, secrets added by the egress proxy, and a named egress exit.
 #
 # Build first, as your own user (never under sudo):
 #   make build && sudo make guest
@@ -26,6 +27,12 @@
 #   TARIT_TEST_EXIT_ADDRESS      a second IPv4 address already on the uplink; the
 #                                exits stage then checks on the wire that direct
 #                                and credentialed calls leave from it.
+#   TARIT_TEST_WARM_POOL=1       serve creates from a warm pool, as a production
+#                                node does. The default boots every VM.
+#   TARIT_TEST_OCI_IMAGE=REF     build this OCI image (alpine:3.20, say) before
+#                                serving; the surface stage then also checks
+#                                sandboxes and branches made from an image. Needs
+#                                skopeo, umoci and registry access.
 #   TARIT_TEST_SOCKET_ROOT       where the run directory is made (default /tmp).
 #                                Snapshots are written there: allow a few GiB.
 #   TARIT_TEST_KEEP_DIR=1        keep the run directory, taritd log included.
@@ -42,6 +49,7 @@ ROOTFS="${TARIT_ROOTFS:?set TARIT_ROOTFS to an ext4 rootfs with the guest agent 
 GUEST_AGENT_BIN="${TARIT_TEST_GUEST_AGENT_BIN-$ROOT/vmm/guest/agent/vmm-agent}"
 SOCKET_ROOT="${TARIT_TEST_SOCKET_ROOT:-/tmp}"
 ENABLE_NET="${TARIT_TEST_ENABLE_NET:-0}"
+WARM_POOL="${TARIT_TEST_WARM_POOL:-0}"
 PORT="${SANDBOX_E2E_PORT:-}"
 KEY="sandbox-e2e-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 # Two ordinary tenants besides the admin key, for the cross-tenant stage.
@@ -73,15 +81,15 @@ if [ "$ENABLE_NET" = 1 ]; then
   [ -n "$UPLINK" ] || fail "no default route; set TARIT_TEST_UPLINK"
 fi
 
-if [ -z "$PORT" ]; then
-  PORT=$(python3 - <<'PY'
+read -r FREE_PORT SHARE_PORT < <(python3 - <<'PY'
 import socket
-with socket.socket() as listener:
-    listener.bind(("127.0.0.1", 0))
-    print(listener.getsockname()[1])
+with socket.socket() as first, socket.socket() as second:
+    first.bind(("127.0.0.1", 0))
+    second.bind(("127.0.0.1", 0))
+    print(first.getsockname()[1], second.getsockname()[1])
 PY
 )
-fi
+PORT="${PORT:-$FREE_PORT}"
 BASE_URL="http://127.0.0.1:$PORT"
 
 DIR=$(mktemp -d "$SOCKET_ROOT/tarit-sandbox-e2e.XXXXXX")
@@ -140,7 +148,7 @@ else
 fi
 chmod 0444 "$STAGED_ROOTFS"
 
-echo "== start taritd on $BASE_URL (net=$ENABLE_NET${UPLINK:+ uplink=$UPLINK})"
+echo "== start taritd on $BASE_URL (net=$ENABLE_NET pool=$WARM_POOL${UPLINK:+ uplink=$UPLINK})"
 SERVER_ENV=(
   "TARIT_API_KEY=$KEY"
   "TARIT_API_KEYS=$TENANT_A_KEY:e2e-tenant-a:user,$TENANT_B_KEY:e2e-tenant-b:user"
@@ -154,7 +162,7 @@ SERVER_ENV=(
   "TARIT_DB=$DIR/fleet.db"
   "TARIT_IMAGES_DIR=$DIR/images"
   "TARIT_CONFIG=$DIR/none.toml"
-  "TARIT_WARM_POOL=0"
+  "TARIT_WARM_POOL=$WARM_POOL"
   # A fork of sixteen and its source.
   "TARIT_MAX_VMS=20"
   "TARIT_REAP_ON_SHUTDOWN=true"
@@ -162,6 +170,12 @@ SERVER_ENV=(
   "TARIT_USAGE_METER_INTERVAL_SECS=2"
   "RUST_LOG=${RUST_LOG:-taritd=info,vmm_core=info}"
   "TMPDIR=$DIR/runtime"
+)
+# A share gateway, so that share tokens can be issued.
+SERVER_ENV+=(
+  "TARIT_SHARE_LISTEN=127.0.0.1:$SHARE_PORT"
+  "TARIT_SHARE_DOMAIN=share.test"
+  "TARIT_SHARE_TOKEN_KEY=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
 )
 [ -z "$UPLINK" ] || SERVER_ENV+=("TARIT_UPLINK=$UPLINK")
 if [ "$ENABLE_NET" = 1 ]; then
@@ -179,6 +193,15 @@ if [ "$ENABLE_NET" = 1 ]; then
   [ -z "$EXIT_ADDRESS" ] || SERVER_ENV+=("TARIT_EGRESS_EXITS=$EXITS")
   export SANDBOX_E2E_UPLINK="$UPLINK" SANDBOX_E2E_DEFAULT_ADDRESS="$EXIT_ADDRESS"
 fi
+if [ -n "${TARIT_TEST_OCI_IMAGE:-}" ]; then
+  echo "== build an image from $TARIT_TEST_OCI_IMAGE"
+  AGENT="${GUEST_AGENT_BIN:-$ROOT/vmm/guest/agent/vmm-agent}"
+  [ -x "$AGENT" ] || fail "guest agent not found at $AGENT; an image needs one"
+  env "${SERVER_ENV[@]}" "TARIT_VMM_AGENT=$AGENT" "$TARITD" image build \
+    --oci "$TARIT_TEST_OCI_IMAGE" --name e2e:latest >"$DIR/image-build.log" 2>&1 ||
+    { tail -20 "$DIR/image-build.log" >&2; fail "image build"; }
+  export SANDBOX_E2E_IMAGE=e2e:latest
+fi
 setsid env "${SERVER_ENV[@]}" "$TARITD" serve >>"$DIR/taritd.log" 2>&1 &
 TARITD_PID=$!
 
@@ -188,6 +211,26 @@ for _ in $(seq 1 120); do
   sleep 0.25
 done
 curl -fsS --max-time 2 "$BASE_URL/health" >/dev/null || fail "taritd did not become healthy"
+
+if [ "$WARM_POOL" != 0 ]; then
+  # Otherwise the first stages would run on booted VMs and prove nothing about the pool.
+  POOL_FILLED=0
+  for _ in $(seq 1 240); do
+    if curl -fsS --max-time 2 -H "X-API-Key: $KEY" "$BASE_URL/metrics" 2>/dev/null |
+      awk '/^taritd_warm_pool_depth/ {depth += $2} END {exit !(depth > 0)}'; then
+      POOL_FILLED=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ "$POOL_FILLED" = 1 ] || fail "the warm pool stayed empty"
+fi
+
+if command -v ssh-keygen >/dev/null; then
+  ssh-keygen -q -t ed25519 -N '' -C sandbox-e2e -f "$DIR/ssh-key"
+  SANDBOX_E2E_SSH_PUBLIC_KEY=$(cat "$DIR/ssh-key.pub")
+  export SANDBOX_E2E_SSH_PUBLIC_KEY
+fi
 
 echo "== run sandbox_e2e.py"
 ARGS=()

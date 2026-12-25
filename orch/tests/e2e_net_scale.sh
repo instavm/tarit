@@ -18,6 +18,8 @@ export TARIT_ROOTFS="$ROOTFS"
 export TARIT_ROOTFS_READONLY="0"
 export TARIT_ENABLE_NET="1"
 export TARIT_MAX_VMS="8"
+# TAPs are counted against the VMs this script makes, so no pool VM may hold one.
+export TARIT_WARM_POOL="0"
 export TARIT_SOCKET_DIR="${TARIT_SOCKET_DIR:-$TARITD_HOME/sockets}"
 export TARIT_DB="${TARIT_DB:-$TARITD_HOME/fleet.db}"
 export TARIT_NET_STATE="${TARIT_NET_STATE:-$TARITD_HOME/net.json}"

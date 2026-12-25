@@ -24,7 +24,11 @@ use std::time::Duration;
 use tarit_types::OrchError;
 use uuid::Uuid;
 
+mod batch;
+#[cfg(test)]
+mod fake_host;
 mod verify;
+use batch::{NetworkTransactions, RuleChange, RuleListing};
 
 const NFT_TABLE: &str = "taritd_nat";
 const NFT_CHAIN: &str = "post";
@@ -43,8 +47,13 @@ const NFT_INPUT_CHAIN: &str = "vm_input";
 pub(crate) const EGRESS_PROXY_MARK: u32 = 0x5441_5249;
 /// Port of the egress proxy on each TAP's host address.
 pub(crate) const EGRESS_PROXY_PORT: u16 = 443;
-/// Each TAP gets its own netdev table so teardown can atomically remove its
-/// ingress base chain without touching another VM's filter.
+/// The netdev table with one ingress base chain per TAP, named after it. A
+/// chain is created, checked and removed without touching another VM's.
+const NFT_INGRESS_TABLE: &str = "taritd_ingress";
+/// Earlier releases gave each TAP a table of its own. nft reads every table on
+/// the host for every change, so that made each change cost more the more VMs
+/// there were. A VM that kept its network through an upgrade still has one,
+/// until it is torn down or its rules are rebuilt.
 const NFT_INGRESS_TABLE_PREFIX: &str = "taritd_ingress_";
 const NFT_INGRESS_CHAIN: &str = "ingress";
 /// IPv4 link-local, which hosts cloud instance metadata services
@@ -72,7 +81,9 @@ const NET_POOL_SLOTS: u32 = 1 << 14;
 const NET_STATE_VERSION: u32 = 3;
 const CONNTRACK_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNTRACK_RETRY_TIMEOUT: Duration = Duration::from_millis(250);
+const CONNTRACK_SCAN_MIN_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNTRACK_STDERR_LIMIT: usize = 8 * 1024;
+const CONNTRACK_LINE_LIMIT: usize = 64 * 1024;
 const STALE_TAP_MIN_AGE: Duration = Duration::from_secs(30);
 static STATE_WRITE_SEQUENCE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -130,7 +141,7 @@ impl NetAlloc {
 /// Allocates and provisions per-VM taps. `uplink` is the host egress iface.
 pub struct NetProvisioner {
     inner: Mutex<SlotAllocator>,
-    network_transactions: NetworkTransactionLock,
+    network_transactions: NetworkTransactions,
     state_path: PathBuf,
     uplink: String,
     quota: VmNetQuotaConfig,
@@ -138,6 +149,8 @@ pub struct NetProvisioner {
     /// the built-in guards plus `TARIT_DENY_EGRESS_CIDRS`.
     denied_destinations: Vec<Ipv4Net>,
     recovered_tap_owners: HashMap<Uuid, (u32, u32)>,
+    /// Slots that had an ingress table of an earlier release at startup.
+    old_ingress_tables: Mutex<BTreeSet<u32>>,
     /// A post-rename state-sync error leaves the on-disk ownership ambiguous.
     /// Keep all current reservations and refuse further provisioning in this
     /// process rather than risk reusing a slot after a failed free.
@@ -147,24 +160,6 @@ pub struct NetProvisioner {
     /// up. `None`: the VM names an exit this node does not have, and gets no
     /// network rather than the default address.
     exits: Mutex<HashMap<Uuid, Option<std::net::Ipv4Addr>>>,
-}
-
-#[derive(Default)]
-struct NetworkTransactionLock {
-    // Acquire this before `NetProvisioner::inner`; never acquire it while
-    // holding the allocator lock. This keeps update, teardown, and slot reuse
-    // in one order.
-    inner: Mutex<()>,
-}
-
-impl NetworkTransactionLock {
-    fn run<T>(&self, work: impl FnOnce() -> T) -> Result<T, OrchError> {
-        let _guard = self
-            .inner
-            .lock()
-            .map_err(|_| OrchError::Internal("net egress update lock poisoned".into()))?;
-        Ok(work())
-    }
 }
 
 impl NetProvisioner {
@@ -231,14 +226,16 @@ impl NetProvisioner {
         let entries = load_state(&state_path, &live_vm_ids)?;
         let mut allocator = SlotAllocator::from_entries(entries)?;
         allocator.adopt_committed_egress(&live_vm_ids, committed_egress);
+        let old_ingress_tables = slots_with_own_ingress_table()?;
         let provisioner = Self {
             inner: Mutex::new(allocator),
-            network_transactions: NetworkTransactionLock::default(),
+            network_transactions: NetworkTransactions::default(),
             state_path,
             uplink,
             quota,
             denied_destinations,
             recovered_tap_owners,
+            old_ingress_tables: Mutex::new(old_ingress_tables),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
             exits: Mutex::new(HashMap::new()),
@@ -271,7 +268,7 @@ impl NetProvisioner {
                 // to the bounded lifecycle worker instead of stalling startup.
                 provisioner.quarantine_allocation(alloc)
             } else {
-                provisioner.teardown_or_defer_locked(alloc)
+                provisioner.teardown_or_defer_gated(alloc)
             };
             if let Err(error) = cleanup {
                 return Err(provisioner.recovery_failure_after_emergency_isolation(
@@ -302,7 +299,7 @@ impl NetProvisioner {
                 error,
             ));
         }
-        if let Err(error) = provisioner.validate_complete_effective_policies(None) {
+        if let Err(error) = provisioner.validate_complete_effective_policies() {
             return Err(provisioner.recovery_failure_after_cleanup(
                 &recovered_allocations,
                 "revalidate closed Tarit security-chain ownership before quarantine release",
@@ -445,29 +442,47 @@ impl NetProvisioner {
         alloc: &NetAlloc,
         exit: Option<std::net::Ipv4Addr>,
     ) -> Result<(), OrchError> {
-        self.network_transactions.run(|| {
-            self.require_active_allocation(alloc)?;
-            let previous = self.egress_policy_for(alloc)?;
-            if previous.exit == exit {
-                return Ok(());
+        self.network_transactions.for_vm(alloc.vm_id, || {
+            self.network_transactions
+                .run(|| self.apply_exit_locked(alloc, exit))?
+        })
+    }
+
+    fn apply_exit_locked(
+        &self,
+        alloc: &NetAlloc,
+        exit: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), OrchError> {
+        self.require_active_allocation(alloc)?;
+        let previous = self.egress_policy_for(alloc)?;
+        if previous.exit == exit {
+            return Ok(());
+        }
+        // Rules left by an egress update that could not be recorded: nothing
+        // says yet which policy is to stay.
+        if self.has_unrecorded_rules(alloc)? {
+            return Err(OrchError::Conflict(format!(
+                "the last egress policy update of VM {} is not settled; set its egress policy again first",
+                alloc.vm_id
+            )));
+        }
+        let mut policy = previous.clone();
+        policy.exit = exit;
+        run_nft_script(&self.exit_replacement_script(alloc, exit)?)?;
+        self.note_installed(alloc, &policy)?;
+        let failure = match self.persist_egress_policy(alloc, policy) {
+            Err(error) => Some((error, false)),
+            Ok(()) => self
+                .validate_complete_effective_policies()
+                .err()
+                .map(|error| (error, true)),
+        };
+        match failure {
+            None => Ok(()),
+            Some((error, persisted)) => {
+                Err(self.undo_exit_change(alloc, previous, persisted, error))
             }
-            let mut policy = previous.clone();
-            policy.exit = exit;
-            run_nft_script(&self.exit_replacement_script(alloc, exit)?)?;
-            let failure = match self.persist_egress_policy(alloc, policy) {
-                Err(error) => Some((error, false)),
-                Ok(()) => self
-                    .validate_complete_effective_policies(None)
-                    .err()
-                    .map(|error| (error, true)),
-            };
-            match failure {
-                None => Ok(()),
-                Some((error, persisted)) => {
-                    Err(self.undo_exit_change(alloc, previous, persisted, error))
-                }
-            }
-        })?
+        }
     }
 
     /// One nft transaction that replaces the allocation's NAT rule with the
@@ -511,6 +526,7 @@ impl NetProvisioner {
         let exit = previous.exit;
         let undone = (|| {
             run_nft_script(&self.exit_replacement_script(alloc, exit)?)?;
+            self.note_installed(alloc, &previous)?;
             if persisted {
                 self.persist_egress_policy(alloc, previous)?;
             }
@@ -541,7 +557,7 @@ impl NetProvisioner {
         if self.is_tap_lost(alloc).unwrap_or(false) {
             return cause;
         }
-        self.fail_egress_update(alloc, cause)
+        self.take_down(alloc, TakenDownFor::ExitChange, cause)
     }
 
     pub fn uplink(&self) -> &str {
@@ -577,11 +593,12 @@ impl NetProvisioner {
         allow_existing: bool,
     ) -> Result<NetAlloc, OrchError> {
         let allowlist = normalize_egress_allowlist(allowlist)?;
-        self.network_transactions
-            .run(|| self.provision_locked(vm_id, owner, declared, allowlist, allow_existing))?
+        self.network_transactions.for_vm(vm_id, || {
+            self.provision_vm(vm_id, owner, declared, allowlist, allow_existing)
+        })
     }
 
-    fn provision_locked(
+    fn provision_vm(
         &self,
         vm_id: Uuid,
         owner: Option<(u32, u32)>,
@@ -590,29 +607,30 @@ impl NetProvisioner {
         allow_existing: bool,
     ) -> Result<NetAlloc, OrchError> {
         self.ensure_provisioning_available()?;
-        let alloc = {
-            let mut inner = self
-                .inner
-                .lock()
-                .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?;
-            let exit = self.desired_exit(vm_id)?;
-            let alloc = inner.allocate(vm_id)?;
-            inner.replace_egress_policy(
-                &alloc,
-                EgressPolicy {
-                    allowlist,
-                    allow_existing,
-                    exit,
-                    declared: Some(declared.to_vec()),
-                },
-            )?;
-            if let Err(error) = persist_allocator(&self.state_path, &inner) {
-                return Err(self.persistence_failure("persist newly allocated network slot", error));
-            }
-            alloc
+        let policy = EgressPolicy {
+            allowlist,
+            allow_existing,
+            exit: self.desired_exit(vm_id)?,
+            declared: Some(declared.to_vec()),
         };
+        // A setup or teardown that failed can leave the VM its slot. Its rules
+        // answer to the recorded policy until they are gone.
+        if let Some(previous) = self.held_allocation(vm_id)? {
+            self.remove_tap_before_provision(&previous)?;
+            self.remove_rules(&previous, true)?;
+        }
+        let alloc = self.record(
+            "persist newly allocated network slot",
+            |inner| {
+                let alloc = inner.allocate(vm_id)?;
+                inner.replace_egress_policy(&alloc, policy.clone())?;
+                inner.installed.insert(vm_id, None);
+                Ok(alloc)
+            },
+            // The slot stays reserved for its teardown.
+            |_, _| {},
+        )?;
 
-        let policy = self.egress_policy_for(&alloc)?;
         if let Err(e) = self
             .prepare_slot_for_provision(&alloc)
             .and_then(|()| self.set_quarantined(&alloc, false))
@@ -632,13 +650,25 @@ impl NetProvisioner {
         Ok(alloc)
     }
 
+    /// The slot a VM already holds, whatever its state.
+    fn held_allocation(&self, vm_id: Uuid) -> Result<Option<NetAlloc>, OrchError> {
+        self.inner
+            .lock()
+            .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?
+            .by_vm
+            .get(&vm_id)
+            .map(|slot| NetAlloc::for_slot(vm_id, *slot))
+            .transpose()
+    }
+
     /// Remove a VM's tap and exact nft rule(s), then free and persist the slot.
     /// Idempotent and fail-closed: a slot remains owned until interface deletion
     /// and exact policy cleanup are both confirmed.
     #[cfg(test)]
     pub fn teardown(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
-        self.network_transactions
-            .run(|| self.teardown_with_retry_ownership(alloc, false, CONNTRACK_DELETE_TIMEOUT))?
+        self.network_transactions.for_vm(alloc.vm_id, || {
+            self.teardown_with_retry_ownership(alloc, false, CONNTRACK_DELETE_TIMEOUT)
+        })
     }
 
     fn teardown_with_retry_ownership(
@@ -654,7 +684,7 @@ impl NetProvisioner {
         }
         self.mark_cleanup_pending(alloc)?;
         self.delete_tap_for_teardown(alloc)?;
-        if let Err(error) = flush_guest_conntrack_with_timeout(alloc, timeout) {
+        if let Err(error) = self.flush_conntrack(alloc, timeout) {
             // No interface can produce new flows. Remove exact policy before
             // excluding this reservation from complete active-policy checks.
             self.quarantine_allocation(alloc)?;
@@ -665,9 +695,8 @@ impl NetProvisioner {
             }
             return Err(error);
         }
-        self.delete_nft_rules_for_alloc(alloc)?;
-        self.require_no_tagged_policy_residual(alloc)?;
-        self.free_allocation_locked(alloc)
+        self.remove_rules(alloc, false)?;
+        self.free_allocation(alloc)
     }
 
     /// Enforce a VM's egress allowlist on the host (R-005). The orchestrator
@@ -685,11 +714,12 @@ impl NetProvisioner {
         allowlist: &[String],
         allow_existing: bool,
     ) -> Result<usize, OrchError> {
-        self.network_transactions
-            .run(|| self.apply_egress_locked(alloc, declared, allowlist, allow_existing))?
+        self.network_transactions.for_vm(alloc.vm_id, || {
+            self.replace_egress(alloc, declared, allowlist, allow_existing)
+        })
     }
 
-    fn apply_egress_locked(
+    fn replace_egress(
         &self,
         alloc: &NetAlloc,
         declared: &[String],
@@ -697,60 +727,71 @@ impl NetProvisioner {
         allow_existing: bool,
     ) -> Result<usize, OrchError> {
         self.require_active_allocation(alloc)?;
+        let previous = self.egress_policy_for(alloc)?;
         // Build every rule before touching nft, so a bad rule cannot leave a
         // half-applied policy (default-open) on the host.
         let policy = EgressPolicy {
             allowlist: allowlist.to_vec(),
             allow_existing,
-            exit: self.egress_policy_for(alloc)?.exit,
+            exit: previous.exit,
             declared: Some(declared.to_vec()),
         };
         egress_policy_argv(alloc, allowlist, allow_existing)?;
-        if let Err(error) = self.install_egress_update_quarantine(alloc) {
-            return Err(self.fail_egress_update(alloc, error));
-        }
-        if let Err(error) = (|| {
-            self.validate_security_chain_ownership()?;
-            let listing = command_stdout(
-                "nft",
-                &["-a", "list", "chain", "ip", NFT_TABLE, NFT_FWD_CHAIN],
-            )?;
-            run_nft_script(&egress_replacement_script(alloc, &policy, &listing)?)?;
-            self.verify_egress_policy(alloc, &policy)?;
-            self.persist_egress_policy(alloc, policy)?;
-            self.validate_complete_effective_policies(None)?;
-            self.delete_egress_update_quarantine_atomically(alloc)
-        })() {
-            return Err(self.fail_egress_update(alloc, error));
-        }
+        // Recorded first, so that the rules can take effect as soon as they
+        // are checked. If this fails, nothing has changed.
+        self.persist_egress_policy(alloc, policy.clone())?;
+        self.change_rules(RuleChange::ReplaceEgress {
+            alloc: alloc.clone(),
+            policy,
+        })
+        .map_err(|error| self.undo_egress_update(alloc, previous, error))?;
+        self.raise_after_egress_update(alloc)
+            .map_err(|error| self.take_down(alloc, TakenDownFor::EgressUpdate, error))?;
         Ok(allowlist.len())
+    }
+
+    /// Take the TAP down after its rules could not be replaced or checked,
+    /// and record the previous policy again, so that whoever compares it with
+    /// the policy that is wanted tries again. Returns the error to report.
+    fn undo_egress_update(
+        &self,
+        alloc: &NetAlloc,
+        previous: EgressPolicy,
+        error: OrchError,
+    ) -> OrchError {
+        let error = self.take_down(alloc, TakenDownFor::EgressUpdate, error);
+        match self.persist_egress_policy(alloc, previous) {
+            Ok(()) => error,
+            Err(undo) => OrchError::Internal(format!(
+                "{error}; the previous egress policy could not be recorded again: {undo}"
+            )),
+        }
+    }
+
+    /// Bring back the TAP of a VM whose last egress update failed, now that its
+    /// rules are complete, checked and recorded.
+    fn raise_after_egress_update(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
+        let allocator = || {
+            self.inner
+                .lock()
+                .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))
+        };
+        if allocator()?.taken_down.get(&alloc.vm_id) != Some(&TakenDownFor::EgressUpdate) {
+            return Ok(());
+        }
+        run("ip", &["link", "set", &alloc.tap, "up"])?;
+        allocator()?.taken_down.remove(&alloc.vm_id);
+        Ok(())
     }
 
     /// Teardown by VM id from recovered persistent state. This covers restart
     /// cases where the supervisor no longer has a RunningVm/NetAlloc in memory.
     pub fn teardown_vm_id(&self, vm_id: Uuid) -> Result<(), OrchError> {
         self.network_transactions
-            .run(|| self.teardown_vm_id_locked(vm_id))?
-    }
-
-    fn teardown_vm_id_locked(&self, vm_id: Uuid) -> Result<(), OrchError> {
-        let alloc = self
-            .inner
-            .lock()
-            .map_err(|_| {
-                OrchError::Internal(
-                    "net allocator lock poisoned while looking up VM teardown".into(),
-                )
-            })?
-            .by_vm
-            .get(&vm_id)
-            .copied()
-            .map(|slot| NetAlloc::for_slot(vm_id, slot))
-            .transpose()?;
-        if let Some(alloc) = alloc {
-            self.teardown_or_defer_locked(&alloc)?;
-        }
-        Ok(())
+            .for_vm(vm_id, || match self.held_allocation(vm_id)? {
+                Some(alloc) => self.teardown_or_defer_gated(&alloc),
+                None => Ok(()),
+            })
     }
 
     /// Complete runtime teardown once the network has either been removed or
@@ -758,10 +799,10 @@ impl NetProvisioner {
     /// finish terminal state and billing; this allocator still owns the IP.
     pub fn teardown_or_defer(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
         self.network_transactions
-            .run(|| self.teardown_or_defer_locked(alloc))?
+            .for_vm(alloc.vm_id, || self.teardown_or_defer_gated(alloc))
     }
 
-    fn teardown_or_defer_locked(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
+    fn teardown_or_defer_gated(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
         self.teardown_with_retry_ownership(alloc, true, CONNTRACK_DELETE_TIMEOUT)
     }
 
@@ -784,49 +825,129 @@ impl NetProvisioner {
     }
 
     fn mark_cleanup_pending(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?;
-        // Retain the in-memory retry even if persistence fails. The previous
-        // durable allocation still reserves this address across a crash.
-        inner.cleanup_pending.insert(alloc.vm_id);
-        persist_allocator(&self.state_path, &inner)
-            .map_err(|error| self.persistence_failure("persist pending network cleanup", error))
+        self.record(
+            "persist pending network cleanup",
+            |inner| {
+                inner.cleanup_pending.insert(alloc.vm_id);
+                Ok(())
+            },
+            // Retain the in-memory retry even if persistence fails. The
+            // previous durable allocation still reserves this address across a
+            // crash.
+            |_, ()| {},
+        )
     }
 
     fn set_quarantined(&self, alloc: &NetAlloc, quarantined: bool) -> Result<(), OrchError> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?;
-        let original = inner.clone();
-        if quarantined {
-            inner.quarantined.insert(alloc.vm_id);
-            inner.cleanup_pending.insert(alloc.vm_id);
-        } else {
-            inner.quarantined.remove(&alloc.vm_id);
-            inner.cleanup_pending.remove(&alloc.vm_id);
+        let vm_id = alloc.vm_id;
+        let flags = |inner: &SlotAllocator| {
+            (
+                inner.quarantined.contains(&vm_id),
+                inner.cleanup_pending.contains(&vm_id),
+            )
+        };
+        let set = |inner: &mut SlotAllocator, (quarantined, pending): (bool, bool)| {
+            for (set, member) in [
+                (&mut inner.quarantined, quarantined),
+                (&mut inner.cleanup_pending, pending),
+            ] {
+                if member {
+                    set.insert(vm_id);
+                } else {
+                    set.remove(&vm_id);
+                }
+            }
+        };
+        if !quarantined {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?;
+            if flags(&inner) == (false, false) {
+                return Ok(());
+            }
         }
-        if let Err(error) = persist_allocator(&self.state_path, &inner) {
-            *inner = original;
-            return Err(self.persistence_failure("persist isolated network retry ownership", error));
-        }
-        Ok(())
+        self.record(
+            "persist isolated network retry ownership",
+            |inner| {
+                let previous = flags(inner);
+                set(inner, (quarantined, quarantined));
+                Ok(previous)
+            },
+            set,
+        )
+        .map(|_| ())
     }
 
     fn quarantine_allocation(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
         self.delete_tap_for_teardown(alloc)?;
-        self.delete_nft_rules_for_alloc(alloc)?;
-        self.require_no_tagged_policy_residual(alloc)?;
+        self.remove_rules(alloc, false)?;
         self.set_quarantined(alloc, true)
     }
 
+    /// Remove the allocation's rules and ingress table in one transaction and
+    /// confirm they are gone. `whole_slot` also removes what an earlier owner
+    /// of the slot left.
+    fn remove_rules(&self, alloc: &NetAlloc, whole_slot: bool) -> Result<(), OrchError> {
+        self.change_rules(RuleChange::Remove {
+            alloc: alloc.clone(),
+            whole_slot,
+            ingress: self.managed_ingress(alloc)?,
+        })
+    }
+
+    /// Where the slot has ingress policy that may be deleted. It may still be
+    /// tagged with an earlier owner of the slot: a release from before the
+    /// shared table does not remove a chain it finds there.
+    fn managed_ingress(&self, alloc: &NetAlloc) -> Result<Vec<IngressHome>, OrchError> {
+        let own_table = self
+            .old_ingress_tables
+            .lock()
+            .map_err(|_| OrchError::Internal("net ingress table lock poisoned".into()))?
+            .contains(&alloc.idx);
+        let mut homes = Vec::new();
+        for home in [
+            Some(IngressHome::Shared),
+            own_table.then_some(IngressHome::OwnTable),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(listing) = home.listing(alloc.idx)? {
+                require_managed_ingress(home, alloc, &listing)?;
+                homes.push(home);
+            }
+        }
+        Ok(homes)
+    }
+
+    /// Delete the slot's ingress policy on its own. Returns whether there was
+    /// any.
+    fn delete_ingress(&self, alloc: &NetAlloc) -> Result<bool, OrchError> {
+        let homes = self.managed_ingress(alloc)?;
+        if homes.is_empty() {
+            return Ok(false);
+        }
+        let script = homes
+            .iter()
+            .flat_map(|home| home.deletion(alloc.idx))
+            .collect::<Vec<_>>();
+        run_nft_script(&(script.join("\n") + "\n"))?;
+        self.forget_own_ingress_table(alloc.idx);
+        Ok(true)
+    }
+
+    fn forget_own_ingress_table(&self, slot: u32) {
+        if let Ok(mut tables) = self.old_ingress_tables.lock() {
+            tables.remove(&slot);
+        }
+    }
+
     /// Retry one owned cleanup per lifecycle tick, round-robin. A broken slot
-    /// cannot starve another. Four 250ms conntrack commands cap the reuse-barrier
-    /// work at one second instead of using the foreground five-second deadline.
+    /// cannot starve another. Short conntrack deadlines keep the tick short;
+    /// other VMs' networks do not wait for them.
     pub(crate) fn retry_pending_cleanup(&self) {
-        let result = self.network_transactions.run(|| {
+        let result = (|| {
             let allocations = self.all_allocations()?;
             let cursor = self.retry_cursor.load(Ordering::Relaxed);
             let pending_ids = self
@@ -843,45 +964,56 @@ impl NetProvisioner {
             if let Some(alloc) = pending.first() {
                 self.retry_cursor
                     .store((alloc.idx + 1) % NET_POOL_SLOTS, Ordering::Relaxed);
-                self.teardown_with_retry_ownership(alloc, false, CONNTRACK_RETRY_TIMEOUT)?;
+                self.network_transactions.for_vm(alloc.vm_id, || {
+                    // It may have been set up again since the list was made.
+                    if !self.is_cleanup_pending(alloc)? {
+                        return Ok(());
+                    }
+                    self.teardown_with_retry_ownership(alloc, false, CONNTRACK_RETRY_TIMEOUT)
+                })?;
             }
             Ok::<(), OrchError>(())
-        });
-        if let Err(error) = result.and_then(|result| result) {
+        })();
+        if let Err(error) = result {
             tracing::warn!(%error, "owned network cleanup will retry on a later lifecycle tick");
         }
     }
 
-    fn prepare_slot_for_provision(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
+    fn remove_tap_before_provision(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
         self.delete_tap_for_teardown(alloc).map_err(|error| {
             OrchError::Internal(format!(
                 "net: cannot remove pre-existing strict TAP {} before provisioning; retaining slot and existing policy: {error}",
                 alloc.tap
             ))
-        })?;
+        })
+    }
+
+    fn prepare_slot_for_provision(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
+        self.remove_tap_before_provision(alloc)?;
         // Also flush fresh/free slots: an upgrade or orphaned old allocation
         // may have no persisted owner, yet still have kernel NAT state.
-        flush_guest_conntrack(alloc)?;
-        delete_ingress_table_for_slot(alloc.idx)?;
-        self.delete_nft_rules_for_slot(alloc.idx)?;
+        self.flush_conntrack(alloc, CONNTRACK_DELETE_TIMEOUT)?;
+        self.delete_ingress(alloc)?;
         Ok(())
     }
 
+    /// Create the TAP, install its whole policy, and only then bring it up.
     fn provision_host(
         &self,
         alloc: &NetAlloc,
         policy: &EgressPolicy,
         owner: Option<(u32, u32)>,
     ) -> Result<(), OrchError> {
-        run_tap_plan(&tap_provision_argv(
-            alloc,
-            &self.uplink,
-            owner,
-            &self.denied_destinations,
-        ))?;
-        run_argv(&masquerade_nft_argv(alloc, &self.uplink, policy.exit))?;
-        self.install_egress_policy(alloc, policy)?;
-        self.validate_complete_effective_policies(None)?;
+        for argv in tap_provision_argv(alloc, &self.uplink, owner, &self.denied_destinations)
+            .iter()
+            .filter(|argv| !is_nft(argv))
+        {
+            run_argv(argv)?;
+        }
+        self.change_rules(RuleChange::Install {
+            alloc: alloc.clone(),
+            policy: policy.clone(),
+        })?;
         run("ip", &["link", "set", &alloc.tap, "up"])?;
         for argv in traffic_control_argv(alloc, &self.quota) {
             run_argv(&argv)?;
@@ -896,6 +1028,25 @@ impl NetProvisioner {
             .egress_policy_for(alloc)
     }
 
+    fn has_unrecorded_rules(&self, alloc: &NetAlloc) -> Result<bool, OrchError> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?
+            .installed
+            .contains_key(&alloc.vm_id))
+    }
+
+    /// Note that nft now has the rules of `policy`, recorded or not, so that
+    /// checks made for other VMs expect them.
+    fn note_installed(&self, alloc: &NetAlloc, policy: &EgressPolicy) -> Result<(), OrchError> {
+        self.inner
+            .lock()
+            .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?
+            .set_installed(alloc.vm_id, Some(policy.clone()));
+        Ok(())
+    }
+
     /// The allowlist currently recorded, and installed, for an allocation.
     pub(crate) fn applied_egress(&self, alloc: &NetAlloc) -> Option<Vec<String>> {
         self.egress_policy_for(alloc)
@@ -908,30 +1059,36 @@ impl NetProvisioner {
         alloc: &NetAlloc,
         policy: EgressPolicy,
     ) -> Result<(), OrchError> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?;
-        let previous = inner.replace_egress_policy(alloc, policy)?;
-        if let Err(error) = persist_allocator(&self.state_path, &inner) {
-            inner.egress_by_vm.insert(alloc.vm_id, previous);
-            return Err(self.persistence_failure("persist egress policy update", error));
-        }
-        Ok(())
+        self.record(
+            "persist egress policy update",
+            |inner| {
+                let previous = inner.replace_egress_policy(alloc, policy)?;
+                let noted = inner.installed.get(&alloc.vm_id).cloned();
+                // What is recorded changes, not what nft has.
+                let installed = noted.clone().unwrap_or_else(|| previous.clone());
+                inner.set_installed(alloc.vm_id, installed);
+                Ok((previous, noted))
+            },
+            |inner, (previous, noted)| {
+                inner.egress_by_vm.insert(alloc.vm_id, previous);
+                match noted {
+                    Some(installed) => inner.installed.insert(alloc.vm_id, installed),
+                    None => inner.installed.remove(&alloc.vm_id),
+                };
+            },
+        )
+        .map(|_| ())
     }
 
-    fn install_egress_policy(
-        &self,
-        alloc: &NetAlloc,
-        policy: &EgressPolicy,
-    ) -> Result<(), OrchError> {
-        for argv in egress_policy_argv(alloc, &policy.allowlist, policy.allow_existing)? {
-            run_argv(&argv)?;
+    /// Take the TAP down because its rules are not known to be right. Returns
+    /// the error to report.
+    fn take_down(&self, alloc: &NetAlloc, reason: TakenDownFor, error: OrchError) -> OrchError {
+        if let Ok(mut inner) = self.inner.lock() {
+            // An egress update does not settle which exit is right.
+            if inner.taken_down.get(&alloc.vm_id) != Some(&TakenDownFor::ExitChange) {
+                inner.taken_down.insert(alloc.vm_id, reason);
+            }
         }
-        Ok(())
-    }
-
-    fn fail_egress_update(&self, alloc: &NetAlloc, error: OrchError) -> OrchError {
         match run("ip", &["link", "set", &alloc.tap, "down"]) {
             Ok(()) => error,
             Err(link_down_error) => {
@@ -954,73 +1111,6 @@ impl NetProvisioner {
                 ))
             }
         }
-    }
-
-    fn install_egress_update_quarantine(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
-        let interface = nft_quote(&alloc.tap);
-        let comment = nft_quote(&egress_update_quarantine_comment(alloc));
-        run_nft_script(&format!(
-            "insert rule ip {NFT_TABLE} {NFT_FWD_CHAIN} iifname {interface} drop comment {comment}\n"
-        ))
-    }
-
-    fn delete_egress_update_quarantine_atomically(
-        &self,
-        alloc: &NetAlloc,
-    ) -> Result<(), OrchError> {
-        let listing = command_stdout(
-            "nft",
-            &["-a", "list", "chain", "ip", NFT_TABLE, NFT_FWD_CHAIN],
-        )?;
-        let handles = listing
-            .lines()
-            .filter(|line| {
-                is_recognized_taritd_rule(NFT_FWD_CHAIN, line)
-                    && is_egress_update_quarantine_rule_for_alloc(line, alloc)
-            })
-            .map(|line| {
-                nft_handle(line).ok_or_else(|| {
-                    OrchError::Internal(format!(
-                        "net: egress update quarantine for {} has no nft handle",
-                        alloc.tap
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if handles.is_empty() {
-            return Err(OrchError::Internal(format!(
-                "net: missing egress update quarantine for {}",
-                alloc.tap
-            )));
-        }
-        let script = handles
-            .into_iter()
-            .map(|handle| format!("delete rule ip {NFT_TABLE} {NFT_FWD_CHAIN} handle {handle}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        run_nft_script(&(script + "\n"))
-    }
-
-    fn verify_egress_policy(
-        &self,
-        alloc: &NetAlloc,
-        policy: &EgressPolicy,
-    ) -> Result<(), OrchError> {
-        self.validate_complete_effective_policies(Some((alloc, policy)))?;
-        let listing = command_stdout(
-            "nft",
-            &["-a", "list", "chain", "ip", NFT_TABLE, NFT_FWD_CHAIN],
-        )?;
-        for rule in egress_policy_argv(alloc, &policy.allowlist, policy.allow_existing)? {
-            let expected = rule[6..].join(" ");
-            if !listing.contains(&expected) {
-                return Err(OrchError::Internal(format!(
-                    "net: egress policy for {} is missing rule {expected:?}",
-                    alloc.tap
-                )));
-            }
-        }
-        Ok(())
     }
 
     fn all_allocations(&self) -> Result<Vec<NetAlloc>, OrchError> {
@@ -1087,9 +1177,7 @@ impl NetProvisioner {
     fn contain_failed_provision(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
         self.mark_cleanup_pending(alloc)?;
         self.delete_tap_for_teardown(alloc)?;
-        delete_ingress_table_for_slot(alloc.idx)?;
-        self.delete_nft_rules_for_slot(alloc.idx)?;
-        self.require_no_tagged_policy_residual(alloc)?;
+        self.remove_rules(alloc, true)?;
         self.set_quarantined(alloc, true)
     }
 
@@ -1167,7 +1255,6 @@ impl NetProvisioner {
             tracing::info!(
                 taps_removed = report.taps_removed,
                 nft_rules_removed = report.nft_rules_removed,
-                ingress_tables_removed = report.ingress_tables_removed,
                 "net: startup stale sweep completed"
             );
         }
@@ -1212,9 +1299,7 @@ impl NetProvisioner {
                 present.push(alloc);
                 continue;
             }
-            delete_ingress_table_for_slot(alloc.idx)?;
-            self.delete_nft_rules_for_slot(alloc.idx)?;
-            self.require_no_tagged_policy_residual(&alloc)?;
+            self.remove_rules(&alloc, true)?;
             tracing::warn!(tap = %alloc.tap, vm = %alloc.vm_id,
                 "net: the TAP of a persisted allocation does not exist; keeping its slot reserved without a network");
             self.inner
@@ -1325,40 +1410,7 @@ impl NetProvisioner {
         Ok(())
     }
 
-    fn validate_complete_effective_policies(
-        &self,
-        replacement: Option<(&NetAlloc, &EgressPolicy)>,
-    ) -> Result<(), OrchError> {
-        let mut policies = {
-            let inner = self
-                .inner
-                .lock()
-                .map_err(|_| OrchError::Internal("net allocator lock poisoned".into()))?;
-            inner
-                .active_allocations()
-                .into_iter()
-                .filter(|(_, vm_id)| {
-                    !inner.quarantined.contains(vm_id) && !inner.tap_lost.contains(vm_id)
-                })
-                .map(|(slot, vm_id)| {
-                    let alloc = NetAlloc::for_slot(vm_id, slot)?;
-                    let policy = inner.egress_policy_for(&alloc)?;
-                    Ok((alloc, policy))
-                })
-                .collect::<Result<Vec<_>, OrchError>>()?
-        };
-        if let Some((alloc, policy)) = replacement {
-            let entry = policies
-                .iter_mut()
-                .find(|(candidate, _)| candidate == alloc)
-                .ok_or_else(|| {
-                    OrchError::NotFound(format!(
-                        "network allocation for VM {} is no longer active",
-                        alloc.vm_id
-                    ))
-                })?;
-            entry.1 = policy.clone();
-        }
+    fn validate_complete_effective_policies(&self) -> Result<(), OrchError> {
         let forward = command_stdout(
             "nft",
             &["-a", "list", "chain", "ip", NFT_TABLE, NFT_FWD_CHAIN],
@@ -1368,14 +1420,11 @@ impl NetProvisioner {
             &["-a", "list", "chain", "ip", NFT_TABLE, NFT_INPUT_CHAIN],
         )?;
         let nat = command_stdout("nft", &["-a", "list", "chain", "ip", NFT_TABLE, NFT_CHAIN])?;
-        validate_complete_effective_security_policies(
-            &policies,
-            &self.uplink,
-            &self.denied_destinations,
-            &nat,
-            &forward,
-            &input,
-        )
+        self.validate_listing(&RuleListing {
+            nat,
+            forward,
+            input,
+        })
     }
 
     fn recovery_failure_after_cleanup(
@@ -1409,14 +1458,14 @@ impl NetProvisioner {
         if let Some(owner) = self.recovered_tap_owners.get(&alloc.vm_id).copied() {
             self.verify_recovered_tap_owner(alloc, owner)?;
         }
-        run_tap_plan(&recovered_tap_reconcile_argv(
-            alloc,
-            &self.uplink,
-            &self.denied_destinations,
-        ))?;
+        for argv in recovered_tap_reconcile_argv(alloc, &self.uplink, &self.denied_destinations)
+            .iter()
+            .filter(|argv| !is_nft(argv))
+        {
+            run_argv(argv)?;
+        }
         let policy = self.egress_policy_for(alloc)?;
-        run_argv(&masquerade_nft_argv(alloc, &self.uplink, policy.exit))?;
-        self.install_egress_policy(alloc, &policy)?;
+        run_nft_script(&(self.install_script(alloc, &policy)?.join("\n") + "\n"))?;
         self.reconcile_traffic_control(alloc)?;
         Ok(())
     }
@@ -1461,9 +1510,11 @@ impl NetProvisioner {
                 )));
             }
         }
-        let ingress_table = ingress_table_name(alloc.idx);
-        let ingress = command_stdout("nft", &["-a", "list", "table", "netdev", &ingress_table])?;
-        if !ingress_table_enforces(&ingress, alloc, &self.denied_destinations) {
+        let home = IngressHome::Shared;
+        let ingress = home.listing(alloc.idx)?;
+        if !ingress.is_some_and(|ingress| {
+            ingress_enforces(home, &ingress, alloc, &self.denied_destinations)
+        }) {
             return Err(OrchError::Internal(format!(
                 "net: recovered tap {} ingress policy is incomplete",
                 alloc.tap
@@ -1549,7 +1600,7 @@ impl NetProvisioner {
                     alloc.tap
                 ));
             }
-            if let Err(error) = delete_ingress_table_for_alloc(alloc) {
+            if let Err(error) = self.delete_ingress(alloc) {
                 failures.push(format!(
                     "partial recovered ingress cleanup failed for {}: {error}",
                     alloc.tap
@@ -1585,22 +1636,23 @@ impl NetProvisioner {
         }
     }
 
-    fn free_allocation_locked(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
-        let mut inner = self.inner.lock().map_err(|_| {
-            OrchError::Internal("net allocator lock poisoned while freeing slot".into())
-        })?;
-        let original = inner.clone();
-        inner.free(alloc);
-        if let Err(error) = persist_allocator(&self.state_path, &inner) {
-            *inner = original;
-            return Err(self.persistence_failure(
-                &format!(
-                    "persist freed slot {}; retaining allocation ownership",
-                    alloc.idx
-                ),
-                error,
-            ));
-        }
+    /// Give the slot back. It is reusable only once that is durable.
+    fn free_allocation(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
+        self.record(
+            &format!(
+                "persist freed slot {}; retaining allocation ownership",
+                alloc.idx
+            ),
+            |inner| inner.release(alloc),
+            SlotAllocator::take_back,
+        )?;
+        self.inner
+            .lock()
+            .map_err(|_| {
+                OrchError::Internal("net allocator lock poisoned while freeing slot".into())
+            })?
+            .free
+            .insert(alloc.idx);
         Ok(())
     }
 
@@ -1688,39 +1740,10 @@ impl NetProvisioner {
 
         let strict_taps = discover_strict_tap_names()?;
         report.nft_rules_removed += self.delete_orphan_nft_rules(&active, &strict_taps)?;
-        report.ingress_tables_removed += self.delete_orphan_ingress_tables(&active)?;
+        // Ingress policy names only its slot. Without an allocation that owns
+        // it there is no telling whose it is, so it stays until the slot is
+        // used again.
         Ok(report)
-    }
-
-    fn delete_nft_rules_for_alloc(&self, alloc: &NetAlloc) -> Result<usize, OrchError> {
-        let mut removed = 0;
-        for chain in [NFT_CHAIN, NFT_FWD_CHAIN, NFT_INPUT_CHAIN] {
-            removed += delete_nft_rules_in_chain(chain, |line| {
-                is_recognized_taritd_rule(chain, line) && is_taritd_nft_rule_for_alloc(line, alloc)
-            })?;
-        }
-        removed += delete_ingress_table_for_alloc(alloc)?;
-        Ok(removed)
-    }
-
-    fn require_no_tagged_policy_residual(&self, alloc: &NetAlloc) -> Result<(), OrchError> {
-        let listing = command_stdout("nft", &["-a", "list", "table", "ip", NFT_TABLE])?;
-        if has_exact_allocation_tag(&listing, alloc) {
-            return Err(OrchError::Internal(format!(
-                "net: tagged policy remains for {} after exact cleanup; retaining allocation ownership",
-                alloc.tap
-            )));
-        }
-        for table in netdev_table_names()? {
-            let listing = command_stdout("nft", &["-a", "list", "table", "netdev", &table])?;
-            if has_exact_allocation_tag(&listing, alloc) {
-                return Err(OrchError::Internal(format!(
-                    "net: tagged netdev policy remains for {} after exact cleanup; retaining allocation ownership",
-                    alloc.tap
-                )));
-            }
-        }
-        Ok(())
     }
 
     fn delete_recovery_rules_for_alloc(&self, alloc: &NetAlloc) -> Result<usize, OrchError> {
@@ -1742,7 +1765,7 @@ impl NetProvisioner {
                     && is_stale_recovery_rule_for_alloc(line, alloc)
             })?;
         }
-        removed += delete_ingress_table_for_alloc(alloc)?;
+        removed += usize::from(self.delete_ingress(alloc)?);
         Ok(removed)
     }
 
@@ -1786,28 +1809,17 @@ impl NetProvisioner {
         }
         Ok(removed)
     }
-
-    fn delete_orphan_ingress_tables(
-        &self,
-        active: &BTreeMap<u32, Uuid>,
-    ) -> Result<usize, OrchError> {
-        let _ = active;
-        // A table name only encodes a slot. Without a recovered or explicitly
-        // torn-down allocation we cannot prove its VM identity, so preserve it.
-        Ok(0)
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SweepReport {
     taps_removed: usize,
     nft_rules_removed: usize,
-    ingress_tables_removed: usize,
 }
 
 impl SweepReport {
     fn has_work(self) -> bool {
-        self.taps_removed > 0 || self.nft_rules_removed > 0 || self.ingress_tables_removed > 0
+        self.taps_removed > 0 || self.nft_rules_removed > 0
     }
 }
 
@@ -1822,6 +1834,37 @@ struct SlotAllocator {
     /// Startup found no TAP for these. Not persisted: the next start looks
     /// again.
     tap_lost: HashSet<Uuid>,
+    /// VMs whose nft rules are not those of their recorded policy: `None`
+    /// before the rules are installed and after they are removed, a policy
+    /// while a replacement is recorded but not installed or the other way
+    /// round. Not persisted; recovery programs the recorded policy.
+    installed: HashMap<Uuid, Option<EgressPolicy>>,
+    /// Running VMs whose TAP was taken down. Not persisted; recovery sets up
+    /// their networks again.
+    taken_down: HashMap<Uuid, TakenDownFor>,
+    /// Counts changes, to tell which of them a state write covered.
+    generation: u64,
+}
+
+/// Why the TAP of a running VM was taken down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakenDownFor {
+    /// The next update that succeeds brings it back.
+    EgressUpdate,
+    /// Its traffic could leave from an address nothing records. Only setting
+    /// up the network again brings it back.
+    ExitChange,
+}
+
+/// What [`SlotAllocator::release`] took out, to put back if it cannot be made
+/// durable.
+struct ReleasedSlot {
+    slot: u32,
+    vm_id: Uuid,
+    egress: Option<Option<EgressPolicy>>,
+    installed: Option<Option<EgressPolicy>>,
+    quarantined: bool,
+    cleanup_pending: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1953,6 +1996,9 @@ impl SlotAllocator {
             quarantined: HashSet::new(),
             cleanup_pending: HashSet::new(),
             tap_lost: HashSet::new(),
+            installed: HashMap::new(),
+            taken_down: HashMap::new(),
+            generation: 0,
         }
     }
 
@@ -2032,36 +2078,58 @@ impl SlotAllocator {
         NetAlloc::for_slot(vm_id, slot)
     }
 
+    /// Note that nft has the rules of `installed` for a VM.
+    fn set_installed(&mut self, vm_id: Uuid, installed: Option<EgressPolicy>) {
+        if installed.is_some() && self.egress_by_vm.get(&vm_id) == Some(&installed) {
+            self.installed.remove(&vm_id);
+        } else {
+            self.installed.insert(vm_id, installed);
+        }
+    }
+
+    /// Forget an allocation without making its slot available yet.
+    fn release(&mut self, alloc: &NetAlloc) -> Result<ReleasedSlot, OrchError> {
+        if self.by_vm.get(&alloc.vm_id) != Some(&alloc.idx) {
+            return Err(OrchError::Conflict(format!(
+                "network slot {} is not held by VM {}",
+                alloc.idx, alloc.vm_id
+            )));
+        }
+        self.by_vm.remove(&alloc.vm_id);
+        self.by_slot.remove(&alloc.idx);
+        self.taken_down.remove(&alloc.vm_id);
+        Ok(ReleasedSlot {
+            slot: alloc.idx,
+            vm_id: alloc.vm_id,
+            egress: self.egress_by_vm.remove(&alloc.vm_id),
+            installed: self.installed.remove(&alloc.vm_id),
+            quarantined: self.quarantined.remove(&alloc.vm_id),
+            cleanup_pending: self.cleanup_pending.remove(&alloc.vm_id),
+        })
+    }
+
+    fn take_back(&mut self, released: ReleasedSlot) {
+        let vm_id = released.vm_id;
+        self.by_slot.insert(released.slot, vm_id);
+        self.by_vm.insert(vm_id, released.slot);
+        if let Some(egress) = released.egress {
+            self.egress_by_vm.insert(vm_id, egress);
+        }
+        if let Some(installed) = released.installed {
+            self.installed.insert(vm_id, installed);
+        }
+        if released.quarantined {
+            self.quarantined.insert(vm_id);
+        }
+        if released.cleanup_pending {
+            self.cleanup_pending.insert(vm_id);
+        }
+    }
+
+    #[cfg(test)]
     fn free(&mut self, alloc: &NetAlloc) {
-        match self.by_vm.remove(&alloc.vm_id) {
-            Some(slot) => {
-                self.by_slot.remove(&slot);
-                self.free.insert(slot);
-                self.egress_by_vm.remove(&alloc.vm_id);
-                self.quarantined.remove(&alloc.vm_id);
-                self.cleanup_pending.remove(&alloc.vm_id);
-                self.tap_lost.remove(&alloc.vm_id);
-            }
-            None => match self.by_slot.get(&alloc.idx).copied() {
-                Some(owner) if owner == alloc.vm_id => {
-                    self.by_slot.remove(&alloc.idx);
-                    self.free.insert(alloc.idx);
-                    self.egress_by_vm.remove(&alloc.vm_id);
-                    self.quarantined.remove(&alloc.vm_id);
-                    self.cleanup_pending.remove(&alloc.vm_id);
-                    self.tap_lost.remove(&alloc.vm_id);
-                }
-                Some(owner) => tracing::warn!(
-                    slot = alloc.idx,
-                    expected_vm = %alloc.vm_id,
-                    owner_vm = %owner,
-                    "net: refused to free slot owned by a different VM"
-                ),
-                None if alloc.idx < NET_POOL_SLOTS => {
-                    self.free.insert(alloc.idx);
-                }
-                None => {}
-            },
+        if self.release(alloc).is_ok() {
+            self.free.insert(alloc.idx);
         }
     }
 
@@ -2577,8 +2645,8 @@ fn tap_provision_argv(
     denied: &[Ipv4Net],
 ) -> Vec<Vec<String>> {
     let tap = tap_name(alloc.idx);
-    let ingress_table = ingress_table_name(alloc.idx);
-    let ingress_comment = nft_quote(&ingress_comment(alloc));
+    let ingress_table = String::from(NFT_INGRESS_TABLE);
+    let ingress_comment = nft_quote(&ingress_comment(IngressHome::Shared, alloc));
     let guard_comment = nft_quote(&guard_comment(alloc));
     let input_comment = nft_quote(&input_comment(alloc));
     let interface = nft_quote(&tap);
@@ -2601,7 +2669,7 @@ fn tap_provision_argv(
         ]);
     }
     let mut argv = vec![create];
-    argv.extend(tap_sysctl_argv(&tap));
+    argv.push(tap_sysctl_argv(&tap));
     argv.extend([
         vec![
             "nft".into(),
@@ -2616,8 +2684,18 @@ fn tap_provision_argv(
             "chain".into(),
             "netdev".into(),
             ingress_table.clone(),
-            NFT_INGRESS_CHAIN.into(),
+            tap.clone(),
             format!("{{ type filter hook ingress device {tap} priority filter ; policy drop ; }}"),
+        ],
+        // `add chain` accepts a chain that exists. Without this, repeating the
+        // script would add every rule again.
+        vec![
+            "nft".into(),
+            "flush".into(),
+            "chain".into(),
+            "netdev".into(),
+            ingress_table.clone(),
+            tap.clone(),
         ],
         vec![
             "nft".into(),
@@ -2625,7 +2703,7 @@ fn tap_provision_argv(
             "rule".into(),
             "netdev".into(),
             ingress_table.clone(),
-            NFT_INGRESS_CHAIN.into(),
+            tap.clone(),
             "ether".into(),
             "type".into(),
             "arp".into(),
@@ -2641,7 +2719,7 @@ fn tap_provision_argv(
             "rule".into(),
             "netdev".into(),
             ingress_table.clone(),
-            NFT_INGRESS_CHAIN.into(),
+            tap.clone(),
             "ip".into(),
             "saddr".into(),
             "!=".into(),
@@ -2657,7 +2735,7 @@ fn tap_provision_argv(
             "rule".into(),
             "netdev".into(),
             ingress_table.clone(),
-            NFT_INGRESS_CHAIN.into(),
+            tap.clone(),
             "ip".into(),
             "daddr".into(),
             alloc.host_ip.clone(),
@@ -2673,7 +2751,7 @@ fn tap_provision_argv(
             "rule".into(),
             "netdev".into(),
             ingress_table.clone(),
-            NFT_INGRESS_CHAIN.into(),
+            tap.clone(),
             "ip".into(),
             "daddr".into(),
             nft_ipv4_daddr(*cidr),
@@ -2689,7 +2767,7 @@ fn tap_provision_argv(
             "rule".into(),
             "netdev".into(),
             ingress_table,
-            NFT_INGRESS_CHAIN.into(),
+            tap.clone(),
             "ether".into(),
             "type".into(),
             "ip".into(),
@@ -3026,46 +3104,11 @@ fn tbf_burst_bytes(rate_bps: u64) -> u64 {
     (rate_bps / 100).max(16 * 1024)
 }
 
-/// Split a TAP plan into the steps that run it. The commands that build the
-/// slot's netdev ingress table become one `nft -f` transaction, so a taritd
-/// that stops part way leaves that table complete or absent. A partial table
-/// is not the managed policy, and recovery refuses to delete or adopt it.
-fn tap_plan_steps(plan: &[Vec<String>]) -> Vec<TapPlanStep> {
-    let mut steps = Vec::new();
-    let mut ingress = String::new();
-    for argv in plan {
-        if argv.get(..1) == Some(&["nft".to_string()][..])
-            && argv.get(3).is_some_and(|family| family == "netdev")
-        {
-            ingress.push_str(&argv[1..].join(" "));
-            ingress.push('\n');
-            continue;
-        }
-        if !ingress.is_empty() {
-            steps.push(TapPlanStep::NftTransaction(std::mem::take(&mut ingress)));
-        }
-        steps.push(TapPlanStep::Command(argv.clone()));
-    }
-    if !ingress.is_empty() {
-        steps.push(TapPlanStep::NftTransaction(ingress));
-    }
-    steps
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TapPlanStep {
-    Command(Vec<String>),
-    NftTransaction(String),
-}
-
-fn run_tap_plan(plan: &[Vec<String>]) -> Result<(), OrchError> {
-    for step in tap_plan_steps(plan) {
-        match step {
-            TapPlanStep::Command(argv) => run_argv(&argv)?,
-            TapPlanStep::NftTransaction(script) => run_nft_script(&script)?,
-        }
-    }
-    Ok(())
+/// Whether a planned command is an nft one. Those of one VM always run as one
+/// transaction, so a taritd that stops part way leaves all of its rules or
+/// none: recovery refuses to delete or adopt a partial ingress table.
+fn is_nft(argv: &[String]) -> bool {
+    argv.first().is_some_and(|command| command == "nft")
 }
 
 fn recovered_tap_reconcile_argv(
@@ -3125,10 +3168,14 @@ fn parse_tap_owner(listing: &str, tap: &str) -> Result<Option<(u32, u32)>, OrchE
     Ok(found.flatten())
 }
 
-fn tap_sysctl_argv(tap: &str) -> Vec<Vec<String>> {
-    tap_sysctl_settings(tap)
+fn tap_sysctl_argv(tap: &str) -> Vec<String> {
+    ["sysctl".into(), "-qw".into()]
         .into_iter()
-        .map(|(setting, value)| vec!["sysctl".into(), "-qw".into(), format!("{setting}={value}")])
+        .chain(
+            tap_sysctl_settings(tap)
+                .into_iter()
+                .map(|(setting, value)| format!("{setting}={value}")),
+        )
         .collect()
 }
 
@@ -3174,43 +3221,107 @@ fn masquerade_nft_argv(
 /// Tarit uses IPv4, zone zero, in the same network namespace as its TAP/NAT.
 /// Match every address position so outbound SNAT, inbound/host flows, and
 /// translated reply tuples are removed without selecting another slot or zone.
-fn conntrack_delete_argv(alloc: &NetAlloc) -> Result<Vec<Vec<String>>, OrchError> {
-    let canonical = NetAlloc::for_slot(alloc.vm_id, alloc.idx)?;
-    if *alloc != canonical {
-        return Err(OrchError::Conflict(
-            "noncanonical network allocation".into(),
-        ));
-    }
-    Ok(["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"]
-        .into_iter()
-        .map(|selector| {
-            command_argv(&[
-                "-D",
-                "-f",
-                "ipv4",
-                "--zone",
-                "0",
-                selector,
-                &canonical.guest_ip,
-            ])
-        })
-        .collect())
+const CONNTRACK_SELECTORS: [&str; 4] = ["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"];
+
+fn conntrack_delete_argv(selector: &str, guest_ip: &str) -> Vec<String> {
+    command_argv(&["-D", "-f", "ipv4", "--zone", "0", selector, guest_ip])
 }
 
-fn flush_guest_conntrack(alloc: &NetAlloc) -> Result<(), OrchError> {
-    flush_guest_conntrack_with_timeout(alloc, CONNTRACK_DELETE_TIMEOUT)
-}
-
-fn flush_guest_conntrack_with_timeout(
-    alloc: &NetAlloc,
+/// Remove a guest address's entries before its slot is reused.
+#[derive(Debug, Clone)]
+struct ConntrackFlush {
+    alloc: NetAlloc,
     timeout: Duration,
-) -> Result<(), OrchError> {
-    for args in conntrack_delete_argv(alloc)? {
-        run_conntrack_delete(&args, timeout).map_err(|error| {
-            OrchError::Internal(format!("net: cannot invalidate conntrack for {} (slot {}); retaining allocation with TAP absent: {error}", alloc.guest_ip, alloc.idx))
-        })?;
-    }
-    Ok(())
+}
+
+/// Flush several guests with one scan of the connection table. A deletion
+/// scans the whole table too, so only addresses that have entries get one.
+fn flush_guests_conntrack(flushes: &[ConntrackFlush]) -> Vec<Result<(), OrchError>> {
+    let retained = |alloc: &NetAlloc, error: &OrchError| {
+        OrchError::Internal(format!("net: cannot invalidate conntrack for {} (slot {}); retaining allocation with TAP absent: {error}", alloc.guest_ip, alloc.idx))
+    };
+    let guests = flushes
+        .iter()
+        .map(|flush| flush.alloc.guest_ip.as_str())
+        .collect::<HashSet<_>>();
+    // A scan prints every flow on the host, which takes longer than deleting.
+    let timeout = flushes
+        .iter()
+        .map(|flush| flush.timeout)
+        .fold(CONNTRACK_SCAN_MIN_TIMEOUT, Duration::max);
+    let found = match tracked_guests(&guests, timeout) {
+        Ok(found) => found,
+        Err(error) => {
+            return flushes
+                .iter()
+                .map(|flush| Err(retained(&flush.alloc, &error)))
+                .collect()
+        }
+    };
+    flushes
+        .iter()
+        .map(|flush| {
+            if flush.alloc != NetAlloc::for_slot(flush.alloc.vm_id, flush.alloc.idx)? {
+                return Err(OrchError::Conflict(
+                    "noncanonical network allocation".into(),
+                ));
+            }
+            for selector in found.get(&flush.alloc.guest_ip).into_iter().flatten() {
+                run_conntrack_delete(
+                    &conntrack_delete_argv(selector, &flush.alloc.guest_ip),
+                    flush.timeout,
+                )
+                .map_err(|error| retained(&flush.alloc, &error))?;
+            }
+            Ok(())
+        })
+        .collect()
+}
+
+/// Which of `guests` have entries, and in which tuple positions.
+fn tracked_guests(
+    guests: &HashSet<&str>,
+    timeout: Duration,
+) -> Result<HashMap<String, BTreeSet<&'static str>>, OrchError> {
+    let mut found = HashMap::<String, BTreeSet<&'static str>>::new();
+    run_conntrack_command(
+        &command_argv(&["-L", "-f", "ipv4", "--zone", "0"]),
+        timeout,
+        false,
+        Some(&mut |flow: &str| {
+            // A flow can name a guest twice; one deletion removes it.
+            let mut named = Vec::new();
+            for (selector, address) in conntrack_addresses(flow) {
+                if guests.contains(address) && !named.contains(&address) {
+                    named.push(address);
+                    found
+                        .entry(address.to_owned())
+                        .or_default()
+                        .insert(selector);
+                }
+            }
+        }),
+    )?;
+    Ok(found)
+}
+
+/// The addresses of a flow `conntrack -L` printed: the original tuple comes
+/// first, then the reply.
+fn conntrack_addresses(flow: &str) -> impl Iterator<Item = (&'static str, &str)> {
+    let (mut sources, mut destinations) = (0, 0);
+    flow.split_ascii_whitespace().filter_map(move |word| {
+        let (position, address) = if let Some(address) = word.strip_prefix("src=") {
+            sources += 1;
+            (2 * (sources - 1), address)
+        } else {
+            let address = word.strip_prefix("dst=")?;
+            destinations += 1;
+            (2 * (destinations - 1) + 1, address)
+        };
+        CONNTRACK_SELECTORS
+            .get(position)
+            .map(|selector| (*selector, address))
+    })
 }
 
 fn conntrack_preflight() -> Result<(), OrchError> {
@@ -3220,6 +3331,7 @@ fn conntrack_preflight() -> Result<(), OrchError> {
         &command_argv(&["-L", "-f", "ipv4", "--zone", "0", "--orig-src", "0.0.0.0"]),
         CONNTRACK_DELETE_TIMEOUT,
         false,
+        None,
     )
 }
 
@@ -3235,99 +3347,140 @@ fn conntrack_delete_succeeded(status: std::process::ExitStatus, stderr: &[u8]) -
             && line.ends_with(" (conntrack-tools): 0 flow entries have been deleted."))
 }
 
-/// Bound both process lifetime and captured diagnostics. stdout can contain
-/// arbitrarily many deleted flows, so discard it instead of buffering it.
 fn run_conntrack_delete(args: &[String], timeout: Duration) -> Result<(), OrchError> {
-    run_conntrack_command(args, timeout, true)
+    run_conntrack_command(args, timeout, true, None)
 }
 
+/// Run conntrack with a bound on its lifetime and its diagnostics. Its output
+/// can hold every flow on the host, so it goes to `each_line` a line at a time
+/// or is discarded, never buffered.
 fn run_conntrack_command(
     args: &[String],
     timeout: Duration,
     deletion: bool,
+    each_line: Option<&mut dyn FnMut(&str)>,
 ) -> Result<(), OrchError> {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
     let mut child = Command::new("conntrack")
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if each_line.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| OrchError::Internal(format!("conntrack: {error}")))?;
-    let mut stderr_pipe = child.stderr.take().expect("piped conntrack stderr");
-    let fd = stderr_pipe.as_raw_fd();
-    // Nonblocking reads keep stderr saturation from hiding the process deadline.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        let error = std::io::Error::last_os_error();
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(OrchError::Internal(format!(
-            "conntrack stderr setup: {error}"
-        )));
-    }
     let deadline = std::time::Instant::now() + timeout;
-    let mut stderr = Vec::new();
-    let result = (|| {
-        loop {
-            let mut chunk = [0_u8; 1024];
-            loop {
-                match stderr_pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) if stderr.len() + n <= CONNTRACK_STDERR_LIMIT => {
-                        stderr.extend_from_slice(&chunk[..n])
-                    }
-                    Ok(_) => {
-                        return Err(OrchError::Internal(
-                            "conntrack diagnostics exceeded limit".into(),
-                        ))
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        return Err(OrchError::Internal(format!("conntrack stderr: {error}")))
-                    }
-                }
-            }
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|error| OrchError::Internal(format!("conntrack wait: {error}")))?
-            {
-                // A successful delete needs no diagnostic. An empty-match
-                // diagnostic may arrive between the final read and process exit.
-                let mut tail = [0_u8; CONNTRACK_STDERR_LIMIT];
-                if let Ok(n) = stderr_pipe.read(&mut tail) {
-                    if stderr.len() + n > CONNTRACK_STDERR_LIMIT {
-                        return Err(OrchError::Internal(
-                            "conntrack diagnostics exceeded limit".into(),
-                        ));
-                    }
-                    stderr.extend_from_slice(&tail[..n]);
-                }
-                return if status.success()
-                    || (deletion && conntrack_delete_succeeded(status, &stderr))
-                {
-                    Ok(())
-                } else {
-                    Err(OrchError::Internal(format!(
-                        "conntrack {args:?} failed ({status}): {}",
-                        String::from_utf8_lossy(&stderr).trim()
-                    )))
-                };
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(OrchError::Internal("conntrack command timed out".into()));
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    let result = read_conntrack(&mut child, deadline, each_line).and_then(|stderr| loop {
+        // Both pipes are closed, so the process is exiting.
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| OrchError::Internal(format!("conntrack wait: {error}")))?
+        {
+            break if status.success() || (deletion && conntrack_delete_succeeded(status, &stderr)) {
+                Ok(())
+            } else {
+                Err(OrchError::Internal(format!(
+                    "conntrack {args:?} failed ({status}): {}",
+                    String::from_utf8_lossy(&stderr).trim()
+                )))
+            };
         }
-    })();
+        if std::time::Instant::now() >= deadline {
+            break Err(OrchError::Internal("conntrack command timed out".into()));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    });
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
     }
     result
+}
+
+/// Read a conntrack process until it closes its output. Returns its
+/// diagnostics.
+fn read_conntrack(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+    each_line: Option<&mut dyn FnMut(&str)>,
+) -> Result<Vec<u8>, OrchError> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let failed = |what: &str, error: std::io::Error| {
+        OrchError::Internal(format!("conntrack {what}: {error}"))
+    };
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut ignore = |_: &str| {};
+    let each_line = each_line.unwrap_or(&mut ignore);
+    let (mut stderr, mut line) = (Vec::new(), Vec::new());
+    let mut chunk = [0_u8; 16 * 1024];
+    while stderr_pipe.is_some() || stdout_pipe.is_some() {
+        let descriptor = |fd: Option<i32>| libc::pollfd {
+            fd: fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut ready = [
+            descriptor(stderr_pipe.as_ref().map(AsRawFd::as_raw_fd)),
+            descriptor(stdout_pipe.as_ref().map(AsRawFd::as_raw_fd)),
+        ];
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(OrchError::Internal("conntrack command timed out".into()));
+        }
+        let wait = i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1);
+        // SAFETY: `ready` holds two valid pollfds; a negative fd is skipped.
+        if unsafe { libc::poll(ready.as_mut_ptr(), 2, wait) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(failed("poll", error));
+        }
+        if ready[0].revents != 0 {
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                match pipe.read(&mut chunk).map_err(|e| failed("stderr", e))? {
+                    0 => stderr_pipe = None,
+                    n if stderr.len() + n <= CONNTRACK_STDERR_LIMIT => {
+                        stderr.extend_from_slice(&chunk[..n]);
+                    }
+                    _ => {
+                        return Err(OrchError::Internal(
+                            "conntrack diagnostics exceeded limit".into(),
+                        ))
+                    }
+                }
+            }
+        }
+        if ready[1].revents != 0 {
+            if let Some(pipe) = stdout_pipe.as_mut() {
+                let n = pipe.read(&mut chunk).map_err(|e| failed("stdout", e))?;
+                if n == 0 {
+                    stdout_pipe = None;
+                }
+                for part in chunk[..n].split_inclusive(|byte| *byte == b'\n') {
+                    line.extend_from_slice(part);
+                    if line.len() > CONNTRACK_LINE_LIMIT {
+                        return Err(OrchError::Internal(
+                            "conntrack printed an endless line".into(),
+                        ));
+                    }
+                    if line.ends_with(b"\n") {
+                        each_line(&String::from_utf8_lossy(&line));
+                        line.clear();
+                    }
+                }
+            }
+        }
+    }
+    if !line.is_empty() {
+        each_line(&String::from_utf8_lossy(&line));
+    }
+    Ok(stderr)
 }
 
 fn command_argv(parts: &[&str]) -> Vec<String> {
@@ -3451,7 +3604,31 @@ fn discover_strict_tap_names() -> Result<Vec<String>, OrchError> {
 }
 
 fn strict_tap_is_absent(tap: &str) -> Result<bool, OrchError> {
-    Ok(!discover_strict_tap_names()?.iter().any(|name| name == tap))
+    let out = Command::new("ip")
+        .args(["-j", "link", "show", "dev", tap])
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| OrchError::Internal(format!("ip: {e}")))?;
+    if out.status.success() {
+        let listing = String::from_utf8_lossy(&out.stdout);
+        return if strict_tap_names_from_link_json(&listing)? == [tap] {
+            Ok(false)
+        } else {
+            Err(OrchError::Internal(format!(
+                "ip link show dev {tap} did not describe it: {}",
+                listing.trim()
+            )))
+        };
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("does not exist") {
+        Ok(true)
+    } else {
+        Err(OrchError::Internal(format!(
+            "ip link show dev {tap} failed: {}",
+            stderr.trim()
+        )))
+    }
 }
 
 /// List every strict Tarit TAP and, if there is any, check the conntrack
@@ -3752,59 +3929,101 @@ fn slot_from_tap(name: &str) -> Option<u32> {
     (slot < NET_POOL_SLOTS).then_some(slot)
 }
 
-fn ingress_table_name(slot: u32) -> String {
-    format!("{NFT_INGRESS_TABLE_PREFIX}{slot}")
+/// Where a slot's ingress policy lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IngressHome {
+    /// A chain of [`NFT_INGRESS_TABLE`].
+    Shared,
+    /// A table of its own, from an earlier release.
+    OwnTable,
 }
 
-fn ingress_slot_from_table_name(table: &str) -> Option<u32> {
-    let raw = table.strip_prefix(NFT_INGRESS_TABLE_PREFIX)?;
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
+impl IngressHome {
+    fn table(self, slot: u32) -> String {
+        match self {
+            Self::Shared => NFT_INGRESS_TABLE.into(),
+            Self::OwnTable => format!("{NFT_INGRESS_TABLE_PREFIX}{slot}"),
+        }
     }
-    let slot = raw.parse::<u32>().ok()?;
-    (slot < NET_POOL_SLOTS).then_some(slot)
+
+    fn chain(self, slot: u32) -> String {
+        match self {
+            Self::Shared => tap_name(slot),
+            Self::OwnTable => NFT_INGRESS_CHAIN.into(),
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Shared => "taritd-tap-ingress",
+            Self::OwnTable => "taritd-ingress",
+        }
+    }
+
+    fn name(self, slot: u32) -> String {
+        format!("{} {}", self.table(slot), self.chain(slot))
+    }
+
+    /// The policy as `nft -a` lists it, or `None` if the slot has none here.
+    fn listing(self, slot: u32) -> Result<Option<String>, OrchError> {
+        let (table, chain) = (self.table(slot), self.chain(slot));
+        let mut args = vec!["-a", "list"];
+        match self {
+            Self::Shared => args.extend(["chain", "netdev", &table, &chain]),
+            Self::OwnTable => args.extend(["table", "netdev", &table]),
+        }
+        let out = Command::new("nft")
+            .args(&args)
+            .env("LC_ALL", "C")
+            .output()
+            .map_err(|e| OrchError::Internal(format!("nft: {e}")))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            let listing = String::from_utf8_lossy(&out.stdout).into_owned();
+            Ok((!listing.trim().is_empty()).then_some(listing))
+        } else if stderr.contains("No such file or directory") {
+            Ok(None)
+        } else {
+            Err(OrchError::Internal(format!(
+                "nft {args:?} failed: {}",
+                stderr.trim()
+            )))
+        }
+    }
+
+    /// Script lines that delete the policy. They also succeed without it: a
+    /// transaction may be repeated although nft took it the first time.
+    fn deletion(self, slot: u32) -> Vec<String> {
+        let (table, chain) = (self.table(slot), self.chain(slot));
+        match self {
+            Self::Shared => vec![
+                format!("add table netdev {table}"),
+                format!("add chain netdev {table} {chain}"),
+                format!("flush chain netdev {table} {chain}"),
+                format!("delete chain netdev {table} {chain}"),
+            ],
+            Self::OwnTable => vec![
+                format!("add table netdev {table}"),
+                format!("delete table netdev {table}"),
+            ],
+        }
+    }
 }
 
-fn ingress_table_names() -> Result<Vec<String>, OrchError> {
-    Ok(netdev_table_names()?
-        .into_iter()
-        .filter(|table| ingress_slot_from_table_name(table).is_some())
-        .collect())
-}
-
-fn netdev_table_names() -> Result<Vec<String>, OrchError> {
+/// Slots with an ingress table of an earlier release.
+fn slots_with_own_ingress_table() -> Result<BTreeSet<u32>, OrchError> {
     let listing = command_stdout("nft", &["list", "tables", "netdev"])?;
     Ok(listing
         .lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            match (words.next(), words.next(), words.next(), words.next()) {
-                (Some("table"), Some("netdev"), Some(table), None) => Some(table.to_string()),
-                _ => None,
-            }
-        })
+        .filter_map(|line| slot_of_own_ingress_table(line.trim().strip_prefix("table netdev ")?))
         .collect())
 }
 
-#[cfg(test)]
-fn stale_ingress_tables_to_sweep(tables: &[String], active_slots: &HashSet<u32>) -> Vec<String> {
-    tables
-        .iter()
-        .filter(|table| {
-            ingress_slot_from_table_name(table).is_some_and(|slot| !active_slots.contains(&slot))
-        })
-        .cloned()
-        .collect()
-}
-
-fn delete_ingress_table_argv(slot: u32) -> Vec<String> {
-    vec![
-        "nft".into(),
-        "delete".into(),
-        "table".into(),
-        "netdev".into(),
-        ingress_table_name(slot),
-    ]
+fn slot_of_own_ingress_table(table: &str) -> Option<u32> {
+    let slot = table.strip_prefix(NFT_INGRESS_TABLE_PREFIX)?;
+    slot.parse::<u32>()
+        .ok()
+        .filter(|parsed| *parsed < NET_POOL_SLOTS && parsed.to_string() == slot)
 }
 
 fn nft_listing_tokens(listing: &str) -> Option<Vec<String>> {
@@ -3892,26 +4111,37 @@ struct ManagedIngress {
     denied: Vec<String>,
 }
 
-/// Parse a slot's netdev table when it is exactly Tarit's ingress policy for
-/// `alloc`: ARP, an optional drop of every source but the guest's, an optional
-/// accept for the TAP's host address, any well-formed destination drops, then
-/// IPv4. Both optional rules and any deny list are recognized, so a
-/// table written by an earlier release or under an earlier
-/// `TARIT_DENY_EGRESS_CIDRS` can still be reclaimed;
-/// [`ingress_table_enforces`] checks it against the current list.
-fn parse_managed_ingress_table(listing: &str, alloc: &NetAlloc) -> Option<ManagedIngress> {
-    parse_ingress_table(listing, alloc, true)
+/// Parse a slot's ingress policy when it is exactly Tarit's for `alloc`: ARP,
+/// an optional drop of every source but the guest's, an optional accept for
+/// the TAP's host address, any well-formed destination drops, then IPv4. Both
+/// optional rules and any deny list are recognized, so policy written by an
+/// earlier release or under an earlier `TARIT_DENY_EGRESS_CIDRS` can still be
+/// reclaimed; [`ingress_enforces`] checks it against the current list.
+fn parse_managed_ingress(
+    home: IngressHome,
+    listing: &str,
+    alloc: &NetAlloc,
+) -> Option<ManagedIngress> {
+    parse_ingress(home, listing, alloc, true)
 }
 
 /// The same policy for `alloc` after its TAP was deleted, on a kernel that
 /// keeps a netdev base chain without its device instead of dropping it: nft
-/// then lists the hook with no `device` clause. Only teardown may treat that as
-/// the allocation's remains, and only once the TAP is confirmed absent.
-fn parse_unbound_ingress_table(listing: &str, alloc: &NetAlloc) -> Option<ManagedIngress> {
-    parse_ingress_table(listing, alloc, false)
+/// then lists the hook with no `device` clause.
+fn parse_unbound_ingress(
+    home: IngressHome,
+    listing: &str,
+    alloc: &NetAlloc,
+) -> Option<ManagedIngress> {
+    parse_ingress(home, listing, alloc, false)
 }
 
-fn parse_ingress_table(listing: &str, alloc: &NetAlloc, bound: bool) -> Option<ManagedIngress> {
+fn parse_ingress(
+    home: IngressHome,
+    listing: &str,
+    alloc: &NetAlloc,
+    bound: bool,
+) -> Option<ManagedIngress> {
     // The source check counts its drops; nft lists the running totals.
     let mut tokens = nft_listing_tokens(listing)?;
     let mut index = 0;
@@ -3928,8 +4158,7 @@ fn parse_ingress_table(listing: &str, alloc: &NetAlloc, bound: bool) -> Option<M
         index += 1;
     }
     let mut index = 0;
-    let comment = nft_quote(&ingress_comment(alloc));
-    let table = ingress_table_name(alloc.idx);
+    let comment = nft_quote(&ingress_comment(home, alloc));
     let device = nft_quote(&alloc.tap);
     let mut hook: Vec<String> = vec![
         "type".into(),
@@ -3941,8 +4170,13 @@ fn parse_ingress_table(listing: &str, alloc: &NetAlloc, bound: bool) -> Option<M
         hook.extend(["device".into(), device]);
     }
     let header = [
-        vec!["table".into(), "netdev".into(), table, "{".into()],
-        vec!["chain".into(), NFT_INGRESS_CHAIN.into(), "{".into()],
+        vec![
+            "table".into(),
+            "netdev".into(),
+            home.table(alloc.idx),
+            "{".into(),
+        ],
+        vec!["chain".into(), home.chain(alloc.idx), "{".into()],
         [
             hook,
             vec![
@@ -4015,16 +4249,17 @@ fn parse_ingress_table(listing: &str, alloc: &NetAlloc, bound: bool) -> Option<M
     )
 }
 
-fn ingress_table_belongs_to_alloc(listing: &str, alloc: &NetAlloc) -> bool {
-    parse_managed_ingress_table(listing, alloc).is_some()
-}
-
 /// Whether `listing` is the complete current ingress policy for `alloc`.
-fn ingress_table_enforces(listing: &str, alloc: &NetAlloc, denied: &[Ipv4Net]) -> bool {
-    parse_managed_ingress_table(listing, alloc).is_some_and(|table| {
-        table.source_guard
-            && table.gateway_accept
-            && table.denied
+fn ingress_enforces(
+    home: IngressHome,
+    listing: &str,
+    alloc: &NetAlloc,
+    denied: &[Ipv4Net],
+) -> bool {
+    parse_managed_ingress(home, listing, alloc).is_some_and(|policy| {
+        policy.source_guard
+            && policy.gateway_accept
+            && policy.denied
                 == denied
                     .iter()
                     .copied()
@@ -4033,34 +4268,43 @@ fn ingress_table_enforces(listing: &str, alloc: &NetAlloc, denied: &[Ipv4Net]) -
     })
 }
 
-fn delete_ingress_table_for_alloc(alloc: &NetAlloc) -> Result<usize, OrchError> {
-    let table = ingress_table_name(alloc.idx);
-    if !ingress_table_names()?.iter().any(|name| name == &table) {
-        return Ok(0);
-    }
-    let listing = command_stdout("nft", &["-a", "list", "table", "netdev", &table])?;
+/// Ingress policy may be deleted only if it is exactly the managed policy of
+/// one VM for the slot of `alloc`.
+fn require_managed_ingress(
+    home: IngressHome,
+    alloc: &NetAlloc,
+    listing: &str,
+) -> Result<(), OrchError> {
     // Teardown removes the TAP first. Depending on the kernel, its netdev base
-    // chain then either goes with the device, leaving this slot's table empty,
-    // or stays without a device (Linux 6.8 does this), still holding this
-    // allocation's rules. Once the TAP is gone, either form under the slot's
-    // reserved name is the remains of this allocation and enforces nothing.
-    let left_by_tap = (is_empty_netdev_table(&listing, &table)
-        || parse_unbound_ingress_table(&listing, alloc).is_some())
-        && strict_tap_is_absent(&alloc.tap)?;
-    if !left_by_tap && !ingress_table_belongs_to_alloc(&listing, alloc) {
-        tracing::warn!(%table, vm = %alloc.vm_id, tap = %alloc.tap, %listing,
-            "ingress table does not match the managed policy; leaving it in place");
-        return Err(OrchError::Internal(format!(
-            "net: refusing to delete ingress table {table}: it is not the exact managed policy for VM {} on {}",
-            alloc.vm_id, alloc.tap
-        )));
+    // chain then either goes with the device, leaving a slot's own table
+    // empty, or stays without a device (Linux 6.8 does this), still holding
+    // its rules. A chain without a device enforces nothing, even if a TAP of
+    // that name exists again.
+    let managed = match ingress_owner(home, listing, alloc.idx) {
+        Some(owner) => {
+            parse_managed_ingress(home, listing, &owner).is_some()
+                || parse_unbound_ingress(home, listing, &owner).is_some()
+        }
+        None => {
+            home == IngressHome::OwnTable
+                && is_empty_netdev_table(listing, &home.table(alloc.idx))
+                && strict_tap_is_absent(&alloc.tap)?
+        }
+    };
+    if managed {
+        return Ok(());
     }
-    run_argv(&delete_ingress_table_argv(alloc.idx))?;
-    Ok(1)
+    let name = home.name(alloc.idx);
+    tracing::warn!(%name, vm = %alloc.vm_id, tap = %alloc.tap, %listing,
+        "ingress policy is not the managed one; leaving it in place");
+    Err(OrchError::Internal(format!(
+        "net: refusing to delete ingress policy {name}: it is not the exact managed policy of a VM on {}",
+        alloc.tap
+    )))
 }
 
-fn ingress_table_owner(listing: &str, slot: u32) -> Option<NetAlloc> {
-    let prefix = format!("taritd-ingress slot={slot} vm=");
+fn ingress_owner(home: IngressHome, listing: &str, slot: u32) -> Option<NetAlloc> {
+    let prefix = format!("{} slot={slot} vm=", home.tag());
     let mut owners = listing
         .lines()
         .filter_map(|line| line.rsplit_once(" comment \""))
@@ -4079,20 +4323,6 @@ fn ingress_table_owner(listing: &str, slot: u32) -> Option<NetAlloc> {
         .and_then(|vm_id| NetAlloc::for_slot(vm_id, slot).ok())
 }
 
-fn delete_ingress_table_for_slot(slot: u32) -> Result<usize, OrchError> {
-    let table = ingress_table_name(slot);
-    if !ingress_table_names()?.iter().any(|name| name == &table) {
-        return Ok(0);
-    }
-    let listing = command_stdout("nft", &["-a", "list", "table", "netdev", &table])?;
-    let alloc = ingress_table_owner(&listing, slot).ok_or_else(|| {
-        OrchError::Internal(format!(
-            "net: refusing to delete ingress table {table}: exact managed owner is unknown"
-        ))
-    })?;
-    delete_ingress_table_for_alloc(&alloc)
-}
-
 fn nft_comment(alloc: &NetAlloc) -> String {
     format!(
         "taritd slot={} vm={} tap={}",
@@ -4102,9 +4332,13 @@ fn nft_comment(alloc: &NetAlloc) -> String {
     )
 }
 
-fn ingress_comment(alloc: &NetAlloc) -> String {
+/// The tag of `alloc`'s ingress rules. An earlier release that is started
+/// again refuses to free a slot while its own tag is anywhere it does not
+/// expect, so the shared table has another.
+fn ingress_comment(home: IngressHome, alloc: &NetAlloc) -> String {
     format!(
-        "taritd-ingress slot={} vm={} tap={}",
+        "{} slot={} vm={} tap={}",
+        home.tag(),
         alloc.idx,
         alloc.vm_id,
         tap_name(alloc.idx)
@@ -4119,7 +4353,8 @@ fn has_exact_allocation_tag(listing: &str, alloc: &NetAlloc) -> bool {
         input_comment(alloc),
         recovery_quarantine_comment(alloc),
         egress_update_quarantine_comment(alloc),
-        ingress_comment(alloc),
+        ingress_comment(IngressHome::Shared, alloc),
+        ingress_comment(IngressHome::OwnTable, alloc),
     ];
     listing.lines().any(|line| {
         comments
@@ -4161,6 +4396,14 @@ fn egress_update_quarantine_comment(alloc: &NetAlloc) -> String {
         alloc.idx,
         alloc.vm_id,
         tap_name(alloc.idx)
+    )
+}
+
+fn egress_update_quarantine_rule(alloc: &NetAlloc) -> String {
+    format!(
+        "insert rule ip {NFT_TABLE} {NFT_FWD_CHAIN} iifname {} drop comment {}",
+        nft_quote(&alloc.tap),
+        nft_quote(&egress_update_quarantine_comment(alloc))
     )
 }
 
@@ -4224,11 +4467,12 @@ fn delete_nft_rules_in_chain(
         .filter_map(nft_handle)
         .collect::<Vec<_>>();
 
-    for handle in &handles {
-        run(
-            "nft",
-            &["delete", "rule", "ip", NFT_TABLE, chain, "handle", handle],
-        )?;
+    if !handles.is_empty() {
+        let script = handles
+            .iter()
+            .map(|handle| format!("delete rule ip {NFT_TABLE} {chain} handle {handle}\n"))
+            .collect::<String>();
+        run_nft_script(&script)?;
     }
     Ok(handles.len())
 }
@@ -4596,15 +4840,6 @@ fn is_recovery_quarantine_rule_for_alloc(line: &str, alloc: &NetAlloc) -> bool {
     })
 }
 
-fn is_egress_update_quarantine_rule_for_alloc(line: &str, alloc: &NetAlloc) -> bool {
-    parse_taritd_nft_rule_tag(line).is_some_and(|tag| {
-        tag.kind == TaritdNftRuleKind::EgressUpdateQuarantine
-            && tag.slot == alloc.idx
-            && tag.vm_id == alloc.vm_id
-            && tag.tap == alloc.tap
-    })
-}
-
 fn is_stale_recovery_rule_for_alloc(line: &str, alloc: &NetAlloc) -> bool {
     parse_taritd_nft_rule_tag(line).is_some_and(|tag| {
         tag.slot == alloc.idx
@@ -4847,11 +5082,31 @@ fn validate_complete_effective_security_policies(
     validate_taritd_nat_chain(nat)?;
     validate_taritd_security_chain(NFT_FWD_CHAIN, forward)?;
     validate_taritd_security_chain(NFT_INPUT_CHAIN, input)?;
+    // Each allocation is checked against the lines of its own slot, in their
+    // order, so the work grows with the rules and not with their square.
+    let (nat_rules, forward_rules, input_rules) = (
+        rules_by_slot(nat),
+        rules_by_slot(forward),
+        rules_by_slot(input),
+    );
+    let of = |rules: &HashMap<u32, String>, alloc: &NetAlloc| {
+        rules.get(&alloc.idx).cloned().unwrap_or_default()
+    };
     for (alloc, policy) in allocations {
-        validate_complete_masquerade_policy(alloc, uplink, policy.exit, nat)?;
-        validate_complete_forward_policy(alloc, policy, uplink, denied, forward)?;
-        validate_complete_input_policy(alloc, input)?;
+        validate_complete_masquerade_policy(alloc, uplink, policy.exit, &of(&nat_rules, alloc))?;
+        validate_complete_forward_policy(
+            alloc,
+            policy,
+            uplink,
+            denied,
+            &of(&forward_rules, alloc),
+        )?;
+        validate_complete_input_policy(alloc, &of(&input_rules, alloc))?;
     }
+    let active = allocations
+        .iter()
+        .map(|(alloc, _)| (alloc.idx, alloc.vm_id))
+        .collect::<HashSet<_>>();
     for (chain, listing) in [
         (NFT_CHAIN, nat),
         (NFT_FWD_CHAIN, forward),
@@ -4874,9 +5129,8 @@ fn validate_complete_effective_security_policies(
                     "net: refusing activation: unrecognized rule in closed Tarit {chain} chain: {line}"
                 ))
             })?;
-            if !allocations.iter().any(|(alloc, _)| {
-                alloc.idx == tag.slot && alloc.vm_id == tag.vm_id && alloc.tap == tag.tap
-            }) {
+            // A parsed tag names the TAP of its slot.
+            if !active.contains(&(tag.slot, tag.vm_id)) {
                 return Err(OrchError::Internal(format!(
                     "net: refusing activation: {chain} contains rule for inactive allocation {}",
                     tag.tap
@@ -4885,6 +5139,19 @@ fn validate_complete_effective_security_policies(
         }
     }
     Ok(())
+}
+
+/// The managed rules of a listing, split by the slot they are tagged with.
+fn rules_by_slot(listing: &str) -> HashMap<u32, String> {
+    let mut slots = HashMap::<u32, String>::new();
+    for line in listing.lines() {
+        if let Some(tag) = parse_taritd_nft_rule_tag(line.trim()) {
+            let rules = slots.entry(tag.slot).or_default();
+            rules.push_str(line);
+            rules.push('\n');
+        }
+    }
+    slots
 }
 
 fn allocation_rules(
@@ -5436,12 +5703,13 @@ impl NetProvisioner {
     pub(crate) fn for_exit_tests() -> Self {
         Self {
             inner: Mutex::new(SlotAllocator::empty()),
-            network_transactions: NetworkTransactionLock::default(),
+            network_transactions: NetworkTransactions::default(),
             state_path: std::env::temp_dir().join(format!("tarit-exit-{}.json", Uuid::new_v4())),
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
             denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
+            old_ingress_tables: Mutex::default(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
             exits: Mutex::new(HashMap::new()),
@@ -6214,50 +6482,6 @@ esac
     }
 
     #[test]
-    fn ingress_table_is_built_in_one_nft_transaction() {
-        let alloc = NetAlloc::for_idx(0);
-        let denied = denied_egress_destinations(&["10.1.0.0/16".parse().unwrap()]);
-        for plan in [
-            tap_provision_argv(&alloc, "eth0", None, &denied),
-            recovered_tap_reconcile_argv(&alloc, "eth0", &denied),
-        ] {
-            let netdev = plan
-                .iter()
-                .filter(|argv| argv.get(3).is_some_and(|family| family == "netdev"))
-                .map(|argv| argv[1..].join(" ") + "\n")
-                .collect::<String>();
-            let steps = tap_plan_steps(&plan);
-            let transactions = steps
-                .iter()
-                .filter_map(|step| match step {
-                    TapPlanStep::NftTransaction(script) => Some(script.clone()),
-                    TapPlanStep::Command(_) => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(transactions, vec![netdev]);
-            assert!(transactions[0].starts_with("add table netdev taritd_ingress_0\n"));
-            assert!(steps.iter().all(|step| match step {
-                TapPlanStep::Command(argv) => argv.get(3).is_none_or(|family| family != "netdev"),
-                TapPlanStep::NftTransaction(_) => true,
-            }));
-            // Every other command keeps its place: the TAP and its sysctls
-            // before the table, the address and IP rules after it.
-            let position = steps
-                .iter()
-                .position(|step| matches!(step, TapPlanStep::NftTransaction(_)))
-                .unwrap();
-            assert!(steps[..position].iter().all(|step| matches!(
-                step,
-                TapPlanStep::Command(argv) if argv[0] != "nft"
-            )));
-            assert!(matches!(
-                &steps[position + 1],
-                TapPlanStep::Command(argv) if argv[..3] == ["ip", "addr", "add"] || argv[..3] == ["ip", "addr", "replace"]
-            ));
-        }
-    }
-
-    #[test]
     fn a_vm_on_an_exit_has_one_snat_rule_to_that_address() {
         let alloc = NetAlloc::for_idx(2);
         let exit: std::net::Ipv4Addr = "203.0.113.7".parse().unwrap();
@@ -6295,12 +6519,13 @@ esac
     fn a_vm_whose_exit_is_gone_gets_no_network_until_it_has_one() {
         let provisioner = NetProvisioner {
             inner: Mutex::new(SlotAllocator::empty()),
-            network_transactions: NetworkTransactionLock::default(),
+            network_transactions: NetworkTransactions::default(),
             state_path: std::env::temp_dir().join(format!("tarit-exit-{}.json", Uuid::new_v4())),
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
             denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
+            old_ingress_tables: Mutex::default(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
             exits: Mutex::new(HashMap::new()),
@@ -6345,18 +6570,11 @@ esac
         let denied = denied_egress_destinations(&["10.1.0.0/16".parse().unwrap()]);
         let plan = tap_provision_argv(&alloc, "eth0", None, &denied);
         let ingress_rule = |words: &[&str]| {
-            let mut rule = argv(&[
-                "nft",
-                "add",
-                "rule",
-                "netdev",
-                "taritd_ingress_0",
-                "ingress",
-            ]);
+            let mut rule = argv(&["nft", "add", "rule", "netdev", "taritd_ingress", "insta0"]);
             rule.extend(argv(words));
             rule.extend(argv(&[
                 "comment",
-                "\"taritd-ingress slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                "\"taritd-tap-ingress slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
             ]));
             rule
         };
@@ -6395,49 +6613,54 @@ esac
             plan,
             vec![
                 argv(&["ip", "tuntap", "add", "dev", "insta0", "mode", "tap"]),
-                argv(&["sysctl", "-qw", "net.ipv6.conf.insta0.disable_ipv6=1",]),
-                argv(&["sysctl", "-qw", "net.ipv6.conf.insta0.forwarding=0"]),
-                argv(&["sysctl", "-qw", "net.ipv6.conf.insta0.accept_ra=0"]),
-                argv(&["sysctl", "-qw", "net.ipv6.conf.insta0.autoconf=0"]),
-                argv(&["sysctl", "-qw", "net.ipv6.conf.insta0.accept_redirects=0",]),
-                argv(&["sysctl", "-qw", "net.ipv4.conf.insta0.rp_filter=1"]),
-                argv(&["nft", "add", "table", "netdev", "taritd_ingress_0"]),
+                argv(&[
+                    "sysctl",
+                    "-qw",
+                    "net.ipv6.conf.insta0.disable_ipv6=1",
+                    "net.ipv6.conf.insta0.forwarding=0",
+                    "net.ipv6.conf.insta0.accept_ra=0",
+                    "net.ipv6.conf.insta0.autoconf=0",
+                    "net.ipv6.conf.insta0.accept_redirects=0",
+                    "net.ipv4.conf.insta0.rp_filter=1",
+                ]),
+                argv(&["nft", "add", "table", "netdev", "taritd_ingress"]),
                 argv(&[
                     "nft",
                     "add",
                     "chain",
                     "netdev",
-                    "taritd_ingress_0",
-                    "ingress",
+                    "taritd_ingress",
+                    "insta0",
                     "{ type filter hook ingress device insta0 priority filter ; policy drop ; }",
                 ]),
+                argv(&["nft", "flush", "chain", "netdev", "taritd_ingress", "insta0"]),
                 argv(&[
                     "nft",
                     "add",
                     "rule",
                     "netdev",
-                    "taritd_ingress_0",
-                    "ingress",
+                    "taritd_ingress",
+                    "insta0",
                     "ether",
                     "type",
                     "arp",
                     "accept",
                     "comment",
-                    "\"taritd-ingress slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                    "\"taritd-tap-ingress slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
                 ]),
                 argv(&[
                     "nft",
                     "add",
                     "rule",
                     "netdev",
-                    "taritd_ingress_0",
-                    "ingress",
+                    "taritd_ingress",
+                    "insta0",
                     "ether",
                     "type",
                     "ip",
                     "accept",
                     "comment",
-                    "\"taritd-ingress slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
+                    "\"taritd-tap-ingress slot=0 vm=00000000-0000-0000-0000-000000000000 tap=insta0\"",
                 ]),
                 argv(&["ip", "addr", "add", "172.16.0.1/30", "dev", "insta0",]),
                 argv(&[
@@ -7178,23 +7401,9 @@ esac
         );
     }
 
-    #[test]
-    fn ingress_recovery_and_teardown_only_target_owned_slot_tables() {
-        let active_slots = HashSet::from([1]);
-        let tables = vec![
-            "taritd_ingress_0".to_string(),
-            "taritd_ingress_1".to_string(),
-            "taritd_ingress_16384".to_string(),
-            "foreign_ingress_0".to_string(),
-        ];
-        assert_eq!(
-            stale_ingress_tables_to_sweep(&tables, &active_slots),
-            vec!["taritd_ingress_0".to_string()]
-        );
-        assert_eq!(
-            delete_ingress_table_argv(0),
-            argv(&["nft", "delete", "table", "netdev", "taritd_ingress_0"])
-        );
+    /// Whether `listing` is `alloc`'s policy in a table of an earlier release.
+    fn belongs(listing: &str, alloc: &NetAlloc) -> bool {
+        parse_managed_ingress(IngressHome::OwnTable, listing, alloc).is_some()
     }
 
     #[test]
@@ -7209,107 +7418,32 @@ esac
   ether type ip accept comment "{}"
  }}
 }}"#,
-            ingress_comment(&recovered),
-            ingress_comment(&recovered),
+            ingress_comment(IngressHome::OwnTable, &recovered),
+            ingress_comment(IngressHome::OwnTable, &recovered),
         );
         let collision = owned.replace(&recovered.vm_id.to_string(), &colliding_vm.to_string());
         let operator_rule = owned.replace(
             &format!(
                 "  ether type ip accept comment \"{}\"",
-                ingress_comment(&recovered)
+                ingress_comment(IngressHome::OwnTable, &recovered)
             ),
             "  counter accept",
         );
         let deceptive_type_filter_rule = owned.replace(
             &format!(
                 "  ether type ip accept comment \"{}\"",
-                ingress_comment(&recovered)
+                ingress_comment(IngressHome::OwnTable, &recovered)
             ),
             &format!(
                 "  meta l4proto type filter drop\n  ether type ip accept comment \"{}\"",
-                ingress_comment(&recovered)
+                ingress_comment(IngressHome::OwnTable, &recovered)
             ),
         );
 
-        assert!(ingress_table_belongs_to_alloc(&owned, &recovered));
-        assert!(!ingress_table_belongs_to_alloc(&collision, &recovered));
-        assert!(!ingress_table_belongs_to_alloc(&operator_rule, &recovered));
-        assert!(!ingress_table_belongs_to_alloc(
-            &deceptive_type_filter_rule,
-            &recovered
-        ));
-    }
-
-    #[test]
-    fn ingress_table_cleanup_preserves_a_slot_collision() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let recovered_vm = Uuid::new_v4();
-        let colliding_vm = Uuid::new_v4();
-        let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!(
-                "net-ingress-collision-test-{}-{sequence}",
-                std::process::id()
-            ));
-        let bin = root.join("bin");
-        let log = root.join("commands.log");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&bin).unwrap();
-        let command = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_COMMAND_LOG"
-case "${0##*/}:$*" in
-  "nft:list tables netdev") echo "table netdev taritd_ingress_7" ;;
-  "nft:-a list table netdev taritd_ingress_7") cat <<EOF
-table netdev taritd_ingress_7 {
- chain ingress {
-  type filter hook ingress device "insta7" priority filter; policy drop;
-  ether type arp accept comment "taritd-ingress slot=7 vm=$TARIT_TEST_COLLIDING_VM tap=insta7"
-  ether type ip accept comment "taritd-ingress slot=7 vm=$TARIT_TEST_COLLIDING_VM tap=insta7"
- }
-}
-EOF
-    ;;
-esac
-"#;
-        let path = bin.join("nft");
-        std::fs::write(&path, command).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&path, permissions).unwrap();
-        }
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        std::env::set_var("TARIT_TEST_COLLIDING_VM", colliding_vm.to_string());
-        let result = delete_ingress_table_for_alloc(&NetAlloc::for_slot(recovered_vm, 7).unwrap());
-        if let Some(ref path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        std::env::remove_var("TARIT_TEST_COMMAND_LOG");
-        std::env::remove_var("TARIT_TEST_COLLIDING_VM");
-
-        assert!(result.is_err());
-        let commands = std::fs::read_to_string(&log).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-        assert!(
-            !commands.contains("nft delete table netdev taritd_ingress_7"),
-            "{commands}"
-        );
+        assert!(belongs(&owned, &recovered));
+        assert!(!belongs(&collision, &recovered));
+        assert!(!belongs(&operator_rule, &recovered));
+        assert!(!belongs(&deceptive_type_filter_rule, &recovered));
     }
 
     #[test]
@@ -7824,415 +7958,6 @@ esac
     }
 
     #[test]
-    fn recovered_live_allocation_restores_narrow_egress_policy_before_available() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let vm_id = Uuid::new_v4();
-        let old_vm_id = Uuid::new_v4();
-        let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!(
-                "net-recovery-test-{}-{sequence}",
-                std::process::id()
-            ));
-        let bin = root.join("bin");
-        let log = root.join("commands.log");
-        let fake_state = root.join("fake-state");
-        let state_path = root.join("state.json");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(
-            &state_path,
-            format!(
-                r#"{{"version":2,"allocations":[{{"slot":7,"vm_id":"{vm_id}","tap":"insta7","egress":{{"allowlist":["198.51.100.10:443"],"allow_existing":true}}}}]}}"#
-            ),
-        )
-        .unwrap();
-
-        let command = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_COMMAND_LOG"
-case "${0##*/}:$*" in
-  "ip:route get 8.8.8.8") echo "8.8.8.8 via 192.0.2.1 dev eth0 src 192.0.2.2" ;;
-  "ip:-o link show") echo "7: insta7: <BROADCAST,UP> mtu 1500" ;;
-  "ip:-j link show") echo '[]' ;;
-  "nft:-j list chain ip taritd_nat post") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"post","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}]}' ;;
-  "nft:-j list chain ip taritd_nat vm_egress") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_egress","type":"filter","hook":"forward","prio":0,"policy":"accept"}}]}' ;;
-  "nft:-j list chain ip taritd_nat vm_input") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_input","type":"filter","hook":"input","prio":0,"policy":"accept"}}]}' ;;
-  "sysctl:-qn net.ipv6.conf.insta7.forwarding"|"sysctl:-qn net.ipv6.conf.insta7.accept_ra"|"sysctl:-qn net.ipv6.conf.insta7.autoconf"|"sysctl:-qn net.ipv6.conf.insta7.accept_redirects") echo 0 ;;
-  "sysctl:-qn net.ipv6.conf.insta7.disable_ipv6"|"sysctl:-qn net.ipv4.conf.insta7.rp_filter") echo 1 ;;
-  "tc:qdisc show dev insta7") echo "qdisc noqueue 0: root refcnt 2" ;;
-  "nft:-f -")
-    script=$(cat)
-    case "$script" in
-      *"insert rule ip taritd_nat vm_egress iifname \"insta7\" drop comment \"taritd-recovery-quarantine slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\""*)
-        printf '%s\n' "$script" > "$TARIT_TEST_FAKE_STATE.quarantine-install"
-        printf '%s\n' "$script" | grep -F "insert rule ip taritd_nat vm_input iifname \"insta7\" drop comment \"taritd-recovery-quarantine slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"" >/dev/null ||
-          exit 1
-        touch "$TARIT_TEST_FAKE_STATE.quarantine"
-        ;;
-      *"delete rule ip taritd_nat vm_egress handle "*)
-        printf '%s\n' "$script" > "$TARIT_TEST_FAKE_STATE.quarantine-release"
-        printf '%s\n' "$script" | grep -F "delete rule ip taritd_nat vm_input handle " >/dev/null ||
-          exit 1
-        rm -f "$TARIT_TEST_FAKE_STATE.quarantine"
-        ;;
-      "add table netdev taritd_ingress_7"*)
-        printf '%s\n' "$script" | sed 's/^/nft /' >> "$TARIT_TEST_COMMAND_LOG"
-        touch "$TARIT_TEST_FAKE_STATE.policy"
-        ;;
-      *) echo "unexpected nft recovery transaction: $script" >&2; exit 1 ;;
-    esac
-    ;;
-  "nft:list tables netdev")
-    if [ -e "$TARIT_TEST_FAKE_STATE.policy" ] || [ ! -e "$TARIT_TEST_FAKE_STATE.initial-ingress-removed" ]; then
-      echo "table netdev taritd_ingress_7"
-    fi
-    ;;
-  "nft:-a list table netdev taritd_ingress_7")
-    # Before recovery the table has the pre-deny-list shape of an earlier
-    # release; recovery must still reclaim it and install the current one.
-    if [ -e "$TARIT_TEST_FAKE_STATE.initial-ingress-removed" ]; then
-      echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ip saddr != 172.16.0.30 counter packets 0 bytes 0 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ip daddr 172.16.0.29 accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ip daddr 168.63.129.16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ip daddr 169.254.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ip daddr 172.16.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; } }"
-    else
-      echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; } }"
-    fi
-    ;;
-  "nft:-a list chain ip taritd_nat post")
-    if [ ! -e "$TARIT_TEST_FAKE_STATE.initial-post-removed" ]; then
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname \"eth0\" masquerade comment \"taritd slot=7 vm=$TARIT_TEST_OLD_VM_ID tap=insta7\" # handle 1"
-    elif [ -e "$TARIT_TEST_FAKE_STATE.policy" ]; then
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname \"eth0\" masquerade comment \"taritd slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 11"
-    fi
-    ;;
-  "nft:-a list chain ip taritd_nat vm_egress")
-    [ ! -e "$TARIT_TEST_FAKE_STATE.quarantine" ] || echo "iifname \"insta7\" drop comment \"taritd-recovery-quarantine slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 20"
-    if [ ! -e "$TARIT_TEST_FAKE_STATE.initial-forward-removed" ]; then
-      echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_OLD_VM_ID tap=insta7\" # handle 2"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_OLD_VM_ID tap=insta7\" # handle 3"
-    elif [ -e "$TARIT_TEST_FAKE_STATE.policy" ]; then
-      echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 12"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 13"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 18"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 26"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 14"
-      echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 19"
-      echo "oifname \"insta7\" ct state invalid drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 27"
-      echo "oifname \"insta7\" ct state untracked drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 28"
-      echo "oifname \"insta7\" ct direction original drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 29"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 15"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 198.51.100.10 tcp dport 443 accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 16"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 17"
-    fi
-    ;;
-  "nft:-a list chain ip taritd_nat vm_input")
-    [ ! -e "$TARIT_TEST_FAKE_STATE.quarantine" ] || echo "iifname \"insta7\" drop comment \"taritd-recovery-quarantine slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 21"
-    if [ ! -e "$TARIT_TEST_FAKE_STATE.initial-input-removed" ]; then
-      echo "iifname \"insta7\" drop comment \"taritd-input slot=7 vm=$TARIT_TEST_OLD_VM_ID tap=insta7\" # handle 4"
-    elif [ -e "$TARIT_TEST_FAKE_STATE.policy" ]; then
-      echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 15"
-      echo "iifname \"insta7\" ct state established,related accept comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 16"
-      echo "iifname \"insta7\" drop comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 17"
-    fi
-    ;;
-  "nft:delete table netdev taritd_ingress_7") touch "$TARIT_TEST_FAKE_STATE.initial-ingress-removed" ;;
-  "nft:delete rule ip taritd_nat post handle 1") touch "$TARIT_TEST_FAKE_STATE.initial-post-removed" ;;
-  "nft:delete rule ip taritd_nat vm_egress handle 2"|"nft:delete rule ip taritd_nat vm_egress handle 3") touch "$TARIT_TEST_FAKE_STATE.initial-forward-removed" ;;
-  "nft:delete rule ip taritd_nat vm_input handle 4") touch "$TARIT_TEST_FAKE_STATE.initial-input-removed" ;;
-  "nft:delete rule ip taritd_nat vm_input handle 17") rm -f "$TARIT_TEST_FAKE_STATE.policy" ;;
-esac
-"#;
-        for name in ["conntrack", "ip", "nft", "sysctl", "tc"] {
-            let path = bin.join(name);
-            std::fs::write(&path, command).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-                permissions.set_mode(0o755);
-                std::fs::set_permissions(&path, permissions).unwrap();
-            }
-        }
-
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        std::env::set_var("TARIT_TEST_FAKE_STATE", &fake_state);
-        std::env::set_var("TARIT_TEST_OLD_VM_ID", old_vm_id.to_string());
-        std::env::set_var("TARIT_TEST_VM_ID", vm_id.to_string());
-        let result = NetProvisioner::new(state_path.clone(), [vm_id], VmNetQuotaConfig::default())
-            .and_then(|_| NetProvisioner::new(state_path, [vm_id], VmNetQuotaConfig::default()));
-        if let Some(path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        std::env::remove_var("TARIT_TEST_COMMAND_LOG");
-        std::env::remove_var("TARIT_TEST_FAKE_STATE");
-        std::env::remove_var("TARIT_TEST_OLD_VM_ID");
-        std::env::remove_var("TARIT_TEST_VM_ID");
-
-        result.unwrap();
-        let commands = std::fs::read_to_string(&log).unwrap();
-        let quarantine_install =
-            std::fs::read_to_string(fake_state.with_extension("quarantine-install")).unwrap();
-        let quarantine_release =
-            std::fs::read_to_string(fake_state.with_extension("quarantine-release")).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-
-        assert!(quarantine_install.contains("insert rule ip taritd_nat vm_egress"));
-        assert!(quarantine_install.contains("insert rule ip taritd_nat vm_input"));
-        assert!(quarantine_install.contains(&recovery_quarantine_comment(
-            &NetAlloc::for_slot(vm_id, 7).unwrap()
-        )));
-        assert!(quarantine_release.contains("delete rule ip taritd_nat vm_egress handle"));
-        assert!(quarantine_release.contains("delete rule ip taritd_nat vm_input handle"));
-        assert!(!commands.contains("ip tuntap add dev insta7 mode tap"));
-        assert!(
-            commands.find("nft -f -").unwrap() < commands.find("ip link set insta7 down").unwrap()
-        );
-        assert!(
-            commands
-                .find("nft delete rule ip taritd_nat post handle 1")
-                .unwrap()
-                < commands.find("ip link set insta7 up").unwrap()
-        );
-        let link_ups = commands
-            .match_indices("ip link set insta7 up")
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        assert_eq!(link_ups.len(), 2, "{commands}");
-        assert_eq!(
-            commands
-                .matches("nft delete table netdev taritd_ingress_7")
-                .count(),
-            1
-        );
-        assert!(
-            commands
-                .find("nft delete table netdev taritd_ingress_7")
-                .unwrap()
-                < link_ups[0],
-            "{commands}"
-        );
-        for expected in [
-            "nft delete rule ip taritd_nat post handle 1",
-            "nft delete rule ip taritd_nat vm_egress handle 2",
-            "nft delete rule ip taritd_nat vm_egress handle 3",
-            "nft delete rule ip taritd_nat vm_input handle 4",
-        ] {
-            assert_eq!(
-                commands.lines().filter(|line| *line == expected).count(),
-                1,
-                "{commands}"
-            );
-            assert!(commands.find(expected).unwrap() < link_ups[0], "{commands}");
-        }
-        for expected in [
-            "nft delete rule ip taritd_nat post handle 11",
-            "nft delete rule ip taritd_nat vm_egress handle 12",
-            "nft delete rule ip taritd_nat vm_egress handle 13",
-            "nft delete rule ip taritd_nat vm_egress handle 14",
-            "nft delete rule ip taritd_nat vm_egress handle 18",
-            "nft delete rule ip taritd_nat vm_input handle 15",
-            "nft delete rule ip taritd_nat vm_input handle 16",
-            "nft delete rule ip taritd_nat vm_input handle 17",
-        ] {
-            assert_eq!(
-                commands.lines().filter(|line| *line == expected).count(),
-                1,
-                "{commands}"
-            );
-            assert!(commands.find(expected).unwrap() < link_ups[1], "{commands}");
-        }
-        for expected in [
-            "sysctl -qw net.ipv6.conf.insta7.disable_ipv6=1",
-            "nft add table netdev taritd_ingress_7",
-            "nft add chain netdev taritd_ingress_7 ingress",
-            "nft add rule netdev taritd_ingress_7 ingress ether type arp accept",
-            "nft add rule netdev taritd_ingress_7 ingress ip daddr 172.16.0.29 accept",
-            "nft add rule netdev taritd_ingress_7 ingress ip daddr 168.63.129.16 drop",
-            "nft add rule netdev taritd_ingress_7 ingress ip daddr 169.254.0.0/16 drop",
-            "nft add rule netdev taritd_ingress_7 ingress ip daddr 172.16.0.0/16 drop",
-            "nft add rule netdev taritd_ingress_7 ingress ether type ip accept",
-            "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr != 172.16.0.30 counter drop",
-            "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop",
-            "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop",
-            "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop",
-            "nft add rule ip taritd_nat vm_egress oifname \"insta7\" ct state new drop",
-            "nft add rule ip taritd_nat vm_egress oifname \"insta7\" ct state invalid drop",
-            "nft add rule ip taritd_nat vm_egress oifname \"insta7\" ct state untracked drop",
-            "nft add rule ip taritd_nat vm_egress oifname \"insta7\" ct direction original drop",
-            "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop",
-            "nft add rule netdev taritd_ingress_7 ingress ip saddr != 172.16.0.30 counter drop",
-            "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept",
-            "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 198.51.100.10 tcp dport 443 accept",
-            "nft add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr 172.16.0.30 drop",
-            "nft add rule ip taritd_nat vm_input iifname \"insta7\" ip saddr != 172.16.0.30 counter drop",
-            "nft add rule ip taritd_nat vm_input iifname \"insta7\" ct state established,related accept",
-            "nft add rule ip taritd_nat vm_input iifname \"insta7\" drop",
-            "nft add rule ip taritd_nat post iifname \"insta7\" ip saddr 172.16.0.30 oifname \"eth0\" masquerade",
-        ] {
-            let additions = commands
-                .match_indices(expected)
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
-            assert_eq!(additions.len(), 2, "recovery omitted {expected:?}:\n{commands}");
-            assert!(
-                additions.iter().zip(&link_ups).all(|(add, up)| add < up),
-                "recovery delayed required guard {expected:?}:\n{commands}"
-            );
-        }
-    }
-
-    #[test]
-    fn recovery_sweep_failure_keeps_recovered_tap_contained_before_activation() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let vm_id = Uuid::new_v4();
-        let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!(
-                "net-recovery-sweep-failure-test-{}-{sequence}",
-                std::process::id()
-            ));
-        let bin = root.join("bin");
-        let log = root.join("commands.log");
-        let fake_state = root.join("fake-state");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&bin).unwrap();
-
-        let command = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_COMMAND_LOG"
-case "${0##*/}:$*" in
-  "ip:-o link show") echo "7: insta7: <BROADCAST,UP> mtu 1500" ;;
-  "nft:list tables netdev")
-    calls=$(cat "$TARIT_TEST_FAKE_STATE.table-calls" 2>/dev/null || echo 0)
-    calls=$((calls + 1))
-    echo "$calls" > "$TARIT_TEST_FAKE_STATE.table-calls"
-    [ "$calls" -eq 1 ] || { echo "simulated orphan sweep failure" >&2; exit 1; }
-    echo "table netdev taritd_ingress_7"
-    ;;
-  "nft:-a list table netdev taritd_ingress_7") cat <<EOF
-table netdev taritd_ingress_7 {
- chain ingress {
-  type filter hook ingress device "insta7" priority filter; policy drop;
-  ether type arp accept comment "taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7"
-  ether type ip accept comment "taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7"
- }
-}
-EOF
-    ;;
-  "sysctl:-qn net.ipv6.conf.insta7.forwarding"|"sysctl:-qn net.ipv6.conf.insta7.accept_ra"|"sysctl:-qn net.ipv6.conf.insta7.autoconf"|"sysctl:-qn net.ipv6.conf.insta7.accept_redirects") echo 0 ;;
-  "sysctl:-qn net.ipv6.conf.insta7.disable_ipv6"|"sysctl:-qn net.ipv4.conf.insta7.rp_filter") echo 1 ;;
-  "tc:qdisc show dev insta7"|"tc:qdisc show dev insta8") echo "qdisc noqueue 0: root refcnt 2" ;;
-  "nft:-a list chain ip taritd_nat "*)
-    calls=$(cat "$TARIT_TEST_FAKE_STATE.chain-calls" 2>/dev/null || echo 0)
-    calls=$((calls + 1))
-    echo "$calls" > "$TARIT_TEST_FAKE_STATE.chain-calls"
-    [ "$calls" -lt 8 ] || { echo "simulated orphan sweep failure" >&2; exit 1; }
-    case "$*" in
-      "-a list chain ip taritd_nat post") echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname \"eth0\" masquerade comment \"taritd slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 1" ;;
-      "-a list chain ip taritd_nat vm_egress") cat <<EOF
-iifname "insta7" drop comment "taritd-recovery-quarantine slot=7 vm=$TARIT_TEST_VM_ID tap=insta7" # handle 20
-iifname "insta7" ip saddr != 172.16.0.30 counter drop comment "taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7" # handle 2
-iifname "insta7" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment "taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7" # handle 3
-iifname "insta7" ip saddr 172.16.0.30 oifname != "eth0" drop comment "taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7" # handle 4
-iifname "insta7" ip saddr 172.16.0.30 drop comment "taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7" # handle 5
-EOF
-        ;;
-      "-a list chain ip taritd_nat vm_input") cat <<EOF
-iifname "insta7" drop comment "taritd-recovery-quarantine slot=7 vm=$TARIT_TEST_VM_ID tap=insta7" # handle 21
-iifname "insta7" ip saddr != 172.16.0.30 counter drop comment "taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7" # handle 6
-iifname "insta7" ct state established,related accept comment "taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7" # handle 7
-iifname "insta7" drop comment "taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7" # handle 8
-EOF
-        ;;
-    esac
-    ;;
-  "nft:-f -") cat >/dev/null ;;
-esac
-"#;
-        for name in ["conntrack", "ip", "nft", "sysctl", "tc"] {
-            let path = bin.join(name);
-            std::fs::write(&path, command).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-                permissions.set_mode(0o755);
-                std::fs::set_permissions(&path, permissions).unwrap();
-            }
-        }
-
-        let mut allocator = SlotAllocator::empty();
-        let _alloc = allocator.allocate(vm_id).unwrap();
-        allocator.by_slot.remove(&0);
-        allocator.by_slot.insert(7, vm_id);
-        allocator.by_vm.insert(vm_id, 7);
-        let recovered = NetAlloc::for_slot(vm_id, 7).unwrap();
-        let provisioner = NetProvisioner {
-            inner: Mutex::new(allocator),
-            network_transactions: NetworkTransactionLock::default(),
-            state_path: root.join("state.json"),
-            uplink: "eth0".into(),
-            quota: VmNetQuotaConfig::default(),
-            denied_destinations: denied_egress_destinations(&[]),
-            recovered_tap_owners: HashMap::new(),
-            fail_closed: AtomicBool::new(false),
-            retry_cursor: AtomicU32::new(0),
-            exits: Mutex::new(HashMap::new()),
-        };
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        std::env::set_var("TARIT_TEST_FAKE_STATE", &fake_state);
-        std::env::set_var("TARIT_TEST_VM_ID", vm_id.to_string());
-        let result = provisioner.reconcile_recovered_allocations(
-            std::slice::from_ref(&recovered),
-            std::slice::from_ref(&recovered),
-        );
-        if let Some(path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        for variable in [
-            "TARIT_TEST_COMMAND_LOG",
-            "TARIT_TEST_FAKE_STATE",
-            "TARIT_TEST_VM_ID",
-        ] {
-            std::env::remove_var(variable);
-        }
-
-        let error = result.expect_err("an orphan sweep failure must fail recovery");
-        let commands = std::fs::read_to_string(&log).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-        assert!(
-            error.to_string().contains("simulated orphan sweep failure"),
-            "{error}"
-        );
-        assert!(!commands.contains("ip link set insta7 up"), "{commands}");
-    }
-
-    #[test]
     fn recovered_allocation_keeps_quarantine_when_link_down_fails() {
         let _environment_guard = RECOVERY_TEST_LOCK
             .lock()
@@ -8419,303 +8144,6 @@ esac
     }
 
     #[test]
-    fn later_recovery_failure_keeps_every_recovered_tap_quarantined_and_down() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let first_vm_id = Uuid::new_v4();
-        let second_vm_id = Uuid::new_v4();
-        let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!(
-                "net-recovery-transaction-failure-test-{}-{sequence}",
-                std::process::id()
-            ));
-        let bin = root.join("bin");
-        let log = root.join("commands.log");
-        let fake_state = root.join("fake-state");
-        let quarantine = root.join("quarantine.nft");
-        let state_path = root.join("state.json");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(
-            &state_path,
-            format!(
-                r#"{{"version":2,"allocations":[{{"slot":7,"vm_id":"{first_vm_id}","tap":"insta7","egress":{{"allowlist":[],"allow_existing":false}}}},{{"slot":8,"vm_id":"{second_vm_id}","tap":"insta8","egress":{{"allowlist":[],"allow_existing":false}}}}]}}"#,
-            ),
-        )
-        .unwrap();
-
-        let command = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_COMMAND_LOG"
-case "${0##*/}:$*" in
-  "ip:route get 8.8.8.8") echo "8.8.8.8 via 192.0.2.1 dev eth0 src 192.0.2.2" ;;
-  "ip:link set insta7 down") touch "$TARIT_TEST_FAKE_STATE.insta7.down"; rm -f "$TARIT_TEST_FAKE_STATE.insta7.up" ;;
-  "ip:link set insta7 up") touch "$TARIT_TEST_FAKE_STATE.insta7.up"; rm -f "$TARIT_TEST_FAKE_STATE.insta7.down" ;;
-  "ip:link set insta8 down") touch "$TARIT_TEST_FAKE_STATE.insta8.down"; rm -f "$TARIT_TEST_FAKE_STATE.insta8.up" ;;
-  "ip:link set insta8 up") touch "$TARIT_TEST_FAKE_STATE.insta8.up"; rm -f "$TARIT_TEST_FAKE_STATE.insta8.down" ;;
-  "ip:-j link show") echo '[]' ;;
-  "nft:-j list chain ip taritd_nat post") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"post","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}]}' ;;
-  "nft:-j list chain ip taritd_nat vm_egress") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_egress","type":"filter","hook":"forward","prio":0,"policy":"accept"}}]}' ;;
-  "nft:-j list chain ip taritd_nat vm_input") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_input","type":"filter","hook":"input","prio":0,"policy":"accept"}}]}' ;;
-  "sysctl:-qn net.ipv6.conf.insta7.forwarding"|"sysctl:-qn net.ipv6.conf.insta7.accept_ra"|"sysctl:-qn net.ipv6.conf.insta7.autoconf"|"sysctl:-qn net.ipv6.conf.insta7.accept_redirects") echo 0 ;;
-  "sysctl:-qn net.ipv6.conf.insta7.disable_ipv6"|"sysctl:-qn net.ipv4.conf.insta7.rp_filter") echo 1 ;;
-  "tc:qdisc show dev insta7"|"tc:qdisc show dev insta8") echo "qdisc noqueue 0: root refcnt 2" ;;
-  "nft:-f -")
-    script=$(cat)
-    case "$script" in
-      "add table netdev taritd_ingress_"[78]*)
-        printf '%s\n' "$script" | sed 's/^/nft /' >> "$TARIT_TEST_COMMAND_LOG"
-        touch "$TARIT_TEST_FAKE_STATE.policy$(printf '%s\n' "$script" | sed -n '1s/^add table netdev taritd_ingress_//p')"
-        ;;
-      *) printf '%s\n' "$script" > "$TARIT_TEST_QUARANTINE" ;;
-    esac
-    ;;
-  "nft:list tables netdev")
-    [ ! -e "$TARIT_TEST_FAKE_STATE.policy7" ] || echo "table netdev taritd_ingress_7"
-    [ ! -e "$TARIT_TEST_FAKE_STATE.policy8" ] || echo "table netdev taritd_ingress_8"
-    ;;
-  "nft:add rule ip taritd_nat vm_egress iifname \"insta8\" ip saddr !="*) touch "$TARIT_TEST_FAKE_STATE.partial8"; exit 1 ;;
-  "nft:-a list table netdev taritd_ingress_7") [ ! -e "$TARIT_TEST_FAKE_STATE.policy7" ] || {
-    echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip saddr != 172.16.0.30 counter packets 0 bytes 0 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 172.16.0.29 accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 168.63.129.16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 169.254.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ip daddr 172.16.0.0/16 drop comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\"; } }"
-  } ;;
-  "nft:-a list table netdev taritd_ingress_8") [ ! -e "$TARIT_TEST_FAKE_STATE.policy8" ] || {
-    echo "table netdev taritd_ingress_8 { chain ingress { type filter hook ingress device \"insta8\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=8 vm=$TARIT_TEST_VM_8 tap=insta8\"; ether type ip accept comment \"taritd-ingress slot=8 vm=$TARIT_TEST_VM_8 tap=insta8\"; } }"
-  } ;;
-  "nft:-a list chain ip taritd_nat post")
-    [ ! -e "$TARIT_TEST_FAKE_STATE.policy7" ] || echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname \"eth0\" masquerade comment \"taritd slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 11"
-    ;;
-  "nft:-a list chain ip taritd_nat vm_egress")
-    echo "iifname \"insta7\" drop comment \"taritd-recovery-quarantine slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 20"
-    echo "iifname \"insta8\" drop comment \"taritd-recovery-quarantine slot=8 vm=$TARIT_TEST_VM_8 tap=insta8\" # handle 21"
-    [ ! -e "$TARIT_TEST_FAKE_STATE.policy7" ] || {
-      echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 12"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 15"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 24"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 26"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 16"
-      echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 25"
-      echo "oifname \"insta7\" ct state invalid drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 27"
-      echo "oifname \"insta7\" ct state untracked drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 28"
-      echo "oifname \"insta7\" ct direction original drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 29"
-      echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 19"
-    }
-    [ ! -e "$TARIT_TEST_FAKE_STATE.partial8" ] || echo "iifname \"insta8\" ip saddr != 172.16.0.34 counter drop comment \"taritd-guard slot=8 vm=$TARIT_TEST_VM_8 tap=insta8\" # handle 13"
-    ;;
-  "nft:-a list chain ip taritd_nat vm_input")
-    echo "iifname \"insta7\" drop comment \"taritd-recovery-quarantine slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 22"
-    echo "iifname \"insta8\" drop comment \"taritd-recovery-quarantine slot=8 vm=$TARIT_TEST_VM_8 tap=insta8\" # handle 23"
-    [ ! -e "$TARIT_TEST_FAKE_STATE.policy7" ] || {
-      echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 14"
-      echo "iifname \"insta7\" ct state established,related accept comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 17"
-      echo "iifname \"insta7\" drop comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_7 tap=insta7\" # handle 18"
-    }
-    ;;
-  "nft:delete rule ip taritd_nat post handle 11") touch "$TARIT_TEST_FAKE_STATE.policy7-nat-cleaned" ;;
-  "nft:delete rule ip taritd_nat vm_egress handle 12") touch "$TARIT_TEST_FAKE_STATE.policy7-guard-cleaned" ;;
-  "nft:delete rule ip taritd_nat vm_egress handle 15"|"nft:delete rule ip taritd_nat vm_egress handle 16"|"nft:delete rule ip taritd_nat vm_egress handle 24"|"nft:delete rule ip taritd_nat vm_egress handle 26") touch "$TARIT_TEST_FAKE_STATE.policy7-guard-cleaned" ;;
-  "nft:delete rule ip taritd_nat vm_egress handle 19") touch "$TARIT_TEST_FAKE_STATE.policy7-egress-cleaned" ;;
-  "nft:delete rule ip taritd_nat vm_egress handle 13") touch "$TARIT_TEST_FAKE_STATE.policy8-guard-cleaned" ;;
-  "nft:delete rule ip taritd_nat vm_input handle 14") touch "$TARIT_TEST_FAKE_STATE.policy7-input-cleaned" ;;
-  "nft:delete rule ip taritd_nat vm_input handle 17"|"nft:delete rule ip taritd_nat vm_input handle 18") touch "$TARIT_TEST_FAKE_STATE.policy7-input-cleaned" ;;
-  "nft:delete rule ip taritd_nat vm_egress handle 20"|"nft:delete rule ip taritd_nat vm_egress handle 21"|"nft:delete rule ip taritd_nat vm_input handle 22"|"nft:delete rule ip taritd_nat vm_input handle 23") touch "$TARIT_TEST_FAKE_STATE.quarantine-removed" ;;
-  "nft:delete table netdev taritd_ingress_7") touch "$TARIT_TEST_FAKE_STATE.policy7-ingress-cleaned" ;;
-  "nft:delete table netdev taritd_ingress_8") touch "$TARIT_TEST_FAKE_STATE.policy8-ingress-cleaned" ;;
-esac
-"#;
-        for name in ["conntrack", "ip", "nft", "sysctl", "tc"] {
-            let path = bin.join(name);
-            std::fs::write(&path, command).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-                permissions.set_mode(0o755);
-                std::fs::set_permissions(&path, permissions).unwrap();
-            }
-        }
-
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        std::env::set_var("TARIT_TEST_FAKE_STATE", &fake_state);
-        std::env::set_var("TARIT_TEST_QUARANTINE", &quarantine);
-        std::env::set_var("TARIT_TEST_VM_7", first_vm_id.to_string());
-        std::env::set_var("TARIT_TEST_VM_8", second_vm_id.to_string());
-        let result = NetProvisioner::new(
-            state_path,
-            [first_vm_id, second_vm_id],
-            VmNetQuotaConfig::default(),
-        );
-        if let Some(path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        for variable in [
-            "TARIT_TEST_COMMAND_LOG",
-            "TARIT_TEST_FAKE_STATE",
-            "TARIT_TEST_QUARANTINE",
-            "TARIT_TEST_VM_7",
-            "TARIT_TEST_VM_8",
-        ] {
-            std::env::remove_var(variable);
-        }
-
-        assert!(result.is_err());
-        let commands = std::fs::read_to_string(&log).unwrap();
-        let quarantine_script = std::fs::read_to_string(&quarantine).unwrap();
-        let first_cleanup = commands
-            .find("nft delete rule ip taritd_nat post handle 11")
-            .unwrap();
-        for tap in ["insta7", "insta8"] {
-            assert!(
-                commands
-                    .rfind(&format!("ip link set {tap} down"))
-                    .is_some_and(|index| index < first_cleanup),
-                "cleanup began before the late containment of {tap}:\n{commands}"
-            );
-        }
-        for expected in [
-            "taritd-recovery-quarantine slot=7",
-            "taritd-recovery-quarantine slot=8",
-        ] {
-            assert!(quarantine_script.contains(expected), "{quarantine_script}");
-        }
-        for path in [
-            fake_state.with_extension("insta7.down"),
-            fake_state.with_extension("insta8.down"),
-            fake_state.with_extension("policy7-nat-cleaned"),
-            fake_state.with_extension("policy7-guard-cleaned"),
-            fake_state.with_extension("policy7-egress-cleaned"),
-            fake_state.with_extension("policy7-input-cleaned"),
-            fake_state.with_extension("policy7-ingress-cleaned"),
-            fake_state.with_extension("policy8-guard-cleaned"),
-            fake_state.with_extension("policy8-ingress-cleaned"),
-        ] {
-            assert!(
-                path.exists(),
-                "missing stateful cleanup marker {}",
-                path.display()
-            );
-        }
-        assert!(
-            !fake_state.with_extension("quarantine-removed").exists(),
-            "failure removed the retained quarantine:\n{commands}"
-        );
-        std::fs::remove_dir_all(&root).unwrap();
-        assert!(!commands.contains("ip link set insta7 up"), "{commands}");
-        assert!(!commands.contains("ip link set insta8 up"), "{commands}");
-    }
-
-    #[test]
-    fn recovered_allocation_cleans_partial_policy_and_stays_down() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let vm_id = Uuid::new_v4();
-        let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!(
-                "net-recovery-partial-failure-test-{}-{sequence}",
-                std::process::id()
-            ));
-        let bin = root.join("bin");
-        let log = root.join("commands.log");
-        let fake_state = root.join("fake-state");
-        let state_path = root.join("state.json");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(
-            &state_path,
-            format!(
-                r#"{{"version":2,"allocations":[{{"slot":7,"vm_id":"{vm_id}","tap":"insta7","egress":{{"allowlist":[],"allow_existing":false}}}}]}}"#
-            ),
-        )
-        .unwrap();
-
-        let command = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_COMMAND_LOG"
-case "${0##*/}:$*" in
-  "ip:route get 8.8.8.8") echo "8.8.8.8 via 192.0.2.1 dev eth0 src 192.0.2.2" ;;
-  "ip:-j link show") echo '[]' ;;
-  "nft:-j list chain ip taritd_nat post") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"post","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}]}' ;;
-  "nft:-j list chain ip taritd_nat vm_egress") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_egress","type":"filter","hook":"forward","prio":0,"policy":"accept"}}]}' ;;
-  "nft:-j list chain ip taritd_nat vm_input") echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_input","type":"filter","hook":"input","prio":0,"policy":"accept"}}]}' ;;
-  "nft:-f -")
-    script=$(cat)
-    case "$script" in
-      "add table netdev taritd_ingress_7"*)
-        printf '%s\n' "$script" | sed 's/^/nft /' >> "$TARIT_TEST_COMMAND_LOG"
-        touch "$TARIT_TEST_FAKE_STATE.ingress"
-        ;;
-    esac
-    ;;
-  "nft:add rule ip taritd_nat vm_egress iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"") touch "$TARIT_TEST_FAKE_STATE.partial"; exit 1 ;;
-  "nft:-a list chain ip taritd_nat vm_egress") [ ! -e "$TARIT_TEST_FAKE_STATE.partial" ] || echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 10" ;;
-  "nft:list tables netdev") [ ! -e "$TARIT_TEST_FAKE_STATE.ingress" ] || echo "table netdev taritd_ingress_7" ;;
-  "nft:-a list table netdev taritd_ingress_7") [ ! -e "$TARIT_TEST_FAKE_STATE.ingress" ] || echo "table netdev taritd_ingress_7 { chain ingress { type filter hook ingress device \"insta7\" priority filter; policy drop; ether type arp accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; ether type ip accept comment \"taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\"; } }" ;;
-  "nft:delete rule ip taritd_nat vm_egress handle 10") touch "$TARIT_TEST_FAKE_STATE.guard-cleaned" ;;
-  "nft:delete table netdev taritd_ingress_7") touch "$TARIT_TEST_FAKE_STATE.ingress-cleaned" ;;
-esac
-"#;
-        for name in ["conntrack", "ip", "nft", "sysctl"] {
-            let path = bin.join(name);
-            std::fs::write(&path, command).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-                permissions.set_mode(0o755);
-                std::fs::set_permissions(&path, permissions).unwrap();
-            }
-        }
-
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        std::env::set_var("TARIT_TEST_FAKE_STATE", &fake_state);
-        std::env::set_var("TARIT_TEST_VM_ID", vm_id.to_string());
-        let result = NetProvisioner::new(state_path, [vm_id], VmNetQuotaConfig::default());
-        if let Some(path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        std::env::remove_var("TARIT_TEST_COMMAND_LOG");
-        std::env::remove_var("TARIT_TEST_FAKE_STATE");
-        std::env::remove_var("TARIT_TEST_VM_ID");
-
-        assert!(result.is_err());
-        let commands = std::fs::read_to_string(&log).unwrap();
-        assert!(fake_state.with_extension("guard-cleaned").exists());
-        assert!(fake_state.with_extension("ingress-cleaned").exists());
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(
-            commands.matches("ip link set insta7 down").count(),
-            2,
-            "{commands}"
-        );
-        assert!(!commands.contains("ip link set insta7 up"), "{commands}");
-    }
-
-    #[test]
     fn stale_sweep_selects_only_old_orphan_taritd_taps() {
         let taps = vec![
             TapCandidate {
@@ -8829,9 +8257,9 @@ esac
         let alloc = NetAlloc::for_idx(0);
         let listing = format!(
             "table netdev taritd_ingress_0 {{ # handle 3\n\tchain ingress {{ # handle 1\n\t\ttype filter hook ingress device \"insta0\" priority filter; policy drop;\n\t\tether type arp accept comment \"{c}\" # handle 2\n\t\tether type ip accept comment \"{c}\" # handle 3\n\t}}\n}}\n",
-            c = ingress_comment(&alloc)
+            c = ingress_comment(IngressHome::OwnTable, &alloc)
         );
-        assert!(ingress_table_belongs_to_alloc(&listing, &alloc));
+        assert!(belongs(&listing, &alloc));
     }
 
     #[test]
@@ -8839,107 +8267,34 @@ esac
         // What nft 1.0.2 on Linux 6.8 lists after the TAP is deleted: the
         // base chain stays, its hook without a device.
         let alloc = NetAlloc::for_idx(2);
-        let c = ingress_comment(&alloc);
+        let c = ingress_comment(IngressHome::OwnTable, &alloc);
         let unbound = format!(
             "table netdev taritd_ingress_2 {{ # handle 8\n\tchain ingress {{ # handle 1\n\t\ttype filter hook ingress priority filter; policy drop;\n\t\tether type arp accept comment \"{c}\" # handle 2\n\t\tip saddr != {g} counter packets 0 bytes 0 drop comment \"{c}\" # handle 3\n\t\tip daddr {h} accept comment \"{c}\" # handle 4\n\t\tip daddr 172.16.0.0/16 drop comment \"{c}\" # handle 7\n\t\tether type ip accept comment \"{c}\" # handle 8\n\t}}\n}}\n",
             g = alloc.guest_ip,
             h = alloc.host_ip,
         );
-        assert!(parse_unbound_ingress_table(&unbound, &alloc).is_some());
+        assert!(parse_unbound_ingress(IngressHome::OwnTable, &unbound, &alloc).is_some());
         // A live, enforcing table is always bound to its device.
-        assert!(!ingress_table_belongs_to_alloc(&unbound, &alloc));
-        assert!(!ingress_table_enforces(&unbound, &alloc, &[]));
+        assert!(!belongs(&unbound, &alloc));
+        assert!(!ingress_enforces(
+            IngressHome::Shared,
+            &unbound,
+            &alloc,
+            &[]
+        ));
         // Another allocation's rules are not this one's remains.
-        assert!(parse_unbound_ingress_table(&unbound, &NetAlloc::for_idx(3)).is_none());
+        assert!(
+            parse_unbound_ingress(IngressHome::OwnTable, &unbound, &NetAlloc::for_idx(3)).is_none()
+        );
         let foreign = unbound.replace(&c, "operator rule");
-        assert!(parse_unbound_ingress_table(&foreign, &alloc).is_none());
+        assert!(parse_unbound_ingress(IngressHome::OwnTable, &foreign, &alloc).is_none());
         // A bound table is not taken for an unbound one.
         let bound = unbound.replace(
             "hook ingress priority",
             "hook ingress device \"insta2\" priority",
         );
-        assert!(ingress_table_belongs_to_alloc(&bound, &alloc));
-        assert!(parse_unbound_ingress_table(&bound, &alloc).is_none());
-    }
-
-    /// Run `delete_ingress_table_for_alloc` for slot 2 against stub `nft`
-    /// and `ip` commands: the slot's table lists as `listing`, and the TAP is
-    /// present, absent, or cannot be looked up (`mode`). Returns the result
-    /// and the commands run.
-    fn delete_ingress_with(listing: &str, mode: &str) -> (Result<usize, OrchError>, String) {
-        use std::os::unix::fs::PermissionsExt;
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!("net-ingress-test-{}", Uuid::new_v4()));
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(root.join("listing"), listing).unwrap();
-        let script = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_INGRESS_ROOT/commands"
-case "${0##*/}:$*" in
-  'nft:list tables netdev') echo 'table netdev taritd_ingress_2' ;;
-  'nft:-a list table netdev taritd_ingress_2') cat "$TARIT_TEST_INGRESS_ROOT/listing" ;;
-  'ip:-j link show')
-    [ "$TARIT_TEST_INGRESS_MODE" != link-failure ] || exit 1
-    if [ "$TARIT_TEST_INGRESS_MODE" = tap-present ]; then echo '[{"ifname":"insta2"}]'; else echo '[]'; fi ;;
-esac
-"#;
-        for name in ["ip", "nft"] {
-            let path = bin.join(name);
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_INGRESS_ROOT", &root);
-        std::env::set_var("TARIT_TEST_INGRESS_MODE", mode);
-        let result = delete_ingress_table_for_alloc(&NetAlloc::for_idx(2));
-        match old_path {
-            Some(path) => std::env::set_var("PATH", path),
-            None => std::env::remove_var("PATH"),
-        }
-        std::env::remove_var("TARIT_TEST_INGRESS_ROOT");
-        std::env::remove_var("TARIT_TEST_INGRESS_MODE");
-        let commands = std::fs::read_to_string(root.join("commands")).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&root);
-        (result, commands)
-    }
-
-    #[test]
-    fn a_slot_table_left_by_its_tap_is_deleted_only_once_the_tap_is_gone() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let alloc = NetAlloc::for_idx(2);
-        let c = ingress_comment(&alloc);
-        let unbound = format!(
-            "table netdev taritd_ingress_2 {{ # handle 8\n\tchain ingress {{ # handle 1\n\t\ttype filter hook ingress priority filter; policy drop;\n\t\tether type arp accept comment \"{c}\" # handle 2\n\t\tip saddr != {g} counter packets 0 bytes 0 drop comment \"{c}\" # handle 3\n\t\tip daddr {h} accept comment \"{c}\" # handle 4\n\t\tip daddr 172.16.0.0/16 drop comment \"{c}\" # handle 7\n\t\tether type ip accept comment \"{c}\" # handle 8\n\t}}\n}}\n",
-            g = alloc.guest_ip,
-            h = alloc.host_ip,
-        );
-        let emptied = "table netdev taritd_ingress_2 { # handle 3\n}\n".to_owned();
-        let delete = "nft delete table netdev taritd_ingress_2";
-        for listing in [&unbound, &emptied] {
-            // TAP gone: the table is this allocation's remains and goes.
-            let (result, commands) = delete_ingress_with(listing, "tap-absent");
-            assert_eq!(result.unwrap(), 1, "{commands}");
-            assert!(commands.contains(delete), "{commands}");
-            // TAP still there: not proven remains, so it stays.
-            let (result, commands) = delete_ingress_with(listing, "tap-present");
-            assert!(result.is_err(), "{commands}");
-            assert!(!commands.contains(delete), "{commands}");
-            // The TAP cannot be looked up: nothing is deleted either.
-            let (result, commands) = delete_ingress_with(listing, "link-failure");
-            assert!(result.is_err(), "{commands}");
-            assert!(!commands.contains(delete), "{commands}");
-        }
+        assert!(belongs(&bound, &alloc));
+        assert!(parse_unbound_ingress(IngressHome::OwnTable, &bound, &alloc).is_none());
     }
 
     #[test]
@@ -8974,15 +8329,15 @@ esac
   ether type ip accept comment "{}" # handle 11
  }}
 }}"#,
-            ingress_comment(&alloc),
-            ingress_comment(&alloc),
+            ingress_comment(IngressHome::OwnTable, &alloc),
+            ingress_comment(IngressHome::OwnTable, &alloc),
         );
 
-        assert!(ingress_table_belongs_to_alloc(&listing, &alloc));
+        assert!(belongs(&listing, &alloc));
         assert_eq!(
             nft_handle(&format!(
                 "ether type ip accept comment \"{}\" # handle 11",
-                ingress_comment(&alloc)
+                ingress_comment(IngressHome::OwnTable, &alloc)
             ))
             .as_deref(),
             Some("11")
@@ -9021,14 +8376,14 @@ esac
     fn ingress_policy_must_carry_the_exact_current_deny_list() {
         let alloc = NetAlloc::for_idx(7);
         let listing = |rules: &[&str]| {
-            let comment = nft_quote(&ingress_comment(&alloc));
+            let comment = nft_quote(&ingress_comment(IngressHome::Shared, &alloc));
             let rules = rules
                 .iter()
                 .enumerate()
                 .map(|(index, rule)| format!("  {rule} comment {comment} # handle {}\n", index + 2))
                 .collect::<String>();
             format!(
-                "table netdev taritd_ingress_7 {{\n chain ingress {{\n  type filter hook ingress device \"insta7\" priority filter; policy drop;\n{rules} }}\n}}\n"
+                "table netdev taritd_ingress {{\n chain insta7 {{\n  type filter hook ingress device \"insta7\" priority filter; policy drop;\n{rules} }}\n}}\n"
             )
         };
         let built_in = denied_egress_destinations(&[]);
@@ -9043,8 +8398,13 @@ esac
             "ip daddr 172.16.0.0/16 drop",
             "ether type ip accept",
         ]);
-        assert!(ingress_table_enforces(&current, &alloc, &configured));
-        assert!(ingress_table_belongs_to_alloc(&current, &alloc));
+        assert!(ingress_enforces(
+            IngressHome::Shared,
+            &current,
+            &alloc,
+            &configured
+        ));
+        assert!(parse_managed_ingress(IngressHome::Shared, &current, &alloc).is_some());
 
         // Tables from an earlier release or an earlier deny list are still
         // recognized, so recovery and teardown can replace or remove them, but
@@ -9118,15 +8478,20 @@ esac
         ] {
             let table = listing(rules);
             assert!(
-                !ingress_table_enforces(&table, &alloc, &configured),
+                !ingress_enforces(IngressHome::Shared, &table, &alloc, &configured),
                 "{reason}: accepted as the current policy"
             );
             assert!(
-                ingress_table_belongs_to_alloc(&table, &alloc),
+                parse_managed_ingress(IngressHome::Shared, &table, &alloc).is_some(),
                 "{reason}: not recognized as this allocation's table"
             );
         }
-        assert!(!ingress_table_enforces(&current, &alloc, &built_in));
+        assert!(!ingress_enforces(
+            IngressHome::Shared,
+            &current,
+            &alloc,
+            &built_in
+        ));
 
         // Anything that is not Tarit's exact shape is nobody's managed table.
         for (reason, rules) in [
@@ -9175,10 +8540,15 @@ esac
         ] {
             let table = listing(rules);
             assert!(
-                !ingress_table_belongs_to_alloc(&table, &alloc),
+                parse_managed_ingress(IngressHome::Shared, &table, &alloc).is_none(),
                 "{reason}: recognized as a managed table"
             );
-            assert!(!ingress_table_enforces(&table, &alloc, &configured));
+            assert!(!ingress_enforces(
+                IngressHome::Shared,
+                &table,
+                &alloc,
+                &configured
+            ));
         }
     }
 
@@ -9236,64 +8606,6 @@ esac
     /// Real `nft`, `ip` and `sysctl` in a private network namespace: the kernel
     /// must take every generated rule and list it back in the exact form that
     /// recovery, activation and teardown compare against.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires dedicated network namespace; run test/net-guards-isolated.sh"]
-    fn tap_guards_linux_namespace_round_trip_through_nft() {
-        let namespace = std::fs::read_link("/proc/self/ns/net").unwrap();
-        let expected = std::env::var_os("TARIT_TEST_NET_ISOLATED_NS")
-            .expect("use isolated namespace test script");
-        let outer = std::env::var_os("TARIT_TEST_NET_OUTER_NS")
-            .expect("use isolated namespace test script");
-        assert_eq!(namespace.as_os_str(), expected);
-        assert_ne!(
-            expected, outer,
-            "refusing to modify caller's network namespace"
-        );
-        let alloc = NetAlloc::for_slot(Uuid::new_v4(), 7).unwrap();
-        let denied = denied_egress_destinations(&[
-            "10.1.0.0/16".parse().unwrap(),
-            "10.2.3.4/32".parse().unwrap(),
-        ]);
-        // Both halves of the address space: as broad as a tenant policy gets,
-        // without making this check depend on how nft lists a /0 prefix.
-        let policy = EgressPolicy {
-            allowlist: normalize_egress_allowlist(&["0.0.0.0/1".into(), "128.0.0.0/1".into()])
-                .unwrap(),
-            allow_existing: true,
-            exit: None,
-            declared: None,
-        };
-        // The namespace has only loopback, which stands in for the uplink.
-        ensure_host_networking().unwrap();
-        run_tap_plan(&tap_provision_argv(&alloc, "lo", None, &denied)).unwrap();
-        run_argv(&masquerade_nft_argv(&alloc, "lo", None)).unwrap();
-        for argv in egress_policy_argv(&alloc, &policy.allowlist, policy.allow_existing).unwrap() {
-            run_argv(&argv).unwrap();
-        }
-
-        let table = ingress_table_name(alloc.idx);
-        let ingress = command_stdout("nft", &["-a", "list", "table", "netdev", &table]).unwrap();
-        assert!(
-            ingress_table_enforces(&ingress, &alloc, &denied),
-            "{ingress}"
-        );
-        let chain = |chain: &str| {
-            command_stdout("nft", &["-a", "list", "chain", "ip", NFT_TABLE, chain]).unwrap()
-        };
-        validate_complete_effective_security_policies(
-            &[(alloc.clone(), policy)],
-            "lo",
-            &denied,
-            &chain(NFT_CHAIN),
-            &chain(NFT_FWD_CHAIN),
-            &chain(NFT_INPUT_CHAIN),
-        )
-        .unwrap();
-        // Teardown must recognize the same table as its own.
-        assert_eq!(delete_ingress_table_for_alloc(&alloc).unwrap(), 1);
-    }
-
     #[test]
     fn egress_replacement_is_one_transaction_with_final_default_deny() {
         let alloc = NetAlloc::for_idx(7);
@@ -9515,205 +8827,6 @@ esac
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    #[test]
-    fn live_egress_update_replaces_rules_atomically_while_quarantined() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let vm_id = Uuid::new_v4();
-        let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!(
-                "net-egress-transaction-test-{}-{sequence}",
-                std::process::id()
-            ));
-        let bin = root.join("bin");
-        let log = root.join("commands.log");
-        let scripts = root.join("scripts.log");
-        let state = root.join("fake-state");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&bin).unwrap();
-        let command = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_COMMAND_LOG"
-forward_rules() {
-  [ ! -e "$TARIT_TEST_STATE.quarantine" ] ||
-    echo "iifname \"insta7\" drop comment \"taritd-egress-update-quarantine slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 99"
-  echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 11"
-  echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 172.16.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 12"
-  echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 169.254.0.0/16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 14"
-  echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 168.63.129.16 drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 16"
-  echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname != \"eth0\" drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 13"
-  echo "oifname \"insta7\" ct state new drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 15"
-  echo "oifname \"insta7\" ct state invalid drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 17"
-  echo "oifname \"insta7\" ct state untracked drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 18"
-  echo "oifname \"insta7\" ct direction original drop comment \"taritd-guard slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 19"
-  if [ -e "$TARIT_TEST_STATE.replaced" ]; then
-    echo "iifname \"insta7\" ip saddr 172.16.0.30 ct state established,related accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 21"
-    echo "iifname \"insta7\" ip saddr 172.16.0.30 ip daddr 198.51.100.10 tcp dport 443 accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 22"
-    echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 23"
-  else
-    echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 55"
-  fi
-}
-case "${0##*/}:$*" in
-  "nft:-f -")
-    script=$(cat)
-    printf '%s\n---\n' "$script" >> "$TARIT_TEST_SCRIPTS"
-    case "$script" in
-      *"taritd-egress-update-quarantine"*) touch "$TARIT_TEST_STATE.quarantine" ;;
-      *"delete rule ip taritd_nat vm_egress handle 55"*) touch "$TARIT_TEST_STATE.replaced" ;;
-      *"delete rule ip taritd_nat vm_egress handle 21"*)
-        [ "${TARIT_TEST_FAIL_REPLACEMENT:-0}" = 1 ] && exit 1
-        ;;
-      *"delete rule ip taritd_nat vm_egress handle 99"*) rm -f "$TARIT_TEST_STATE.quarantine" ;;
-      *) echo "unexpected nft transaction: $script" >&2; exit 1 ;;
-    esac
-    ;;
-  "nft:-a list chain ip taritd_nat post")
-    echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname \"eth0\" masquerade comment \"taritd slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 1"
-    ;;
-  "nft:-a list chain ip taritd_nat vm_egress") forward_rules ;;
-  "nft:-a list chain ip taritd_nat vm_input")
-    echo "iifname \"insta7\" ip saddr != 172.16.0.30 counter drop comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 31"
-    echo "iifname \"insta7\" ct state established,related accept comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 32"
-    echo "iifname \"insta7\" drop comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 33"
-    ;;
-esac
-"#;
-        for name in ["conntrack", "ip", "nft"] {
-            let path = bin.join(name);
-            std::fs::write(&path, command).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-                permissions.set_mode(0o755);
-                std::fs::set_permissions(&path, permissions).unwrap();
-            }
-        }
-        let mut allocator = SlotAllocator::empty();
-        let _ = allocator.allocate(vm_id).unwrap();
-        allocator.by_slot.remove(&0);
-        allocator.by_slot.insert(7, vm_id);
-        allocator.by_vm.insert(vm_id, 7);
-        let provisioner = NetProvisioner {
-            inner: Mutex::new(allocator),
-            network_transactions: NetworkTransactionLock::default(),
-            state_path: root.join("state.json"),
-            uplink: "eth0".into(),
-            quota: VmNetQuotaConfig::default(),
-            denied_destinations: denied_egress_destinations(&[]),
-            recovered_tap_owners: HashMap::new(),
-            fail_closed: AtomicBool::new(false),
-            retry_cursor: AtomicU32::new(0),
-            exits: Mutex::new(HashMap::new()),
-        };
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        std::env::set_var("TARIT_TEST_SCRIPTS", &scripts);
-        std::env::set_var("TARIT_TEST_STATE", &state);
-        std::env::set_var("TARIT_TEST_VM_ID", vm_id.to_string());
-        let result = provisioner.apply_egress(
-            &NetAlloc::for_slot(vm_id, 7).unwrap(),
-            &[],
-            &["198.51.100.10:443".into()],
-            true,
-        );
-        if let Some(ref path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        for variable in [
-            "TARIT_TEST_COMMAND_LOG",
-            "TARIT_TEST_SCRIPTS",
-            "TARIT_TEST_STATE",
-            "TARIT_TEST_VM_ID",
-        ] {
-            std::env::remove_var(variable);
-        }
-
-        result.unwrap();
-        let commands = std::fs::read_to_string(&log).unwrap();
-        let scripts_text = std::fs::read_to_string(&scripts).unwrap();
-        assert!(!state.with_extension("quarantine").exists());
-        assert_eq!(commands.matches("nft -f -").count(), 3, "{commands}");
-        assert!(!commands.contains("nft delete rule"), "{commands}");
-        assert!(scripts_text.contains("insert rule ip taritd_nat vm_egress"));
-        assert!(scripts_text.contains("delete rule ip taritd_nat vm_egress handle 55"));
-        let replacement = scripts_text
-            .split("---")
-            .find(|script| script.contains("handle 55"))
-            .unwrap();
-        assert!(
-            replacement.find("handle 55").unwrap()
-                < replacement
-                    .find("ct state established,related accept")
-                    .unwrap()
-                && replacement
-                    .find("ct state established,related accept")
-                    .unwrap()
-                    < replacement
-                        .find("ip daddr 198.51.100.10 tcp dport 443 accept")
-                        .unwrap()
-                && replacement
-                    .find("ip daddr 198.51.100.10 tcp dport 443 accept")
-                    .unwrap()
-                    < replacement
-                        .rfind("iifname \"insta7\" ip saddr 172.16.0.30 drop")
-                        .unwrap(),
-            "{replacement}"
-        );
-
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        std::env::set_var("TARIT_TEST_SCRIPTS", &scripts);
-        std::env::set_var("TARIT_TEST_STATE", &state);
-        std::env::set_var("TARIT_TEST_VM_ID", vm_id.to_string());
-        std::env::set_var("TARIT_TEST_FAIL_REPLACEMENT", "1");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        let failure = provisioner.apply_egress(
-            &NetAlloc::for_slot(vm_id, 7).unwrap(),
-            &[],
-            &["203.0.113.10:443".into()],
-            true,
-        );
-        if let Some(ref path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        for variable in [
-            "TARIT_TEST_COMMAND_LOG",
-            "TARIT_TEST_SCRIPTS",
-            "TARIT_TEST_STATE",
-            "TARIT_TEST_VM_ID",
-            "TARIT_TEST_FAIL_REPLACEMENT",
-        ] {
-            std::env::remove_var(variable);
-        }
-        let commands = std::fs::read_to_string(&log).unwrap();
-        assert!(failure.is_err());
-        assert!(state.with_extension("quarantine").exists());
-        assert!(commands.contains("ip link set insta7 down"), "{commands}");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
     /// A fake nft that keeps the NAT chain in a file and applies `-f -`
     /// transactions to it; `TARIT_TEST_EXIT_FAIL_NFT=N` fails the Nth one.
     /// Returns the provisioner and the fixture root; the caller holds
@@ -9771,12 +8884,13 @@ esac
         };
         let provisioner = NetProvisioner {
             inner: Mutex::new(allocator),
-            network_transactions: NetworkTransactionLock::default(),
+            network_transactions: NetworkTransactions::default(),
             state_path,
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
             denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
+            old_ingress_tables: Mutex::default(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
             exits: Mutex::new(HashMap::new()),
@@ -9930,7 +9044,7 @@ esac
 
     #[test]
     fn egress_update_lock_serializes_concurrent_transactions() {
-        let lock = std::sync::Arc::new(NetworkTransactionLock::default());
+        let lock = std::sync::Arc::new(NetworkTransactions::default());
         let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let maximum = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -10292,118 +9406,6 @@ esac
         );
     }
 
-    struct ConntrackFixture {
-        root: PathBuf,
-        old_path: Option<std::ffi::OsString>,
-    }
-
-    impl ConntrackFixture {
-        fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../target")
-                .join(format!("net-conntrack-test-{}", Uuid::new_v4()));
-            let bin = root.join("bin");
-            std::fs::create_dir_all(&bin).unwrap();
-            let script = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_CT_ROOT/commands"
-if [ "${0##*/}" = nft ] && [ "$TARIT_TEST_CT_MODE" = nft-failure ]; then exit 1; fi
-case "${0##*/}:$*" in
-  'ip:-j link show')
-    if [ -e "$TARIT_TEST_CT_ROOT/tap" ]; then echo '[{"ifname":"insta0"}]'; else echo '[]'; fi ;;
-  'ip:link del insta0')
-    [ "$TARIT_TEST_CT_MODE" != 'delete-failure' ] || exit 1
-    rm -f "$TARIT_TEST_CT_ROOT/tap" ;;
-  'ip:link set insta0 down'|'ip:link show dev insta0')
-    if [ "$TARIT_TEST_CT_MODE" = no-device ] && [ ! -e "$TARIT_TEST_CT_ROOT/tap" ]; then
-      echo 'Cannot find device "insta0"' >&2; exit 1
-    fi
-    [ "$TARIT_TEST_CT_MODE" != down-failure ] || exit 1 ;;
-  'ip:route get 8.8.8.8') echo '8.8.8.8 via 192.0.2.1 dev eth0 src 192.0.2.2' ;;
-  'nft:-j list chain ip taritd_nat post') echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"post","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}]}' ;;
-  'nft:-j list chain ip taritd_nat vm_egress') echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_egress","type":"filter","hook":"forward","prio":0,"policy":"accept"}}]}' ;;
-  'nft:-j list chain ip taritd_nat vm_input') echo '{"nftables":[{"chain":{"family":"ip","table":"taritd_nat","name":"vm_input","type":"filter","hook":"input","prio":0,"policy":"accept"}}]}' ;;
-  'nft:add rule ip taritd_nat '*)
-    shift 4; chain=$1; shift
-    printf '%s\n' "$*" >> "$TARIT_TEST_CT_ROOT/$chain" ;;
-  'nft:-a list chain ip taritd_nat '*)
-    shift 5
-    if [ -f "$TARIT_TEST_CT_ROOT/$1" ]; then cat "$TARIT_TEST_CT_ROOT/$1"; fi ;;
-  conntrack:*)
-    case "$TARIT_TEST_CT_MODE" in
-      timeout) exec /bin/sleep 10 ;;
-      overflow) i=0; while [ "$i" -lt 2048 ]; do printf 'diagnostic diagnostic diagnostic\n' >&2; i=$((i+1)); done; exit 1 ;;
-      no-match) echo 'conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.' >&2; exit 1 ;;
-      failure) echo 'conntrack: Operation not permitted' >&2; exit 1 ;;
-    esac
-    case "$*" in
-      *"$TARIT_TEST_CT_FAIL_SELECTOR"*)
-        if [ -n "$TARIT_TEST_CT_FAIL_SELECTOR" ]; then echo 'conntrack: injected failure' >&2; exit 1; fi ;;
-    esac ;;
-esac
-"#;
-            for name in ["ip", "nft", "conntrack", "sysctl", "tc"] {
-                let path = bin.join(name);
-                std::fs::write(&path, script).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            let old_path = std::env::var_os("PATH");
-            std::env::set_var(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    bin.display(),
-                    old_path.as_deref().unwrap_or_default().to_string_lossy()
-                ),
-            );
-            std::env::set_var("TARIT_TEST_CT_ROOT", &root);
-            Self { root, old_path }
-        }
-
-        fn provisioner(&self, allocator: SlotAllocator) -> NetProvisioner {
-            let state_path = self.root.join("state.json");
-            persist_allocator(&state_path, &allocator).unwrap();
-            NetProvisioner {
-                inner: Mutex::new(allocator),
-                network_transactions: NetworkTransactionLock::default(),
-                state_path,
-                uplink: "eth0".into(),
-                quota: VmNetQuotaConfig::default(),
-                denied_destinations: denied_egress_destinations(&[]),
-                recovered_tap_owners: HashMap::new(),
-                fail_closed: AtomicBool::new(false),
-                retry_cursor: AtomicU32::new(0),
-                exits: Mutex::new(HashMap::new()),
-            }
-        }
-
-        fn log(&self) -> String {
-            std::fs::read_to_string(self.root.join("commands")).unwrap_or_default()
-        }
-
-        fn persisted(&self) -> NetStateFile {
-            serde_json::from_slice(&std::fs::read(self.root.join("state.json")).unwrap()).unwrap()
-        }
-    }
-
-    impl Drop for ConntrackFixture {
-        fn drop(&mut self) {
-            if let Some(path) = &self.old_path {
-                std::env::set_var("PATH", path);
-            } else {
-                std::env::remove_var("PATH");
-            }
-            for name in [
-                "TARIT_TEST_CT_ROOT",
-                "TARIT_TEST_CT_MODE",
-                "TARIT_TEST_CT_FAIL_SELECTOR",
-            ] {
-                std::env::remove_var(name);
-            }
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires dedicated network namespace; run test/conntrack-reuse-isolated.sh"]
@@ -10551,8 +9553,15 @@ esac
             6,
             "kernel fixtures must exist before invalidation"
         );
-        flush_guest_conntrack(&alloc).unwrap();
-        flush_guest_conntrack(&alloc).unwrap(); // A second cleanup must accept zero matches.
+        let flush = || {
+            flush_guests_conntrack(&[ConntrackFlush {
+                alloc: alloc.clone(),
+                timeout: CONNTRACK_DELETE_TIMEOUT,
+            }])
+            .remove(0)
+        };
+        flush().unwrap();
+        flush().unwrap(); // A second cleanup must accept zero matches.
         let remaining = command_stdout("conntrack", &["-L", "-f", "ipv4", "--zone", "0"]).unwrap();
         assert_eq!(remaining.lines().count(), 1, "{remaining}");
         assert!(remaining.contains("src=172.16.0.6"));
@@ -10565,756 +9574,10 @@ esac
     }
 
     #[test]
-    fn conntrack_filters_cover_both_directions_without_other_slots_or_zones() {
-        let alloc = NetAlloc::for_slot(Uuid::new_v4(), 7).unwrap();
-        let commands = conntrack_delete_argv(&alloc).unwrap();
-        assert_eq!(commands.len(), 4);
-        for (args, selector) in
-            commands
-                .iter()
-                .zip(["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"])
-        {
-            assert_eq!(
-                args,
-                &command_argv(&["-D", "-f", "ipv4", "--zone", "0", selector, "172.16.0.30"])
-            );
-        }
-        let mut forged = alloc;
-        forged.guest_ip = "172.16.0.34; flush ruleset".into();
-        assert!(conntrack_delete_argv(&forged).is_err());
-    }
-
-    #[test]
-    fn conntrack_teardown_flushes_before_free_and_stale_cleanup_cannot_touch_reused_slot() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = ConntrackFixture::new();
-        let mut allocator = SlotAllocator::empty();
-        let old = allocator.allocate(Uuid::new_v4()).unwrap();
-        let other = allocator.allocate(Uuid::new_v4()).unwrap();
-        let provisioner = fixture.provisioner(allocator);
-        std::fs::write(fixture.root.join("tap"), "").unwrap();
-        provisioner.teardown(&old).unwrap();
-        let log = fixture.log();
-        assert!(log.find("ip link del insta0").unwrap() < log.find("conntrack -D").unwrap());
-        assert!(log.rfind("conntrack -D").unwrap() < log.find("nft -a list chain").unwrap());
-        assert_eq!(log.matches("conntrack -D").count(), 4);
-        assert_eq!(fixture.persisted().allocations.len(), 1);
-        assert_eq!(fixture.persisted().allocations[0].vm_id, other.vm_id);
-        provisioner.teardown(&old).unwrap();
-        assert_eq!(fixture.log(), log, "repeated free cleanup must be a no-op");
-
-        let replacement = provisioner
-            .inner
-            .lock()
-            .unwrap()
-            .allocate(Uuid::new_v4())
-            .unwrap();
-        assert_eq!(replacement.idx, old.idx);
-        assert!(matches!(
-            provisioner.teardown(&old),
-            Err(OrchError::Conflict(_))
-        ));
-        assert_eq!(
-            fixture.log(),
-            log,
-            "stale cleanup must not flush new owner's flows"
-        );
-        provisioner
-            .prepare_slot_for_provision(&replacement)
-            .unwrap();
-        assert_eq!(
-            fixture.log().matches("conntrack -D").count(),
-            8,
-            "reuse also requires a fresh flush barrier"
-        );
-        assert!(!fixture
-            .log()
-            .contains(&format!("--orig-src {}", other.guest_ip)));
-    }
-
-    #[test]
-    fn conntrack_failure_at_each_tuple_selector_quarantines_the_persisted_slot() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for selector in ["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"] {
-            let fixture = ConntrackFixture::new();
-            let mut allocator = SlotAllocator::empty();
-            let alloc = allocator.allocate(Uuid::new_v4()).unwrap();
-            let provisioner = fixture.provisioner(allocator);
-            std::fs::write(fixture.root.join("tap"), "").unwrap();
-            std::env::set_var("TARIT_TEST_CT_FAIL_SELECTOR", selector);
-            let error = provisioner.teardown(&alloc).unwrap_err();
-            assert!(error.to_string().contains("retaining allocation"));
-            assert!(!fixture.root.join("tap").exists());
-            assert_eq!(fixture.persisted().allocations[0].vm_id, alloc.vm_id);
-            let next = provisioner
-                .inner
-                .lock()
-                .unwrap()
-                .allocate(Uuid::new_v4())
-                .unwrap();
-            assert_eq!(next.idx, 1, "failed slot cannot be reused");
-            assert!(fixture.persisted().allocations[0].quarantined);
-            assert!(provisioner
-                .allocation_for_vm(alloc.vm_id)
-                .unwrap()
-                .is_none());
-            assert!(
-                fixture.log().contains("nft -a list chain"),
-                "remove inert policy before transferring ownership"
-            );
-            // A later successful cleanup releases only the failed reservation.
-            std::env::remove_var("TARIT_TEST_CT_FAIL_SELECTOR");
-            provisioner.teardown(&alloc).unwrap();
-            assert!(provisioner.inner.lock().unwrap().free.contains(&0));
-        }
-    }
-
-    #[test]
-    fn conntrack_empty_delete_is_idempotent_but_permission_errors_are_not_success() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = ConntrackFixture::new();
-        let alloc = NetAlloc::for_slot(Uuid::new_v4(), 0).unwrap();
-        std::env::set_var("TARIT_TEST_CT_MODE", "no-match");
-        flush_guest_conntrack(&alloc).unwrap();
-        flush_guest_conntrack(&alloc).unwrap();
-        assert_eq!(fixture.log().matches("conntrack -D").count(), 8);
-        std::env::set_var("TARIT_TEST_CT_MODE", "failure");
-        assert!(flush_guest_conntrack(&alloc).is_err());
-    }
-
-    #[test]
-    fn conntrack_preprovision_failure_retains_reservation_and_never_creates_tap() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = ConntrackFixture::new();
-        let provisioner = fixture.provisioner(SlotAllocator::empty());
-        let vm = Uuid::new_v4();
-        std::env::set_var("TARIT_TEST_CT_MODE", "failure");
-        assert!(provisioner.provision(vm).is_err());
-        assert_eq!(fixture.persisted().allocations[0].vm_id, vm);
-        assert_eq!(provisioner.inner.lock().unwrap().by_vm[&vm], 0);
-        assert!(!fixture.log().contains("ip tuntap"));
-        assert!(!fixture.log().contains(" up"));
-        // Missing conntrack is also a closed barrier, never a best-effort skip.
-        std::fs::remove_file(fixture.root.join("bin/conntrack")).unwrap();
-        std::env::set_var("PATH", fixture.root.join("bin"));
-        let error = provisioner.provision(Uuid::new_v4()).unwrap_err();
-        assert!(error.to_string().contains("conntrack"));
-        assert_eq!(fixture.persisted().allocations.len(), 2);
-        assert!(!fixture.log().contains("ip tuntap"));
-    }
-
-    #[test]
-    fn conntrack_failed_create_does_not_poison_another_tenants_create() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = ConntrackFixture::new();
-        let provisioner = fixture.provisioner(SlotAllocator::empty());
-        let failed_vm = Uuid::new_v4();
-        std::env::set_var("TARIT_TEST_CT_MODE", "failure");
-        assert!(provisioner.provision(failed_vm).is_err());
-        assert!(fixture.persisted().allocations[0].quarantined);
-        // Failure may persist for this slot while new addresses still work.
-        std::env::remove_var("TARIT_TEST_CT_MODE");
-        std::env::set_var("TARIT_TEST_CT_FAIL_SELECTOR", "172.16.0.2");
-        let healthy = provisioner.provision(Uuid::new_v4()).unwrap();
-        assert_eq!(healthy.idx, 1);
-        assert!(fixture.log().contains("ip link set insta1 up"));
-        assert!(provisioner.allocation_for_vm(failed_vm).unwrap().is_none());
-        // Existing policy for the healthy tenant remains valid during retry.
-        provisioner.retry_pending_cleanup();
-        provisioner
-            .validate_complete_effective_policies(None)
-            .unwrap();
-        assert_eq!(provisioner.inner.lock().unwrap().by_vm[&failed_vm], 0);
-    }
-
-    #[test]
-    fn conntrack_quarantine_survives_restart_and_retry_releases_only_flushed_slots() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = ConntrackFixture::new();
-        let provisioner = fixture.provisioner(SlotAllocator::empty());
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-        std::env::set_var("TARIT_TEST_CT_MODE", "failure");
-        assert!(provisioner.provision(first).is_err());
-        assert!(provisioner.provision(second).is_err());
-        drop(provisioner);
-        std::env::remove_var("TARIT_TEST_CT_MODE");
-        // A selective deletion fault does not fail the read-only startup probe.
-        std::env::set_var("TARIT_TEST_CT_FAIL_SELECTOR", "172.16.0.2");
-        let recovered = NetProvisioner::new(
-            fixture.root.join("state.json"),
-            [first, second],
-            VmNetQuotaConfig::default(),
-        )
-        .unwrap();
-        assert_eq!(fixture.persisted().allocations.len(), 2);
-        assert!(recovered.allocation_for_vm(first).unwrap().is_none());
-        recovered.retry_pending_cleanup(); // first continues failing
-        recovered.retry_pending_cleanup(); // second succeeds despite first
-        let remaining = fixture.persisted();
-        assert_eq!(remaining.allocations.len(), 1);
-        assert_eq!(remaining.allocations[0].vm_id, first);
-        assert!(remaining.allocations[0].quarantined);
-        std::env::remove_var("TARIT_TEST_CT_FAIL_SELECTOR");
-        recovered.retry_pending_cleanup();
-        assert!(fixture.persisted().allocations.is_empty());
-        assert_eq!(
-            recovered
-                .inner
-                .lock()
-                .unwrap()
-                .allocate(Uuid::new_v4())
-                .unwrap()
-                .idx,
-            0
-        );
-    }
-
-    #[test]
-    fn conntrack_deferred_teardown_requires_confirmed_isolation_and_persistence() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = ConntrackFixture::new();
-        let mut allocator = SlotAllocator::empty();
-        let alloc = allocator.allocate(Uuid::new_v4()).unwrap();
-        let provisioner = fixture.provisioner(allocator);
-        std::fs::write(fixture.root.join("tap"), "").unwrap();
-        std::env::set_var("TARIT_TEST_CT_MODE", "failure");
-        provisioner.teardown_or_defer(&alloc).unwrap();
-        assert!(!fixture.root.join("tap").exists());
-        assert!(fixture.persisted().allocations[0].quarantined);
-        // An earlier quarantine marker is not proof of current isolation.
-        std::fs::write(fixture.root.join("tap"), "").unwrap();
-        std::env::set_var("TARIT_TEST_CT_MODE", "delete-failure");
-        assert!(provisioner.teardown_or_defer(&alloc).is_err());
-        assert!(fixture.root.join("tap").exists());
-        std::env::set_var("TARIT_TEST_CT_MODE", "failure");
-        std::fs::remove_file(&provisioner.state_path).unwrap();
-        std::fs::create_dir(&provisioner.state_path).unwrap();
-        assert!(
-            provisioner.teardown_or_defer(&alloc).is_err(),
-            "a failed durable handoff cannot report terminal cleanup success"
-        );
-    }
-
-    #[test]
-    fn conntrack_cleanup_retry_owns_nft_failures_before_quarantine_completes() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = ConntrackFixture::new();
-        let mut allocator = SlotAllocator::empty();
-        let alloc = allocator.allocate(Uuid::new_v4()).unwrap();
-        let provisioner = fixture.provisioner(allocator);
-        std::env::set_var("TARIT_TEST_CT_MODE", "nft-failure");
-        assert!(provisioner.teardown_or_defer(&alloc).is_err());
-        let entry = fixture.persisted().allocations.remove(0);
-        assert!(entry.cleanup_pending);
-        assert!(!entry.quarantined);
-        assert!(provisioner
-            .allocation_for_vm(alloc.vm_id)
-            .unwrap()
-            .is_none());
-        std::env::remove_var("TARIT_TEST_CT_MODE");
-        provisioner.retry_pending_cleanup();
-        assert!(fixture.persisted().allocations.is_empty());
-    }
-
-    #[test]
-    fn conntrack_background_retry_does_not_hold_host_lock_for_foreground_timeout() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = ConntrackFixture::new();
-        let mut allocator = SlotAllocator::empty();
-        let alloc = allocator.allocate(Uuid::new_v4()).unwrap();
-        allocator.quarantined.insert(alloc.vm_id);
-        allocator.cleanup_pending.insert(alloc.vm_id);
-        let provisioner = fixture.provisioner(allocator);
-        std::env::set_var("TARIT_TEST_CT_MODE", "timeout");
-        let start = std::time::Instant::now();
-        provisioner.retry_pending_cleanup();
-        assert!(start.elapsed() < Duration::from_secs(2));
-        assert!(fixture.persisted().allocations[0].quarantined);
-        assert!(!provisioner.inner.lock().unwrap().free.contains(&alloc.idx));
-    }
-
-    /// taritd was killed after it persisted a new VM's slot and before the TAP
-    /// existed. The next start used to fail on that slot every time, with every
-    /// VM of the node contained.
-    #[test]
-    fn a_slot_persisted_without_its_tap_does_not_stop_startup() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let fixture = ConntrackFixture::new();
-        let vm_id = Uuid::new_v4();
-        let mut allocator = SlotAllocator::empty();
-        let alloc = allocator.allocate(vm_id).unwrap();
-        persist_allocator(&fixture.root.join("state.json"), &allocator).unwrap();
-        std::env::set_var("TARIT_TEST_CT_MODE", "no-device");
-
-        let start = || {
-            NetProvisioner::new(
-                fixture.root.join("state.json"),
-                [vm_id],
-                VmNetQuotaConfig::default(),
-            )
-        };
-        start().unwrap();
-        let provisioner = start().unwrap();
-        let log = fixture.log();
-        assert!(!log.contains("ip_forward=0"), "{log}");
-        assert!(!log.contains("ip link set insta0 up"), "{log}");
-        // The slot is still this VM's: only confirmed VMM death releases it.
-        let persisted = fixture.persisted().allocations;
-        assert_eq!(persisted.len(), 1);
-        assert_eq!(persisted[0].vm_id, vm_id);
-        assert_eq!(
-            provisioner.allocation_for_vm(vm_id).unwrap().as_ref(),
-            Some(&alloc)
-        );
-        provisioner
-            .validate_complete_effective_policies(None)
-            .unwrap();
-
-        // Neither a policy change nor its containment may touch the host.
-        for error in [
-            provisioner
-                .apply_egress(&alloc, &[], &[], false)
-                .unwrap_err(),
-            provisioner
-                .apply_exit(&alloc, Some([192, 0, 2, 9].into()))
-                .unwrap_err(),
-        ] {
-            assert!(matches!(error, OrchError::Conflict(_)), "{error}");
-        }
-        provisioner.contain(&alloc, OrchError::Internal("undo failed".into()));
-        assert!(!fixture.log().contains("ip_forward=0"));
-
-        provisioner.teardown_vm_id(vm_id).unwrap();
-        assert!(fixture.persisted().allocations.is_empty());
-        assert!(!provisioner.is_tap_lost(&alloc).unwrap());
-    }
-
-    #[test]
-    fn a_tap_that_is_listed_or_found_by_name_is_never_set_aside() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let fixture = ConntrackFixture::new();
-        let mut allocator = SlotAllocator::empty();
-        let alloc = allocator.allocate(Uuid::new_v4()).unwrap();
-        let provisioner = fixture.provisioner(allocator);
-        for (tap_listed, mode) in [
-            (true, "no-device"),
-            (true, "down-failure"),
-            // Not listed, but found by name.
-            (false, ""),
-        ] {
-            let tap = fixture.root.join("tap");
-            let _ = std::fs::remove_file(&tap);
-            if tap_listed {
-                std::fs::write(&tap, "").unwrap();
-            }
-            std::env::set_var("TARIT_TEST_CT_MODE", mode);
-            assert_eq!(
-                provisioner
-                    .set_aside_lost_taps(vec![alloc.clone()])
-                    .unwrap(),
-                std::slice::from_ref(&alloc),
-                "{tap_listed} {mode}"
-            );
-            assert!(!provisioner.is_tap_lost(&alloc).unwrap());
-        }
-    }
-
-    #[test]
-    fn conntrack_startup_failure_does_not_mutate_live_networking() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = ConntrackFixture::new();
-        std::fs::write(fixture.root.join("tap"), "").unwrap();
-        std::env::set_var("TARIT_TEST_CT_MODE", "failure");
-        assert!(startup_preflight().is_err());
-        assert!(fixture.root.join("tap").exists());
-        assert!(!fixture.log().contains("ip link set"));
-        assert!(!fixture.log().contains("ip link del"));
-        assert!(!fixture.log().contains("nft "));
-        assert!(!fixture.log().contains("sysctl "));
-        std::fs::remove_file(fixture.root.join("bin/conntrack")).unwrap();
-        std::env::set_var("PATH", fixture.root.join("bin"));
-        assert!(startup_preflight().is_err());
-        assert!(fixture.root.join("tap").exists());
-        assert!(!fixture.log().contains("ip link set"));
-        assert!(!fixture.log().contains("ip link del"));
-    }
-
-    #[test]
-    fn conntrack_process_deadline_and_diagnostic_limit_fail_closed() {
-        let _guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _fixture = ConntrackFixture::new();
-        std::env::set_var("TARIT_TEST_CT_MODE", "timeout");
-        let started = std::time::Instant::now();
-        let error = run_conntrack_delete(&[], Duration::from_millis(30)).unwrap_err();
-        assert!(error.to_string().contains("timed out"));
-        assert!(started.elapsed() < Duration::from_secs(1));
-        std::env::set_var("TARIT_TEST_CT_MODE", "overflow");
-        let error = run_conntrack_delete(&[], Duration::from_secs(1)).unwrap_err();
-        assert!(error.to_string().contains("diagnostics exceeded limit"));
-    }
-
-    #[test]
-    fn teardown_link_delete_failure_retains_policy_and_slot() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let vm_id = Uuid::new_v4();
-        let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!(
-                "net-teardown-link-delete-failure-test-{}-{sequence}",
-                std::process::id()
-            ));
-        let bin = root.join("bin");
-        let log = root.join("commands.log");
-        let state_path = root.join("state.json");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&bin).unwrap();
-
-        let command = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_COMMAND_LOG"
-case "${0##*/}:$*" in
-  "ip:-j link show") echo '[{"ifname":"insta7"}]' ;;
-  "ip:link set insta7 down") ;;
-  "ip:link del insta7") echo "simulated link-delete failure" >&2; exit 1 ;;
-  "nft:-a list chain ip taritd_nat post") echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname \"eth0\" masquerade comment \"taritd slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 1" ;;
-  "nft:-a list chain ip taritd_nat vm_egress") echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 2" ;;
-  "nft:-a list chain ip taritd_nat vm_input") echo "iifname \"insta7\" drop comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 3" ;;
-  "nft:list tables netdev") echo "table netdev taritd_ingress_7" ;;
-  "nft:-a list table netdev taritd_ingress_7") cat <<EOF
-table netdev taritd_ingress_7 {
- chain ingress {
-  type filter hook ingress device "insta7" priority filter; policy drop;
-  ether type arp accept comment "taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7"
-  ether type ip accept comment "taritd-ingress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7"
- }
-}
-EOF
-  ;;
-esac
-"#;
-        for name in ["conntrack", "ip", "nft"] {
-            let path = bin.join(name);
-            std::fs::write(&path, command).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-                permissions.set_mode(0o755);
-                std::fs::set_permissions(&path, permissions).unwrap();
-            }
-        }
-
-        let mut allocator = SlotAllocator::empty();
-        let alloc = NetAlloc::for_slot(vm_id, 7).unwrap();
-        allocator.free.remove(&7);
-        allocator.by_slot.insert(7, vm_id);
-        allocator.by_vm.insert(vm_id, 7);
-        allocator
-            .egress_by_vm
-            .insert(vm_id, Some(EgressPolicy::default()));
-        persist_allocator(&state_path, &allocator).unwrap();
-        let provisioner = NetProvisioner {
-            inner: Mutex::new(allocator),
-            network_transactions: NetworkTransactionLock::default(),
-            state_path: state_path.clone(),
-            uplink: "eth0".into(),
-            quota: VmNetQuotaConfig::default(),
-            denied_destinations: denied_egress_destinations(&[]),
-            recovered_tap_owners: HashMap::new(),
-            fail_closed: AtomicBool::new(false),
-            retry_cursor: AtomicU32::new(0),
-            exits: Mutex::new(HashMap::new()),
-        };
-
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        std::env::set_var("TARIT_TEST_VM_ID", vm_id.to_string());
-        let error = provisioner
-            .teardown(&alloc)
-            .expect_err("a failed TAP deletion must fail teardown for callers");
-        if let Some(path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        std::env::remove_var("TARIT_TEST_COMMAND_LOG");
-        std::env::remove_var("TARIT_TEST_VM_ID");
-
-        let commands = std::fs::read_to_string(&log).unwrap();
-        assert!(
-            error.to_string().contains("cannot delete contained TAP"),
-            "{error}"
-        );
-        assert!(provisioner.is_current_allocation(&alloc).unwrap());
-        assert!(provisioner.is_cleanup_pending(&alloc).unwrap());
-        assert!(provisioner.require_active_allocation(&alloc).is_err());
-        assert!(std::fs::read_to_string(&state_path)
-            .unwrap()
-            .contains(&vm_id.to_string()));
-        std::fs::remove_dir_all(&root).unwrap();
-        assert!(commands.contains("ip link set insta7 down"), "{commands}");
-        assert!(commands.contains("ip link del insta7"), "{commands}");
-        assert!(
-            !commands.contains("nft delete rule") && !commands.contains("nft delete table"),
-            "teardown removed policy after link deletion failed:\n{commands}"
-        );
-    }
-
-    #[test]
-    fn teardown_keeps_ownership_when_an_unknown_exact_tagged_rule_remains() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let vm_id = Uuid::new_v4();
-        let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!(
-                "net-teardown-unknown-residual-test-{}-{sequence}",
-                std::process::id()
-            ));
-        let bin = root.join("bin");
-        let log = root.join("commands.log");
-        let state_path = root.join("state.json");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&bin).unwrap();
-
-        let command = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_COMMAND_LOG"
-case "${0##*/}:$*" in
-  "ip:-j link show")
-    [ -e "$TARIT_TEST_STATE.tap-deleted" ] && echo '[]' || echo '[{"ifname":"insta7"}]'
-    ;;
-  "ip:link set insta7 down") ;;
-  "ip:link del insta7") touch "$TARIT_TEST_STATE.tap-deleted" ;;
-  "nft:-a list chain ip taritd_nat post")
-    echo "iifname \"insta7\" ip saddr 172.16.0.30 oifname \"eth0\" masquerade comment \"taritd slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 1"
-    ;;
-  "nft:-a list chain ip taritd_nat vm_egress")
-    echo "iifname \"insta7\" ip saddr 172.16.0.30 drop comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 2"
-    echo "iifname \"insta7\" ip saddr 172.16.0.30 tcp flags syn accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 55"
-    ;;
-  "nft:-a list chain ip taritd_nat vm_input")
-    echo "iifname \"insta7\" drop comment \"taritd-input slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 3"
-    ;;
-  "nft:list tables netdev") ;;
-  "nft:-a list table ip taritd_nat")
-    echo "table ip taritd_nat {"
-    echo " chain vm_egress {"
-    echo "  iifname \"insta7\" ip saddr 172.16.0.30 tcp flags syn accept comment \"taritd-egress slot=7 vm=$TARIT_TEST_VM_ID tap=insta7\" # handle 55"
-    echo " }"
-    echo "}"
-    ;;
-esac
-"#;
-        for name in ["conntrack", "ip", "nft"] {
-            let path = bin.join(name);
-            std::fs::write(&path, command).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-                permissions.set_mode(0o755);
-                std::fs::set_permissions(&path, permissions).unwrap();
-            }
-        }
-
-        let mut allocator = SlotAllocator::empty();
-        let alloc = NetAlloc::for_slot(vm_id, 7).unwrap();
-        allocator.free.remove(&7);
-        allocator.by_slot.insert(7, vm_id);
-        allocator.by_vm.insert(vm_id, 7);
-        allocator
-            .egress_by_vm
-            .insert(vm_id, Some(EgressPolicy::default()));
-        persist_allocator(&state_path, &allocator).unwrap();
-        let provisioner = NetProvisioner {
-            inner: Mutex::new(allocator),
-            network_transactions: NetworkTransactionLock::default(),
-            state_path: state_path.clone(),
-            uplink: "eth0".into(),
-            quota: VmNetQuotaConfig::default(),
-            denied_destinations: denied_egress_destinations(&[]),
-            recovered_tap_owners: HashMap::new(),
-            fail_closed: AtomicBool::new(false),
-            retry_cursor: AtomicU32::new(0),
-            exits: Mutex::new(HashMap::new()),
-        };
-
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        std::env::set_var("TARIT_TEST_STATE", root.join("fake-state"));
-        std::env::set_var("TARIT_TEST_VM_ID", vm_id.to_string());
-        let error = provisioner
-            .teardown(&alloc)
-            .expect_err("an unknown tagged residual must retain ownership");
-        if let Some(path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        for variable in [
-            "TARIT_TEST_COMMAND_LOG",
-            "TARIT_TEST_STATE",
-            "TARIT_TEST_VM_ID",
-        ] {
-            std::env::remove_var(variable);
-        }
-
-        let commands = std::fs::read_to_string(&log).unwrap();
-        assert!(
-            error.to_string().contains("tagged policy remains"),
-            "{error}"
-        );
-        assert!(provisioner.is_current_allocation(&alloc).unwrap());
-        assert!(provisioner.is_cleanup_pending(&alloc).unwrap());
-        assert!(provisioner.require_active_allocation(&alloc).is_err());
-        assert!(std::fs::read_to_string(&state_path)
-            .unwrap()
-            .contains(&vm_id.to_string()));
-        assert!(
-            commands.contains("nft delete rule ip taritd_nat post handle 1")
-                && commands.contains("nft delete rule ip taritd_nat vm_egress handle 2")
-                && commands.contains("nft delete rule ip taritd_nat vm_input handle 3"),
-            "exact tagged policy was not cleaned first:\n{commands}"
-        );
-        assert!(
-            !commands.contains("handle 55"),
-            "unknown tagged policy was deleted automatically:\n{commands}"
-        );
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn provisioning_retains_old_policy_when_existing_tap_cannot_be_deleted() {
-        let _environment_guard = RECOVERY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target")
-            .join(format!(
-                "net-provision-existing-tap-failure-test-{}-{sequence}",
-                std::process::id()
-            ));
-        let bin = root.join("bin");
-        let log = root.join("commands.log");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&bin).unwrap();
-        let command = r#"#!/bin/sh
-printf '%s %s\n' "${0##*/}" "$*" >> "$TARIT_TEST_COMMAND_LOG"
-case "${0##*/}:$*" in
-  "ip:-j link show") echo '[{"ifname":"insta7"}]' ;;
-  "ip:link set insta7 down") ;;
-  "ip:link del insta7") echo "simulated link-delete failure" >&2; exit 1 ;;
-esac
-"#;
-        for name in ["conntrack", "ip", "nft"] {
-            let path = bin.join(name);
-            std::fs::write(&path, command).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-                permissions.set_mode(0o755);
-                std::fs::set_permissions(&path, permissions).unwrap();
-            }
-        }
-        let provisioner = NetProvisioner {
-            inner: Mutex::new(SlotAllocator::empty()),
-            network_transactions: NetworkTransactionLock::default(),
-            state_path: root.join("state.json"),
-            uplink: "eth0".into(),
-            quota: VmNetQuotaConfig::default(),
-            denied_destinations: denied_egress_destinations(&[]),
-            recovered_tap_owners: HashMap::new(),
-            fail_closed: AtomicBool::new(false),
-            retry_cursor: AtomicU32::new(0),
-            exits: Mutex::new(HashMap::new()),
-        };
-        let alloc = NetAlloc::for_slot(Uuid::new_v4(), 7).unwrap();
-        let old_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                old_path.as_deref().unwrap_or_default().to_string_lossy()
-            ),
-        );
-        std::env::set_var("TARIT_TEST_COMMAND_LOG", &log);
-        let error = provisioner
-            .prepare_slot_for_provision(&alloc)
-            .expect_err("a surviving strict TAP must abort provisioning");
-        if let Some(path) = old_path {
-            std::env::set_var("PATH", path);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        std::env::remove_var("TARIT_TEST_COMMAND_LOG");
-
-        let commands = std::fs::read_to_string(&log).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-        assert!(
-            error.to_string().contains("pre-existing strict TAP"),
-            "{error}"
-        );
-        assert!(
-            !commands.contains("nft "),
-            "old slot policy was touched before TAP deletion was confirmed:\n{commands}"
-        );
-    }
-
-    #[test]
     fn network_transaction_serializes_update_against_release_and_slot_reuse() {
         use std::sync::mpsc;
 
-        let lock = std::sync::Arc::new(NetworkTransactionLock::default());
+        let lock = std::sync::Arc::new(NetworkTransactions::default());
         let allocator = std::sync::Arc::new(Mutex::new(SlotAllocator::empty()));
         let vm_id = Uuid::new_v4();
         let released = allocator.lock().unwrap().allocate(vm_id).unwrap();
@@ -11385,12 +9648,13 @@ esac
         persist_allocator(&state_path, &allocator).unwrap();
         let provisioner = NetProvisioner {
             inner: Mutex::new(allocator),
-            network_transactions: NetworkTransactionLock::default(),
+            network_transactions: NetworkTransactions::default(),
             state_path: state_path.clone(),
             uplink: "eth0".into(),
             quota: VmNetQuotaConfig::default(),
             denied_destinations: denied_egress_destinations(&[]),
             recovered_tap_owners: HashMap::new(),
+            old_ingress_tables: Mutex::default(),
             fail_closed: AtomicBool::new(false),
             retry_cursor: AtomicU32::new(0),
             exits: Mutex::new(HashMap::new()),
@@ -11398,7 +9662,7 @@ esac
 
         FAIL_NEXT_STATE_DIRECTORY_SYNC.store(true, Ordering::SeqCst);
         let error = provisioner
-            .free_allocation_locked(&alloc)
+            .free_allocation(&alloc)
             .expect_err("directory-sync ambiguity must retain the allocation");
 
         assert!(
@@ -11422,6 +9686,10 @@ esac
 
     #[test]
     fn stale_fixed_new_state_file_does_not_block_unique_persistence() {
+        // Another test arms the next directory sync to fail.
+        let _environment_guard = RECOVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let sequence = RECOVERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../target")

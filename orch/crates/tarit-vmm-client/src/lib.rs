@@ -406,6 +406,9 @@ pub struct VmmClient {
     connect_timeout: Duration,
     request_timeout: Option<Duration>,
     cancellation: Option<Arc<RequestCancellation>>,
+    /// Whether nobody listening on the socket can mean that the VMM is still
+    /// starting.
+    await_listener: bool,
 }
 
 impl VmmClient {
@@ -415,7 +418,15 @@ impl VmmClient {
             connect_timeout: Duration::from_secs(5),
             request_timeout: None,
             cancellation: None,
+            await_listener: true,
         }
+    }
+
+    /// For a VMM that was listening before: when nobody does, it is gone, and
+    /// a request with a timeout fails at once instead of waiting for it.
+    pub fn of_started_vmm(mut self) -> Self {
+        self.await_listener = false;
+        self
     }
 
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
@@ -478,7 +489,10 @@ impl VmmClient {
             request_phase_timeout(Some(connect_deadline), Instant::now(), Duration::MAX)?;
             match connect_nonblocking(path, connect_deadline) {
                 Ok(stream) => return Ok(stream),
-                Err(VmmError::Io(error)) if retry_connect_error(&error) => {
+                Err(VmmError::Io(error))
+                    if retry_connect_error(&error)
+                        && (self.await_listener || error.raw_os_error() == Some(libc::EAGAIN)) =>
+                {
                     let sleep = request_phase_timeout(
                         Some(connect_deadline),
                         Instant::now(),
@@ -1197,6 +1211,28 @@ mod tests {
             error,
             VmmError::Io(ref error) if error.kind() == std::io::ErrorKind::TimedOut
         ));
+    }
+
+    #[test]
+    fn a_started_vmm_nobody_answers_for_is_not_waited_for() {
+        let socket = socket_path();
+        let refused = |kind: std::io::ErrorKind| {
+            let started = Instant::now();
+            let error = VmmClient::new(&socket.0)
+                .of_started_vmm()
+                .with_request_timeout(Duration::from_secs(20))
+                .stop()
+                .unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(
+                matches!(error, VmmError::Io(ref error) if error.kind() == kind),
+                "{error}"
+            );
+        };
+        refused(std::io::ErrorKind::NotFound);
+        // The socket file of a VMM that died.
+        drop(std::os::unix::net::UnixListener::bind(&socket.0).unwrap());
+        refused(std::io::ErrorKind::ConnectionRefused);
     }
 
     #[test]

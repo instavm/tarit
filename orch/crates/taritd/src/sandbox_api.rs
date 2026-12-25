@@ -234,7 +234,7 @@ pub(crate) async fn running_local_vm(
     state.config.api_keys.ensure_native_shell(identity)?;
     match ops::resolve_owner_for_session(state, vm_id, identity).await? {
         Owner::Local => {
-            let vm = ops::get_local(state, vm_id)?;
+            let vm = ops::get_local_view(state, vm_id)?;
             ensure_vm_access(identity, &vm)?;
             // A wake restores the VM's hibernation snapshot, so it runs as the
             // caller and only the VM's own tenant may wake it, admins
@@ -680,11 +680,15 @@ pub(crate) async fn read_file(
     let mut session = AgentSession::open(&state, &vm, open).await?;
     // The first frame decides the status: nothing has been sent yet, so a
     // missing file is still a 404 and not a truncated 200.
-    let first = match session.reader.recv_within(SESSION_IDLE_TIMEOUT).await {
+    let first = match session.recv_within(SESSION_IDLE_TIMEOUT).await {
         Ok(Some((FRAME_ERROR, payload))) => Err(guest_error(&payload)),
         Ok(Some(frame)) => Ok(frame),
         Ok(None) => Err(no_reply()),
         Err(error) => Err(error),
+    };
+    let first = match first {
+        Ok(frame) => Ok(frame),
+        Err(error) => Err(session.reader.explain(error).await),
     };
     audit_file(
         &state,
@@ -703,7 +707,7 @@ pub(crate) async fn read_file(
             }
             let frame = match pending {
                 Some(frame) => Ok(Some(frame)),
-                None => session.reader.recv_within(SESSION_IDLE_TIMEOUT).await,
+                None => session.recv_within(SESSION_IDLE_TIMEOUT).await,
             };
             // A failure after the first byte can only be reported by cutting
             // the response short, which the client sees as a failed transfer.
@@ -813,7 +817,7 @@ async fn write_file_body(
         if !agent_listening {
             continue;
         }
-        match tokio::time::timeout(SESSION_IDLE_TIMEOUT, session.writer.send_data(&chunk)).await {
+        match tokio::time::timeout(SESSION_IDLE_TIMEOUT, session.send_data(&chunk)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => agent_listening = false,
             Err(_) => {
@@ -1243,9 +1247,10 @@ mod tests {
             serde_json::from_value(serde_json::json!({})).unwrap();
         state
             .supervisor
-            .seed_warm_for_test(
+            .seed_warm_process_for_test(
                 id,
                 crate::supervisor::VmSpawnConfig::from_defaults(&state.config, &request),
+                std::process::Command::new("sleep").arg("30"),
             )
             .unwrap();
         let socket = PathBuf::from(format!("warm-test-{id}.sock"));
@@ -1276,6 +1281,14 @@ mod tests {
         F: FnOnce(axum::Router, Uuid, Arc<std::sync::atomic::AtomicUsize>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        with_vm_state(|_, app, id, served| test(app, id, served));
+    }
+
+    fn with_vm_state<F, Fut>(test: F)
+    where
+        F: FnOnce(AppState, axum::Router, Uuid, Arc<std::sync::atomic::AtomicUsize>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let (mut state, mut writes) = test_state_with_audit();
         state.config.warm_pool.enabled = true;
         let (id, socket, served) = vm_with_fake_agent(&state);
@@ -1298,9 +1311,64 @@ mod tests {
             .await;
             assert_eq!(created.status(), StatusCode::CREATED);
             assert_eq!(response_json(created).await["id"], id.to_string());
-            test(app, id, served).await;
+            test(state, app, id, served).await;
         });
         std::fs::remove_file(socket).unwrap();
+    }
+
+    /// A hibernation holds the VM's activation gate until it has ended.
+    /// Requests that make the VM run queue behind it, whatever its lifecycle
+    /// says meanwhile, and are not told to come back later.
+    #[test]
+    fn a_request_that_wakes_a_vm_waits_out_its_hibernation() {
+        with_vm_state(|state, app, id, served| async move {
+            let running = ops::get_local(&state, id).unwrap();
+            let gate = ops::activation_gate(&state, id).unwrap().lock_owned().await;
+            let mut hibernated = running.clone();
+            hibernated.status = VmStatus::Hibernated;
+            state.lifecycle.lock().unwrap().insert(
+                id,
+                crate::api::LifecycleState::Hibernating {
+                    record: hibernated,
+                    stopped_at: None,
+                },
+            );
+            let send = |path: String, body: serde_json::Value| {
+                let app = app.clone();
+                tokio::spawn(
+                    async move { request_json(app, "POST", &path, "tenant-a-key", body).await },
+                )
+            };
+            let exec = send(
+                format!("/v1/vms/{id}/exec"),
+                serde_json::json!({ "command": "daemon", "background": true }),
+            );
+            let resume = send(format!("/v1/vms/{id}/resume"), serde_json::json!({}));
+            // Another tenant is refused at once and does not join the queue.
+            let foreign = request_json(
+                app.clone(),
+                "POST",
+                &format!("/v1/vms/{id}/exec"),
+                "tenant-b-key",
+                serde_json::json!({ "command": "daemon", "background": true }),
+            )
+            .await;
+            assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!exec.is_finished() && !resume.is_finished());
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            // This one ends without stopping the VM.
+            state
+                .lifecycle
+                .lock()
+                .unwrap()
+                .insert(id, crate::api::LifecycleState::Running { record: running });
+            drop(gate);
+            assert_eq!(exec.await.unwrap().status(), StatusCode::OK);
+            assert_eq!(resume.await.unwrap().status(), StatusCode::OK);
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
     }
 
     async fn send_raw(

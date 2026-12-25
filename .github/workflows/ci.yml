@@ -191,6 +191,55 @@ jobs:
         # makes a missing database fail instead of silently skipping coverage.
         run: cargo test --locked -p tarit-fleet -p taritd -- --test-threads=1
 
+  net-guards:
+    needs: scope
+    if: >-
+      !cancelled() && (needs.scope.result != 'success' ||
+      needs.scope.outputs.orch != 'defer')
+    name: network isolation guards (netns)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: orch
+
+      # The TAP, nft tables, conntrack state and sysctls each isolated test
+      # creates live only in its own `unshare --net` namespace (see the
+      # scripts); nothing here touches the runner's own firewall.
+      - name: Install nftables and conntrack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables conntrack
+
+      - name: Build the taritd test binary
+        id: build
+        working-directory: orch
+        run: |
+          binary=$(cargo test --locked -p taritd --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact"
+                       and .target.name == "taritd"
+                       and .profile.test
+                       and .executable != null) | .executable' \
+            | tail -1)
+          test -x "$binary" || { echo "no taritd test binary built" >&2; exit 1; }
+          echo "binary=$binary" >> "$GITHUB_OUTPUT"
+
+      # The scripts pick the tests to run, so an expanded script (e.g. the
+      # shared-ingress-table tests) is covered without changing this job.
+      - name: Namespace tap and nft guards
+        run: sudo test/net-guards-isolated.sh "${{ steps.build.outputs.binary }}"
+
+      - name: Conntrack invalidation preserves unrelated flows
+        run: sudo test/conntrack-reuse-isolated.sh "${{ steps.build.outputs.binary }}"
+
   macos-vmm:
     name: native macOS / clippy / tests (vmm)
     needs: scope

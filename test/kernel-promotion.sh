@@ -28,7 +28,7 @@ fi
 if ip -o link show | awk -F': ' '$2 ~ /^insta[0-9]+(@|$)/ { found=1 } END { exit !found }'; then
   die "refusing promotion with a pre-existing managed insta TAP"
 fi
-if nft list tables 2>/dev/null | grep -q '^table netdev taritd_ingress_'; then
+if nft list tables 2>/dev/null | grep -Eq '^table netdev taritd_ingress(_|$)'; then
   die "refusing promotion with a pre-existing managed ingress nft table"
 fi
 if [[ "${TARIT_CADDY_BIN:-caddy}" == */* ]]; then
@@ -111,6 +111,13 @@ reclaim_managed_network_state() {
   fi
   if nft list tables 2>/dev/null | grep -q '^table netdev taritd_ingress_'; then
     die "suite leaked a managed ingress nft table"
+  fi
+  # The shared table stays, without a chain once every TAP is gone.
+  if listing=$(nft list table netdev taritd_ingress 2>/dev/null); then
+    if grep -q '^[[:space:]]*chain ' <<<"$listing"; then
+      die "suite leaked a managed ingress nft chain"
+    fi
+    nft delete table netdev taritd_ingress
   fi
   if listing=$(nft -a list table ip taritd_nat 2>/dev/null); then
     if grep -q 'vm=' <<<"$listing"; then
