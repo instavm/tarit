@@ -7,7 +7,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
@@ -628,8 +628,18 @@ fn ensure_private_root(root: &Path) -> Result<(), VolumeError> {
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(root)?;
-            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+            let parent = root.parent().ok_or_else(|| {
+                VolumeError::Invalid("volume root must have a parent directory".into())
+            })?;
+            fs::create_dir_all(parent)?;
+            // Private from the start: a request that finds the folder just
+            // made by another one must not see it open to other users.
+            match fs::DirBuilder::new().mode(0o700).create(root) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(error.into())
+                }
+                _ => {}
+            }
             let metadata = fs::symlink_metadata(root)?;
             if !metadata.file_type().is_dir()
                 || metadata.file_type().is_symlink()
@@ -638,9 +648,7 @@ fn ensure_private_root(root: &Path) -> Result<(), VolumeError> {
             {
                 return Err(VolumeError::UnsafeObject);
             }
-            sync_directory(root.parent().ok_or_else(|| {
-                VolumeError::Invalid("volume root must have a parent directory".into())
-            })?)?;
+            sync_directory(parent)?;
         }
         Err(error) => return Err(error.into()),
     }
@@ -761,7 +769,7 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn test_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -772,6 +780,27 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         root
+    }
+
+    /// Requests that arrive together on a new node all find a usable folder,
+    /// whichever of them creates it.
+    #[test]
+    fn concurrent_first_opens_share_a_new_private_root() {
+        let dir = test_root("first");
+        for round in 0..200 {
+            let root = dir.join(format!("{round}/volumes"));
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        LocalBlockProvider::open(&root, "host-a", MIN_BLOCK_VOLUME_BYTES).unwrap();
+                    });
+                }
+            });
+            assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A keyed disk lives in its own file for every operation; a file at the
