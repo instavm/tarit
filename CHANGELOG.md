@@ -10,6 +10,13 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Creating the first disks on a new node could answer one of several simultaneous
+  requests with a 500 `internal error`. The node's volume folder is now private
+  from the moment it is created, so a request that arrives while another creates
+  it no longer refuses it.
+
 ## [0.2.3] - 2026-12-25
 
 ### Upgrading from 0.2.2
