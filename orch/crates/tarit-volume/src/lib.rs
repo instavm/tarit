@@ -7,7 +7,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
@@ -628,8 +628,18 @@ fn ensure_private_root(root: &Path) -> Result<(), VolumeError> {
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(root)?;
-            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+            let parent = root.parent().ok_or_else(|| {
+                VolumeError::Invalid("volume root must have a parent directory".into())
+            })?;
+            fs::create_dir_all(parent)?;
+            // Private from the start: a request that finds the folder just
+            // made by another one must not see it open to other users.
+            match fs::DirBuilder::new().mode(0o700).create(root) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(error.into())
+                }
+                _ => {}
+            }
             let metadata = fs::symlink_metadata(root)?;
             if !metadata.file_type().is_dir()
                 || metadata.file_type().is_symlink()
@@ -638,9 +648,7 @@ fn ensure_private_root(root: &Path) -> Result<(), VolumeError> {
             {
                 return Err(VolumeError::UnsafeObject);
             }
-            sync_directory(root.parent().ok_or_else(|| {
-                VolumeError::Invalid("volume root must have a parent directory".into())
-            })?)?;
+            sync_directory(parent)?;
         }
         Err(error) => return Err(error.into()),
     }
@@ -693,20 +701,56 @@ impl Drop for CloneGuard {
     }
 }
 
-/// Copy `len` bytes, sharing extents where the filesystem can (a reflink)
-/// and otherwise copying only the data regions, so a sparse volume stays
-/// sparse.
-fn copy_sparse(from: &File, to: &File, len: u64) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
+#[cfg(test)]
+thread_local! {
+    /// A reflink made on this thread reports success after this many bytes.
+    static TEST_REFLINK_ENDS_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make `to` share all extents of `from`, on btrfs and XFS. Returns whether the
+/// kernel says it did.
+fn reflink(from: &File, to: &File) -> io::Result<bool> {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_REFLINK_ENDS_AFTER.with(std::cell::Cell::get) {
+        use std::os::unix::fs::FileExt as _;
+
+        let mut begin = vec![0u8; bytes];
+        from.read_exact_at(&mut begin, 0)?;
+        to.write_all_at(&begin, 0)?;
+        return Ok(true);
+    }
     #[cfg(target_os = "linux")]
     {
-        // FICLONE: the whole file as shared extents, on btrfs and XFS.
+        use std::os::fd::AsRawFd;
+
         // The request type is c_ulong on glibc and c_int on musl.
         const FICLONE: libc::Ioctl = 0x4004_9409;
         // SAFETY: both descriptors are open files this function borrows.
-        if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) } == 0 {
-            return Ok(());
+        Ok(unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) } == 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (from, to);
+        Ok(false)
+    }
+}
+
+/// Copy `len` bytes, all of `from`, into the new file `to`, sharing extents
+/// where the filesystem can (a reflink) and otherwise copying only the data
+/// regions, so a sparse volume stays sparse.
+fn copy_sparse(from: &File, to: &File, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if reflink(from, to)? {
+        // Linux before 6.13, and stable releases without that fix, report
+        // success for a reflink on XFS that an error, such as a full disk,
+        // ended halfway. A volume never changes its length.
+        let cloned = to.metadata()?.len();
+        if cloned != len {
+            return Err(io::Error::other(format!(
+                "the reflink ended after {cloned} of {len} bytes"
+            )));
         }
+        return Ok(());
     }
     to.set_len(len)?;
     let mut buffer = vec![0u8; 1024 * 1024];
@@ -761,7 +805,7 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn test_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -772,6 +816,27 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         root
+    }
+
+    /// Requests that arrive together on a new node all find a usable folder,
+    /// whichever of them creates it.
+    #[test]
+    fn concurrent_first_opens_share_a_new_private_root() {
+        let dir = test_root("first");
+        for round in 0..200 {
+            let root = dir.join(format!("{round}/volumes"));
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        LocalBlockProvider::open(&root, "host-a", MIN_BLOCK_VOLUME_BYTES).unwrap();
+                    });
+                }
+            });
+            assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A keyed disk lives in its own file for every operation; a file at the
@@ -987,6 +1052,53 @@ mod tests {
             .file_name()
             .to_string_lossy()
             .contains(".cloning")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Older kernels report success for a reflink a full disk ended halfway.
+    #[test]
+    fn a_reflink_that_ended_halfway_is_no_copy_of_a_volume() {
+        let root = test_root("short-reflink");
+        let size = MIN_BLOCK_VOLUME_BYTES;
+        let provider = LocalBlockProvider::open(&root, "a", 8 * size).unwrap();
+        let name = || BackingName::legacy(Uuid::new_v4());
+        let (source, current) = (name(), name());
+        provider.create(source, size).unwrap();
+        provider.create(current, size).unwrap();
+        let before = vec![7u8; size as usize];
+        fs::write(provider.path(current), &before).unwrap();
+        let names = || {
+            let mut names = fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let existing = names();
+        let copies: [&dyn Fn() -> Result<(), VolumeError>; 3] = [
+            &|| provider.clone_volume(source, name(), size).map(|_| ()),
+            &|| provider.checkpoint_volume(source, name(), size).map(|_| ()),
+            &|| provider.rollback(source, current, size),
+        ];
+        for copy in copies {
+            for bytes in [0, size / 2, size - 1] {
+                TEST_REFLINK_ENDS_AFTER.with(|end| end.set(Some(bytes as usize)));
+                let result = copy();
+                TEST_REFLINK_ENDS_AFTER.with(|end| end.set(None));
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, VolumeError::Io(io) if io.to_string().contains("the reflink ended after")),
+                    "{error:?}"
+                );
+                assert_eq!(names(), existing);
+                assert!(fs::read(provider.path(current)).unwrap() == before);
+            }
+        }
+        TEST_REFLINK_ENDS_AFTER.with(|end| end.set(Some(size as usize)));
+        provider.rollback(source, current, size).unwrap();
+        TEST_REFLINK_ENDS_AFTER.with(|end| end.set(None));
+        assert!(fs::read(provider.path(current)).unwrap() == vec![0; size as usize]);
         fs::remove_dir_all(root).unwrap();
     }
 

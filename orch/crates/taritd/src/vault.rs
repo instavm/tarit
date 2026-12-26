@@ -444,6 +444,8 @@ pub(crate) async fn put_secret(
         Some(format!("secret={name} version={}", stored.version)),
     );
     state.egress_proxy.secrets_changed();
+    // If this fails the new version stays in use.
+    crate::ops::sync_commits(&state).await?;
     Ok(Json(info(&stored)))
 }
 
@@ -493,6 +495,7 @@ pub(crate) async fn delete_secret(
         Some(format!("secret={name}")),
     );
     state.egress_proxy.secrets_changed();
+    crate::ops::sync_commits(&state).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -689,6 +692,7 @@ pub(crate) async fn put_vm_secrets(
         audit_outcome::OK,
         Some(format!("secrets={}", secrets.join(","))),
     );
+    crate::ops::sync_commits(&state).await?;
     Ok(Json(VmSecrets { secrets }))
 }
 

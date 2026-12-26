@@ -522,7 +522,9 @@ transition, or [busy](#busy-vm)), `500`.
 Capture and authenticate a live RAM, device, and private-disk artifact, satisfy
 the configured replication policy, stop the resident VMM, and release CPU,
 memory, cgroup, network, and scheduler capacity. The logical VM and its tenant
-ownership remain durable for later activation.
+ownership remain durable for later activation: the artifact and the records that
+name it are synced to disk before the VMM is stopped, so that a reset of the
+host does not lose them.
 
 Response `200`: updated `VmRecord` with `status: "hibernated"`.
 
@@ -570,6 +572,12 @@ Device workers must leave their parked state before vCPUs restart, and the
 operation returns only after guest readiness succeeds. The public handler does
 not require a JSON body.
 
+Once awake, the VM is a running VM again and, like any other, does not survive
+a reset of its host: it is `error` after the reboot. The wake is synced to disk
+before the artifact it came from is removed, so after a reset during the wake the
+VM is either `error` too, or hibernated and able to wake. If that sync fails the
+wake still succeeds, and the artifact stays until the VM is next used.
+
 Response `200`: updated `VmRecord` with `status: "running"`.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle state, or
@@ -610,6 +618,9 @@ Status codes: `200`, `400` (target larger than the VM's `memory_mib`), `401`,
 
 Resolve the owner and publish an authenticated snapshot behind an opaque UUID.
 Host paths, physical host identity, and artifact locators remain private.
+
+The snapshot's files and records are synced to disk before the call answers, so
+that a reset of the host does not lose them.
 
 Every snapshot is a standalone full snapshot: it can be restored, forked or
 deleted without any other snapshot. Capture is incremental anyway. After the
@@ -868,8 +879,8 @@ Like listing, deletion is scoped to the caller's own tenant for `admin` keys
 too. Another tenant's snapshot answers exactly like one that does not exist.
 
 Status codes: `204`, `401`, `404` (unknown, or another tenant's), `409`
-(still referenced), `422` (held by another node), `503` (fleet store
-unavailable).
+(still referenced), `422` (held by another node), `500` (the deletion could not
+be synced to disk), `503` (fleet store unavailable).
 
 ### `POST /v1/restore`
 
@@ -1404,6 +1415,10 @@ The same policy can be given as `egress` on `POST /v1/vms`, and read or
 replaced with compare-and-swap at `GET`/`PUT /v1/vms/{id}/egress-policy`. It
 survives hibernation and is inherited by forks.
 
+A changed policy is synced to disk before the call answers, so that after a reset
+of the host the previous one does not apply again. If the sync fails the answer is
+`500` and the new policy stays in force.
+
 #### Host names
 
 taritd resolves each host name and allows the public IPv4 addresses it
@@ -1509,6 +1524,10 @@ can be bound to at most 16 secrets, of its own tenant, and no two of them may
 share a host. A fork inherits its source's bindings. Responses carry a
 `version` that starts at 1 and goes up with every replacement; no response
 contains a value, and audit events name secrets without their values.
+
+Like a policy, a stored, replaced or deleted secret and a VM's changed bindings are
+synced to disk before the call answers. If the sync fails the answer is `500` and
+the change stays in force.
 
 How it works, for a running VM bound to secrets:
 

@@ -950,6 +950,15 @@ impl VmmController {
         let paused_at = started.elapsed();
         let mut disks_at = paused_at;
         let snapshot_result = (|| -> Result<usize> {
+            // A VM that stays paused (to be hibernated, say) waits for nothing, so
+            // its RAM is written back in steps. One that is to run again after this
+            // is not made to wait for the disk.
+            #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+            let mut write_back = (state_before == VmState::Paused && !resume_paused)
+                .then(|| crate::live_snapshot::write_back_in_steps(owned_snapshot.file()));
+            #[cfg(not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")))]
+            let mut write_back: Option<fn(u64) -> std::io::Result<()>> = None;
+            let mut wrote = |bytes: u64| write_back.as_mut().map_or(Ok(()), |step| step(bytes));
             // Fold the vCPU state each thread captured during the pause above into
             // the stored state blob, so this snapshot is faithfully resumable (not
             // just a memory image). The boot-time blob already carries entry/
@@ -1080,6 +1089,7 @@ impl VmmController {
                     base_mem_offset,
                     base_mem_crc,
                     lazy_reader.as_ref(),
+                    &mut wrote,
                 )?);
                 return Ok(mem_slice.len());
             }
@@ -1139,6 +1149,7 @@ impl VmmController {
                         &state_blob,
                         mem_slice,
                         reader,
+                        &mut wrote,
                     )?;
                 } else {
                     match (file_ranges, populated.as_deref()) {
@@ -1149,6 +1160,7 @@ impl VmmController {
                                 mem_slice,
                                 populated,
                                 &ranges,
+                                &mut wrote,
                             )?);
                         }
                         // File-backed RAM without a pagemap must be read in full.
@@ -1158,6 +1170,7 @@ impl VmmController {
                             mem_slice,
                             None,
                             false,
+                            &mut wrote,
                         )?,
                         (None, populated) => write_scratch_snapshot_file(
                             &owned_snapshot,
@@ -1165,6 +1178,7 @@ impl VmmController {
                             mem_slice,
                             populated,
                             false,
+                            &mut wrote,
                         )?,
                     }
                 }
@@ -1175,6 +1189,7 @@ impl VmmController {
                     mem_slice,
                     populated.as_deref(),
                     false,
+                    &mut wrote,
                 )?;
                 // Enable dirty logging (idempotent) + drain the initial bitmap so the
                 // next snapshot can diff against this full baseline.
@@ -1266,7 +1281,9 @@ impl VmmController {
         #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
         if let Some(pending) = deferred_full.take() {
             let used_base = pending.verify_base.is_some();
-            if let Err(error) = finish_deferred_snapshot(owned_snapshot.file(), pending) {
+            let file = owned_snapshot.file();
+            let mut wrote = crate::live_snapshot::write_back_in_steps(file);
+            if let Err(error) = finish_deferred_snapshot(file, pending, &mut wrote) {
                 replay_consumed_dirty(vm, consumed_dirty.as_ref());
                 // A base that failed (say, its CRC no longer matches) is not
                 // offered again: the next snapshot is an ordinary full one.
@@ -4619,9 +4636,14 @@ fn suspend_vm_in_place(vm: &mut VmInstance) -> Result<()> {
         // No populated-page hint: reading every page here is what resolves
         // outstanding lazy-restore faults (see above).
         let diag_write_start = std::time::Instant::now();
-        if let Err(e) =
-            write_scratch_snapshot_file(&owned_snapshot, &state_blob, mem_slice, None, false)
-        {
+        if let Err(e) = write_scratch_snapshot_file(
+            &owned_snapshot,
+            &state_blob,
+            mem_slice,
+            None,
+            false,
+            &mut crate::live_snapshot::write_back_in_steps(owned_snapshot.file()),
+        ) {
             remove_owned_scratch_file(&owned_snapshot);
             return Err(e);
         }
@@ -5405,9 +5427,6 @@ fn with_snapshot_volumes(blob: &[u8], rewrites: &[(usize, CapturedDisk)]) -> Res
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 fn capture_overlay(source: &Path, require_reflink: bool) -> Result<OwnedScratchFile> {
-    use std::os::fd::AsRawFd;
-
-    const FICLONE: libc::Ioctl = 0x4004_9409;
     let source_owned = OwnedScratchFile::adopt_private(source).map_err(|error| {
         VmmError::Snapshot(format!(
             "adopt live overlay {} for atomic snapshot: {error}",
@@ -5433,20 +5452,8 @@ fn capture_overlay(source: &Path, require_reflink: bool) -> Result<OwnedScratchF
         0,
     );
     let mut captured = staged_owned_output(&target)?;
-    let cloned = unsafe {
-        libc::ioctl(
-            captured.file().as_raw_fd(),
-            FICLONE,
-            source_owned.file().as_raw_fd(),
-        )
-    };
-    if cloned != 0 {
-        let error = std::io::Error::last_os_error();
-        let unsupported = matches!(
-            error.raw_os_error(),
-            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) | Some(libc::EXDEV) | Some(libc::EINVAL)
-        );
-        let copied = if require_reflink || !unsupported {
+    if let Err(error) = clone_file(source_owned.file(), captured.file()) {
+        let copied = if require_reflink || !clone_is_unsupported(&error) {
             Err(error)
         } else {
             (|| -> std::io::Result<()> {
@@ -5839,22 +5846,14 @@ fn copy_restore_overlay(
     source: &mut std::fs::File,
     target: &mut std::fs::File,
 ) -> std::io::Result<()> {
+    match clone_file(source, target) {
+        Ok(()) => return Ok(()),
+        Err(error) if clone_is_unsupported(&error) => {}
+        Err(error) => return Err(error),
+    }
+
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
-
-        const FICLONE: libc::Ioctl = 0x4004_9409;
-        let cloned = unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) };
-        if cloned == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if !matches!(
-            error.raw_os_error(),
-            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) | Some(libc::EXDEV) | Some(libc::EINVAL)
-        ) {
-            return Err(error);
-        }
         copy_sparse_restore_overlay(source, target)
     }
 
@@ -5862,6 +5861,76 @@ fn copy_restore_overlay(
     {
         copy_dense_restore_overlay(source, target)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A clone made on this thread reports success after this many bytes.
+    static TEST_CLONE_ENDS_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make the new file `target` a reflink of the whole of `source`, which nothing
+/// writes meanwhile: a disk is captured with its device workers parked.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn clone_file(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    // An overlay grows as the guest writes, so its length is known only now.
+    let expected = source.metadata()?.len();
+    ficlone(source, target)?;
+    // Linux before 6.13, and stable releases without that fix, report success
+    // for a clone on XFS that an error, such as a full disk, ended halfway.
+    let cloned = target.metadata()?.len();
+    if cloned != expected {
+        return Err(std::io::Error::other(format!(
+            "the reflink ended after {cloned} of {expected} bytes"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn ficlone(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_CLONE_ENDS_AFTER.with(std::cell::Cell::get) {
+        use std::os::unix::fs::FileExt as _;
+
+        let mut begin = vec![0u8; bytes];
+        source.read_exact_at(&mut begin, 0)?;
+        return target.write_all_at(&begin, 0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        const FICLONE: libc::Ioctl = 0x4004_9409;
+        // SAFETY: both descriptors are open files this function borrows.
+        if unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, target);
+        Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
+}
+
+/// Whether these files cannot be reflinked at all, and must be copied.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn clone_is_unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::EXDEV | libc::EINVAL)
+    )
 }
 
 #[cfg(all(
@@ -6046,8 +6115,16 @@ fn write_scratch_snapshot_file(
     mem_dump: &[u8],
     populated: Option<&[bool]>,
     diff: bool,
+    wrote: &mut dyn FnMut(u64) -> std::io::Result<()>,
 ) -> Result<()> {
-    write_snapshot_to_file(owned_file.file(), state_blob, mem_dump, populated, diff)
+    write_snapshot_to_file(
+        owned_file.file(),
+        state_blob,
+        mem_dump,
+        populated,
+        diff,
+        wrote,
+    )
 }
 
 /// Assemble a full snapshot from a file-backed live pre-copy without ever
@@ -6304,7 +6381,7 @@ fn write_snapshot_file_with_mode(
     mode: SnapshotCreateMode,
 ) -> Result<()> {
     let file = open_snapshot_output(path, mode)?;
-    write_snapshot_to_file(&file, state_blob, mem_dump, None, diff)
+    write_snapshot_to_file(&file, state_blob, mem_dump, None, diff, &mut |_| Ok(()))
 }
 
 /// Header fields of a full (or legacy diff) VMSN snapshot.
@@ -6373,6 +6450,7 @@ fn write_lazy_snapshot_to_file(
     state: &[u8],
     memory: &[u8],
     reader: &crate::snapshot_memory::LazySnapshotReader,
+    wrote: &mut dyn FnMut(u64) -> std::io::Result<()>,
 ) -> Result<()> {
     let layout = SnapshotWriteLayout::new(state, memory.len(), false)?;
     file.set_len(0)
@@ -6383,10 +6461,15 @@ fn write_lazy_snapshot_to_file(
         let bytes = crate::snapshot_memory::read_snapshot_bytes(memory, Some(reader), start, end)?;
         crc.update(&bytes);
         crate::live_snapshot::write_nonzero_pages(file, &bytes, layout.mem_offset + start as u64)
+            .and_then(&mut *wrote)
             .map_err(|error| VmmError::Snapshot(error.to_string()))?;
     }
     layout.finish(file, state, crc.finalize())
 }
+
+/// The most guest RAM a paused snapshot writes in one go, and so between two
+/// reports to whoever writes it back. Page-aligned.
+const MAX_RAM_WRITE: usize = 4 << 20;
 
 fn write_snapshot_to_file(
     file: &std::fs::File,
@@ -6394,6 +6477,7 @@ fn write_snapshot_to_file(
     mem_dump: &[u8],
     populated: Option<&[bool]>,
     diff: bool,
+    wrote: &mut dyn FnMut(u64) -> std::io::Result<()>,
 ) -> Result<()> {
     let layout = SnapshotWriteLayout::new(state_blob, mem_dump.len(), diff)?;
     // Zero pages are left as holes, so start from an empty file. Memory goes
@@ -6402,7 +6486,7 @@ fn write_snapshot_to_file(
     // carries the CRC is written after it.
     file.set_len(0)
         .map_err(|e| VmmError::Snapshot(e.to_string()))?;
-    let mem_crc = write_sparse_at_with_crc(file, layout.mem_offset, mem_dump, populated)
+    let mem_crc = write_sparse_at_with_crc(file, layout.mem_offset, mem_dump, populated, wrote)
         .map_err(|e| VmmError::Snapshot(e.to_string()))?;
     layout.finish(file, state_blob, mem_crc)
 }
@@ -6440,6 +6524,7 @@ fn write_snapshot_memory_deferred(
     mem: &[u8],
     populated: &[bool],
     ranges: &[vmm_memory_backend::backend::FileBackedRange],
+    wrote: &mut dyn FnMut(u64) -> std::io::Result<()>,
 ) -> Result<DeferredFullSnapshot> {
     use std::os::unix::fs::FileExt;
 
@@ -6463,18 +6548,21 @@ fn write_snapshot_memory_deferred(
     let mut copies: Vec<(u64, u64, Arc<std::fs::File>, u64)> = Vec::new();
     let mut run: Option<usize> = None;
     let mut range_index = 0usize;
-    let flush_run = |run: &mut Option<usize>, end: usize| -> std::io::Result<()> {
+    let mut flush_run = |run: &mut Option<usize>, end: usize| -> std::io::Result<()> {
         if let Some(first) = run.take() {
             file.write_all_at(&mem[first..end], layout.mem_offset + first as u64)?;
+            wrote((end - first) as u64)?;
         }
         Ok(())
     };
     for (page, &touched) in populated.iter().enumerate() {
         let start = page * PAGE;
         if touched {
-            if is_zero(&mem[start..start + PAGE]) {
+            let zero = is_zero(&mem[start..start + PAGE]);
+            if zero || run.is_some_and(|first| start - first >= MAX_RAM_WRITE) {
                 flush_run(&mut run, start).map_err(|e| VmmError::Snapshot(e.to_string()))?;
-            } else if run.is_none() {
+            }
+            if !zero && run.is_none() {
                 run = Some(start);
             }
             continue;
@@ -6580,6 +6668,7 @@ fn write_snapshot_memory_from_base(
     base_mem_offset: u64,
     base_mem_crc: u32,
     reader: Option<&crate::snapshot_memory::LazySnapshotReader>,
+    wrote: &mut dyn FnMut(u64) -> std::io::Result<()>,
 ) -> Result<DeferredFullSnapshot> {
     use std::os::unix::fs::FileExt;
 
@@ -6610,6 +6699,7 @@ fn write_snapshot_memory_from_base(
             )?;
             if !is_zero(&bytes) {
                 file.write_all_at(&bytes, layout.mem_offset + page)
+                    .and_then(|()| wrote(bytes.len() as u64))
                     .map_err(|e| VmmError::Snapshot(e.to_string()))?;
             }
             page += PAGE;
@@ -6634,7 +6724,11 @@ fn write_snapshot_memory_from_base(
 /// resumes: copy the queued runs from their backing files (their holes stay
 /// holes), hash the assembled memory image, and write the header.
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-fn finish_deferred_snapshot(file: &std::fs::File, snapshot: DeferredFullSnapshot) -> Result<()> {
+fn finish_deferred_snapshot(
+    file: &std::fs::File,
+    snapshot: DeferredFullSnapshot,
+    wrote: &mut dyn FnMut(u64) -> std::io::Result<()>,
+) -> Result<()> {
     use std::os::unix::fs::FileExt;
 
     const CHUNK: u64 = 1024 * 1024;
@@ -6667,6 +6761,7 @@ fn finish_deferred_snapshot(file: &std::fs::File, snapshot: DeferredFullSnapshot
                 let n = (hole - at).min(CHUNK) as usize;
                 source.read_exact_at(&mut buffer[..n], at).map_err(io)?;
                 file.write_all_at(&buffer[..n], base + ram + (at - source_at))
+                    .and_then(|()| wrote(n as u64))
                     .map_err(io)?;
                 at += n as u64;
             }
@@ -6889,11 +6984,14 @@ fn seek_hole(file: &std::fs::File, offset: u64) -> std::io::Result<u64> {
 /// faulting in every untouched page of a large guest. Runs of zero pages are
 /// folded into the CRC from precomputed zero-run CRCs, so only data pages are
 /// hashed byte by byte. The result equals hashing every byte.
+///
+/// `wrote` hears of every write, of at most [`MAX_RAM_WRITE`] bytes.
 fn write_sparse_at_with_crc(
     file: &std::fs::File,
     offset: u64,
     data: &[u8],
     populated: Option<&[bool]>,
+    wrote: &mut dyn FnMut(u64) -> std::io::Result<()>,
 ) -> std::io::Result<u32> {
     use std::os::unix::fs::FileExt;
 
@@ -6926,9 +7024,15 @@ fn write_sparse_at_with_crc(
         match (zero, run) {
             (true, Some(first)) => {
                 file.write_all_at(&data[first..start], offset + first as u64)?;
+                wrote((start - first) as u64)?;
                 run = None;
             }
             (false, None) => run = Some(start),
+            (false, Some(first)) if start - first >= MAX_RAM_WRITE => {
+                file.write_all_at(&data[first..start], offset + first as u64)?;
+                wrote((start - first) as u64)?;
+                run = Some(start);
+            }
             _ => {}
         }
         start = end;
@@ -6937,6 +7041,7 @@ fn write_sparse_at_with_crc(
     combine_zero_pages(&mut crc, zero_pages);
     if let Some(first) = run {
         file.write_all_at(&data[first..], offset + first as u64)?;
+        wrote((data.len() - first) as u64)?;
     }
     Ok(crc.finalize())
 }
@@ -11582,7 +11687,8 @@ mod tests {
         assert!(!populated[200], "never-touched pages are unpopulated");
 
         let file = tempfile::tempfile().unwrap();
-        let crc = write_sparse_at_with_crc(&file, 0, mem, Some(&populated)).unwrap();
+        let crc =
+            write_sparse_at_with_crc(&file, 0, mem, Some(&populated), &mut |_| Ok(())).unwrap();
         // Check before this test reads `mem` itself: reading would populate it.
         let after = populated_pages(mem.as_ptr(), mem.len()).expect("pagemap");
         assert!(
@@ -11643,6 +11749,7 @@ mod tests {
             ram,
             &populated,
             &mem.file_backed_ranges(),
+            &mut |_| Ok(()),
         )
         .unwrap();
         let after = populated_pages(ram.as_ptr(), ram.len()).expect("pagemap");
@@ -11650,7 +11757,7 @@ mod tests {
             !after[200],
             "the paused half must not fault in untouched pages"
         );
-        finish_deferred_snapshot(out.as_file(), pending).unwrap();
+        finish_deferred_snapshot(out.as_file(), pending, &mut |_| Ok(())).unwrap();
 
         // Exactly what reading every byte of guest RAM would have written.
         let expected = ram.to_vec();
@@ -11708,8 +11815,10 @@ mod tests {
             .open(path)
             .unwrap();
         let populated = vec![true; mem.len() / 4096];
-        let pending = write_snapshot_memory_deferred(&file, state, mem, &populated, &[]).unwrap();
-        finish_deferred_snapshot(&file, pending).unwrap();
+        let pending =
+            write_snapshot_memory_deferred(&file, state, mem, &populated, &[], &mut |_| Ok(()))
+                .unwrap();
+        finish_deferred_snapshot(&file, pending, &mut |_| Ok(())).unwrap();
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
@@ -11769,7 +11878,8 @@ mod tests {
         let reference = tempfile::NamedTempFile::new().unwrap();
         write_full_snapshot_for_test(reference.path(), b"state", &expected);
         let full = tempfile::NamedTempFile::new().unwrap();
-        write_lazy_snapshot_to_file(full.as_file(), b"state", raw, &reader).unwrap();
+        write_lazy_snapshot_to_file(full.as_file(), b"state", raw, &reader, &mut |_| Ok(()))
+            .unwrap();
         assert_eq!(
             std::fs::read(full.path()).unwrap(),
             std::fs::read(reference.path()).unwrap()
@@ -11795,9 +11905,10 @@ mod tests {
             offset,
             crc,
             Some(&reader),
+            &mut |_| Ok(()),
         )
         .unwrap();
-        finish_deferred_snapshot(output.as_file(), pending).unwrap();
+        finish_deferred_snapshot(output.as_file(), pending, &mut |_| Ok(())).unwrap();
         assert_eq!(
             std::fs::read(output.path()).unwrap(),
             std::fs::read(reference.path()).unwrap()
@@ -12018,9 +12129,10 @@ mod tests {
             offset,
             crc,
             None,
+            &mut |_| Ok(()),
         )
         .unwrap();
-        finish_deferred_snapshot(out.as_file(), pending).unwrap();
+        finish_deferred_snapshot(out.as_file(), pending, &mut |_| Ok(())).unwrap();
         let full = tempfile::NamedTempFile::new().unwrap();
         write_full_snapshot_for_test(full.path(), b"new-state", &mem);
         assert_eq!(
@@ -12059,9 +12171,10 @@ mod tests {
             offset,
             crc,
             None,
+            &mut |_| Ok(()),
         )
         .unwrap();
-        let error = finish_deferred_snapshot(out.as_file(), pending).unwrap_err();
+        let error = finish_deferred_snapshot(out.as_file(), pending, &mut |_| Ok(())).unwrap_err();
         assert!(error.to_string().contains("CRC"), "{error}");
     }
 
@@ -12401,6 +12514,81 @@ mod tests {
     }
 
     #[test]
+    fn paused_snapshot_reports_its_ram_in_small_writes() {
+        // A guest that filled its RAM: one run without a zero page, a hole,
+        // then a run that ends in a partial page.
+        let mut ram = vec![0x5au8; 3 * MAX_RAM_WRITE + 5 * 4096 + 7];
+        let hole = MAX_RAM_WRITE * 2 + 4096..MAX_RAM_WRITE * 2 + 3 * 4096;
+        ram[hole.clone()].fill(0);
+        let file = tempfile::tempfile().unwrap();
+        let mut reports = Vec::new();
+        write_sparse_at_with_crc(&file, 8192, &ram, None, &mut |bytes| {
+            reports.push(bytes as usize);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(reports.iter().sum::<usize>(), ram.len() - hole.len());
+        assert!(reports.iter().all(|bytes| *bytes <= MAX_RAM_WRITE));
+        let mut back = vec![0u8; ram.len()];
+        std::os::unix::fs::FileExt::read_exact_at(&file, &mut back, 8192).unwrap();
+        assert!(back == ram, "the image reads back exactly");
+
+        // A failed writeback fails the snapshot.
+        let mut fail = |_| Err(std::io::Error::other("no space"));
+        let error = write_snapshot_to_file(&file, b"state", &ram, None, false, &mut fail)
+            .expect_err("the writeback failed");
+        assert!(error.to_string().contains("no space"), "{error}");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+    #[test]
+    fn paused_snapshot_of_file_backed_ram_reports_both_halves() {
+        use std::io::Write as _;
+        let len = 3 * MAX_RAM_WRITE;
+        let mut base = tempfile::tempfile().unwrap();
+        base.write_all(&vec![0x11; len]).unwrap();
+        let mem = vmm_memory_backend::GuestMemory::new(len as u64).unwrap();
+        mem.map_file_private(&base, 0).unwrap();
+        // The guest rewrote all but the first quarter.
+        let kept = len / 4;
+        mem.write_phys(kept as u64, &vec![0x22; len - kept])
+            .unwrap();
+        // SAFETY: `mem` owns this mapping for the whole test.
+        let ram = unsafe { std::slice::from_raw_parts(mem.as_ptr(), len) };
+        let mut populated = vec![true; len / 4096];
+        populated[..kept / 4096].fill(false);
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let mut reports = Vec::new();
+        let mut report = |bytes: u64| {
+            reports.push(bytes as usize);
+            Ok(())
+        };
+        let ranges = mem.file_backed_ranges();
+        let pending = write_snapshot_memory_deferred(
+            out.as_file(),
+            b"state",
+            ram,
+            &populated,
+            &ranges,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(reports.iter().sum::<usize>(), len - kept);
+        assert!(reports.iter().all(|bytes| *bytes <= MAX_RAM_WRITE));
+        let mut copied = 0;
+        finish_deferred_snapshot(out.as_file(), pending, &mut |bytes| {
+            copied += bytes as usize;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(copied, kept);
+        let restored = eager_restore_snapshot(out.path().to_str().unwrap()).unwrap();
+        let mut back = vec![0u8; ram.len()];
+        restored.mem.read_phys(0, &mut back).unwrap();
+        assert!(back == ram, "the image reads back exactly");
+    }
+
+    #[test]
     fn sparse_writes_skip_zero_pages_and_read_back_exactly() {
         use std::os::unix::fs::MetadataExt;
 
@@ -12413,7 +12601,7 @@ mod tests {
         data[64 * 4096 + 99] = 3;
         let file = tempfile::tempfile().unwrap();
         file.set_len(0).unwrap();
-        let crc = write_sparse_at_with_crc(&file, 8192, &data, None).unwrap();
+        let crc = write_sparse_at_with_crc(&file, 8192, &data, None, &mut |_| Ok(())).unwrap();
         assert_eq!(
             crc,
             crc32fast::hash(&data),
@@ -12765,6 +12953,53 @@ mod tests {
         for path in cleanup {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// Runs `clone` with every reflink ending after `bytes`, as success.
+    fn with_clone_ending_after<T>(bytes: usize, clone: impl FnOnce() -> T) -> T {
+        TEST_CLONE_ENDS_AFTER.with(|end| end.set(Some(bytes)));
+        let result = clone();
+        TEST_CLONE_ENDS_AFTER.with(|end| end.set(None));
+        result
+    }
+
+    /// Older kernels report success for a reflink a full disk ended halfway.
+    #[test]
+    fn a_reflink_that_ended_halfway_is_no_copy_of_a_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = private_runtime_dir()
+            .unwrap()
+            .join(format!("t-short-clone-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let source = dir.join("source.cow");
+        let bytes = vec![7u8; 128 * 1024];
+        write_private(&source, &bytes);
+        let left = || std::fs::read_dir(&dir).unwrap().count();
+        type Copy = fn(&Path, &Path) -> Result<OwnedScratchFile>;
+        let copies: &[Copy] = &[
+            seed_restore_overlay,
+            #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+            |source, _| capture_snapshot_overlay(source),
+            #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+            |source, _| capture_live_overlay(source),
+            #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+            |source, _| capture_snapshot_disk(source),
+        ];
+        for copy in copies {
+            let run = |end| with_clone_ending_after(end, || copy(&source, &dir.join("copy.cow")));
+            for end in [0, 64 * 1024, bytes.len() - 1] {
+                let error = run(end).unwrap_err().to_string();
+                assert!(error.contains("the reflink ended after"), "{error}");
+                assert_eq!(left(), 1, "a partial copy was left");
+            }
+            let whole = run(bytes.len()).unwrap();
+            assert_eq!(std::fs::read(whole.path()).unwrap(), bytes);
+            remove_owned_scratch_file(&whole);
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

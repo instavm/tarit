@@ -376,7 +376,7 @@ async fn batch_fork_restored_failpoint(_vms: &[VmRecord]) {}
 
 /// Whether the snapshot was deleted.
 async fn discard_fork_snapshot(state: &AppState, owner: &str, id: Uuid) -> bool {
-    match ops::delete_snapshot_local(state, Some(owner), id).await {
+    match ops::discard_snapshot_local(state, owner, id).await {
         Ok(()) | Err(OrchError::NotFound(_)) => true,
         Err(error) => {
             tracing::warn!(snapshot = %id, %error, "fork snapshot was not deleted; it remains listed");

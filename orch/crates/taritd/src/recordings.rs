@@ -780,6 +780,7 @@ pub(crate) async fn delete(
         Some(format!("recording={recording_id}")),
     );
     removed?;
+    crate::ops::sync_commits(&state).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -14,6 +14,7 @@ use crate::kvm::KvmVm;
 use crate::vcpu_thread::VcpuThread;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::sync::{RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use vmm_memory_backend::dirty::DirtyBitmap;
 use vmm_memory_backend::GuestMemory;
@@ -434,6 +435,109 @@ pub(crate) fn write_nonzero_pages(dest: &File, source: &[u8], at: u64) -> std::i
     Ok(written)
 }
 
+/// Staged RAM a running guest's copy writes before it starts a writeback, the
+/// same interval the publish step uses. It is checked after each write of up to
+/// [`STAGED_SLICE_BYTES`], so just under 36 MiB can be pending. Dirty page cache
+/// is charged to the VMM's memory cgroup and cannot be reclaimed until it is on
+/// disk; a filesystem on a buffered loop device adds the cache of the loop's
+/// backing file to it. With one sync at the end, copying most of a guest's RAM
+/// could use up the cgroup's memory, and the kernel then killed the VMM.
+const STAGED_WRITEBACK_BYTES: u64 = 32 << 20;
+/// The most guest RAM written before the interval above is checked, also in one
+/// long run of pages. Page-aligned: the same pages are written and the same
+/// holes kept.
+const STAGED_SLICE_BYTES: usize = 4 << 20;
+const _: () = assert!(STAGED_SLICE_BYTES.is_multiple_of(PAGE_SIZE as usize));
+
+/// Bounds the page cache of the bulk copy and of each pre-copy round. It holds
+/// the discard fence of lazily restored RAM whenever guest pages are read, and
+/// releases it only for a writeback: a guest vCPU that returns free pages waits
+/// for that fence, and must not wait for a sync. What the pass writes for a page
+/// discarded in such a gap does not matter: the discard puts it in the
+/// host-dirty log, so the next round or the final stop copies it again. A page
+/// map read before the gap may still name it; see
+/// [`PopulatedPages`](crate::snapshot_memory::PopulatedPages).
+struct StagedWriter<'a, F> {
+    file: &'a File,
+    fence: Option<&'a RwLock<()>>,
+    guard: Option<RwLockWriteGuard<'a, ()>>,
+    interval: u64,
+    /// Bytes written since the last writeback; holes do not count.
+    pending: u64,
+    write_back: F,
+}
+
+impl<'a, F: FnMut(&File) -> std::io::Result<()>> StagedWriter<'a, F> {
+    fn new(file: &'a File, fence: Option<&'a RwLock<()>>, interval: u64, write_back: F) -> Self {
+        Self {
+            file,
+            fence,
+            guard: fence.map(hold_fence),
+            interval,
+            pending: 0,
+            write_back,
+        }
+    }
+
+    /// [`write_nonzero_pages`] of `source` at `at`, written back in windows.
+    fn write(&mut self, source: &[u8], at: u64) -> Result<u64> {
+        let mut written = 0u64;
+        for (index, slice) in source.chunks(STAGED_SLICE_BYTES).enumerate() {
+            let slice_at = at + (index * STAGED_SLICE_BYTES) as u64;
+            let bytes = write_nonzero_pages(self.file, slice, slice_at)
+                .map_err(|error| VmmError::Snapshot(format!("write bulk staged RAM: {error}")))?;
+            written += bytes;
+            self.wrote(bytes)?;
+        }
+        Ok(written)
+    }
+
+    /// Count `bytes` written to the file; write back once a window is full.
+    fn wrote(&mut self, bytes: u64) -> Result<()> {
+        self.pending += bytes;
+        if self.pending >= self.interval {
+            self.guard = None;
+            self.write_back()?;
+            self.guard = self.fence.map(hold_fence);
+        }
+        Ok(())
+    }
+
+    fn write_back(&mut self) -> Result<()> {
+        (self.write_back)(self.file)
+            .map_err(|error| VmmError::Snapshot(format!("sync staged RAM: {error}")))?;
+        self.pending = 0;
+        Ok(())
+    }
+
+    /// Release the fence and write back what is left.
+    fn finish(mut self) -> Result<()> {
+        self.guard = None;
+        self.write_back()
+    }
+}
+
+/// For the snapshot of a guest that does not run while its RAM is written, so
+/// that has no discards to let in: the returned function hears of each few MiB
+/// written to `file`, and once an interval is full it writes them back and drops
+/// them from the page cache, like the bulk copy above. A cache at the cgroup's
+/// limit slows every further write.
+pub(crate) fn write_back_in_steps(file: &File) -> impl FnMut(u64) -> std::io::Result<()> + '_ {
+    let write_back = |file: &File| {
+        file.sync_data()?;
+        drop_staged_cache(file, 0); // 0: up to the end of the file
+        Ok(())
+    };
+    let mut writer = StagedWriter::new(file, None, STAGED_WRITEBACK_BYTES, write_back);
+    move |bytes| writer.wrote(bytes).map_err(std::io::Error::other)
+}
+
+fn hold_fence(fence: &RwLock<()>) -> RwLockWriteGuard<'_, ()> {
+    fence
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// [`write_nonzero_pages`] for lazily restored RAM. Pages the guest has not
 /// touched are taken from the restore snapshot, verified as the fault handler
 /// verifies them, rather than read through the mapping: that would fault
@@ -441,8 +545,8 @@ pub(crate) fn write_nonzero_pages(dest: &File, source: &[u8], at: u64) -> std::i
 /// holding all of its RAM. Populated pages are read from memory. A page
 /// populated after the page map is read holds the snapshot's bytes until the
 /// guest or a device writes it, and those writes are in the dirty log.
-fn write_lazy_restored_pages(
-    dest: &File,
+fn write_lazy_restored_pages<F: FnMut(&File) -> std::io::Result<()>>(
+    writer: &mut StagedWriter<'_, F>,
     mem: &GuestMemory,
     source: &[u8],
     lazy: &vmm_memory_backend::uffd_restore::LazyPageDiscard,
@@ -458,10 +562,11 @@ fn write_lazy_restored_pages(
         // Without either map, read the live mapping so modified and
         // swapped pages come from the guest, and missing pages are supplied
         // by the normal restore handler (including its integrity checks).
-        // The caller holds the discard fence and replays concurrent writes.
-        return write_nonzero_pages(dest, source, 0)
-            .map_err(|error| VmmError::Snapshot(format!("write bulk staged RAM: {error}")));
+        // The writer holds the discard fence and the caller replays
+        // concurrent writes.
+        return writer.write(source, 0);
     };
+    let mut populated = crate::snapshot_memory::PopulatedPages::new(populated, lazy);
     let chunk = lazy.untouched_chunk();
     let mut buffer = vec![0u8; chunk];
     let mut written = 0u64;
@@ -471,6 +576,8 @@ fn write_lazy_restored_pages(
     // of written: nothing to copy now or to sync later.
     let mut cloning = true;
     while start < source.len() {
+        let looked_at = (start + CLONE_RUN_BYTES + chunk).min(source.len());
+        let populated = populated.current(mem, lazy, start / page..looked_at / page);
         if cloning {
             let untouched = |at: usize| {
                 let end = (at + chunk).min(source.len());
@@ -487,7 +594,7 @@ fn write_lazy_restored_pages(
                 use vmm_memory_backend::uffd_restore::CloneOutcome;
                 let clone_started = Instant::now();
                 let outcome = lazy
-                    .clone_untouched(start, run_end - start, dest, start as u64)
+                    .clone_untouched(start, run_end - start, writer.file, start as u64)
                     .map_err(|error| VmmError::Snapshot(format!("clone restored RAM: {error}")))?;
                 *cloning_time += clone_started.elapsed();
                 match outcome {
@@ -502,8 +609,8 @@ fn write_lazy_restored_pages(
         }
         let end = (start + chunk).min(source.len());
         let pages = &populated[start / page..end / page];
-        let write = if pages.iter().all(|touched| *touched) {
-            write_nonzero_pages(dest, &source[start..end], start as u64)
+        written += if pages.iter().all(|touched| *touched) {
+            writer.write(&source[start..end], start as u64)?
         } else {
             let bytes = &mut buffer[..end - start];
             lazy.read_untouched(start, bytes)
@@ -512,24 +619,36 @@ fn write_lazy_restored_pages(
                 let at = index * page;
                 bytes[at..at + page].copy_from_slice(&source[start + at..start + at + page]);
             }
-            write_nonzero_pages(dest, bytes, start as u64)
+            writer.write(bytes, start as u64)?
         };
-        written +=
-            write.map_err(|error| VmmError::Snapshot(format!("write bulk staged RAM: {error}")))?;
         start = end;
     }
     Ok(written)
 }
 
-/// Copy every page named by `dirty` into the staged file.
-fn copy_dirty_pages(mem: &GuestMemory, dest: &File, dirty: &DirtyBitmap) -> Result<u64> {
+/// Copy every page named by `dirty` into the staged file; `wrote` hears of
+/// every few MiB written.
+fn copy_dirty_pages(
+    mem: &GuestMemory,
+    dest: &File,
+    dirty: &DirtyBitmap,
+    mut wrote: impl FnMut(u64) -> Result<()>,
+) -> Result<u64> {
+    const MAX_RUN_PAGES: u64 = STAGED_SLICE_BYTES as u64 / PAGE_SIZE;
     // One page map for the pass, read under the caller's discard fence: a
-    // page cannot leave it before the copy except by a discard, which the
-    // fence excludes. Unreadable (a jail without /proc): `None`, and the
-    // runs are read through the mapping as before.
-    let reader = crate::snapshot_memory::LazySnapshotReader::new(mem);
-    let reader = reader.as_ref();
+    // page cannot leave it before the copy except by a discard in a gap that
+    // `wrote` leaves in the fence, which the map is then read again for.
+    // Unreadable (a jail without /proc): `None`, and the runs are read through
+    // the mapping as before.
+    let mut reader = crate::snapshot_memory::LazySnapshotReader::new(mem);
     let mut copied = 0u64;
+    let mut copy_run = |start: u64, end: u64| -> Result<()> {
+        if let Some(reader) = reader.as_mut() {
+            reader.allow_for_discards(mem, start as usize..end as usize);
+        }
+        copied += copy_page_run(mem, reader.as_ref(), dest, start, end)?;
+        wrote((end - start) * PAGE_SIZE)
+    };
     let max_pfn = mem.size_bytes / PAGE_SIZE;
     let mut run_start = None;
     let mut run_end = 0u64;
@@ -542,9 +661,9 @@ fn copy_dirty_pages(mem: &GuestMemory, dest: &File, dirty: &DirtyBitmap) -> Resu
     pfns.sort_unstable();
     for pfn in pfns {
         match run_start {
-            Some(_) if pfn == run_end => run_end += 1,
+            Some(start) if pfn == run_end && run_end - start < MAX_RUN_PAGES => run_end += 1,
             Some(start) => {
-                copied += copy_page_run(mem, reader, dest, start, run_end)?;
+                copy_run(start, run_end)?;
                 run_start = Some(pfn);
                 run_end = pfn + 1;
             }
@@ -555,7 +674,7 @@ fn copy_dirty_pages(mem: &GuestMemory, dest: &File, dirty: &DirtyBitmap) -> Resu
         }
     }
     if let Some(start) = run_start {
-        copied += copy_page_run(mem, reader, dest, start, run_end)?;
+        copy_run(start, run_end)?;
     }
     Ok(copied)
 }
@@ -691,33 +810,34 @@ where
     // Step 2: bulk round — copy all of guest RAM while the guest runs. This is
     // also the bandwidth sample that drives the convergence decision.
     let bulk_start = Instant::now();
-    let lazy_fence = mem.lazy_snapshot_fence();
-    let _bulk_read_guard = lazy_fence.as_ref().map(|fence| {
-        fence
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    });
     // SAFETY: GuestMemory guarantees the mapping for `size_bytes`; the
     // positioned writes copy it immediately and retain no pointer.
     let source = unsafe { std::slice::from_raw_parts(mem.as_ptr(), mem_size) };
     // A page that is zero now and written later is in the dirty log, so a
     // later round or the final stop copies it.
     let mut cloning_time = Duration::ZERO;
+    // Writeback and cache eviction happen while the guest is running, every
+    // few MiB and once at the end. This keeps the staging image reclaimable
+    // instead of pinning a second copy of guest RAM until publication.
+    let write_back = |file: &File| {
+        file.sync_data()?;
+        drop_staged_cache(file, mem.size_bytes);
+        Ok(())
+    };
+    let lazy_fence = mem.lazy_snapshot_fence();
+    let mut writer = StagedWriter::new(
+        memory_file,
+        lazy_fence.as_deref(),
+        STAGED_WRITEBACK_BYTES,
+        write_back,
+    );
     let bulk_written = match mem.lazy_page_discard() {
         Some(lazy) => {
-            write_lazy_restored_pages(memory_file, mem, source, &lazy, &mut cloning_time)?
+            write_lazy_restored_pages(&mut writer, mem, source, &lazy, &mut cloning_time)?
         }
-        None => write_nonzero_pages(memory_file, source, 0)
-            .map_err(|error| VmmError::Snapshot(format!("write bulk staged RAM: {error}")))?,
+        None => writer.write(source, 0)?,
     };
-    drop(_bulk_read_guard);
-    // Bulk writeback and cache eviction happen while the guest is running.
-    // This keeps the staging image reclaimable instead of pinning a second
-    // anonymous copy of guest RAM until publication.
-    memory_file
-        .sync_data()
-        .map_err(|error| VmmError::Snapshot(format!("sync bulk staged RAM: {error}")))?;
-    drop_staged_cache(memory_file, mem.size_bytes);
+    writer.finish()?;
     let bulk_elapsed = bulk_start.elapsed();
     let mut total_pages_copied = bulk_written / PAGE_SIZE;
     // Measured on the bytes written: skipped zero pages cost a scan, not a
@@ -788,18 +908,17 @@ where
         // them uncopied would drop those pages from the image entirely.
         let copy_start = Instant::now();
         let lazy_fence = mem.lazy_snapshot_fence();
-        let _dirty_read_guard = lazy_fence.as_ref().map(|fence| {
-            fence
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        });
-        let copied = copy_dirty_pages(mem, memory_file, &dirty)?;
-        drop(_dirty_read_guard);
+        let mut writer = StagedWriter::new(
+            memory_file,
+            lazy_fence.as_deref(),
+            STAGED_WRITEBACK_BYTES,
+            write_back,
+        );
+        let copied = copy_dirty_pages(mem, memory_file, &dirty, |bytes| writer.wrote(bytes))?;
         if copied > 0 {
-            memory_file.sync_data().map_err(|error| {
-                VmmError::Snapshot(format!("sync pre-copy staged RAM: {error}"))
-            })?;
-            drop_staged_cache(memory_file, mem.size_bytes);
+            writer.finish()?;
+        } else {
+            drop(writer);
         }
         let copy_elapsed = copy_start.elapsed();
         total_pages_copied += copied;
@@ -890,7 +1009,9 @@ where
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         });
-        total_pages_copied += copy_dirty_pages(mem, memory_file, &final_dirty)?;
+        // Not written back in windows: that would keep the guest paused for
+        // the disk.
+        total_pages_copied += copy_dirty_pages(mem, memory_file, &final_dirty, |_| Ok(()))?;
         drop(_final_read_guard);
         // Every vCPU is paused, so the registers and device state captured here
         // are coherent with the memory image assembled above.
@@ -1063,6 +1184,155 @@ mod tests {
     }
 
     #[test]
+    fn bulk_copy_writes_back_in_bounded_windows() {
+        let page = PAGE_SIZE as usize;
+        let slice = STAGED_SLICE_BYTES;
+        // A guest that filled its RAM (one long non-zero run), a zero stretch
+        // that must stay a hole and cost no writeback, then more data.
+        let mut source = vec![0u8; 7 * slice];
+        for (index, byte) in source[..3 * slice].iter_mut().enumerate() {
+            *byte = (index / page) as u8 | 1;
+        }
+        source[5 * slice..].fill(0x77);
+        source[6 * slice + page..6 * slice + 2 * page].fill(0);
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(source.len() as u64).unwrap();
+
+        let syncs = std::cell::Cell::new(0);
+        let mut writer = StagedWriter::new(&file, None, 2 * slice as u64, |_: &File| {
+            syncs.set(syncs.get() + 1);
+            Ok(())
+        });
+        // The lazily restored path writes a chunk per call: what earlier calls
+        // left pending counts towards the next window.
+        let mut written = 0;
+        let mut most_pending = 0;
+        for at in (0..source.len()).step_by(slice / 2) {
+            written += writer
+                .write(&source[at..at + slice / 2], at as u64)
+                .unwrap();
+            most_pending = most_pending.max(writer.pending);
+        }
+        assert_eq!(written, (5 * slice - page) as u64);
+        assert!(most_pending < 2 * slice as u64);
+        assert_eq!(syncs.get(), 2);
+        assert_eq!(writer.pending, (slice - page) as u64);
+        writer.finish().unwrap();
+        assert_eq!(syncs.get(), 3);
+
+        // One call covering all of it is bounded the same way.
+        let mut writer = StagedWriter::new(&file, None, 2 * slice as u64, |_: &File| {
+            syncs.set(syncs.get() + 1);
+            Ok(())
+        });
+        assert_eq!(writer.write(&source, 0).unwrap(), written);
+        assert_eq!(syncs.get(), 5);
+
+        let mut back = vec![0xffu8; source.len()];
+        file.read_exact_at(&mut back, 0).unwrap();
+        assert!(back == source, "the image reads back exactly");
+    }
+
+    #[test]
+    fn bulk_copy_holds_the_discard_fence_except_while_writing_back() {
+        let source = vec![0x42u8; 3 * STAGED_SLICE_BYTES];
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(source.len() as u64).unwrap();
+        let fence = RwLock::new(());
+        let mut syncs = 0;
+        let mut writer = StagedWriter::new(
+            &file,
+            Some(&fence),
+            STAGED_SLICE_BYTES as u64,
+            |_: &File| {
+                syncs += 1;
+                assert!(fence.try_read().is_ok(), "a discard waits for the disk");
+                Ok(())
+            },
+        );
+        writer.write(&source, 0).unwrap();
+        assert!(fence.try_read().is_err(), "a discard can race the copy");
+        writer.finish().unwrap();
+        assert!(fence.try_read().is_ok());
+        assert_eq!(syncs, 4);
+    }
+
+    #[test]
+    #[ignore = "requires permitted userfaultfd"]
+    fn copies_leave_memory_returned_during_a_writeback_with_the_host() {
+        use std::io::Write as _;
+        use vmm_memory_backend::uffd_restore::start_lazy_restore;
+        let page = PAGE_SIZE as usize;
+        let slice = STAGED_SLICE_BYTES;
+        let len = 3 * slice;
+        let mut restored_from = tempfile::tempfile().unwrap();
+        restored_from.write_all(&vec![0x5a; len]).unwrap();
+        let mem = GuestMemory::new(len as u64).unwrap();
+        let base = mem.as_ptr() as *mut u8;
+        let restore = start_lazy_restore(base, len, &restored_from, 0, len as u64, None)
+            .expect("requires permitted userfaultfd");
+        let lazy = restore.page_discard();
+        mem.set_lazy_page_discard(lazy.clone());
+        let fence = mem.lazy_snapshot_fence();
+        // SAFETY: the mapping stays live for the whole test.
+        let source = unsafe { std::slice::from_raw_parts(mem.as_ptr(), len) };
+        let mut dirty = DirtyBitmap::new();
+        for at in (0..len).step_by(page) {
+            dirty.mark(at as u64);
+        }
+
+        for bulk in [true, false] {
+            // The guest uses all of its RAM, and returns the last third while
+            // the first is written back.
+            mem.write_phys(0, &vec![0xa5; len]).unwrap();
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(len as u64).unwrap();
+            let mut returned = false;
+            let mut writer =
+                StagedWriter::new(&file, fence.as_deref(), slice as u64, |_: &File| {
+                    if !std::mem::replace(&mut returned, true) {
+                        mem.discard_range(2 * slice as u64, slice as u64).unwrap();
+                    }
+                    Ok(())
+                });
+            if bulk {
+                let mut cloning = Duration::ZERO;
+                write_lazy_restored_pages(&mut writer, &mem, source, &lazy, &mut cloning).unwrap();
+            } else {
+                copy_dirty_pages(&mem, &file, &dirty, |bytes| writer.wrote(bytes)).unwrap();
+            }
+            writer.finish().unwrap();
+            let populated = mem.populated_pages().unwrap();
+            let taken_back = populated[2 * slice / page..].iter().filter(|p| **p).count();
+            assert_eq!(taken_back, 0, "bulk={bulk}: pages the guest had returned");
+            let mut back = vec![0xffu8; len];
+            file.read_exact_at(&mut back, 0).unwrap();
+            assert!(back[..2 * slice].iter().all(|byte| *byte == 0xa5));
+            assert!(back[2 * slice..].iter().all(|byte| *byte == 0));
+        }
+        mem.clear_lazy_page_discard();
+        drop(restore);
+    }
+
+    #[test]
+    fn bulk_copy_writeback_failure_fails_the_snapshot() {
+        let source = vec![0x42u8; STAGED_SLICE_BYTES];
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(source.len() as u64).unwrap();
+        let fence = RwLock::new(());
+        let mut writer = StagedWriter::new(&file, Some(&fence), source.len() as u64, |_: &File| {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        });
+        let error = writer.write(&source, 0).unwrap_err();
+        assert!(
+            matches!(&error, VmmError::Snapshot(message) if message.starts_with("sync staged RAM")),
+            "{error}"
+        );
+        drop(writer);
+        assert!(fence.try_read().is_ok(), "the fence outlived the copy");
+    }
+
+    #[test]
     fn dirty_page_copy_preserves_sorted_contiguous_runs_and_ignores_stale_bits() {
         let mem = GuestMemory::new(4 * PAGE_SIZE).unwrap();
         let mem_len = usize::try_from(mem.size_bytes).unwrap();
@@ -1078,7 +1348,10 @@ mod tests {
         dirty.mark(PAGE_SIZE);
         dirty.mark(9 * PAGE_SIZE);
 
-        assert_eq!(copy_dirty_pages(&mem, &file, &dirty).unwrap(), 2);
+        assert_eq!(
+            copy_dirty_pages(&mem, &file, &dirty, |_| Ok(())).unwrap(),
+            2
+        );
         let mut copied = vec![0u8; (2 * PAGE_SIZE) as usize];
         file.read_exact_at(&mut copied, PAGE_SIZE).unwrap();
         assert!(copied[..PAGE_SIZE as usize]
@@ -1087,6 +1360,54 @@ mod tests {
         assert!(copied[PAGE_SIZE as usize..]
             .iter()
             .all(|byte| *byte == 0x22));
+    }
+
+    #[test]
+    fn dirty_page_copy_writes_back_in_bounded_windows() {
+        // One run of three slices, as when a guest rewrites or returns a large
+        // range, and a single page after a clean one.
+        let run = 3 * STAGED_SLICE_BYTES as u64;
+        let mem = GuestMemory::new(run + 2 * PAGE_SIZE).unwrap();
+        // SAFETY: the test owns the guest mapping for its full declared size.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(mem.as_ptr() as *mut u8, mem.size_bytes as usize)
+        };
+        bytes.fill(0x33);
+        let mut dirty = DirtyBitmap::new();
+        for page in (0..run / PAGE_SIZE).chain([run / PAGE_SIZE + 1]) {
+            dirty.mark(page * PAGE_SIZE);
+        }
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(mem.size_bytes).unwrap();
+
+        let fence = RwLock::new(());
+        let mut syncs = 0;
+        let mut writer = StagedWriter::new(
+            &file,
+            Some(&fence),
+            2 * STAGED_SLICE_BYTES as u64,
+            |_: &File| {
+                syncs += 1;
+                assert!(fence.try_read().is_ok(), "a discard waits for the disk");
+                Ok(())
+            },
+        );
+        let mut counted = Vec::new();
+        let copied = copy_dirty_pages(&mem, &file, &dirty, |bytes| {
+            counted.push(bytes);
+            writer.wrote(bytes)
+        })
+        .unwrap();
+        let slice = STAGED_SLICE_BYTES as u64;
+        assert_eq!(counted, [slice, slice, slice, PAGE_SIZE]);
+        assert_eq!(copied, dirty.len() as u64);
+        writer.finish().unwrap();
+        assert_eq!(syncs, 2);
+
+        let mut back = vec![0u8; mem.size_bytes as usize];
+        file.read_exact_at(&mut back, 0).unwrap();
+        bytes[run as usize..(run + PAGE_SIZE) as usize].fill(0);
+        assert!(back == *bytes, "every dirty page and nothing else");
     }
 
     #[test]

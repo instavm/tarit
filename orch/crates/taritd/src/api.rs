@@ -217,6 +217,8 @@ pub(crate) enum LifecycleFault {
     CacheCommit,
     /// The next execution record write fails as in a fleet store outage.
     ExecutionRecord,
+    /// The next sync of the store's commits to disk fails.
+    CommitSync,
 }
 
 #[cfg(test)]
@@ -2496,6 +2498,7 @@ pub(crate) async fn create_volume(
                 } else {
                     StatusCode::CREATED
                 };
+                ops::sync_commits(&state).await?;
                 return Ok((status, Json(public_volume(published))));
             }
             Err(error) => return Err(error.into()),
@@ -2709,6 +2712,7 @@ pub(crate) async fn create_volume(
     } else {
         StatusCode::CREATED
     };
+    ops::sync_commits(&state).await?;
     Ok((status, Json(public_volume(record))))
 }
 
@@ -3164,6 +3168,7 @@ pub(crate) async fn delete_volume_local(
         audit_outcome::OK,
         None,
     );
+    ops::sync_commits(state).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5580,7 +5585,9 @@ async fn update_egress(
     Json(body): Json<EgressUpdateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let rule_count = body.allowlist.len();
-    let out = match cluster::resolve_owner(&state, id).await? {
+    let owner = cluster::resolve_owner(&state, id).await?;
+    let local = matches!(owner, Owner::Local);
+    let out = match owner {
         Owner::Local => {
             let vm = ops::get_local(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
@@ -5603,6 +5610,11 @@ async fn update_egress(
         audit_outcome::OK,
         Some(format!("rules={rule_count}")),
     );
+    if local {
+        // If this fails the new policy stays in force: going back could
+        // allow again what the caller has just forbidden.
+        ops::sync_commits(&state).await?;
+    }
     Ok(Json(out))
 }
 
@@ -5647,7 +5659,9 @@ async fn put_egress_policy(
     Json(body): Json<PutEgressPolicyRequest>,
 ) -> Result<Json<EgressPolicyRecord>, ApiError> {
     let rule_count = body.allowlist.len();
-    let policy = match cluster::resolve_owner(&state, id).await? {
+    let owner = cluster::resolve_owner(&state, id).await?;
+    let local = matches!(owner, Owner::Local);
+    let policy = match owner {
         Owner::Local => {
             let vm = ops::get_local(&state, id)?;
             ensure_vm_access(&identity, &vm)?;
@@ -5682,6 +5696,9 @@ async fn put_egress_policy(
         audit_outcome::OK,
         Some(format!("rules={rule_count};revision={}", policy.revision)),
     );
+    if local {
+        ops::sync_commits(&state).await?;
+    }
     Ok(Json(policy))
 }
 
@@ -6097,6 +6114,7 @@ async fn delete_branch(
         audit_outcome::OK,
         Some(format!("branch_id={id}")),
     );
+    ops::sync_commits(&state).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -9339,43 +9357,43 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
+    fn snapshot_artifact(
+        owner: &str,
+        state: tarit_types::ArtifactReplicationState,
+    ) -> tarit_types::ArtifactRecord {
+        let now = Timestamp::now();
+        tarit_types::ArtifactRecord {
+            artifact_id: Uuid::new_v4(),
+            owner_key: owner.into(),
+            host_id: "test-host".into(),
+            storage_locator: format!("/private/{}", Uuid::new_v4()),
+            kind: tarit_types::ArtifactKind::VmSnapshot,
+            status: tarit_types::ArtifactStatus::Available,
+            content_digest: format!("sha256:{}", "1".repeat(64)),
+            size_bytes: 4096,
+            immutable_image_digest: format!("sha256:{}", "2".repeat(64)),
+            agent_digest: format!("sha256:{}", "3".repeat(64)),
+            boot_manifest_digest: format!("sha256:{}", "5".repeat(64)),
+            parent_artifact_id: None,
+            source_vm_id: None,
+            creation_revision: 1,
+            integrity_manifest_digest: format!("sha256:{}", "4".repeat(64)),
+            chunk_size_bytes: 65536,
+            chunk_count: 1,
+            replication_state: state,
+            reference_count: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
     #[test]
     fn branch_api_is_idempotent_tenant_scoped_cas_and_reference_safe() {
-        fn artifact(
-            owner: &str,
-            state: tarit_types::ArtifactReplicationState,
-        ) -> tarit_types::ArtifactRecord {
-            let now = Timestamp::now();
-            tarit_types::ArtifactRecord {
-                artifact_id: Uuid::new_v4(),
-                owner_key: owner.into(),
-                host_id: "test-host".into(),
-                storage_locator: format!("/private/{}", Uuid::new_v4()),
-                kind: tarit_types::ArtifactKind::VmSnapshot,
-                status: tarit_types::ArtifactStatus::Available,
-                content_digest: format!("sha256:{}", "1".repeat(64)),
-                size_bytes: 4096,
-                immutable_image_digest: format!("sha256:{}", "2".repeat(64)),
-                agent_digest: format!("sha256:{}", "3".repeat(64)),
-                boot_manifest_digest: format!("sha256:{}", "5".repeat(64)),
-                parent_artifact_id: None,
-                source_vm_id: None,
-                creation_revision: 1,
-                integrity_manifest_digest: format!("sha256:{}", "4".repeat(64)),
-                chunk_size_bytes: 65536,
-                chunk_count: 1,
-                replication_state: state,
-                reference_count: 0,
-                created_at: now,
-                updated_at: now,
-            }
-        }
-
         let state = test_state();
-        let first = artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
-        let second = artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
-        let pending = artifact("tenant-a", tarit_types::ArtifactReplicationState::Pending);
-        let foreign = artifact("tenant-b", tarit_types::ArtifactReplicationState::Ready);
+        let first = snapshot_artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
+        let second = snapshot_artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
+        let pending = snapshot_artifact("tenant-a", tarit_types::ArtifactReplicationState::Pending);
+        let foreign = snapshot_artifact("tenant-b", tarit_types::ArtifactReplicationState::Ready);
         {
             let store = state.store.lock().unwrap();
             for artifact in [&first, &second, &pending, &foreign] {
@@ -9555,6 +9573,209 @@ pub(crate) mod tests {
             state.store.lock().unwrap().get_volume("tenant-a", id),
             Err(tarit_store::StoreError::NotFound)
         ));
+    }
+
+    /// What a client keeps or has deleted is on disk before it is told so: a
+    /// host reset right after must not take it back.
+    #[test]
+    fn a_change_that_must_last_fails_when_it_cannot_be_put_on_disk() {
+        let state = test_state();
+        let runtime = test_runtime();
+        let app = router(state.clone());
+        let send = |method: &str, path: &str, body: serde_json::Value| {
+            runtime
+                .block_on(request_json(
+                    app.clone(),
+                    method,
+                    path,
+                    "tenant-a-key",
+                    body,
+                ))
+                .status()
+        };
+        let fail_next_sync = || {
+            let mut faults = state.lifecycle_faults.lock().unwrap();
+            assert!(faults.is_empty(), "the last sync was never reached");
+            faults.push(LifecycleFault::CommitSync);
+        };
+        let vm = Uuid::new_v4();
+        insert_vm(&state, vm, "tenant-a", VmStatus::Running);
+        let volume = Uuid::new_v4();
+        let create = serde_json::json!({
+            "id": volume, "name": volume.to_string(), "size_bytes": 4 * 1024 * 1024,
+        });
+        fail_next_sync();
+        assert_eq!(
+            send("POST", "/v1/volumes", create.clone()),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        // The volume is there, and the retry says so.
+        assert_eq!(send("POST", "/v1/volumes", create), StatusCode::OK);
+
+        let share = runtime.block_on(async {
+            let request = serde_json::json!({"vm_id": vm, "guest_port": 8080});
+            let created =
+                request_json(app.clone(), "POST", "/v1/shares", "tenant-a-key", request).await;
+            response_json(created).await["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        let key = Uuid::new_v4();
+        let recording = Uuid::new_v4();
+        let artifact = snapshot_artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
+        let branch = Uuid::new_v4();
+        let now = Timestamp::now();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .insert_ssh_key(&tarit_types::SshKeyRecord {
+                    id: key,
+                    owner_key: "tenant-a".into(),
+                    fingerprint: format!("SHA256:{key}"),
+                    public_key: "key".into(),
+                    key_type: "ssh-ed25519".into(),
+                    created_at: now,
+                    is_active: true,
+                })
+                .unwrap();
+            let spec = tarit_store::SecretSpec {
+                hosts: vec!["api.example.com".into()],
+                header: "authorization".into(),
+                format: "{value}".into(),
+            };
+            let sealed = tarit_store::SealedValue {
+                nonce: Vec::new(),
+                ciphertext: Vec::new(),
+            };
+            store
+                .put_secret("tenant-a", "llm", &spec, now, |_| Ok(sealed))
+                .unwrap();
+            store
+                .insert_recording(&tarit_store::RecordingRecord {
+                    id: recording,
+                    vm_id: vm,
+                    owner_key: "tenant-a".into(),
+                    kind: "exec".into(),
+                    summary: "true".into(),
+                    started_at: now,
+                    ended_at: None,
+                    bytes: 0,
+                    truncated: false,
+                })
+                .unwrap();
+            store.insert_artifact(&artifact).unwrap();
+        }
+        assert_eq!(
+            send(
+                "POST",
+                "/v1/branches",
+                serde_json::json!({
+                    "branch_id": branch, "name": "main", "head_artifact_id": artifact.artifact_id,
+                }),
+            ),
+            StatusCode::CREATED
+        );
+        for path in [
+            format!("/v1/volumes/{volume}"),
+            format!("/v1/shares/{share}"),
+            format!("/v1/ssh-keys/{key}"),
+            "/v1/secrets/llm".into(),
+            format!("/v1/vms/{vm}/recordings/{recording}"),
+            format!("/v1/branches/{branch}"),
+        ] {
+            fail_next_sync();
+            let status = send("DELETE", &path, serde_json::json!({}));
+            assert!(status.is_server_error(), "{path}: {status}");
+        }
+        assert!(state.lifecycle_faults.lock().unwrap().is_empty());
+    }
+
+    /// A policy or secret that was changed is not taken back when the change
+    /// cannot be put on disk: the caller gets an error, and the new one stays.
+    #[test]
+    fn a_changed_policy_or_secret_stays_in_force_when_it_cannot_be_put_on_disk() {
+        let mut state = test_state();
+        state.vault = Arc::new(crate::vault::Vault::for_tests());
+        state.config.enable_net = true;
+        let runtime = test_runtime();
+        let app = router(state.clone());
+        let vm = Uuid::new_v4();
+        insert_vm(&state, vm, "tenant-a", VmStatus::Hibernated);
+        let send = |method: &str, path: &str, body: serde_json::Value| {
+            runtime.block_on(async {
+                let response = request_json(app.clone(), method, path, "tenant-a-key", body).await;
+                (response.status(), response_json(response).await)
+            })
+        };
+        let policy = format!("/v1/vms/{vm}/egress-policy");
+        let bound = format!("/v1/vms/{vm}/secrets");
+        let secret = serde_json::json!({ "value": "old", "hosts": ["api.example.com"] });
+        let ok = |(status, body): (StatusCode, serde_json::Value)| {
+            assert!(status.is_success(), "{status}: {body}");
+            body
+        };
+        ok(send(
+            "PUT",
+            &policy,
+            serde_json::json!({
+                "expected_revision": 1, "allowlist": ["1.1.1.1"], "allow_existing": true,
+            }),
+        ));
+        ok(send("PUT", "/v1/secrets/llm", secret.clone()));
+        ok(send(
+            "PUT",
+            &bound,
+            serde_json::json!({ "secrets": ["llm"] }),
+        ));
+
+        for (method, path, body, read, field, now) in [
+            (
+                "PUT",
+                policy.clone(),
+                serde_json::json!({
+                    "expected_revision": 2, "allowlist": ["8.8.8.8"], "allow_existing": false,
+                }),
+                &policy,
+                "allowlist",
+                serde_json::json!(["8.8.8.8"]),
+            ),
+            (
+                "PATCH",
+                format!("/v1/egress/vm/{vm}"),
+                serde_json::json!({ "allowlist": [], "allow_existing": false }),
+                &policy,
+                "allowlist",
+                serde_json::json!([]),
+            ),
+            (
+                "PUT",
+                "/v1/secrets/llm".to_owned(),
+                secret,
+                &"/v1/secrets/llm".to_owned(),
+                "version",
+                serde_json::json!(2),
+            ),
+            (
+                "PUT",
+                bound.clone(),
+                serde_json::json!({ "secrets": [] }),
+                &bound,
+                "secrets",
+                serde_json::json!([]),
+            ),
+        ] {
+            assert_ne!(ok(send("GET", read, serde_json::json!({})))[field], now);
+            state
+                .lifecycle_faults
+                .lock()
+                .unwrap()
+                .push(LifecycleFault::CommitSync);
+            let (status, _) = send(method, &path, body);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method} {path}");
+            assert!(state.lifecycle_faults.lock().unwrap().is_empty());
+            assert_eq!(ok(send("GET", read, serde_json::json!({})))[field], now);
+        }
     }
 
     #[test]
@@ -13823,6 +14044,7 @@ pub(crate) mod tests {
             warm_pool: WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
             cloud: "onprem".into(),

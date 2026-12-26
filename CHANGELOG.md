@@ -10,7 +10,7 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
-## [0.2.3] - 2026-12-25
+## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2
 
@@ -22,8 +22,9 @@ versions may contain breaking changes.
   new one, which the read-only root fix below needs.
 - Install the new `taritd.service` too, and run `systemctl daemon-reload` before
   the restart (see the cgroup fix below).
-- The fix for a deleted TAP is in `vmm`, so it applies to VMs started or resumed
-  after the upgrade.
+- The fixes for a deleted TAP and for a VM killed while it is snapshotted or
+  hibernated are in `vmm`, so they apply to VMs started or resumed after the
+  upgrade.
 - Going back to 0.2.2 is possible. It rebuilds the networks of running VMs, which
   interrupts them for a few seconds.
 - With VM jails on, an idle pooled VM uses more memory than before (see Changed).
@@ -39,6 +40,85 @@ versions may contain breaking changes.
 
 ### Fixed
 
+- A VM hibernated in the last seconds before its host lost power or was reset
+  could not be woken after the reboot. The API had answered `200`, and the memory
+  and disk of the VM were on disk, but the database had not yet synced the
+  records that name them: the VM was `error` or unknown (404), and its files were
+  later removed as unreferenced. Those records are now on disk before the VM is
+  stopped. If they cannot be, the hibernation fails and the VM keeps running.
+  Rollback to a snapshot does the same. (#299)
+- A snapshot or volume created in the last seconds before the host lost power or
+  was reset could be lost, and a deleted snapshot, sleeping VM, volume, branch,
+  share, SSH key, secret or recording could be back. After a change to an egress
+  policy, a secret or the secrets a VM may use, the previous value could apply
+  again. taritd now syncs its database before it answers these calls. If that
+  fails, the call fails: a new snapshot is removed again, and a changed policy or
+  secret stays in force. Creating a VM and running commands do not wait for the
+  disk. (#302)
+- A VM whose host was reset some seconds after a wake could come back `hibernated`
+  without the files it wakes from, and could not be woken. The wake is now on disk
+  before those files are removed: the VM is `error` after the reboot, like any VM
+  that was running. (#302)
+- Every restore from a snapshot with a large disk took as long as the first.
+  taritd read the whole disk file twice each time: once to verify the snapshot,
+  once to verify the private copy the VM gets. It now reads the disk once and
+  reuses the result while the file is unchanged (same device, inode, size, mtime
+  and ctime, and the same manifest). A copy that is a reflink of that very file is
+  not read again. A disk that was changed or replaced is still refused. The first
+  restore from a snapshot reads its disk once, and on a file system without
+  reflink every restore reads its own copy, as before. Damage below the file
+  system that happens after that first read is noticed after the next boot of the
+  machine, not at the next restore. (#298)
+- After a restart of taritd, by a crash or an upgrade, the first starts were slow
+  and could fail with `guest network repair timed out`. taritd read every image,
+  kernel and snapshot disk again, and a VM that was restored meanwhile did not get
+  its memory from the busy disk in time. It now remembers what it has verified, in
+  `<TARIT_DB>.verified.json`: for unchanged files and the same boot of the machine
+  only. `TARIT_KEEP_VERIFIED_FILES=0` turns that off. After a boot of the machine
+  the files are still read, and the reading in the background now pauses while a VM
+  is started (`TARIT_DIGEST_PREWARM_MAX_WAIT_SECS`, 600 in all). An older taritd
+  leaves the record alone. (#300)
+- API requests no longer wait while a restore reads a snapshot's disk for the
+  first time, and stopping taritd no longer waits until it has read all images.
+  When many VMs are started from one snapshot at once, one of them reads its disk
+  and the others wait for that. (#300)
+- A live snapshot could get its VM killed. While the guest runs, the snapshot
+  copies its RAM to a file, first all of it and then what changed. Each of these
+  copies was synced only once, at its end, and until then its page cache counted
+  towards the memory limit of the VM's cgroup. With a slow disk, a guest that uses
+  most of its RAM, and snapshots stored on a loop device without direct I/O, the
+  limit was reached and the kernel's OOM killer ended the VMM. The copies are now
+  written back every 32 MiB. The fix is in `vmm`, so it applies to VMs started or
+  resumed after the upgrade. (#301)
+- A snapshot of a running guest could keep old contents of memory the guest had
+  returned to the host, when the host failed to release part of the returned
+  range: the range was then missing from the log of changed pages. It is now
+  logged whether or not the release succeeds. (#301)
+- On XFS, Linux before 6.13 (without the fix that 6.12.6 and other stable releases
+  carry) can report success for a reflink that a full disk ended halfway. The disk
+  in a snapshot, the disk of a VM restored from one, and a copy, checkpoint or
+  rollback of a volume could then be cut short. The length of each such copy is now
+  compared with its source, and a short one fails the operation and is removed.
+  (#300, #303)
+- Creating the first disks on a new node could answer one of several simultaneous
+  requests with a 500 `internal error`. The node's volume folder is now private
+  from the moment it is created, so a request that arrives while another creates
+  it no longer refuses it. (#297)
+- Hibernating a VM could get it killed instead, for the same reason as the live
+  snapshot above. The VM's RAM was written to a file with one sync at the end,
+  and that file's page cache could use up the memory limit of the VM's cgroup.
+  The hibernate then failed and the VM was gone. RAM is now written back every
+  32 MiB. The same goes for suspending a VM and for a checkpoint of a paused one.
+  The fix is in `vmm`, so it applies to VMs started or resumed after the upgrade.
+  (#304)
+- A VM that had been woken from hibernation, or started from a snapshot, could be
+  killed once it used most of its RAM and was then hibernated or snapshotted. The
+  VMM read the snapshot through a memory mapping, and Linux reclaims page cache
+  that came in that way last. The snapshot stayed in the memory cgroup of the VM
+  as a second copy of its RAM and left no room to write the new one. The VMM now
+  reads the file instead, so that cache can be reclaimed at once. Every chunk is
+  still checked against its hash each time it is read. Restores without an
+  integrity manifest still use the mapping. (#304)
 - Checkpoint, fork, hibernate and usage requests for a VM that came from the
   warm pool no longer fail with 500. (#293)
 - An exec or file request that meets a VM being deleted, paused, hibernated or
@@ -128,6 +208,8 @@ versions may contain breaking changes.
   overlap. (#287)
 - The network tests no longer fail now and then on Ubuntu 26.04, whose `mkdir`
   can let two processes take the same lock. (#296)
+- The seccomp test no longer fails when a thread ends while the test reads its
+  status. (#241)
 
 ## [0.2.2] - 2026-12-19
 
