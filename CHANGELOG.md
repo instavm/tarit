@@ -10,6 +10,14 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- The snapshot lists (`GET /v1/snapshots`, `GET /v1/vms/{id}/snapshots`) and
+  both SDKs report `allocated_bytes`: the space a snapshot's files take on disk.
+  `size_bytes` stays the length of those files, which for a sparse disk can be
+  many times more. The space is measured once, when the snapshot is complete.
+  The field is absent for snapshots taken before the upgrade.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2

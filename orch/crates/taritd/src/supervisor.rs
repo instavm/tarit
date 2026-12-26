@@ -2163,6 +2163,8 @@ pub(crate) struct SnapshotBundle {
 pub(crate) struct SnapshotIntegrity {
     pub(crate) content_digest: String,
     pub(crate) size_bytes: u64,
+    /// Space the files counted in `size_bytes` take on disk, if known.
+    pub(crate) allocated_bytes: Option<u64>,
     pub(crate) chunk_size_bytes: u64,
     pub(crate) chunk_count: u64,
 }
@@ -2476,6 +2478,11 @@ impl SnapshotBundle {
                     .ok_or_else(|| OrchError::Internal("snapshot bundle size overflow".into()))
             },
         )?;
+        let allocated_bytes = allocated_bytes(
+            self.artifacts[..self.artifacts.len() - 1]
+                .iter()
+                .map(|artifact| artifact._file.metadata()),
+        );
         if let Some(precomputed) = self.precomputed_integrity.take() {
             let removed = precomputed.remove().map_err(|error| {
                 OrchError::Internal(format!(
@@ -2492,6 +2499,7 @@ impl SnapshotBundle {
         Ok(SnapshotIntegrity {
             content_digest: format!("sha256:{:x}", Sha256::digest(&encoded)),
             size_bytes,
+            allocated_bytes,
             chunk_size_bytes,
             chunk_count,
         })
@@ -2546,6 +2554,21 @@ impl SnapshotBundle {
 
 fn snapshot_manifest_path(snapshot_path: &str) -> PathBuf {
     PathBuf::from(format!("{snapshot_path}.integrity"))
+}
+
+/// Space that `files` take on disk. A sparse file takes less than its length.
+/// Blocks a file shares with another one (reflink) count for each of them.
+/// `None` when that is not known: it never fails a snapshot, and no blocks at
+/// all means that the file system does not say.
+pub(crate) fn allocated_bytes(
+    files: impl IntoIterator<Item = std::io::Result<std::fs::Metadata>>,
+) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    // `st_blocks` counts units of 512 bytes, whatever the block size is.
+    let allocated = files.into_iter().try_fold(0u64, |total, metadata| {
+        metadata.ok()?.blocks().checked_mul(512)?.checked_add(total)
+    })?;
+    (allocated > 0).then_some(allocated)
 }
 
 fn snapshot_integrity_manifest(
@@ -16737,6 +16760,7 @@ mod tests {
             cmdline: None,
             content_digest: Some(format!("sha256:{:x}", Sha256::digest(&manifest))),
             size_bytes: Some((ram.len() + disk.len()) as u64),
+            allocated_bytes: None,
             created_at: tarit_types::Timestamp::now(),
         }
     }
@@ -18339,6 +18363,62 @@ mod tests {
                     .unwrap();
             assert_eq!(from_dense.chunk_hashes, expected, "start {start}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_reports_the_space_of_a_sparse_disk_next_to_its_length() {
+        let dir = PathBuf::from(format!("target/snapshot-allocated-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let create = |name: &str| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(name))
+                .unwrap()
+        };
+        // A minimal RAM file: header, one byte of state, one page of memory.
+        let mut ram = create("snapshot.ram");
+        ram.write_all(b"VMSN\x01\0\0\0").unwrap();
+        ram.write_all(&1u64.to_le_bytes()).unwrap();
+        ram.write_all(&0u32.to_le_bytes()).unwrap();
+        ram.write_all(&4096u64.to_le_bytes()).unwrap();
+        ram.write_all(&0u32.to_le_bytes()).unwrap();
+        ram.write_all(&[7; 4097]).unwrap();
+        ram.sync_all().unwrap();
+        // A disk whose only written block is its last one.
+        const DISK: u64 = 64 << 20;
+        let disk = create("snapshot.cow");
+        disk.write_all_at(&[7; 4096], DISK - 4096).unwrap();
+        disk.sync_all().unwrap();
+
+        let mut bundle = SnapshotBundle {
+            snapshot_path: dir.join("snapshot.ram").display().to_string(),
+            overlay_path: Some(dir.join("snapshot.cow").display().to_string()),
+            live_stats: None,
+            artifacts: ["snapshot.ram", "snapshot.cow"]
+                .map(|name| OwnedArtifact::capture(dir.join(name)).unwrap())
+                .into(),
+            precomputed_integrity: None,
+            in_progress_artifacts: Arc::default(),
+            registered_paths: Vec::new(),
+        };
+        let integrity = bundle.integrity().unwrap();
+        assert_eq!(integrity.size_bytes, 32 + 4097 + DISK);
+        let allocated = integrity.allocated_bytes.unwrap();
+        assert!(allocated >= 2 * 4096, "{allocated}");
+        assert!(allocated < DISK / 16, "{allocated}");
+
+        // Not known is not zero, and does not fail the snapshot.
+        assert_eq!(allocated_bytes([]), None);
+        assert_eq!(
+            allocated_bytes([ram.metadata(), std::fs::metadata(dir.join("missing"))]),
+            None
+        );
+        drop(bundle);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

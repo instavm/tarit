@@ -2015,7 +2015,10 @@ export interface components {
             source_vm_id: string;
             /** Format: date-time */
             created_at: string;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description The length of the snapshot's files. They can be sparse and then take less space than this; see `allocated_bytes`.
+             */
             size_bytes?: number;
             /** Format: uint64 */
             memory_mib?: number;
@@ -2027,6 +2030,11 @@ export interface components {
             parent_snapshot_id?: string;
             /** @description The label given when the snapshot was taken. */
             name?: string;
+            /**
+             * Format: uint64
+             * @description The space the snapshot's files take on disk, measured once when the snapshot was complete. Blocks shared with other files, such as reflinked copies on XFS or btrfs, count in full for each file, so the sum over several snapshots can be more than the disk space they use together. Absent for snapshots taken before this field existed, and when the file system does not report it.
+             */
+            allocated_bytes?: number;
         };
         VmSnapshots: {
             /** Format: uuid */

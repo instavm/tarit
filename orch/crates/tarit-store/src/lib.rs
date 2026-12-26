@@ -97,6 +97,10 @@ pub struct SnapshotRecord {
     /// exact open inodes before publication. Absent only on legacy rows.
     pub content_digest: Option<String>,
     pub size_bytes: Option<u64>,
+    /// Space the same files take on this node's disk, measured once when the
+    /// snapshot was complete. Absent on older rows, and when the file system
+    /// did not say.
+    pub allocated_bytes: Option<u64>,
     pub created_at: Timestamp,
 }
 
@@ -234,7 +238,7 @@ pub struct VolumeTransition<'a> {
 
 const UNBOUND_HIBERNATION_SNAPSHOTS_QUERY: &str = "SELECT path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
                     kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest,
-                    size_bytes, created_at, snapshot_id
+                    size_bytes, created_at, snapshot_id, allocated_bytes
              FROM snapshots s
              WHERE ephemeral_owner_vm_id = ?1 AND vm_id = ?1
                AND NOT EXISTS (SELECT 1 FROM hibernations h WHERE h.snapshot_path = s.path)";
@@ -725,6 +729,7 @@ impl Store {
         ensure_column(&conn, "hosts", "boot_session_id", "TEXT")?;
         ensure_column(&conn, "hosts", "peer_certificate_sha256", "TEXT")?;
         ensure_column(&conn, "snapshots", "size_bytes", "INTEGER")?;
+        ensure_column(&conn, "snapshots", "allocated_bytes", "INTEGER")?;
         ensure_column(&conn, "snapshots", "ephemeral_owner_vm_id", "TEXT")?;
         ensure_column(
             &conn,
@@ -1223,8 +1228,8 @@ impl Store {
             "INSERT OR REPLACE INTO snapshots (
                path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
                kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest, size_bytes,
-               created_at, snapshot_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+               created_at, snapshot_id, allocated_bytes
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![
                 snap.path,
                 snap.overlay_path,
@@ -1243,6 +1248,7 @@ impl Store {
                 snap.size_bytes.map(u64_to_sql_i64).transpose()?,
                 snap.created_at.to_rfc3339(),
                 snap.snapshot_id.to_string(),
+                snap.allocated_bytes.map(u64_to_sql_i64).transpose()?,
             ],
         )?;
         tx.commit()?;
@@ -1255,7 +1261,7 @@ impl Store {
             .query_row(
                 "SELECT path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
                         kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest,
-                        size_bytes, created_at, snapshot_id
+                        size_bytes, created_at, snapshot_id, allocated_bytes
                  FROM snapshots WHERE path = ?1",
                 params![path],
                 row_to_snapshot,
@@ -1272,7 +1278,7 @@ impl Store {
             .query_row(
                 "SELECT path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
                         kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest,
-                        size_bytes, created_at, snapshot_id
+                        size_bytes, created_at, snapshot_id, allocated_bytes
                  FROM snapshots WHERE snapshot_id = ?1",
                 params![snapshot_id.to_string()],
                 row_to_snapshot,
@@ -1285,7 +1291,7 @@ impl Store {
         let mut statement = self.conn.prepare(
             "SELECT path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
                     kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest,
-                    size_bytes, created_at, snapshot_id
+                    size_bytes, created_at, snapshot_id, allocated_bytes
              FROM snapshots",
         )?;
         let snapshots = statement
@@ -1302,7 +1308,7 @@ impl Store {
         let mut statement = self.conn.prepare(
             "SELECT path, overlay_path, host_id, owner_key, api_key_id, vm_id, ephemeral_owner_vm_id, memory_mib, vcpus,
                     kernel_path, rootfs_path, rootfs_read_only, cmdline, content_digest,
-                    size_bytes, created_at, snapshot_id
+                    size_bytes, created_at, snapshot_id, allocated_bytes
              FROM snapshots WHERE ephemeral_owner_vm_id = ?1",
         )?;
         let snapshots = statement
@@ -5578,6 +5584,7 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> Result<SnapshotRecord, rusqlite::
     let size_bytes: Option<i64> = row.get(14)?;
     let created_at: String = row.get(15)?;
     let snapshot_id: String = row.get(16)?;
+    let allocated_bytes: Option<i64> = row.get(17)?;
     Ok(SnapshotRecord {
         snapshot_id: parse_uuid_col(&snapshot_id, 16)?,
         path: row.get(0)?,
@@ -5596,6 +5603,9 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> Result<SnapshotRecord, rusqlite::
         content_digest: row.get(13)?,
         size_bytes: size_bytes
             .map(|value| sql_i64_to_u64(value, 14, "invalid snapshot size"))
+            .transpose()?,
+        allocated_bytes: allocated_bytes
+            .map(|value| sql_i64_to_u64(value, 17, "invalid snapshot allocation"))
             .transpose()?,
         created_at: parse_ts(&created_at)?,
     })
@@ -6144,6 +6154,7 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: Some("sha256:test".into()),
             size_bytes: Some(42),
+            allocated_bytes: None,
             created_at: Timestamp::now(),
         };
         store.insert_snapshot(&snapshot).unwrap();
@@ -6199,6 +6210,7 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: Some("sha256:test".into()),
             size_bytes: Some(42),
+            allocated_bytes: None,
             created_at: Timestamp::now(),
         };
         store.insert_snapshot(&snapshot).unwrap();
@@ -6410,6 +6422,7 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: Some("sha256:test".into()),
             size_bytes: Some(42),
+            allocated_bytes: Some(7),
             created_at: Timestamp::now(),
         };
         store.insert_snapshot(&snap).unwrap();
@@ -6494,6 +6507,7 @@ mod tests {
             cmdline: None,
             content_digest: None,
             size_bytes: Some(1),
+            allocated_bytes: None,
             created_at: Timestamp::now(),
         };
         store.insert_snapshot(&owned).unwrap();
@@ -9196,6 +9210,7 @@ mod tests {
                    rootfs_path TEXT,
                    rootfs_read_only INTEGER,
                    cmdline TEXT,
+                   size_bytes INTEGER,
                    created_at TEXT NOT NULL
                  );",
             )
@@ -9203,8 +9218,8 @@ mod tests {
             conn.execute(
                 "INSERT INTO snapshots (
                    path, host_id, vm_id, memory_mib, vcpus, kernel_path, rootfs_path,
-                   rootfs_read_only, cmdline, created_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,?9)",
+                   rootfs_read_only, cmdline, created_at, size_bytes
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,?9,4096)",
                 params![
                     "legacy.ram",
                     "host-a",
@@ -9220,14 +9235,11 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(
-            store
-                .get_snapshot("legacy.ram")
-                .unwrap()
-                .unwrap()
-                .rootfs_read_only,
-            Some(true)
-        );
+        let snapshot = store.get_snapshot("legacy.ram").unwrap().unwrap();
+        assert_eq!(snapshot.rootfs_read_only, Some(true));
+        // Taken before the space on disk was measured: not known, not zero.
+        assert_eq!(snapshot.size_bytes, Some(4096));
+        assert_eq!(snapshot.allocated_bytes, None);
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
