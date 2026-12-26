@@ -25,8 +25,12 @@ versions may contain breaking changes.
   policy, a secret or the secrets a VM may use, the previous value could apply
   again. taritd now syncs its database before it answers these calls. If that
   fails, the call fails: a new snapshot is removed again, and a changed policy or
-  secret stays in force. Creating a VM, running commands and waking a VM do not
-  wait for the disk. (#302)
+  secret stays in force. Creating a VM and running commands do not wait for the
+  disk. (#302)
+- A VM whose host was reset some seconds after a wake could come back `hibernated`
+  without the files it wakes from, and could not be woken. The wake is now on disk
+  before those files are removed: the VM is `error` after the reboot, like any VM
+  that was running. (#302)
 
 ## [0.2.3] - 2026-12-25
 

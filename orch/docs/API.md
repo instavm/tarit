@@ -573,10 +573,10 @@ operation returns only after guest readiness succeeds. The public handler does
 not require a JSON body.
 
 Once awake, the VM is a running VM again and, like any other, does not survive
-a reset of its host. A reset shortly after the wake usually brings it back
-hibernated, in the state it was woken from: for at most about half a minute, and
-for less when anything else on the node syncs taritd's database. In rare cases it
-then says `hibernated` but its files are gone, and it cannot wake.
+a reset of its host: it is `error` after the reboot. The wake is synced to disk
+before the artifact it came from is removed, so after a reset during the wake the
+VM is either `error` too, or hibernated and able to wake. If that sync fails the
+wake still succeeds, and the artifact stays until the VM is next used.
 
 Response `200`: updated `VmRecord` with `status: "running"`.
 

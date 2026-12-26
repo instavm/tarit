@@ -1015,6 +1015,15 @@ async fn cleanup_hibernation_snapshots_for_vm(
             .list_unbound_hibernation_snapshots_for_vm(vm_id)
             .map_err(crate::api::store_err)?
     };
+    if snapshots.is_empty() {
+        return Ok(0);
+    }
+    // Until the wake is on disk, a host reset brings the VM back asleep, and
+    // then it needs these files. The VM runs either way.
+    if let Err(error) = sync_commits(state).await {
+        tracing::warn!(vm = %vm_id, %error, "kept the wake image of a VM that woke; its next use removes it");
+        return Ok(0);
+    }
     cleanup_ephemeral_snapshots(state, snapshots).await
 }
 
@@ -12398,6 +12407,40 @@ mod tests {
         inject_lifecycle_fault(state, LifecycleFault::CommitSync);
         run();
         !take_lifecycle_fault(state, LifecycleFault::CommitSync)
+    }
+
+    /// A host reset must not find a VM asleep without the files it wakes from.
+    #[test]
+    fn a_wake_image_is_removed_only_once_the_wake_is_on_disk() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let runtime = test_runtime();
+        let id = insert_running_vm(&state);
+        let mut image = crate::api::tests::snapshot_fixture(&state, "test", false);
+        let store = || state.store.lock().unwrap();
+        store().delete_snapshot(&image.path).unwrap();
+        image.vm_id = id;
+        image.ephemeral_owner_vm_id = Some(id);
+        store().insert_snapshot(&image).unwrap();
+        let files = write_snapshot_files(&state, &image);
+        let use_vm = || {
+            runtime
+                .block_on(ensure_active_local_for_owner(&state, id, "test"))
+                .unwrap()
+        };
+
+        // The sync fails: the VM can be used, and its next use tries again.
+        assert!(syncs(&state, || {
+            use_vm();
+        }));
+        assert!(files.iter().all(|file| file.exists()));
+        assert!(store().get_snapshot(&image.path).unwrap().is_some());
+        use_vm();
+        assert!(!files.iter().any(|file| file.exists()));
+        assert!(store().get_snapshot(&image.path).unwrap().is_none());
+        // Nothing is left to remove: using the VM does not sync.
+        assert!(!syncs(&state, || {
+            use_vm();
+        }));
     }
 
     #[test]
