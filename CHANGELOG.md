@@ -10,6 +10,28 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- A VM hibernated in the last seconds before its host lost power or was reset
+  could not be woken after the reboot. The API had answered `200`, and the memory
+  and disk of the VM were on disk, but the database had not yet synced the
+  records that name them: the VM was `error` or unknown (404), and its files were
+  later removed as unreferenced. Those records are now on disk before the VM is
+  stopped. If they cannot be, the hibernation fails and the VM keeps running.
+  Rollback to a snapshot does the same. (#299)
+- A snapshot or volume created in the last seconds before the host lost power or
+  was reset could be lost, and a deleted snapshot, sleeping VM, volume, branch,
+  share, SSH key, secret or recording could be back. After a change to an egress
+  policy, a secret or the secrets a VM may use, the previous value could apply
+  again. taritd now syncs its database before it answers these calls. If that
+  fails, the call fails: a new snapshot is removed again, and a changed policy or
+  secret stays in force. Creating a VM and running commands do not wait for the
+  disk. (#302)
+- A VM whose host was reset some seconds after a wake could come back `hibernated`
+  without the files it wakes from, and could not be woken. The wake is now on disk
+  before those files are removed: the VM is `error` after the reboot, like any VM
+  that was running. (#302)
+
 ## [0.2.3] - 2026-12-25
 
 ### Upgrading from 0.2.2

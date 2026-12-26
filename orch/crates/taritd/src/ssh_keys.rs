@@ -82,13 +82,13 @@ pub(crate) async fn delete_ssh_key(
     Extension(identity): Extension<ApiIdentity>,
     Path(key_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let store = state
+    state
         .store
         .lock()
-        .map_err(|_| OrchError::Internal("store lock".into()))?;
-    store
+        .map_err(|_| OrchError::Internal("store lock".into()))?
         .delete_ssh_key(&identity.tenant, key_id)
         .map_err(store_err)?;
+    crate::ops::sync_commits(&state).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
