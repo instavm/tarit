@@ -320,9 +320,6 @@ async fn fork_many_reserved(
     if failure.is_none() {
         failure = clear_batch_fork(state, children, snapshot.snapshot_id).err();
     }
-    if failure.is_none() && keep_snapshot {
-        failure = ops::sync_commits(state).await.err();
-    }
     if let Some(error) = failure {
         let mut cleanup_complete = true;
         for &child in children {
