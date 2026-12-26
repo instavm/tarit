@@ -2583,7 +2583,7 @@ fn default_reap_on_shutdown(production: bool) -> bool {
     !production
 }
 
-fn env_bool_checked(key: &str, default: bool) -> Result<bool> {
+pub(crate) fn env_bool_checked(key: &str, default: bool) -> Result<bool> {
     match env::var(key) {
         Ok(raw) => parse_bool(&raw).ok_or_else(|| {
             anyhow::anyhow!("{key} must be a boolean (1/0, true/false, yes/no, on/off)")

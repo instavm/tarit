@@ -13,6 +13,7 @@ use tarit_types::{CreateVmRequest, OrchError, VmRecord, VmStatus};
 use time::SignedDuration as Duration;
 
 use crate::config::{expand_path, load_warm_pool_config, Config, WarmPoolConfig};
+use crate::verified_files;
 
 pub const DEFAULT_IMAGE_TAG: &str = "latest";
 
@@ -655,7 +656,8 @@ fn validate_sha256_digest(digest: &str) -> Result<()> {
 /// Identity of a file's contents as far as the kernel reports it. Any write
 /// moves mtime and ctime, and ctime cannot be set from userspace without
 /// changing the clock (root, who can defeat any check here anyway).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct FileIdentity {
     dev: u64,
     ino: u64,
@@ -702,6 +704,15 @@ fn digest_cache() -> &'static DigestCache {
     CACHE.get_or_init(Default::default)
 }
 
+/// Let `sha256_regular_file` answer `digest` for as long as the file is as `identity` says.
+pub(crate) fn keep_digest(identity: FileIdentity, digest: String) {
+    let mut cache = digest_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= DIGEST_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(identity.inode(), (identity, digest));
+}
+
 /// SHA-256 of a regular file's contents.
 ///
 /// Admitted images and kernels are re-verified on every snapshot and restore;
@@ -710,6 +721,15 @@ fn digest_cache() -> &'static DigestCache {
 /// inode, size, mtime, ctime) it had before and after it was hashed, and only
 /// once it has been unchanged for longer than the timestamp clock's tick.
 pub(crate) fn sha256_regular_file(path: &Path) -> Result<String> {
+    sha256_regular_file_in_steps(path, || Ok(()))
+}
+
+/// [`sha256_regular_file`], with `step` called before each MiB is read. Its
+/// error ends the reading, of which nothing is kept.
+pub(crate) fn sha256_regular_file_in_steps(
+    path: &Path,
+    mut step: impl FnMut() -> Result<()>,
+) -> Result<String> {
     let metadata =
         std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if !metadata.file_type().is_file() {
@@ -739,6 +759,7 @@ pub(crate) fn sha256_regular_file(path: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
+        step()?;
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -748,11 +769,8 @@ pub(crate) fn sha256_regular_file(path: &Path) -> Result<String> {
     let digest = format!("sha256:{:x}", hasher.finalize());
     ensure_file_unchanged(&file, path, identity)?;
     if identity.settled() {
-        let mut cache = digest_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= DIGEST_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, (identity, digest.clone()));
+        keep_digest(identity, digest.clone());
+        verified_files::remember(verified_files::Kind::File, path, identity, &digest);
     }
     Ok(digest)
 }
@@ -1157,6 +1175,57 @@ mod tests {
             sha256_regular_file(&path).unwrap(),
             format!("sha256:{:x}", Sha256::digest(b"other contents!"))
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_digest_is_kept_only_of_a_file_that_was_read_to_its_end_unchanged() {
+        let dir = std::env::temp_dir().join(format!("tarit-steps-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image.ext4");
+        std::fs::write(&path, vec![7u8; 3 * 1024 * 1024]).unwrap();
+        let known = || {
+            let identity = FileIdentity::of(&std::fs::metadata(&path).unwrap());
+            digest_cache()
+                .lock()
+                .unwrap()
+                .contains_key(&identity.inode())
+        };
+        let settle = || {
+            std::thread::sleep(std::time::Duration::from_millis(
+                DIGEST_CACHE_SETTLE_SECS as u64 * 1000 + 1200,
+            ));
+        };
+        // Too new.
+        sha256_regular_file(&path).unwrap();
+        assert!(!known());
+        settle();
+        // Given up in the middle.
+        let mut steps = 0;
+        let error = sha256_regular_file_in_steps(&path, || {
+            steps += 1;
+            anyhow::ensure!(steps < 3, "stopping");
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("stopping"));
+        assert!(!known());
+        // Written to in the middle, behind what was read already.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let mut steps = 0;
+        let error = sha256_regular_file_in_steps(&path, || {
+            steps += 1;
+            if steps == 3 {
+                std::os::unix::fs::FileExt::write_all_at(&file, b"new", 0)?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("changed while hashing"));
+        assert!(!known());
+        settle();
+        sha256_regular_file(&path).unwrap();
+        assert!(known());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
