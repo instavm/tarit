@@ -24,7 +24,7 @@ versions may contain breaking changes.
   share, SSH key, secret or recording could be back. taritd now syncs its
   database before it answers these calls. If that fails, the call fails, and a
   new snapshot is removed again. Creating a VM, running commands and waking a VM
-  do not wait for the disk.
+  do not wait for the disk. (#302)
 
 ## [0.2.3] - 2026-12-25
 
