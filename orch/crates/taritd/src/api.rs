@@ -217,6 +217,8 @@ pub(crate) enum LifecycleFault {
     CacheCommit,
     /// The next execution record write fails as in a fleet store outage.
     ExecutionRecord,
+    /// The next sync of a VM's wake binding to disk fails.
+    WakeBindingSync,
 }
 
 #[cfg(test)]

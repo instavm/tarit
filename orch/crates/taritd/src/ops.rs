@@ -3652,7 +3652,45 @@ async fn prepare_hibernation(
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
         .upsert_hibernation(&hibernation)
         .map_err(crate::api::store_err)?;
-    Ok(())
+    sync_wake_binding(state, &owner_key, id).await
+}
+
+/// Put the wake binding just committed for a VM on disk, and with it everything
+/// committed before: the VM's own record and the snapshot's. Without this a
+/// host reset forgets them, and the VM with them, although its files are there.
+/// Runs before the only running copy is stopped: on failure the binding is
+/// taken back and the VM must go on.
+async fn sync_wake_binding(state: &AppState, owner_key: &str, id: Uuid) -> Result<(), OrchError> {
+    let log = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .commit_log();
+    // The sync can wait for a busy disk: not on an async worker, and not with
+    // the store held.
+    let synced = tokio::task::spawn_blocking(move || log.map_or(Ok(()), |log| log.sync()))
+        .await
+        .unwrap_or_else(|join| Err(std::io::Error::other(join)));
+    #[cfg(test)]
+    let synced = if take_lifecycle_fault(state, LifecycleFault::WakeBindingSync) {
+        Err(std::io::Error::other("injected sync failure"))
+    } else {
+        synced
+    };
+    let Err(error) = synced else {
+        return Ok(());
+    };
+    // Left behind, the binding would bring the VM back as it is now if its
+    // VMM died at any later time.
+    state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .delete_hibernation(owner_key, id)
+        .map_err(crate::api::store_err)?;
+    Err(OrchError::Internal(format!(
+        "VM {id} keeps running: its hibernation could not be put on disk: {error}"
+    )))
 }
 
 /// Caller holds terminal_transition_gate (and the runtime gate if present).
@@ -4707,6 +4745,7 @@ async fn hibernate_onto_snapshot(
                 })
                 .map_err(crate::api::store_err)?;
         }
+        sync_wake_binding(state, &owner_key, id).await?;
         // From here the snapshot is the VM's durable wake image. Stopping the
         // runtime and publishing the hibernated record are retried as a unit.
         let _terminal_gate = state.terminal_transition_gate.lock().await;
@@ -8481,6 +8520,40 @@ mod tests {
                 }
             }
         });
+        if fault == Some(LifecycleFault::WakeBindingSync) {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("keeps running"), "{error}");
+            assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
+            assert!(state.supervisor.is_running(id));
+            assert!(!matches!(
+                lifecycle_state(&state, id).unwrap(),
+                Some(LifecycleState::Hibernating { .. })
+            ));
+            {
+                let store = state.store.lock().unwrap();
+                assert_eq!(store.get_vm(id).unwrap().status, VmStatus::Running);
+                assert!(store.get_hibernation("test", id).is_err());
+                // What was captured is still there, files and row.
+                let snapshots = store.list_snapshots().unwrap();
+                assert_eq!(snapshots.len(), 1);
+                assert_eq!(std::fs::read(&snapshots[0].path).unwrap(), snapshot_bytes);
+                std::fs::remove_file(&snapshots[0].path).unwrap();
+                std::fs::remove_file(format!("{}.integrity", snapshots[0].path)).unwrap();
+            }
+            state.supervisor.stop_vm(id).unwrap();
+            server.join().unwrap();
+            let requests = requests_rx.into_iter().collect::<Vec<_>>();
+            // A hibernation has paused the guest by then, a rollback has not.
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| matches!(request, tarit_vmm_client::ApiRequest::Resume))
+                    .count(),
+                usize::from(trigger == HibernateTrigger::Request),
+                "{requests:?}"
+            );
+            return;
+        }
         if trigger == HibernateTrigger::Rollback {
             // Between the two halves, and after a start that fails, nothing
             // is lost: the VM is hibernated on the chosen snapshot and starts
@@ -8719,6 +8792,15 @@ mod tests {
             LifecycleFault::CacheCommit,
         ] {
             check_hibernation_capture(Some(fault), false, false, HibernateTrigger::Request);
+        }
+    }
+
+    /// Stopping the VM is what a wake binding must be on disk for. When it
+    /// cannot be, the VM goes on and nothing says that it sleeps.
+    #[test]
+    fn a_vm_keeps_running_when_its_wake_binding_cannot_be_put_on_disk() {
+        for trigger in [HibernateTrigger::Request, HibernateTrigger::Rollback] {
+            check_hibernation_capture(Some(LifecycleFault::WakeBindingSync), false, false, trigger);
         }
     }
 
@@ -12187,6 +12269,48 @@ mod tests {
                 .unwrap();
         }
         record
+    }
+
+    /// A VM whose saved state is damaged does not wake, and keeps all of it:
+    /// once the state is whole again the VM can be woken after all.
+    #[test]
+    fn a_wake_refused_for_damaged_state_removes_nothing() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let root = PathBuf::from(format!("target/hibernated-damage-{}", Uuid::new_v4()));
+        let id = insert_hibernated_vm(&state, &root).id;
+        let runtime = test_runtime();
+        let ram = root.join("vm.snap");
+        let manifest = root.join("vm.snap.integrity");
+        for path in [&ram, &manifest] {
+            let whole = std::fs::read(path).unwrap();
+            for damaged in [Some(&whole[..whole.len() / 2]), None] {
+                match damaged {
+                    Some(bytes) => std::fs::write(path, bytes).unwrap(),
+                    None => std::fs::remove_file(path).unwrap(),
+                }
+                let error = runtime
+                    .block_on(resume_local(&state, id, "test"))
+                    .expect_err("damaged state must not start");
+                assert!(error.to_string().contains("snapshot"), "{error}");
+                let kept = [&ram, &manifest].into_iter().filter(|kept| kept.exists());
+                assert_eq!(kept.count(), if damaged.is_some() { 2 } else { 1 });
+                assert_eq!(get_local(&state, id).unwrap().status, VmStatus::Hibernated);
+                let store = state.store.lock().unwrap();
+                assert_eq!(store.get_vm(id).unwrap().status, VmStatus::Hibernated);
+                let binding = store.get_hibernation("test", id).unwrap();
+                assert!(store
+                    .get_snapshot(&binding.snapshot_path)
+                    .unwrap()
+                    .is_some());
+            }
+            std::fs::write(path, whole).unwrap();
+        }
+        let hibernation = state.store.lock().unwrap().get_hibernation("test", id);
+        let snapshot =
+            verify_snapshot_access(&state, &hibernation.unwrap().snapshot_path, Some("test"))
+                .unwrap();
+        crate::supervisor::verify_snapshot_integrity(&snapshot).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
