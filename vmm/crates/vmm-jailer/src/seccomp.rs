@@ -272,7 +272,9 @@ impl SeccompProfile {
 
     pub fn uffd() -> Self {
         let mut profile = Self::runtime(ThreadKind::Uffd);
-        profile.allow.extend(names(&["poll", "ppoll", "ioctl"]));
+        profile
+            .allow
+            .extend(names(&["poll", "ppoll", "ioctl", "pread64"]));
         profile
     }
 

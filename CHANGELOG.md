@@ -78,6 +78,21 @@ versions may contain breaking changes.
   requests with a 500 `internal error`. The node's volume folder is now private
   from the moment it is created, so a request that arrives while another creates
   it no longer refuses it.
+- Hibernating a VM could get it killed instead, for the same reason as the live
+  snapshot above. The VM's RAM was written to a file with one sync at the end,
+  and that file's page cache could use up the memory limit of the VM's cgroup.
+  The hibernate then failed and the VM was gone. RAM is now written back every
+  32 MiB. The same goes for suspending a VM and for a checkpoint of a paused one.
+  The fix is in `vmm`, so it applies to VMs started or resumed after the upgrade.
+  (#304)
+- A VM that had been woken from hibernation, or started from a snapshot, could be
+  killed once it used most of its RAM and was then hibernated or snapshotted. The
+  VMM read the snapshot through a memory mapping, and Linux reclaims page cache
+  that came in that way last. The snapshot stayed in the memory cgroup of the VM
+  as a second copy of its RAM and left no room to write the new one. The VMM now
+  reads the file instead, so that cache can be reclaimed at once. Every chunk is
+  still checked against its hash each time it is read. Restores without an
+  integrity manifest still use the mapping. (#304)
 
 ## [0.2.3] - 2026-12-25
 
