@@ -2,7 +2,8 @@
 //!
 //! Register guest memory with userfaultfd, hand the fd to a
 //! userspace handler; the handler `mmap`s the snapshot file and resolves
-//! each fault with a single `UFFDIO_COPY` directly from the mapping.
+//! each fault with a single `UFFDIO_COPY` directly from the mapping. A restore
+//! with an integrity manifest reads the file instead, chunk by chunk.
 
 #![cfg(target_os = "linux")]
 
@@ -984,7 +985,8 @@ pub fn start_lazy_restore_with_integrity(
     let snapshot_len_clone = snapshot_payload_len;
     let pages_clone = pages_served.clone();
     // A host-side snapshot reads untouched pages from the same snapshot.
-    let source_file = snapshot_file.try_clone()?;
+    let source_file = std::sync::Arc::new(snapshot_file.try_clone()?);
+    let handler_source = source_file.clone();
     let source_integrity = chunk_integrity.clone().map(std::sync::Arc::new);
     let shutdown_clone = shutdown.clone();
     let handler_shutdown = shutdown.clone();
@@ -999,6 +1001,8 @@ pub fn start_lazy_restore_with_integrity(
                     uffd_fd_raw,
                     wake_fd_raw: wake_raw,
                     snapshot_ptr: snapshot_ptr_val,
+                    snapshot_file: handler_source,
+                    snapshot_offset,
                     snapshot_len: snapshot_len_clone,
                     guest_base: guest_base_val,
                     pages_served: pages_clone,
@@ -1054,7 +1058,7 @@ pub fn start_lazy_restore_with_integrity(
             discards: std::sync::Arc::default(),
             snapshot_fence,
             source: LazySource {
-                file: std::sync::Arc::new(source_file),
+                file: source_file,
                 offset: snapshot_offset,
                 zero_chunk_hash: source_integrity
                     .as_ref()
@@ -1187,6 +1191,8 @@ struct FaultHandlerContext {
     uffd_fd_raw: RawFd,
     wake_fd_raw: RawFd,
     snapshot_ptr: usize,
+    snapshot_file: std::sync::Arc<std::fs::File>,
+    snapshot_offset: u64,
     snapshot_len: usize,
     guest_base: usize,
     pages_served: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1198,11 +1204,14 @@ struct FaultHandlerContext {
 }
 
 fn fault_handler_loop(context: FaultHandlerContext) {
+    use std::os::unix::fs::FileExt;
     const PAGE_SIZE: usize = 4096;
     let FaultHandlerContext {
         uffd_fd_raw: uffd_fd,
         wake_fd_raw: wake_fd,
         snapshot_ptr,
+        snapshot_file,
+        snapshot_offset,
         snapshot_len,
         guest_base,
         pages_served,
@@ -1547,10 +1556,23 @@ fn fault_handler_loop(context: FaultHandlerContext) {
                 }
             }
             let mut owned_chunk = chunk_integrity.as_ref().map(|integrity| {
-                // SAFETY: the checked copy range is inside the read-only mapping.
-                let source =
-                    unsafe { std::slice::from_raw_parts(snapshot_ptr.add(copy_offset), copy_len) };
-                let bytes = source.to_vec();
+                // Not through the mapping: Linux takes page cache that a mapping
+                // brought in for recently used and reclaims it last. A guest
+                // that uses all of its RAM would then keep a second copy of it
+                // in the VMM's memory cgroup.
+                let mut bytes = vec![0; copy_len];
+                if let Err(error) =
+                    snapshot_file.read_exact_at(&mut bytes, snapshot_offset + copy_offset as u64)
+                {
+                    eprintln!(
+                        "SECURITY: snapshot unreadable at offset 0x{copy_offset:x}: {error}; terminating VMM"
+                    );
+                    log::error!("snapshot unreadable at offset 0x{copy_offset:x}: {error}");
+                    // The fault cannot be resolved, as below.
+                    // SAFETY: `_exit` terminates the current VMM process without
+                    // running destructors; the orchestrator reconciles the exit.
+                    unsafe { libc::_exit(78) }
+                }
                 let chunk_index = copy_offset / integrity.chunk_size;
                 if !chunk_sha256_matches(&bytes, &integrity.chunk_hashes[chunk_index]) {
                     eprintln!(
@@ -1760,16 +1782,36 @@ mod tests {
         new_userfaultfd().expect("create userfaultfd using the preopened factory");
     }
 
+    /// How much of the mapping at `start` is in this process's page tables.
+    fn mapped_kib(start: *const u8) -> u64 {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mapping = format!("{:x}-", start as usize);
+        smaps
+            .lines()
+            .skip_while(|line| !line.starts_with(&mapping))
+            .find_map(|line| line.strip_prefix("Rss:"))
+            .and_then(|rss| rss.trim().strip_suffix(" kB")?.parse().ok())
+            .expect("the mapping is listed")
+    }
+
     #[cfg(feature = "test-failpoints")]
     #[test]
     fn fatal_uffd_event_child() {
+        use std::os::unix::fs::FileExt;
         if std::env::var_os("TARIT_TEST_UFFD_CHILD").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return;
         }
 
         const LEN: usize = 4096;
         let file = tempfile::tempfile().expect("create snapshot file");
-        file.set_len(LEN as u64).expect("size snapshot file");
+        let snapshot = [0x5a; LEN];
+        file.write_all_at(&snapshot, 0).expect("write snapshot");
+        let action = std::env::var("TARIT_TEST_UFFD_CHILD_ACTION").unwrap();
+        let integrity = matches!(action.as_str(), "damage" | "truncate").then(|| ChunkIntegrity {
+            chunk_size: LEN,
+            chunk_hashes: vec![Sha256::digest(snapshot).into()],
+            prefetch: Vec::new(),
+        });
         // SAFETY: creates one private page-aligned mapping which the process
         // owns until the fail-closed child exits.
         let guest = unsafe {
@@ -1783,7 +1825,15 @@ mod tests {
             )
         };
         assert_ne!(guest, libc::MAP_FAILED);
-        let mut lazy = match start_lazy_restore(guest.cast(), LEN, &file, 0, LEN as u64, None) {
+        let mut lazy = match start_lazy_restore_with_integrity(
+            guest.cast(),
+            LEN,
+            &file,
+            0,
+            LEN as u64,
+            None,
+            integrity,
+        ) {
             Ok(lazy) => lazy,
             Err(UffdRestoreError::Userfaultfd(error)) if userfaultfd_unavailable(&error) => {
                 // GitHub-hosted Linux runners run tests without root.
@@ -1792,20 +1842,30 @@ mod tests {
             }
             Err(error) => panic!("start lazy restore: {error}"),
         };
-        match std::env::var("TARIT_TEST_UFFD_CHILD_ACTION").as_deref() {
-            Ok("after_event") => {
+        match action.as_str() {
+            "damage" | "truncate" => {
+                // The snapshot changes after the restore began.
+                if action == "damage" {
+                    file.write_all_at(&[0], 7).expect("damage snapshot");
+                } else {
+                    file.set_len(0).expect("truncate snapshot");
+                }
+                // SAFETY: `guest` is the live UFFD-registered mapping above.
+                let _ = unsafe { std::ptr::read_volatile(guest.cast::<u8>()) };
+            }
+            "after_event" => {
                 std::env::set_var("TARIT_TEST_UFFD_HANDLER_FAILURE", "after_event");
                 // The handler consumes this event and then takes the test-only
                 // failure path. The parent requires fail-closed exit code 78.
                 // SAFETY: `guest` is the live UFFD-registered mapping above.
                 let _ = unsafe { std::ptr::read_volatile(guest.cast::<u8>()) };
             }
-            Ok("unmap") => {
+            "unmap" => {
                 // SAFETY: unmaps the complete live registered mapping exactly
                 // once, causing the negotiated UFFD_EVENT_UNMAP notification.
                 assert_eq!(unsafe { libc::munmap(guest, LEN) }, 0);
             }
-            Ok("remap") => {
+            "remap" => {
                 // Reserve a distinct destination so MREMAP_FIXED must move the
                 // complete registered VMA and emit UFFD_EVENT_REMAP.
                 // SAFETY: creates one private page-aligned reservation.
@@ -1834,7 +1894,7 @@ mod tests {
                 };
                 assert_eq!(moved, destination);
             }
-            Ok("descriptor_close") => {
+            "descriptor_close" => {
                 lazy.close_uffd_for_test();
             }
             action => panic!("unknown UFFD child action: {action:?}"),
@@ -1887,6 +1947,13 @@ mod tests {
     #[test]
     fn unexpected_uffd_descriptor_loss_terminates_the_vmm_process() {
         assert_uffd_child_fails_closed("descriptor_close");
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    #[test]
+    fn a_snapshot_damaged_after_the_restore_began_terminates_the_vmm_process() {
+        assert_uffd_child_fails_closed("damage");
+        assert_uffd_child_fails_closed("truncate");
     }
 
     #[test]
@@ -2236,6 +2303,11 @@ mod tests {
         assert!(
             restored == snapshot,
             "zero chunks read as zero, data chunk intact"
+        );
+        assert_eq!(
+            mapped_kib(lazy.snapshot_mmap),
+            0,
+            "the snapshot's page cache must stay easy to reclaim"
         );
         // A write into a zero-page chunk gets a private page of its own.
         // SAFETY: inside the mapping, which is writable.
