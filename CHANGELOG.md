@@ -57,6 +57,18 @@ versions may contain breaking changes.
   first time, and stopping taritd no longer waits until it has read all images.
   When many VMs are started from one snapshot at once, one of them reads its disk
   and the others wait for that.
+- A live snapshot could get its VM killed. While the guest runs, the snapshot
+  copies its RAM to a file, first all of it and then what changed. Each of these
+  copies was synced only once, at its end, and until then its page cache counted
+  towards the memory limit of the VM's cgroup. With a slow disk, a guest that uses
+  most of its RAM, and snapshots stored on a loop device without direct I/O, the
+  limit was reached and the kernel's OOM killer ended the VMM. The copies are now
+  written back every 32 MiB. The fix is in `vmm`, so it applies to VMs started or
+  resumed after the upgrade. (#301)
+- A snapshot of a running guest could keep old contents of memory the guest had
+  returned to the host, when the host failed to release part of the returned
+  range: the range was then missing from the log of changed pages. It is now
+  logged whether or not the release succeeds. (#301)
 
 ## [0.2.3] - 2026-12-25
 

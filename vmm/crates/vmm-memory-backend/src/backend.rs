@@ -473,19 +473,24 @@ impl GuestMemory {
     /// snapshot. `None` when the map cannot be read.
     #[cfg(target_os = "linux")]
     pub fn populated_pages(&self) -> Option<Vec<bool>> {
+        self.populated_pages_in(0..usize::try_from(self.size_bytes / 4096).ok()?)
+    }
+
+    /// [`Self::populated_pages`] for the pages in `pages` only.
+    #[cfg(target_os = "linux")]
+    pub fn populated_pages_in(&self, pages: std::ops::Range<usize>) -> Option<Vec<bool>> {
         use std::os::unix::fs::FileExt;
         const PAGE: usize = 4096;
         const PRESENT: u64 = 1 << 63;
         const SWAPPED: u64 = 1 << 62;
         let addr = self.as_ptr() as usize;
-        let len = usize::try_from(self.size_bytes).ok()?;
-        if !addr.is_multiple_of(PAGE) {
+        if !addr.is_multiple_of(PAGE) || pages.end as u64 > self.size_bytes / PAGE as u64 {
             return None;
         }
         let pagemap = std::fs::File::open("/proc/self/pagemap").ok()?;
-        let mut raw = vec![0u8; len / PAGE * 8];
+        let mut raw = vec![0u8; pages.len() * 8];
         pagemap
-            .read_exact_at(&mut raw, (addr / PAGE * 8) as u64)
+            .read_exact_at(&mut raw, ((addr / PAGE + pages.start) * 8) as u64)
             .ok()?;
         Some(
             raw.as_chunks::<8>()
@@ -556,20 +561,29 @@ impl GuestMemory {
         let host_offset =
             usize::try_from(offset).map_err(|_| MemoryError::OutOfBounds(gpa, len))?;
         let length = usize::try_from(len).map_err(|_| MemoryError::OutOfBounds(gpa, len))?;
+        let released = self.release_range(host_offset, length);
+        // Whatever the result: a release that fails part way has changed what
+        // the guest reads in some of the range, and a snapshot that copied it
+        // earlier must hear of that.
+        self.host_dirty.mark_range(offset, len);
+        released
+    }
+
+    /// The release itself, of a validated range of the mapping. An error can
+    /// leave part of the range released.
+    #[cfg(target_os = "linux")]
+    fn release_range(&self, offset: usize, length: usize) -> Result<(), MemoryError> {
         if let Some(discard) = self
             .lazy_page_discard
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
         {
-            discard
-                .discard(host_offset, length)
-                .map_err(|error| MemoryError::Region(error.to_string()))?;
-            self.host_dirty.mark_range(offset, len);
-            return Ok(());
+            return discard
+                .discard(offset, length)
+                .map_err(|error| MemoryError::Region(error.to_string()));
         }
         let base = self.as_ptr() as *mut u8;
-        let offset = host_offset;
         if self.is_file_backed() {
             // SAFETY: range validation above proves this page-aligned subrange
             // is within the live guest mapping owned by `self`. MAP_FIXED
@@ -595,16 +609,13 @@ impl GuestMemory {
             self.file_ranges
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .forget(offset as u64, len);
-            self.host_dirty.mark_range(offset as u64, len);
+                .forget(offset as u64, length as u64);
             return Ok(());
         }
         // SAFETY: range validation above proves this subrange is within the
         // live, page-aligned guest mmap owned by `self`.
         crate::uffd_restore::madvise_dontneed(unsafe { base.add(offset) }, length)
-            .map_err(|error| MemoryError::Region(error.to_string()))?;
-        self.host_dirty.mark_range(offset as u64, len);
-        Ok(())
+            .map_err(|error| MemoryError::Region(error.to_string()))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -832,6 +843,70 @@ mod tests {
         assert!(page.iter().all(|&b| b == 0));
         m.read_phys(0, &mut page).unwrap();
         assert!(page.iter().all(|&b| b == 0x11), "neighbours untouched");
+    }
+
+    /// Discard pages 1..4 of `memory` while page 2 is locked: the kernel
+    /// releases page 1, refuses page 2 and never gets to page 3.
+    #[cfg(target_os = "linux")]
+    fn discard_around_a_locked_page(memory: &GuestMemory) -> Vec<u64> {
+        const PAGE: u64 = 4096;
+        memory.drain_host_dirty();
+        // SAFETY: page 2 lies in the live mapping `memory` owns.
+        let locked = unsafe { memory.as_ptr().add(2 * PAGE as usize) }.cast();
+        // SAFETY: as above; the lock is released below.
+        assert_eq!(unsafe { libc::mlock(locked, PAGE as usize) }, 0);
+        memory
+            .discard_range(PAGE, 3 * PAGE)
+            .expect_err("a locked page cannot be released");
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::munlock(locked, PAGE as usize) }, 0);
+        let mut page = [0xffu8; PAGE as usize];
+        memory.read_phys(PAGE, &mut page).unwrap();
+        assert!(page.iter().all(|byte| *byte == 0), "page 1 was released");
+        let dirty = memory.drain_host_dirty();
+        (0..4).filter(|page| dirty.contains(page * PAGE)).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_discard_that_fails_part_way_is_in_the_dirty_log() {
+        let memory = GuestMemory::new(4 * 4096).expect("guest memory");
+        memory.write_phys(0, &[0x5a; 4 * 4096]).unwrap();
+        assert_eq!(discard_around_a_locked_page(&memory), [1, 2, 3]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lazy_discard_that_fails_part_way_is_in_the_dirty_log() {
+        use crate::uffd_restore::{start_lazy_restore, UffdRestoreError};
+        use std::io::Write as _;
+        const LEN: usize = 4 * 4096;
+        let mut source = tempfile::tempfile().expect("snapshot file");
+        source.write_all(&[0x5a; LEN]).unwrap();
+        let memory = GuestMemory::new(LEN as u64).expect("guest memory");
+        let base = memory.as_ptr() as *mut u8;
+        let lazy = match start_lazy_restore(base, LEN, &source, 0, LEN as u64, None) {
+            Ok(lazy) => lazy,
+            Err(UffdRestoreError::Userfaultfd(error))
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EACCES | libc::EPERM | libc::ENOENT)
+                ) =>
+            {
+                return; // unprivileged CI
+            }
+            Err(error) => panic!("start lazy restore: {error}"),
+        };
+        memory.set_lazy_page_discard(lazy.page_discard());
+        memory.read_phys(4096, &mut [0; 1]).unwrap();
+        // The guest never touched page 3 and reads zeros there from now on, so
+        // only this log can tell a snapshot that copied it before.
+        assert_eq!(discard_around_a_locked_page(&memory), [1, 2, 3]);
+        let mut page = [0xffu8; 4096];
+        memory.read_phys(3 * 4096, &mut page).unwrap();
+        assert!(page.iter().all(|byte| *byte == 0), "page 3 was given up");
+        memory.clear_lazy_page_discard();
+        drop(lazy);
     }
 
     #[cfg(target_os = "linux")]
