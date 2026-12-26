@@ -36,6 +36,7 @@ mod supervisor;
 mod tracked_exec;
 mod usage;
 mod vault;
+mod verified_files;
 mod vm_env;
 mod volume_mounts;
 mod volume_provider;
@@ -583,6 +584,7 @@ async fn run_server(
     }
 
     let store = Store::open(&config.db_path).context("open store")?;
+    load_verified_files(&config)?;
     let mut persisted_vms = store
         .list_vms()
         .context("load persisted VMs during startup")?;
@@ -1351,10 +1353,39 @@ fn write_store_batch(
     }
 }
 
+/// Take over what taritd had verified before it was restarted. Before anything
+/// is verified: from here on that is recorded.
+fn load_verified_files(config: &Config) -> anyhow::Result<()> {
+    if !config::env_bool_checked("TARIT_KEEP_VERIFIED_FILES", true)? {
+        return Ok(());
+    }
+    let Some(boot_id) = verified_files::boot_id() else {
+        return Ok(());
+    };
+    let path = verified_files::path_beside(&config.db_path);
+    let files = verified_files::start(path, boot_id);
+    tracing::info!(
+        files = files.len(),
+        "unchanged files known from before the restart"
+    );
+    for file in files {
+        match file.kind {
+            verified_files::Kind::File => image::keep_digest(file.identity, file.digest),
+            verified_files::Kind::SnapshotDisk => {
+                supervisor::keep_verified_disk(file.identity, file.digest)
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Hash the configured kernel and every registered image once in the
 /// background, so the first create or snapshot after a restart does not wait
 /// on a full-image digest. The digests are recomputed (not trusted) if a file
 /// changes; this only warms the cache.
+///
+/// It gives way to starts of VMs: on a disk it keeps busy, a VM that is being
+/// restored gets its memory too slowly to answer in time.
 fn prewarm_file_digests(state: &AppState) {
     let mut paths = vec![state.config.kernel.clone()];
     if let Ok(store) = state.store.lock() {
@@ -1366,9 +1397,24 @@ fn prewarm_file_digests(state: &AppState) {
             );
         }
     }
+    let max_wait = std::env::var("TARIT_DIGEST_PREWARM_MAX_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    let supervisor = Arc::clone(&state.supervisor);
     tokio::task::spawn_blocking(move || {
+        let mut give_way = verified_files::GiveWay {
+            busy: || supervisor.is_starting_vms() && !supervisor.is_shutting_down(),
+            left: std::time::Duration::from_secs(max_wait),
+        };
         for path in paths {
-            if let Err(error) = image::sha256_regular_file(&path) {
+            let read = image::sha256_regular_file_in_steps(&path, || {
+                give_way.wait();
+                // The process does not end before this thread does.
+                anyhow::ensure!(!supervisor.is_shutting_down(), "taritd is stopping");
+                Ok(())
+            });
+            if let Err(error) = read {
                 tracing::debug!(path = %path.display(), %error, "digest prewarm skipped");
             }
         }

@@ -2866,10 +2866,11 @@ fn verified_disks() -> &'static VerifiedDisks {
 /// as long as the first. This is the rule of `image::sha256_regular_file`: a
 /// result is reused only while the open file keeps the exact identity (device,
 /// inode, size, mtime, ctime) it had before and after it was read, only once it
-/// has settled, only for the same manifest, and never across a restart. Returns
-/// that identity, or `None` when the bytes match but the file was too new or
-/// changed meanwhile.
+/// has settled, only for the same manifest, and only within one boot of the
+/// machine (`verified_files`). Returns that identity, or `None` when the bytes
+/// match but the file was too new or changed meanwhile.
 fn verify_snapshot_disk(
+    path: &Path,
     disk: &File,
     integrity: &tarit_proto::ArtifactIntegrity,
     chunk_size: u64,
@@ -2895,12 +2896,35 @@ fn verify_snapshot_disk(
     if !settled || identity()? != before {
         return Ok(None);
     }
+    keep_verified_disk(before, manifest_digest.to_string());
+    crate::verified_files::remember(
+        crate::verified_files::Kind::SnapshotDisk,
+        path,
+        before,
+        manifest_digest,
+    );
+    Ok(Some(before))
+}
+
+/// Let `verify_snapshot_disk` take the disk for verified against that manifest
+/// for as long as it is as `identity` says.
+pub(crate) fn keep_verified_disk(identity: FileIdentity, manifest_digest: String) {
     let mut known = verified_disks().lock().unwrap_or_else(|e| e.into_inner());
     if known.len() >= VERIFIED_DISK_ENTRIES {
         known.clear();
     }
-    known.insert(before.inode(), (before, manifest_digest.to_string()));
-    Ok(Some(before))
+    known.insert(identity.inode(), (identity, manifest_digest));
+}
+
+/// [`verify_snapshot_integrity`] on a thread that may block. The first time it
+/// reads a whole disk, for which the API must not stand still.
+pub(crate) async fn verify_snapshot_integrity_async(
+    record: &tarit_store::SnapshotRecord,
+) -> Result<VerifiedSnapshotIntegrity, OrchError> {
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || verify_snapshot_integrity(&record))
+        .await
+        .map_err(|error| OrchError::Internal(format!("snapshot verification: {error}")))?
 }
 
 /// Authenticate the durable chunk manifest, validate artifact shapes, and
@@ -3002,6 +3026,7 @@ pub(crate) fn verify_snapshot_integrity(
     ) {
         (None, None) => None,
         (Some(overlay), Some(integrity)) if integrity.len == overlay_size => verify_snapshot_disk(
+            Path::new(record.overlay_path.as_deref().unwrap_or_default()),
             &overlay._file,
             integrity,
             manifest.chunk_size as u64,
@@ -5349,6 +5374,12 @@ impl VmmSupervisor {
                 .as_ref()
                 .is_some_and(|jail| jail.pid_namespace),
         }
+    }
+
+    /// Whether a VM is being started, woken or put to sleep, or a pooled one made.
+    pub(crate) fn is_starting_vms(&self) -> bool {
+        self.owned_tasks.lock().is_ok_and(|tasks| !tasks.is_empty())
+            || self.booting.lock().is_ok_and(|booting| !booting.is_empty())
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -16700,6 +16731,52 @@ mod tests {
         flip_byte(&writable(&swapped));
         std::fs::rename(&swapped, &disk).unwrap();
         assert!(verify().0.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The API's threads are few, and requests wait while one reads a disk.
+    #[tokio::test]
+    async fn a_snapshot_disk_is_not_read_on_the_thread_that_asks() {
+        let dir = PathBuf::from(format!("target/blocking-disk-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 128 * 1024]);
+        TEST_DISK_INTEGRITY_HASH_PASSES.with(|passes| passes.set(0));
+        let verified = verify_snapshot_integrity_async(&record).await.unwrap();
+        assert!(verified.verified_disk.is_some());
+        TEST_DISK_INTEGRITY_HASH_PASSES.with(|passes| assert_eq!(passes.get(), 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_verified_before_a_restart_is_held_to_the_same_rule() {
+        let dir = PathBuf::from(format!("target/remembered-disk-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 128 * 1024]);
+        let disk = dir.join("snapshot.cow");
+        let verify = || disk_hash_passes(|| verify_snapshot_integrity(&record));
+        let identity = verify().0.unwrap().verified_disk.unwrap();
+        let digest = record.content_digest.clone().unwrap();
+        // What a taritd that starts now knows, with this from the record.
+        let restart_with = |digest: &str| {
+            verified_disks().lock().unwrap().remove(&identity.inode());
+            keep_verified_disk(identity, digest.to_string());
+        };
+
+        restart_with(&digest);
+        let (known, passes) = verify();
+        assert_eq!((known.unwrap().verified_disk, passes), (Some(identity), 0));
+        // For another manifest: read.
+        restart_with(&format!("sha256:{}", "0".repeat(64)));
+        let (known, passes) = verify();
+        assert_eq!((known.unwrap().verified_disk, passes), (Some(identity), 1));
+        // Changed while no taritd ran, with its old size and mtime.
+        flip_byte(&writable(&disk));
+        std::thread::sleep(SETTLED);
+        restart_with(&digest);
+        let (changed, passes) = verify();
+        assert!(changed
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot disk integrity"));
+        assert_eq!(passes, 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
