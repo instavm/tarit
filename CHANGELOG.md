@@ -10,6 +10,15 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Known issues
+
+- A VM that was suspended in place and resumed, and has used most of its RAM
+  since, can be killed when it is hibernated. Its suspend image is mapped as the
+  guest's RAM, so the page cache of the image is reclaimed last, as it was for
+  woken VMs before 0.2.3 (#304). It was seen with snapshots on a loop device
+  without direct I/O and a kernel with multi-generation reclaim. Hibernating the
+  VM instead of suspending it avoids this.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2
