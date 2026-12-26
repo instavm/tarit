@@ -31,6 +31,32 @@ versions may contain breaking changes.
   without the files it wakes from, and could not be woken. The wake is now on disk
   before those files are removed: the VM is `error` after the reboot, like any VM
   that was running. (#302)
+- Every restore from a snapshot with a large disk took as long as the first.
+  taritd read the whole disk file twice each time: once to verify the snapshot,
+  once to verify the private copy the VM gets. It now reads the disk once and
+  reuses the result while the file is unchanged (same device, inode, size, mtime
+  and ctime, and the same manifest). A copy that is a reflink of that very file is
+  not read again. A disk that was changed or replaced is still refused. The first
+  restore from a snapshot reads its disk once, and on a file system without
+  reflink every restore reads its own copy, as before. Damage below the file
+  system that happens after that first read is noticed after the next boot of the
+  machine, not at the next restore.
+- On XFS, Linux before 6.13 (without the fix that 6.12.6 and other stable releases
+  carry) can report success for a reflink that a full disk ended halfway. taritd
+  now compares the length of every copy it makes that way and refuses a short one.
+- After a restart of taritd, by a crash or an upgrade, the first starts were slow
+  and could fail with `guest network repair timed out`. taritd read every image,
+  kernel and snapshot disk again, and a VM that was restored meanwhile did not get
+  its memory from the busy disk in time. It now remembers what it has verified, in
+  `<TARIT_DB>.verified.json`: for unchanged files and the same boot of the machine
+  only. `TARIT_KEEP_VERIFIED_FILES=0` turns that off. After a boot of the machine
+  the files are still read, and the reading in the background now pauses while a VM
+  is started (`TARIT_DIGEST_PREWARM_MAX_WAIT_SECS`, 600 in all). An older taritd
+  leaves the record alone.
+- API requests no longer wait while a restore reads a snapshot's disk for the
+  first time, and stopping taritd no longer waits until it has read all images.
+  When many VMs are started from one snapshot at once, one of them reads its disk
+  and the others wait for that.
 
 ## [0.2.3] - 2026-12-25
 

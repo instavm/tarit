@@ -2,6 +2,7 @@ use crate::config::{Config, WarmClass};
 use crate::disk::{
     ArtifactReferences, DiskPressure, DiskPressureSnapshot, DiskReservation, GcReport, PathGrowth,
 };
+use crate::image::FileIdentity;
 use crate::net::{NetAlloc, NetProvisioner};
 use crate::scheduler::{ReservationError, ResourceShape, Scheduler};
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Condvar, Mutex, RwLock, RwLockReadGuard,
+    Arc, Condvar, Mutex, RwLock, RwLockReadGuard, Weak,
 };
 use std::time::{Duration, Instant};
 use tarit_types::{OrchError, VmRecord, VmRuntimeLayout, VmStatus};
@@ -2172,6 +2173,9 @@ pub(crate) struct VerifiedSnapshotIntegrity {
     pub(crate) manifest_sha256: String,
     overlay: Option<tarit_proto::ArtifactIntegrity>,
     chunk_size: u64,
+    /// The disk file whose bytes were found to match `overlay`, as it was then.
+    /// `None` when it was too new, or changed, for that to be told later.
+    verified_disk: Option<FileIdentity>,
 }
 
 /// An operator golden: the only VM state taritd hands to more than one tenant.
@@ -2251,6 +2255,7 @@ impl FileSeeding {
         jail_owner: Option<(u32, u32)>,
         integrity: Option<tarit_proto::ArtifactIntegrity>,
         chunk_size: u64,
+        verified_source: Option<FileIdentity>,
         boot: Option<Arc<BootControl>>,
     ) -> Self {
         let target = destination.clone();
@@ -2261,6 +2266,7 @@ impl FileSeeding {
                 jail_owner,
                 integrity.as_ref(),
                 chunk_size,
+                verified_source,
                 cancellation,
             )
         })
@@ -2350,12 +2356,13 @@ fn seed_restore_overlay(
     jail_owner: Option<(u32, u32)>,
     integrity: Option<&tarit_proto::ArtifactIntegrity>,
     chunk_size: u64,
+    verified_source: Option<FileIdentity>,
     cancellation: &SeedCancellation,
 ) -> Result<(), OrchError> {
     // This upper is deleted with its VMM and never outlives a host crash;
     // hibernate and snapshot copy it to synced files of their own. The source
     // was synced when its snapshot was published.
-    copy_private_artifact_owned_checked(
+    let (_, cloned_from) = copy_private_artifact_owned_checked(
         source,
         destination,
         unsafe { libc::geteuid() }, // SAFETY: takes no arguments and cannot fail.
@@ -2369,7 +2376,12 @@ fn seed_restore_overlay(
     if let Some((uid, gid)) = jail_owner {
         set_jail_owner_mode(destination, uid, gid, 0o600)?;
     }
-    if let Some(integrity) = integrity {
+    // A reflink shares the blocks of the file it was made of. When that is the
+    // file this restore verified, unchanged since, reading them again proves
+    // nothing new and takes as long as the disk is large. Any other copy is
+    // hashed.
+    let known_good = cloned_from.is_some() && cloned_from == verified_source;
+    if let Some(integrity) = integrity.filter(|_| !known_good) {
         let artifact = OwnedArtifact::capture(destination).map_err(|error| {
             OrchError::Internal(format!("capture seeded restore disk upper: {error}"))
         })?;
@@ -2757,6 +2769,10 @@ fn hash_artifact_range_checked(
     if kind == tarit_proto::ArtifactKind::Ram {
         TEST_RAM_INTEGRITY_HASH_PASSES.with(|passes| passes.set(passes.get() + 1));
     }
+    #[cfg(test)]
+    if kind == tarit_proto::ArtifactKind::Overlay {
+        TEST_DISK_INTEGRITY_HASH_PASSES.with(|passes| passes.set(passes.get() + 1));
+    }
     let mut chunk_hashes = Vec::new();
     let mut offset = 0u64;
     // Read in large sequential windows while retaining small verification
@@ -2810,6 +2826,9 @@ fn hash_artifact_range_checked(
 #[cfg(test)]
 thread_local! {
     static TEST_RAM_INTEGRITY_HASH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_DISK_INTEGRITY_HASH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A reflink made on this thread reports success after this many bytes.
+    static TEST_REFLINK_ENDS_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How many unexpected VMM exits were queued when this thread last ran
     /// a retiring warm cleanup.
     static TEST_WARM_CLEANUP_SAW_UNEXPECTED_EXITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -2829,6 +2848,158 @@ fn note_overlay_writer(delta: isize) {
 fn note_boot_failure_cleanup() {
     if TEST_UNJOINED_OVERLAY_WRITERS.with(|writers| writers.get() > 0) {
         TEST_CLEANUP_RACED_OVERLAY_WRITER.with(|raced| raced.set(true));
+    }
+}
+
+/// How often each disk was read by `verify_snapshot_disk`, by device and inode.
+#[cfg(test)]
+fn test_disk_reads() -> &'static Mutex<HashMap<(u64, u64), usize>> {
+    static READS: std::sync::OnceLock<Mutex<HashMap<(u64, u64), usize>>> =
+        std::sync::OnceLock::new();
+    READS.get_or_init(Default::default)
+}
+
+/// Snapshot disks whose bytes matched their manifest, by device and inode: the
+/// file as it was then, and the digest of that manifest.
+type VerifiedDisks = Mutex<HashMap<(u64, u64), (FileIdentity, String)>>;
+const VERIFIED_DISK_ENTRIES: usize = 1024;
+
+fn verified_disks() -> &'static VerifiedDisks {
+    static DISKS: std::sync::OnceLock<VerifiedDisks> = std::sync::OnceLock::new();
+    DISKS.get_or_init(Default::default)
+}
+
+/// Verify a snapshot's disk against its authenticated manifest, once for as
+/// long as the file stays as it is.
+///
+/// Reading a disk of several gigabytes on every restore made each of them take
+/// as long as the first. This is the rule of `image::sha256_regular_file`: a
+/// result is reused only while the open file keeps the exact identity (device,
+/// inode, size, mtime, ctime) it had before and after it was read, only once it
+/// has settled, only for the same manifest, and only within one boot of the
+/// machine (`verified_files`). Returns that identity, or `None` when the bytes
+/// match but the file was too new or changed meanwhile.
+fn verify_snapshot_disk(
+    path: &Path,
+    disk: &File,
+    integrity: &tarit_proto::ArtifactIntegrity,
+    chunk_size: u64,
+    manifest_digest: &str,
+) -> Result<Option<FileIdentity>, OrchError> {
+    let identity = || {
+        disk.metadata()
+            .map(|metadata| FileIdentity::of(&metadata))
+            .map_err(|error| OrchError::BadRequest(format!("stat snapshot disk: {error}")))
+    };
+    let before = identity()?;
+    let settled = before.settled();
+    if settled && is_verified_disk(before, manifest_digest) {
+        return Ok(Some(before));
+    }
+    #[cfg(test)]
+    {
+        let mut reads = test_disk_reads().lock().unwrap();
+        *reads.entry(before.inode()).or_default() += 1;
+    }
+    verify_file_artifact_integrity(disk, integrity, chunk_size, "snapshot disk")?;
+    if !settled || identity()? != before {
+        return Ok(None);
+    }
+    keep_verified_disk(before, manifest_digest.to_string());
+    crate::verified_files::remember(
+        crate::verified_files::Kind::SnapshotDisk,
+        path,
+        before,
+        manifest_digest,
+    );
+    Ok(Some(before))
+}
+
+/// Let `verify_snapshot_disk` take the disk for verified against that manifest
+/// for as long as it is as `identity` says.
+pub(crate) fn keep_verified_disk(identity: FileIdentity, manifest_digest: String) {
+    let mut known = verified_disks().lock().unwrap_or_else(|e| e.into_inner());
+    if known.len() >= VERIFIED_DISK_ENTRIES {
+        known.clear();
+    }
+    known.insert(identity.inode(), (identity, manifest_digest));
+}
+
+fn is_verified_disk(identity: FileIdentity, manifest_digest: &str) -> bool {
+    let known = verified_disks().lock().unwrap_or_else(|e| e.into_inner());
+    known
+        .get(&identity.inode())
+        .is_some_and(|(seen, digest)| *seen == identity && digest == manifest_digest)
+}
+
+/// [`verify_snapshot_integrity`] on a thread that may block. The first time it
+/// reads a whole disk, for which the API must not stand still.
+///
+/// Many VMs started from one snapshot at once would all read that disk, and so
+/// slow each other down. One reads it, and the others then find the result. If
+/// it fails, the next one reads. `cancelled` ends the wait with its error.
+pub(crate) async fn verify_snapshot_integrity_async(
+    record: &tarit_store::SnapshotRecord,
+    cancelled: impl Fn() -> Option<OrchError>,
+) -> Result<VerifiedSnapshotIntegrity, OrchError> {
+    let turn = turn_to_read_disk(record, cancelled).await?;
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || {
+        // Here, so that it lasts as long as the reading.
+        let _turn = turn;
+        verify_snapshot_integrity(&record)
+    })
+    .await
+    .map_err(|error| OrchError::Internal(format!("snapshot verification: {error}")))?
+}
+
+/// Wait while somebody else reads the snapshot's disk. `None` when there is
+/// nothing to read, or when the result will not be remembered, because the file
+/// is too new: then nobody would gain from waiting.
+async fn turn_to_read_disk(
+    record: &tarit_store::SnapshotRecord,
+    cancelled: impl Fn() -> Option<OrchError>,
+) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, OrchError> {
+    type Readers = Mutex<HashMap<(u64, u64), Weak<tokio::sync::Mutex<()>>>>;
+    static READERS: std::sync::OnceLock<Readers> = std::sync::OnceLock::new();
+    const LOOK_FOR_CANCELLATION: Duration = Duration::from_millis(50);
+
+    let (Some(path), Some(digest)) = (&record.overlay_path, &record.content_digest) else {
+        return Ok(None);
+    };
+    // Whatever is wrong with the file is for the verification to say.
+    let Ok(identity) = std::fs::symlink_metadata(path).map(|file| FileIdentity::of(&file)) else {
+        return Ok(None);
+    };
+    if !identity.settled() || is_verified_disk(identity, digest) {
+        return Ok(None);
+    }
+    let reader = {
+        let mut readers = READERS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        readers.retain(|_, reader| reader.strong_count() > 0);
+        let known = readers.get(&identity.inode()).and_then(Weak::upgrade);
+        known.unwrap_or_else(|| {
+            let reader = Arc::default();
+            readers.insert(identity.inode(), Arc::downgrade(&reader));
+            reader
+        })
+    };
+    let turn = reader.lock_owned();
+    tokio::pin!(turn);
+    loop {
+        tokio::select! {
+            turn = &mut turn => {
+                return Ok((!is_verified_disk(identity, digest)).then_some(turn));
+            }
+            () = tokio::time::sleep(LOOK_FOR_CANCELLATION) => {
+                if let Some(error) = cancelled() {
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 
@@ -2925,25 +3096,24 @@ pub(crate) fn verify_snapshot_integrity(
             "snapshot manifest RAM size mismatch".into(),
         ));
     }
-    match (
+    let verified_disk = match (
         overlay.as_ref(),
         manifest.artifact(tarit_proto::ArtifactKind::Overlay),
     ) {
-        (None, None) => {}
-        (Some(overlay), Some(integrity)) if integrity.len == overlay_size => {
-            verify_file_artifact_integrity(
-                &overlay._file,
-                integrity,
-                manifest.chunk_size as u64,
-                "snapshot disk",
-            )?;
-        }
+        (None, None) => None,
+        (Some(overlay), Some(integrity)) if integrity.len == overlay_size => verify_snapshot_disk(
+            Path::new(record.overlay_path.as_deref().unwrap_or_default()),
+            &overlay._file,
+            integrity,
+            manifest.chunk_size as u64,
+            &actual_digest,
+        )?,
         _ => {
             return Err(OrchError::BadRequest(
                 "snapshot manifest disk shape mismatch".into(),
             ))
         }
-    }
+    };
     Ok(VerifiedSnapshotIntegrity {
         manifest_path: manifest_path.display().to_string(),
         manifest_sha256: actual_digest,
@@ -2951,6 +3121,7 @@ pub(crate) fn verify_snapshot_integrity(
             .artifact(tarit_proto::ArtifactKind::Overlay)
             .cloned(),
         chunk_size: manifest.chunk_size as u64,
+        verified_disk,
     })
 }
 
@@ -5281,6 +5452,12 @@ impl VmmSupervisor {
         }
     }
 
+    /// Whether a VM is being started, woken or put to sleep, or a pooled one made.
+    pub(crate) fn is_starting_vms(&self) -> bool {
+        self.owned_tasks.lock().is_ok_and(|tasks| !tasks.is_empty())
+            || self.booting.lock().is_ok_and(|booting| !booting.is_empty())
+    }
+
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire) || self.admission.is_closed()
     }
@@ -7206,6 +7383,7 @@ impl VmmSupervisor {
             }
         };
         timer.mark("prepare");
+        let verified_disk = integrity.as_ref().and_then(|known| known.verified_disk);
         let (memory_integrity, overlay_integrity, integrity_chunk_size) = match integrity {
             Some(integrity) => {
                 let manifest_path = if let Some(jail) = &runtime.jail {
@@ -7271,6 +7449,7 @@ impl VmmSupervisor {
                     runtime.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
                     overlay_integrity.clone(),
                     integrity_chunk_size,
+                    verified_disk,
                     Some(Arc::clone(&ticket.control)),
                 ));
                 runtime
@@ -10726,13 +10905,14 @@ fn copy_private_artifact_owned(
     destination_path: &Path,
     expected_uid: u32,
 ) -> std::io::Result<OwnedArtifact> {
-    copy_private_artifact_owned_checked(
+    let (copy, _) = copy_private_artifact_owned_checked(
         source_path,
         destination_path,
         expected_uid,
         ArtifactDurability::Synced,
         &|| Ok(()),
-    )
+    )?;
+    Ok(copy)
 }
 
 /// Whether a copied artifact must survive a host crash once the copy returns.
@@ -10742,13 +10922,15 @@ enum ArtifactDurability {
     Ephemeral,
 }
 
+/// Also returns the identity of the source if the copy is a reflink of it and
+/// the source stayed exactly as it was.
 fn copy_private_artifact_owned_checked(
     source_path: &Path,
     destination_path: &Path,
     expected_uid: u32,
     durability: ArtifactDurability,
     check: &dyn Fn() -> std::io::Result<()>,
-) -> std::io::Result<OwnedArtifact> {
+) -> std::io::Result<(OwnedArtifact, Option<FileIdentity>)> {
     check()?;
     let mut source_options = OpenOptions::new();
     source_options
@@ -10783,7 +10965,7 @@ fn copy_private_artifact_owned_checked(
 
     let destination = OwnedArtifact::create_private(destination_path)?;
     let result = (|| {
-        copy_artifact_data_checked(&source, &destination._file, before.len(), check)?;
+        let how = copy_artifact_data_checked(&source, &destination._file, before.len(), check)?;
         check()?;
         if durability == ArtifactDurability::Synced {
             destination._file.sync_all()?;
@@ -10805,8 +10987,12 @@ fn copy_private_artifact_owned_checked(
             )));
         }
 
+        let identity = FileIdentity::of(&before);
+        let cloned_from =
+            (how == CopiedBy::Reflink && FileIdentity::of(&after) == identity).then_some(identity);
+
         if durability == ArtifactDurability::Ephemeral {
-            return Ok(());
+            return Ok(cloned_from);
         }
         let parent = destination_path.parent().ok_or_else(|| {
             std::io::Error::new(
@@ -10818,13 +11004,25 @@ fn copy_private_artifact_owned_checked(
         parent_options
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        parent_options.open(parent)?.sync_all()
+        parent_options.open(parent)?.sync_all()?;
+        Ok(cloned_from)
     })();
-    if let Err(error) = result {
-        let _ = destination.remove();
-        return Err(error);
+    match result {
+        Ok(cloned_from) => Ok((destination, cloned_from)),
+        Err(error) => {
+            let _ = destination.remove();
+            Err(error)
+        }
     }
-    Ok(destination)
+}
+
+/// How the bytes of an artifact got into its copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopiedBy {
+    /// The kernel gave the copy the blocks of its source, all at once.
+    Reflink,
+    /// They were read and written.
+    Reading,
 }
 
 /// Whether files in `dir` can be reflinked (FICLONE). The atomic live snapshot
@@ -10893,35 +11091,68 @@ pub(crate) fn directory_supports_reflink(_dir: &Path) -> Option<bool> {
 }
 
 fn copy_artifact_data(source: &File, destination: &File, source_len: u64) -> std::io::Result<()> {
-    copy_artifact_data_checked(source, destination, source_len, &|| Ok(()))
+    copy_artifact_data_checked(source, destination, source_len, &|| Ok(())).map(|_| ())
 }
 
-#[cfg(target_os = "linux")]
 fn copy_artifact_data_checked(
     source: &File,
     destination: &File,
     source_len: u64,
     check: &dyn Fn() -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> std::io::Result<CopiedBy> {
     check()?;
-    use std::os::fd::AsRawFd;
-
-    // FICLONE is the fastest safe path on XFS/btrfs and compatible filesystems:
-    // the new inode gets private CoW mappings without copying the sparse upper.
-    // `libc::Ioctl` is c_ulong on glibc and c_int on musl, so spell the constant
-    // with that alias to keep the musl release build compiling.
-    const FICLONE: libc::Ioctl = 0x4004_9409;
-    let cloned = unsafe { libc::ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) };
-    if cloned == 0 {
-        return Ok(());
+    match reflink_file(source, destination) {
+        Ok(()) => {
+            // Linux before 6.13, and stable releases without that fix, report
+            // success for a reflink on XFS that an error, such as a full disk,
+            // ended halfway. The copy, a new file, is then shorter.
+            let cloned = destination.metadata()?.len();
+            if cloned != source_len {
+                return Err(std::io::Error::other(format!(
+                    "the reflink ended after {cloned} of {source_len} bytes"
+                )));
+            }
+            return Ok(CopiedBy::Reflink);
+        }
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::EXDEV | libc::EINVAL)
+            ) => {}
+        Err(error) => return Err(error),
     }
-    let clone_error = std::io::Error::last_os_error();
-    match clone_error.raw_os_error() {
-        Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) | Some(libc::EXDEV) | Some(libc::EINVAL) => {}
-        _ => return Err(clone_error),
-    }
 
-    copy_artifact_data_fallback_checked(source, destination, source_len, check)
+    copy_artifact_data_fallback_checked(source, destination, source_len, check)?;
+    Ok(CopiedBy::Reading)
+}
+
+/// FICLONE is the fastest safe path on XFS/btrfs and compatible filesystems:
+/// the new inode gets private CoW mappings without copying the sparse upper.
+fn reflink_file(source: &File, destination: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_REFLINK_ENDS_AFTER.with(std::cell::Cell::get) {
+        let mut begin = vec![0u8; bytes];
+        source.read_exact_at(&mut begin, 0)?;
+        return destination.write_all_at(&begin, 0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // `libc::Ioctl` is c_ulong on glibc and c_int on musl, so spell the constant
+        // with that alias to keep the musl release build compiling.
+        const FICLONE: libc::Ioctl = 0x4004_9409;
+        // SAFETY: both descriptors are open files this function borrows.
+        if unsafe { libc::ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, destination);
+        Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -10995,16 +11226,6 @@ fn copy_artifact_data_fallback_checked(
         cursor = extent_end;
     }
     destination.set_len(source_len)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn copy_artifact_data_checked(
-    source: &File,
-    destination: &File,
-    source_len: u64,
-    check: &dyn Fn() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    copy_artifact_data_fallback_checked(source, destination, source_len, check)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -12487,6 +12708,7 @@ mod tests {
             warm_pool: WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
             cloud: "onprem".into(),
@@ -13043,6 +13265,7 @@ mod tests {
             warm_pool: WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
             cloud: "onprem".into(),
@@ -16452,6 +16675,7 @@ mod tests {
             None,
             None,
             0,
+            None,
             Some(boot),
         )
         .finish()
@@ -16459,6 +16683,370 @@ mod tests {
         assert!(error.to_string().contains("cancelled"));
         assert!(!destination.exists());
         assert_eq!(std::fs::read(source).unwrap(), b"private disk");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Longer than `FileIdentity::settled` asks for, with its whole seconds.
+    const SETTLED: Duration = Duration::from_millis(3100);
+
+    /// A snapshot of 2 RAM chunks and `disk`, its files settled, and its record.
+    fn settled_snapshot(dir: &Path, disk: &[u8]) -> tarit_store::SnapshotRecord {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (ram_path, overlay_path) = (dir.join("snapshot.ram"), dir.join("snapshot.cow"));
+        let memory = vec![0x5a; tarit_proto::INTEGRITY_CHUNK_SIZE as usize * 2];
+        let mut ram = Vec::new();
+        ram.extend_from_slice(b"VMSN");
+        ram.extend_from_slice(&1u16.to_le_bytes());
+        ram.extend_from_slice(&0u16.to_le_bytes());
+        ram.extend_from_slice(&5u64.to_le_bytes());
+        ram.extend_from_slice(&0u32.to_le_bytes());
+        ram.extend_from_slice(&(memory.len() as u64).to_le_bytes());
+        ram.extend_from_slice(&0u32.to_le_bytes());
+        ram.extend_from_slice(b"state");
+        ram.extend_from_slice(&memory);
+        for (path, bytes) in [(&ram_path, ram.as_slice()), (&overlay_path, disk)] {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let artifacts = vec![
+            OwnedArtifact::capture(&ram_path).unwrap(),
+            OwnedArtifact::capture(&overlay_path).unwrap(),
+        ];
+        let manifest = snapshot_integrity_manifest(&artifacts, None)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let path = ram_path.display().to_string();
+        std::fs::write(snapshot_manifest_path(&path), &manifest).unwrap();
+        std::thread::sleep(SETTLED);
+        tarit_store::SnapshotRecord {
+            snapshot_id: Uuid::new_v4(),
+            path,
+            overlay_path: Some(overlay_path.display().to_string()),
+            host_id: "host".into(),
+            owner_key: None,
+            api_key_id: None,
+            vm_id: Uuid::new_v4(),
+            ephemeral_owner_vm_id: None,
+            memory_mib: None,
+            vcpus: None,
+            kernel_path: None,
+            rootfs_path: None,
+            rootfs_read_only: None,
+            cmdline: None,
+            content_digest: Some(format!("sha256:{:x}", Sha256::digest(&manifest))),
+            size_bytes: Some((ram.len() + disk.len()) as u64),
+            created_at: tarit_types::Timestamp::now(),
+        }
+    }
+
+    fn disk_hash_passes<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        TEST_DISK_INTEGRITY_HASH_PASSES.with(|passes| passes.set(0));
+        let result = run();
+        (
+            result,
+            TEST_DISK_INTEGRITY_HASH_PASSES.with(|passes| passes.get()),
+        )
+    }
+
+    fn writable(path: &Path) -> File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    }
+
+    /// Change one byte and set the mtime back, as a careful tamperer would.
+    fn flip_byte(file: &File) {
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let mut byte = [0u8; 1];
+        file.read_exact_at(&mut byte, 70_000).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], 70_000).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_disk_is_read_once_for_as_long_as_it_does_not_change() {
+        let dir = PathBuf::from(format!("target/verified-disk-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 128 * 1024]);
+        let disk = dir.join("snapshot.cow");
+        let handle = writable(&disk);
+        let verify = || disk_hash_passes(|| verify_snapshot_integrity(&record));
+
+        let (first, passes) = verify();
+        let first = first.unwrap();
+        assert_eq!(passes, 1);
+        assert_eq!(
+            first.verified_disk,
+            Some(FileIdentity::of(&std::fs::metadata(&disk).unwrap()))
+        );
+        let (again, passes) = verify();
+        assert_eq!((again.unwrap(), passes), (first, 0));
+
+        // Another manifest for the very same file is not vouched for by the first.
+        let mut lying = tarit_proto::IntegrityManifest::decode(
+            &std::fs::read(snapshot_manifest_path(&record.path)).unwrap(),
+        )
+        .unwrap();
+        for artifact in &mut lying.artifacts {
+            if artifact.kind == tarit_proto::ArtifactKind::Overlay {
+                artifact.chunk_hashes[1] = [0u8; 32];
+            }
+        }
+        let genuine = std::fs::read(snapshot_manifest_path(&record.path)).unwrap();
+        let lying = lying.encode().unwrap();
+        std::fs::write(snapshot_manifest_path(&record.path), &lying).unwrap();
+        let mut other = record.clone();
+        other.content_digest = Some(format!("sha256:{:x}", Sha256::digest(&lying)));
+        let error = verify_snapshot_integrity(&other).unwrap_err();
+        assert!(error.to_string().contains("snapshot disk integrity"));
+        std::fs::write(snapshot_manifest_path(&record.path), &genuine).unwrap();
+
+        // Changed in place through a handle from before the check, with its old
+        // size and mtime.
+        flip_byte(&handle);
+        let (changed, passes) = verify();
+        assert!(changed
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot disk integrity"));
+        assert_eq!(passes, 1);
+
+        // Changed back: good again, but too new to be remembered.
+        flip_byte(&handle);
+        for _ in 0..2 {
+            let (back, passes) = verify();
+            assert_eq!((back.unwrap().verified_disk, passes), (None, 1));
+        }
+
+        // Another file in its place.
+        std::thread::sleep(SETTLED);
+        assert!(verify().0.unwrap().verified_disk.is_some());
+        let swapped = dir.join("swapped");
+        std::fs::copy(&disk, &swapped).unwrap();
+        flip_byte(&writable(&swapped));
+        std::fs::rename(&swapped, &disk).unwrap();
+        assert!(verify().0.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The API's threads are few, and requests wait while one reads a disk.
+    #[tokio::test]
+    async fn a_snapshot_disk_is_not_read_on_the_thread_that_asks() {
+        let dir = PathBuf::from(format!("target/blocking-disk-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 128 * 1024]);
+        TEST_DISK_INTEGRITY_HASH_PASSES.with(|passes| passes.set(0));
+        let verified = verify_snapshot_integrity_async(&record, || None)
+            .await
+            .unwrap();
+        assert!(verified.verified_disk.is_some());
+        TEST_DISK_INTEGRITY_HASH_PASSES.with(|passes| assert_eq!(passes.get(), 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What `starts` at once find, and how often they read the disk.
+    async fn first_starts_at_once(
+        record: &tarit_store::SnapshotRecord,
+        starts: usize,
+    ) -> (Vec<Result<VerifiedSnapshotIntegrity, OrchError>>, usize) {
+        let disk = std::fs::metadata(record.overlay_path.as_ref().unwrap()).unwrap();
+        let reads = || {
+            let reads = test_disk_reads().lock().unwrap();
+            reads.get(&(disk.dev(), disk.ino())).copied().unwrap_or(0)
+        };
+        let before = reads();
+        let starts: Vec<_> = (0..starts)
+            .map(|_| {
+                let record = record.clone();
+                tokio::spawn(async move { verify_snapshot_integrity_async(&record, || None).await })
+            })
+            .collect();
+        let mut results = Vec::new();
+        for start in starts {
+            results.push(start.await.unwrap());
+        }
+        (results, reads() - before)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_first_starts_of_one_snapshot_read_its_disk_once() {
+        let dir = PathBuf::from(format!("target/one-reader-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 8 * 1024 * 1024]);
+        let (results, reads) = first_starts_at_once(&record, 64).await;
+        assert!(results.iter().all(|start| start
+            .as_ref()
+            .is_ok_and(|verified| verified.verified_disk.is_some())));
+        assert_eq!(reads, 1);
+        // Damaged: every start finds that out for itself.
+        flip_byte(&writable(&dir.join("snapshot.cow")));
+        std::thread::sleep(SETTLED);
+        let (results, reads) = first_starts_at_once(&record, 4).await;
+        assert!(results.iter().all(|start| start
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("snapshot disk integrity"))));
+        assert_eq!(reads, 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_waits_only_for_its_own_disk_and_only_while_it_is_wanted() {
+        let dir = PathBuf::from(format!("target/own-disk-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir.join("a"), &vec![7u8; 128 * 1024]);
+        let other = settled_snapshot(&dir.join("b"), &vec![8u8; 128 * 1024]);
+        // As a start that is reading `record`'s disk.
+        let reader = turn_to_read_disk(&record, || None).await.unwrap();
+        assert!(reader.is_some());
+
+        let wanted = Arc::new(AtomicBool::new(true));
+        let still = Arc::clone(&wanted);
+        let deleted = record.clone();
+        let deleted = tokio::spawn(async move {
+            let gone =
+                || (!still.load(Ordering::SeqCst)).then(|| OrchError::NotFound("deleted".into()));
+            verify_snapshot_integrity_async(&deleted, gone).await
+        });
+        let next = record.clone();
+        let next =
+            tokio::spawn(async move { verify_snapshot_integrity_async(&next, || None).await });
+        verify_snapshot_integrity_async(&other, || None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!deleted.is_finished() && !next.is_finished());
+        wanted.store(false, Ordering::SeqCst);
+        let error = deleted.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("deleted"), "{error}");
+        assert!(!next.is_finished());
+        // The reader gave up without a result: the next one reads.
+        drop(reader);
+        assert!(next.await.unwrap().unwrap().verified_disk.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_verified_before_a_restart_is_held_to_the_same_rule() {
+        let dir = PathBuf::from(format!("target/remembered-disk-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 128 * 1024]);
+        let disk = dir.join("snapshot.cow");
+        let verify = || disk_hash_passes(|| verify_snapshot_integrity(&record));
+        let identity = verify().0.unwrap().verified_disk.unwrap();
+        let digest = record.content_digest.clone().unwrap();
+        // What a taritd that starts now knows, with this from the record.
+        let restart_with = |digest: &str| {
+            verified_disks().lock().unwrap().remove(&identity.inode());
+            keep_verified_disk(identity, digest.to_string());
+        };
+
+        restart_with(&digest);
+        let (known, passes) = verify();
+        assert_eq!((known.unwrap().verified_disk, passes), (Some(identity), 0));
+        // For another manifest: read.
+        restart_with(&format!("sha256:{}", "0".repeat(64)));
+        let (known, passes) = verify();
+        assert_eq!((known.unwrap().verified_disk, passes), (Some(identity), 1));
+        // Changed while no taritd ran, with its old size and mtime.
+        flip_byte(&writable(&disk));
+        std::thread::sleep(SETTLED);
+        restart_with(&digest);
+        let (changed, passes) = verify();
+        assert!(changed
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot disk integrity"));
+        assert_eq!(passes, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_restore_disk_is_read_again_unless_it_is_a_reflink_of_the_verified_file() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/cloned-disk-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 128 * 1024]);
+        let disk = dir.join("snapshot.cow");
+        let handle = writable(&disk);
+        let verified = verify_snapshot_integrity(&record).unwrap();
+        let cancellation = SeedCancellation {
+            requested: AtomicBool::new(false),
+            boot: None,
+        };
+        let seed = |name: &str, verified_disk| {
+            let destination = dir.join(name);
+            let result = disk_hash_passes(|| {
+                seed_restore_overlay(
+                    &disk,
+                    &destination,
+                    None,
+                    verified.overlay.as_ref(),
+                    verified.chunk_size,
+                    verified_disk,
+                    &cancellation,
+                )
+            });
+            (result.0, result.1, std::fs::read(&destination).unwrap())
+        };
+        let bytes = std::fs::read(&disk).unwrap();
+        let reflinks = directory_supports_reflink(&dir).unwrap_or(false);
+
+        for name in ["first", "second"] {
+            let (result, passes, copied) = seed(name, verified.verified_disk);
+            result.unwrap();
+            assert_eq!(passes, usize::from(!reflinks), "reflinks: {reflinks}");
+            assert_eq!(copied, bytes);
+        }
+        // Nobody vouches for the source.
+        let (result, passes, _) = seed("unknown", None);
+        result.unwrap();
+        assert_eq!(passes, 1);
+        // The source is no longer what was verified.
+        flip_byte(&handle);
+        let (result, passes, _) = seed("changed", verified.verified_disk);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("seeded restore disk integrity"));
+        assert_eq!(passes, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Older kernels report success for a reflink a full disk ended halfway.
+    #[test]
+    fn a_reflink_that_ended_halfway_is_no_copy_of_a_verified_disk() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/short-reflink-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 128 * 1024]);
+        let verified = verify_snapshot_integrity(&record).unwrap();
+        let cancellation = SeedCancellation {
+            requested: AtomicBool::new(false),
+            boot: None,
+        };
+        let seed = |name: &str, bytes| {
+            let destination = dir.join(name);
+            TEST_REFLINK_ENDS_AFTER.with(|end| end.set(Some(bytes)));
+            let result = seed_restore_overlay(
+                &dir.join("snapshot.cow"),
+                &destination,
+                None,
+                verified.overlay.as_ref(),
+                verified.chunk_size,
+                verified.verified_disk,
+                &cancellation,
+            );
+            TEST_REFLINK_ENDS_AFTER.with(|end| end.set(None));
+            (result, destination.exists())
+        };
+        for bytes in [0, 64 * 1024, 128 * 1024 - 1] {
+            let (result, left) = seed("short", bytes);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("the reflink ended after"), "{error}");
+            assert!(!left);
+        }
+        let (result, left) = seed("whole", 128 * 1024);
+        result.unwrap();
+        assert!(left);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -16489,6 +17077,7 @@ mod tests {
             Some(manifest.clone()),
             chunk,
             None,
+            None,
         );
         seeding.finish().unwrap();
         assert_eq!(std::fs::read(&kept).unwrap(), vec![7u8; 128 * 1024]);
@@ -16502,6 +17091,7 @@ mod tests {
             None,
             chunk,
             None,
+            None,
         ));
         assert!(!dropped.exists());
 
@@ -16509,9 +17099,17 @@ mod tests {
         let mut wrong = manifest;
         wrong.chunk_hashes[1] = [0u8; 32];
         let damaged = dir.join("damaged.cow");
-        let error = FileSeeding::start(source, damaged.clone(), None, Some(wrong), chunk, None)
-            .finish()
-            .unwrap_err();
+        let error = FileSeeding::start(
+            source,
+            damaged.clone(),
+            None,
+            Some(wrong),
+            chunk,
+            None,
+            None,
+        )
+        .finish()
+        .unwrap_err();
         assert!(error.to_string().contains("integrity"), "{error}");
         assert!(!damaged.exists());
         std::fs::remove_dir_all(&dir).unwrap();
