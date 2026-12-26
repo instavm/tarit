@@ -2827,6 +2827,8 @@ fn hash_artifact_range_checked(
 thread_local! {
     static TEST_RAM_INTEGRITY_HASH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_DISK_INTEGRITY_HASH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A reflink made on this thread reports success after this many bytes.
+    static TEST_REFLINK_ENDS_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How many unexpected VMM exits were queued when this thread last ran
     /// a retiring warm cleanup.
     static TEST_WARM_CLEANUP_SAW_UNEXPECTED_EXITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -10913,7 +10915,6 @@ fn copy_private_artifact_owned_checked(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopiedBy {
     /// The kernel gave the copy the blocks of its source, all at once.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Reflink,
     /// They were read and written.
     Reading,
@@ -10988,7 +10989,6 @@ fn copy_artifact_data(source: &File, destination: &File, source_len: u64) -> std
     copy_artifact_data_checked(source, destination, source_len, &|| Ok(())).map(|_| ())
 }
 
-#[cfg(target_os = "linux")]
 fn copy_artifact_data_checked(
     source: &File,
     destination: &File,
@@ -10996,25 +10996,58 @@ fn copy_artifact_data_checked(
     check: &dyn Fn() -> std::io::Result<()>,
 ) -> std::io::Result<CopiedBy> {
     check()?;
-    use std::os::fd::AsRawFd;
-
-    // FICLONE is the fastest safe path on XFS/btrfs and compatible filesystems:
-    // the new inode gets private CoW mappings without copying the sparse upper.
-    // `libc::Ioctl` is c_ulong on glibc and c_int on musl, so spell the constant
-    // with that alias to keep the musl release build compiling.
-    const FICLONE: libc::Ioctl = 0x4004_9409;
-    let cloned = unsafe { libc::ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) };
-    if cloned == 0 {
-        return Ok(CopiedBy::Reflink);
-    }
-    let clone_error = std::io::Error::last_os_error();
-    match clone_error.raw_os_error() {
-        Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) | Some(libc::EXDEV) | Some(libc::EINVAL) => {}
-        _ => return Err(clone_error),
+    match reflink_file(source, destination) {
+        Ok(()) => {
+            // Linux before 6.13, and stable releases without that fix, report
+            // success for a reflink on XFS that an error, such as a full disk,
+            // ended halfway. The copy, a new file, is then shorter.
+            let cloned = destination.metadata()?.len();
+            if cloned != source_len {
+                return Err(std::io::Error::other(format!(
+                    "the reflink ended after {cloned} of {source_len} bytes"
+                )));
+            }
+            return Ok(CopiedBy::Reflink);
+        }
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::EXDEV | libc::EINVAL)
+            ) => {}
+        Err(error) => return Err(error),
     }
 
     copy_artifact_data_fallback_checked(source, destination, source_len, check)?;
     Ok(CopiedBy::Reading)
+}
+
+/// FICLONE is the fastest safe path on XFS/btrfs and compatible filesystems:
+/// the new inode gets private CoW mappings without copying the sparse upper.
+fn reflink_file(source: &File, destination: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_REFLINK_ENDS_AFTER.with(std::cell::Cell::get) {
+        let mut begin = vec![0u8; bytes];
+        source.read_exact_at(&mut begin, 0)?;
+        return destination.write_all_at(&begin, 0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // `libc::Ioctl` is c_ulong on glibc and c_int on musl, so spell the constant
+        // with that alias to keep the musl release build compiling.
+        const FICLONE: libc::Ioctl = 0x4004_9409;
+        // SAFETY: both descriptors are open files this function borrows.
+        if unsafe { libc::ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, destination);
+        Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -11088,17 +11121,6 @@ fn copy_artifact_data_fallback_checked(
         cursor = extent_end;
     }
     destination.set_len(source_len)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn copy_artifact_data_checked(
-    source: &File,
-    destination: &File,
-    source_len: u64,
-    check: &dyn Fn() -> std::io::Result<()>,
-) -> std::io::Result<CopiedBy> {
-    copy_artifact_data_fallback_checked(source, destination, source_len, check)?;
-    Ok(CopiedBy::Reading)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -16752,6 +16774,45 @@ mod tests {
             .to_string()
             .contains("seeded restore disk integrity"));
         assert_eq!(passes, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Older kernels report success for a reflink a full disk ended halfway.
+    #[test]
+    fn a_reflink_that_ended_halfway_is_no_copy_of_a_verified_disk() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/short-reflink-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 128 * 1024]);
+        let verified = verify_snapshot_integrity(&record).unwrap();
+        let cancellation = SeedCancellation {
+            requested: AtomicBool::new(false),
+            boot: None,
+        };
+        let seed = |name: &str, bytes| {
+            let destination = dir.join(name);
+            TEST_REFLINK_ENDS_AFTER.with(|end| end.set(Some(bytes)));
+            let result = seed_restore_overlay(
+                &dir.join("snapshot.cow"),
+                &destination,
+                None,
+                verified.overlay.as_ref(),
+                verified.chunk_size,
+                verified.verified_disk,
+                &cancellation,
+            );
+            TEST_REFLINK_ENDS_AFTER.with(|end| end.set(None));
+            (result, destination.exists())
+        };
+        for bytes in [0, 64 * 1024, 128 * 1024 - 1] {
+            let (result, left) = seed("short", bytes);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("the reflink ended after"), "{error}");
+            assert!(!left);
+        }
+        let (result, left) = seed("whole", 128 * 1024);
+        result.unwrap();
+        assert!(left);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

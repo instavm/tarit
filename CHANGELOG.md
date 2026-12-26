@@ -22,6 +22,9 @@ versions may contain breaking changes.
   system without reflink every restore reads its own copy, as before. Damage below
   the file system that happens after that first read is noticed at the next start
   of taritd, not at the next restore; images already work this way.
+- On XFS, Linux before 6.13 (without the fix that 6.12.6 and other stable releases
+  carry) can report success for a reflink that a full disk ended halfway. taritd
+  now compares the length of every copy it makes that way and refuses a short one.
 
 ## [0.2.3] - 2026-12-25
 
