@@ -10,6 +10,19 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Every restore from a snapshot with a large disk took as long as the first.
+  taritd read the whole disk file twice each time: once to verify the snapshot,
+  once to verify the private copy the VM gets. It now reads the disk once and
+  reuses the result while the file is unchanged (same device, inode, size, mtime
+  and ctime, and the same manifest). A copy that is a reflink of that very file is
+  not read again. A disk that was changed or replaced is still refused. The first
+  restore from a snapshot after taritd starts reads its disk once, and on a file
+  system without reflink every restore reads its own copy, as before. Damage below
+  the file system that happens after that first read is noticed at the next start
+  of taritd, not at the next restore; images already work this way.
+
 ## [0.2.3] - 2026-12-25
 
 ### Upgrading from 0.2.2

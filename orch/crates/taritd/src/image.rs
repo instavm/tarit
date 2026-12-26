@@ -676,6 +676,10 @@ impl FileIdentity {
         }
     }
 
+    pub(crate) fn inode(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
     /// Timestamps come from a coarse clock, so a write in the same tick as the
     /// last change would leave them unchanged. Only files that have been
     /// quiet for longer than any tick are safe to remember.
