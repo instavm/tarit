@@ -16,7 +16,7 @@ versions may contain breaking changes.
   carry) can report success for a reflink that a full disk ended halfway. The disk
   in a snapshot, and a copy, checkpoint or rollback of a volume, could then be cut
   short. The length of each such copy is now compared with its source, and a short
-  one fails the operation and is removed.
+  one fails the operation and is removed. (#303)
 
 ## [0.2.3] - 2026-12-25
 
