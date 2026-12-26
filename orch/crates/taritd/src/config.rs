@@ -1003,6 +1003,8 @@ pub struct Config {
     pub vm_net_quota: VmNetQuotaConfig,
     /// Filesystem pressure admission and owned-artifact GC policy.
     pub disk_pressure: DiskPressureConfig,
+    /// Reading and remembering images, kernels and snapshot disks.
+    pub(crate) verified_files: crate::verified_files::Settings,
     /// Warm-pool policy (loaded from the optional config file + env).
     pub warm_pool: WarmPoolConfig,
     /// How long a create() waits for a VM slot (warm backfill or a freed cold
@@ -1439,6 +1441,7 @@ impl Config {
             vm_io_quota,
             vm_net_quota,
             disk_pressure,
+            verified_files: verified_files_settings()?,
             warm_pool,
             admission_timeout_ms,
             reap_on_shutdown,
@@ -1509,6 +1512,7 @@ impl fmt::Debug for Config {
             .field("vm_io_quota", &self.vm_io_quota)
             .field("vm_net_quota", &self.vm_net_quota)
             .field("disk_pressure", &self.disk_pressure)
+            .field("verified_files", &self.verified_files)
             .field("warm_pool", &self.warm_pool)
             .field("admission_timeout_ms", &self.admission_timeout_ms)
             .field("reap_on_shutdown", &self.reap_on_shutdown)
@@ -2583,7 +2587,7 @@ fn default_reap_on_shutdown(production: bool) -> bool {
     !production
 }
 
-pub(crate) fn env_bool_checked(key: &str, default: bool) -> Result<bool> {
+fn env_bool_checked(key: &str, default: bool) -> Result<bool> {
     match env::var(key) {
         Ok(raw) => parse_bool(&raw).ok_or_else(|| {
             anyhow::anyhow!("{key} must be a boolean (1/0, true/false, yes/no, on/off)")
@@ -2609,6 +2613,21 @@ fn host_memory_mib() -> Option<u64> {
         .parse::<u64>()
         .ok()?;
     (kib >= 1024).then_some(kib / 1024)
+}
+
+fn verified_files_settings() -> Result<crate::verified_files::Settings> {
+    const MAX_WAIT: &str = "TARIT_DIGEST_PREWARM_MAX_WAIT_SECS";
+    let default = crate::verified_files::Settings::default();
+    Ok(crate::verified_files::Settings {
+        keep: env_bool_checked("TARIT_KEEP_VERIFIED_FILES", default.keep)?,
+        max_wait: match env::var(MAX_WAIT) {
+            Ok(raw) => raw
+                .parse()
+                .map(std::time::Duration::from_secs)
+                .with_context(|| format!("{MAX_WAIT} must be a number of seconds, 0 for none"))?,
+            Err(_) => default.max_wait,
+        },
+    })
 }
 
 fn env_positive_u64(key: &str, default: u64) -> Result<u64> {
@@ -3037,6 +3056,34 @@ mod tests {
         }
         for value in ["0", "false", "FALSE", "no", "off"] {
             assert!(!parse_reap(Some(value)), "{value}");
+        }
+    }
+
+    /// With the rest of the configuration, before anything is touched.
+    #[test]
+    fn verified_files_settings_are_refused_when_they_cannot_be_read() {
+        const KEEP: &str = "TARIT_KEEP_VERIFIED_FILES";
+        const MAX_WAIT: &str = "TARIT_DIGEST_PREWARM_MAX_WAIT_SECS";
+        let _guard = env_lock();
+        let settings = |keep: Option<&str>, max_wait: Option<&str>| {
+            for (name, value) in [(KEEP, keep), (MAX_WAIT, max_wait)] {
+                match value {
+                    Some(value) => env::set_var(name, value),
+                    None => env::remove_var(name),
+                }
+            }
+            let settings = verified_files_settings();
+            env::remove_var(KEEP);
+            env::remove_var(MAX_WAIT);
+            settings.map(|settings| (settings.keep, settings.max_wait.as_secs()))
+        };
+        assert_eq!(settings(None, None).unwrap(), (true, 600));
+        assert_eq!(settings(Some("off"), Some("0")).unwrap(), (false, 0));
+        let error = format!("{:#}", settings(Some("none"), None).unwrap_err());
+        assert!(error.contains(KEEP), "{error}");
+        for value in ["10m", "-1", ""] {
+            let error = format!("{:#}", settings(None, Some(value)).unwrap_err());
+            assert!(error.contains(MAX_WAIT), "{error}");
         }
     }
 

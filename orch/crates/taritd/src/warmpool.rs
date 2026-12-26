@@ -11,6 +11,7 @@
 use crate::config::{Config, WarmClass};
 use crate::scheduler::Scheduler;
 use crate::supervisor::{VmSpawnConfig, VmmSupervisor};
+use crate::verified_files::BackgroundReading;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -154,6 +155,7 @@ pub(crate) fn spawn_image_seeder(
     sup: Arc<VmmSupervisor>,
     config: Config,
     store: Arc<std::sync::Mutex<Store>>,
+    reading: Arc<BackgroundReading>,
     mut shutdown_rx: watch::Receiver<Option<&'static str>>,
 ) -> Option<JoinHandle<()>> {
     let max_classes = config.warm_pool.learn.max_classes;
@@ -190,11 +192,16 @@ pub(crate) fn spawn_image_seeder(
                 fresh.truncate(max_classes);
             }
             for image in fresh {
-                if crate::image::verify_admitted_image(&image, &config.image_admission_policy)
-                    .is_err()
-                {
+                let policy = config.image_admission_policy.clone();
+                let reading = Arc::clone(&reading);
+                let verified = tokio::task::spawn_blocking(move || {
+                    let step = || reading.step();
+                    crate::image::verify_admitted_image_in_steps(&image, &policy, step)
+                        .map(|()| image)
+                });
+                let Ok(Ok(image)) = verified.await else {
                     continue;
-                }
+                };
                 // What `{"image": "<name:tag>"}` resolves to.
                 let request: CreateVmRequest = match serde_json::from_value(
                     serde_json::json!({ "rootfs_path": image.rootfs_path }),

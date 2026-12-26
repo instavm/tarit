@@ -36,6 +36,8 @@ versions may contain breaking changes.
   leaves the record alone.
 - API requests no longer wait while a restore reads a snapshot's disk for the
   first time, and stopping taritd no longer waits until it has read all images.
+  When many VMs are started from one snapshot at once, one of them reads its disk
+  and the others wait for that.
 
 ## [0.2.3] - 2026-12-25
 

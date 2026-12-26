@@ -2831,7 +2831,11 @@ async fn restore_local_owned(
         access.allow_degraded_fleet,
     )
     .await?;
-    let integrity = crate::supervisor::verify_snapshot_integrity_async(&snapshot).await?;
+    let integrity = crate::supervisor::verify_snapshot_integrity_async(&snapshot, || {
+        task.is_cancelled()
+            .then(|| lifecycle_cancelled_error(state, id))
+    })
+    .await?;
     let memory_mib = snapshot.memory_mib.ok_or_else(|| {
         OrchError::BadRequest("snapshot is missing resource metadata; create a new snapshot".into())
     })?;
@@ -4247,7 +4251,11 @@ async fn restore_hibernated_vm(
         allow_degraded_artifact,
     )
     .await?;
-    let integrity = crate::supervisor::verify_snapshot_integrity_async(&snapshot).await?;
+    let integrity = crate::supervisor::verify_snapshot_integrity_async(&snapshot, || {
+        task.is_cancelled()
+            .then(|| lifecycle_cancelled_error(state, id))
+    })
+    .await?;
 
     let memory_mib = snapshot.memory_mib.ok_or_else(|| {
         OrchError::BadRequest("hibernation snapshot is missing memory metadata".into())
@@ -4656,7 +4664,11 @@ async fn hibernate_onto_snapshot(
             false,
         )
         .await?;
-        crate::supervisor::verify_snapshot_integrity_async(&snapshot).await?;
+        crate::supervisor::verify_snapshot_integrity_async(&snapshot, || {
+            task.is_cancelled()
+                .then(|| lifecycle_cancelled_error(state, id))
+        })
+        .await?;
         if snapshot.memory_mib.is_none()
             || snapshot.vcpus.is_none()
             || snapshot.kernel_path.is_none()
@@ -5726,7 +5738,8 @@ pub async fn localize_branch_artifact(
         size_bytes: Some(descriptor.size_bytes),
         created_at: Timestamp::now(),
     };
-    if let Err(error) = crate::supervisor::verify_snapshot_integrity_async(&staging_snapshot).await
+    if let Err(error) =
+        crate::supervisor::verify_snapshot_integrity_async(&staging_snapshot, || None).await
     {
         cleanup_replica_paths([&staging_ram, &staging_overlay, &staging_integrity]);
         return Err(error);
@@ -11236,6 +11249,7 @@ mod tests {
             warm_pool: WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
             cloud: "onprem".into(),

@@ -20,7 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Condvar, Mutex, RwLock, RwLockReadGuard,
+    Arc, Condvar, Mutex, RwLock, RwLockReadGuard, Weak,
 };
 use std::time::{Duration, Instant};
 use tarit_types::{OrchError, VmRecord, VmRuntimeLayout, VmStatus};
@@ -2851,6 +2851,14 @@ fn note_boot_failure_cleanup() {
     }
 }
 
+/// How often each disk was read by `verify_snapshot_disk`, by device and inode.
+#[cfg(test)]
+fn test_disk_reads() -> &'static Mutex<HashMap<(u64, u64), usize>> {
+    static READS: std::sync::OnceLock<Mutex<HashMap<(u64, u64), usize>>> =
+        std::sync::OnceLock::new();
+    READS.get_or_init(Default::default)
+}
+
 /// Snapshot disks whose bytes matched their manifest, by device and inode: the
 /// file as it was then, and the digest of that manifest.
 type VerifiedDisks = Mutex<HashMap<(u64, u64), (FileIdentity, String)>>;
@@ -2885,14 +2893,13 @@ fn verify_snapshot_disk(
     };
     let before = identity()?;
     let settled = before.settled();
-    if settled {
-        let known = verified_disks().lock().unwrap_or_else(|e| e.into_inner());
-        if known
-            .get(&before.inode())
-            .is_some_and(|(seen, digest)| *seen == before && digest == manifest_digest)
-        {
-            return Ok(Some(before));
-        }
+    if settled && is_verified_disk(before, manifest_digest) {
+        return Ok(Some(before));
+    }
+    #[cfg(test)]
+    {
+        let mut reads = test_disk_reads().lock().unwrap();
+        *reads.entry(before.inode()).or_default() += 1;
     }
     verify_file_artifact_integrity(disk, integrity, chunk_size, "snapshot disk")?;
     if !settled || identity()? != before {
@@ -2918,15 +2925,82 @@ pub(crate) fn keep_verified_disk(identity: FileIdentity, manifest_digest: String
     known.insert(identity.inode(), (identity, manifest_digest));
 }
 
+fn is_verified_disk(identity: FileIdentity, manifest_digest: &str) -> bool {
+    let known = verified_disks().lock().unwrap_or_else(|e| e.into_inner());
+    known
+        .get(&identity.inode())
+        .is_some_and(|(seen, digest)| *seen == identity && digest == manifest_digest)
+}
+
 /// [`verify_snapshot_integrity`] on a thread that may block. The first time it
 /// reads a whole disk, for which the API must not stand still.
+///
+/// Many VMs started from one snapshot at once would all read that disk, and so
+/// slow each other down. One reads it, and the others then find the result. If
+/// it fails, the next one reads. `cancelled` ends the wait with its error.
 pub(crate) async fn verify_snapshot_integrity_async(
     record: &tarit_store::SnapshotRecord,
+    cancelled: impl Fn() -> Option<OrchError>,
 ) -> Result<VerifiedSnapshotIntegrity, OrchError> {
+    let turn = turn_to_read_disk(record, cancelled).await?;
     let record = record.clone();
-    tokio::task::spawn_blocking(move || verify_snapshot_integrity(&record))
-        .await
-        .map_err(|error| OrchError::Internal(format!("snapshot verification: {error}")))?
+    tokio::task::spawn_blocking(move || {
+        // Here, so that it lasts as long as the reading.
+        let _turn = turn;
+        verify_snapshot_integrity(&record)
+    })
+    .await
+    .map_err(|error| OrchError::Internal(format!("snapshot verification: {error}")))?
+}
+
+/// Wait while somebody else reads the snapshot's disk. `None` when there is
+/// nothing to read, or when the result will not be remembered, because the file
+/// is too new: then nobody would gain from waiting.
+async fn turn_to_read_disk(
+    record: &tarit_store::SnapshotRecord,
+    cancelled: impl Fn() -> Option<OrchError>,
+) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, OrchError> {
+    type Readers = Mutex<HashMap<(u64, u64), Weak<tokio::sync::Mutex<()>>>>;
+    static READERS: std::sync::OnceLock<Readers> = std::sync::OnceLock::new();
+    const LOOK_FOR_CANCELLATION: Duration = Duration::from_millis(50);
+
+    let (Some(path), Some(digest)) = (&record.overlay_path, &record.content_digest) else {
+        return Ok(None);
+    };
+    // Whatever is wrong with the file is for the verification to say.
+    let Ok(identity) = std::fs::symlink_metadata(path).map(|file| FileIdentity::of(&file)) else {
+        return Ok(None);
+    };
+    if !identity.settled() || is_verified_disk(identity, digest) {
+        return Ok(None);
+    }
+    let reader = {
+        let mut readers = READERS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        readers.retain(|_, reader| reader.strong_count() > 0);
+        let known = readers.get(&identity.inode()).and_then(Weak::upgrade);
+        known.unwrap_or_else(|| {
+            let reader = Arc::default();
+            readers.insert(identity.inode(), Arc::downgrade(&reader));
+            reader
+        })
+    };
+    let turn = reader.lock_owned();
+    tokio::pin!(turn);
+    loop {
+        tokio::select! {
+            turn = &mut turn => {
+                return Ok((!is_verified_disk(identity, digest)).then_some(turn));
+            }
+            () = tokio::time::sleep(LOOK_FOR_CANCELLATION) => {
+                if let Some(error) = cancelled() {
+                    return Err(error);
+                }
+            }
+        }
+    }
 }
 
 /// Authenticate the durable chunk manifest, validate artifact shapes, and
@@ -12634,6 +12708,7 @@ mod tests {
             warm_pool: WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
             cloud: "onprem".into(),
@@ -13190,6 +13265,7 @@ mod tests {
             warm_pool: WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
             cloud: "onprem".into(),
@@ -16762,9 +16838,90 @@ mod tests {
         let dir = PathBuf::from(format!("target/blocking-disk-{}", Uuid::new_v4()));
         let record = settled_snapshot(&dir, &vec![7u8; 128 * 1024]);
         TEST_DISK_INTEGRITY_HASH_PASSES.with(|passes| passes.set(0));
-        let verified = verify_snapshot_integrity_async(&record).await.unwrap();
+        let verified = verify_snapshot_integrity_async(&record, || None)
+            .await
+            .unwrap();
         assert!(verified.verified_disk.is_some());
         TEST_DISK_INTEGRITY_HASH_PASSES.with(|passes| assert_eq!(passes.get(), 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What `starts` at once find, and how often they read the disk.
+    async fn first_starts_at_once(
+        record: &tarit_store::SnapshotRecord,
+        starts: usize,
+    ) -> (Vec<Result<VerifiedSnapshotIntegrity, OrchError>>, usize) {
+        let disk = std::fs::metadata(record.overlay_path.as_ref().unwrap()).unwrap();
+        let reads = || {
+            let reads = test_disk_reads().lock().unwrap();
+            reads.get(&(disk.dev(), disk.ino())).copied().unwrap_or(0)
+        };
+        let before = reads();
+        let starts: Vec<_> = (0..starts)
+            .map(|_| {
+                let record = record.clone();
+                tokio::spawn(async move { verify_snapshot_integrity_async(&record, || None).await })
+            })
+            .collect();
+        let mut results = Vec::new();
+        for start in starts {
+            results.push(start.await.unwrap());
+        }
+        (results, reads() - before)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_first_starts_of_one_snapshot_read_its_disk_once() {
+        let dir = PathBuf::from(format!("target/one-reader-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir, &vec![7u8; 8 * 1024 * 1024]);
+        let (results, reads) = first_starts_at_once(&record, 64).await;
+        assert!(results.iter().all(|start| start
+            .as_ref()
+            .is_ok_and(|verified| verified.verified_disk.is_some())));
+        assert_eq!(reads, 1);
+        // Damaged: every start finds that out for itself.
+        flip_byte(&writable(&dir.join("snapshot.cow")));
+        std::thread::sleep(SETTLED);
+        let (results, reads) = first_starts_at_once(&record, 4).await;
+        assert!(results.iter().all(|start| start
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("snapshot disk integrity"))));
+        assert_eq!(reads, 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_waits_only_for_its_own_disk_and_only_while_it_is_wanted() {
+        let dir = PathBuf::from(format!("target/own-disk-{}", Uuid::new_v4()));
+        let record = settled_snapshot(&dir.join("a"), &vec![7u8; 128 * 1024]);
+        let other = settled_snapshot(&dir.join("b"), &vec![8u8; 128 * 1024]);
+        // As a start that is reading `record`'s disk.
+        let reader = turn_to_read_disk(&record, || None).await.unwrap();
+        assert!(reader.is_some());
+
+        let wanted = Arc::new(AtomicBool::new(true));
+        let still = Arc::clone(&wanted);
+        let deleted = record.clone();
+        let deleted = tokio::spawn(async move {
+            let gone =
+                || (!still.load(Ordering::SeqCst)).then(|| OrchError::NotFound("deleted".into()));
+            verify_snapshot_integrity_async(&deleted, gone).await
+        });
+        let next = record.clone();
+        let next =
+            tokio::spawn(async move { verify_snapshot_integrity_async(&next, || None).await });
+        verify_snapshot_integrity_async(&other, || None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!deleted.is_finished() && !next.is_finished());
+        wanted.store(false, Ordering::SeqCst);
+        let error = deleted.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("deleted"), "{error}");
+        assert!(!next.is_finished());
+        // The reader gave up without a result: the next one reads.
+        drop(reader);
+        assert!(next.await.unwrap().unwrap().verified_disk.is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

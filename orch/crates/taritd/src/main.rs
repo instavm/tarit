@@ -584,7 +584,7 @@ async fn run_server(
     }
 
     let store = Store::open(&config.db_path).context("open store")?;
-    load_verified_files(&config)?;
+    load_verified_files(&config);
     let mut persisted_vms = store
         .list_vms()
         .context("load persisted VMs during startup")?;
@@ -1073,11 +1073,13 @@ async fn run_server(
         Arc::clone(&scheduler),
         shutdown_rx.clone(),
     );
+    let background_reading = background_reading(&config, &supervisor);
     // It only records classes; the replenisher does the VM work.
     let _image_seeder = warmpool::spawn_image_seeder(
         Arc::clone(&supervisor),
         config.clone(),
         Arc::clone(&state.store),
+        Arc::clone(&background_reading),
         shutdown_rx.clone(),
     );
 
@@ -1126,7 +1128,7 @@ async fn run_server(
     let event_watcher = events::spawn_watcher(state.clone(), shutdown_rx.clone());
     let recording_sweeper = recordings::spawn_sweeper(state.clone(), shutdown_rx.clone());
     api::release_unfinished_copies(&state).await;
-    prewarm_file_digests(&state);
+    prewarm_file_digests(&state, background_reading);
     let artifact_repair = spawn_artifact_repair(state.clone(), shutdown_rx.clone());
 
     let shutdown_signal_task = spawn_shutdown_signal(shutdown.clone(), shutdown_rx.clone());
@@ -1355,12 +1357,12 @@ fn write_store_batch(
 
 /// Take over what taritd had verified before it was restarted. Before anything
 /// is verified: from here on that is recorded.
-fn load_verified_files(config: &Config) -> anyhow::Result<()> {
-    if !config::env_bool_checked("TARIT_KEEP_VERIFIED_FILES", true)? {
-        return Ok(());
+fn load_verified_files(config: &Config) {
+    if !config.verified_files.keep {
+        return;
     }
     let Some(boot_id) = verified_files::boot_id() else {
-        return Ok(());
+        return;
     };
     let path = verified_files::path_beside(&config.db_path);
     let files = verified_files::start(path, boot_id);
@@ -1376,17 +1378,25 @@ fn load_verified_files(config: &Config) -> anyhow::Result<()> {
             }
         }
     }
-    Ok(())
+}
+
+fn background_reading(
+    config: &Config,
+    supervisor: &Arc<VmmSupervisor>,
+) -> Arc<verified_files::BackgroundReading> {
+    let (starting, stopping) = (Arc::clone(supervisor), Arc::clone(supervisor));
+    verified_files::BackgroundReading::new(
+        config.verified_files.max_wait,
+        move || starting.is_starting_vms(),
+        move || stopping.is_shutting_down(),
+    )
 }
 
 /// Hash the configured kernel and every registered image once in the
 /// background, so the first create or snapshot after a restart does not wait
 /// on a full-image digest. The digests are recomputed (not trusted) if a file
 /// changes; this only warms the cache.
-///
-/// It gives way to starts of VMs: on a disk it keeps busy, a VM that is being
-/// restored gets its memory too slowly to answer in time.
-fn prewarm_file_digests(state: &AppState) {
+fn prewarm_file_digests(state: &AppState, reading: Arc<verified_files::BackgroundReading>) {
     let mut paths = vec![state.config.kernel.clone()];
     if let Ok(store) = state.store.lock() {
         if let Ok(images) = store.list_images() {
@@ -1397,24 +1407,9 @@ fn prewarm_file_digests(state: &AppState) {
             );
         }
     }
-    let max_wait = std::env::var("TARIT_DIGEST_PREWARM_MAX_WAIT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600);
-    let supervisor = Arc::clone(&state.supervisor);
     tokio::task::spawn_blocking(move || {
-        let mut give_way = verified_files::GiveWay {
-            busy: || supervisor.is_starting_vms() && !supervisor.is_shutting_down(),
-            left: std::time::Duration::from_secs(max_wait),
-        };
         for path in paths {
-            let read = image::sha256_regular_file_in_steps(&path, || {
-                give_way.wait();
-                // The process does not end before this thread does.
-                anyhow::ensure!(!supervisor.is_shutting_down(), "taritd is stopping");
-                Ok(())
-            });
-            if let Err(error) = read {
+            if let Err(error) = image::sha256_regular_file_in_steps(&path, || reading.step()) {
                 tracing::debug!(path = %path.display(), %error, "digest prewarm skipped");
             }
         }
@@ -4415,6 +4410,7 @@ mod tests {
             warm_pool: config::WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
             cloud: "onprem".into(),
@@ -4430,6 +4426,83 @@ mod tests {
             share_idle_timeout_secs: 1,
             share_private_forward_headers: None,
         }
+    }
+
+    /// Neither on the thread that asks, nor while a VM is started.
+    #[test]
+    fn images_are_read_in_the_background_when_no_vm_is_started() {
+        use sha2::Digest as _;
+        const SETTLED: Duration = Duration::from_millis(3200);
+        let dir = std::env::temp_dir().join(format!("tarit-background-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state();
+        let bytes = vec![7u8; 1024 * 1024];
+        let path = dir.join("operator.ext4");
+        std::fs::write(&path, &bytes).unwrap();
+        let source = format!("sha256:{}", "a".repeat(64));
+        let image = tarit_store::ImageRecord {
+            name: "operator".into(),
+            tag: "latest".into(),
+            rootfs_path: path.display().to_string(),
+            created_at: tarit_types::Timestamp::now(),
+            size_bytes: bytes.len() as u64,
+            source_ref: format!("docker://example.com/operator@{source}"),
+            source_digest: Some(source),
+            rootfs_digest: Some(format!("sha256:{:x}", sha2::Sha256::digest(&bytes))),
+            agent_digest: Some(format!("sha256:{}", "b".repeat(64))),
+            provenance_key_digest: None,
+            provenance_verified_at: None,
+            operator_base: true,
+            golden_snapshot_path: None,
+            prewarm: None,
+        };
+        state.store.lock().unwrap().upsert_image(&image).unwrap();
+        let (_shutdown, shutdown_rx) = watch::channel(None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for seeder in [false, true] {
+            // Another inode, so that it is not known.
+            let copy = dir.join("copy.ext4");
+            std::fs::copy(&path, &copy).unwrap();
+            std::fs::rename(&copy, &path).unwrap();
+            std::thread::sleep(SETTLED);
+            let id = Uuid::new_v4();
+            let start = state
+                .supervisor
+                .begin_owned_task(id, supervisor::SpawnPurpose::Live)
+                .unwrap();
+            let reading = background_reading(&state.config, &state.supervisor);
+            runtime.block_on(async {
+                let seeding = if seeder {
+                    warmpool::spawn_image_seeder(
+                        Arc::clone(&state.supervisor),
+                        state.config.clone(),
+                        Arc::clone(&state.store),
+                        reading,
+                        shutdown_rx.clone(),
+                    )
+                } else {
+                    prewarm_file_digests(&state, reading);
+                    None
+                };
+                assert_eq!(seeding.is_some(), seeder);
+                let asked = Instant::now();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(asked.elapsed() < Duration::from_secs(5), "{seeder}");
+                assert!(!image::has_digest(&path), "{seeder}");
+                state.supervisor.finish_owned_task(&start, Ok(()));
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while !image::has_digest(&path) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            });
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn test_state() -> AppState {

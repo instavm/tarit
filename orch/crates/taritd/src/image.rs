@@ -590,6 +590,15 @@ pub(crate) fn verify_admitted_image(
     image: &ImageRecord,
     policy: &ImageAdmissionPolicy,
 ) -> Result<()> {
+    verify_admitted_image_in_steps(image, policy, || Ok(()))
+}
+
+/// [`verify_admitted_image`], with `step` as in [`sha256_regular_file_in_steps`].
+pub(crate) fn verify_admitted_image_in_steps(
+    image: &ImageRecord,
+    policy: &ImageAdmissionPolicy,
+    step: impl FnMut() -> Result<()>,
+) -> Result<()> {
     let source_digest = image
         .source_digest
         .as_deref()
@@ -603,7 +612,7 @@ pub(crate) fn verify_admitted_image(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("legacy record has no rootfs digest"))?;
     validate_sha256_digest(expected_rootfs)?;
-    let actual_rootfs = sha256_regular_file(Path::new(&image.rootfs_path))?;
+    let actual_rootfs = sha256_regular_file_in_steps(Path::new(&image.rootfs_path), step)?;
     if actual_rootfs != expected_rootfs {
         bail!("rootfs content digest mismatch");
     }
@@ -711,6 +720,16 @@ pub(crate) fn keep_digest(identity: FileIdentity, digest: String) {
         cache.clear();
     }
     cache.insert(identity.inode(), (identity, digest));
+}
+
+/// Whether `sha256_regular_file` answers without reading the file.
+#[cfg(test)]
+pub(crate) fn has_digest(path: &Path) -> bool {
+    let identity = FileIdentity::of(&std::fs::metadata(path).unwrap());
+    let cache = digest_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .get(&identity.inode())
+        .is_some_and(|(seen, _)| *seen == identity)
 }
 
 /// SHA-256 of a regular file's contents.
@@ -1184,13 +1203,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("image.ext4");
         std::fs::write(&path, vec![7u8; 3 * 1024 * 1024]).unwrap();
-        let known = || {
-            let identity = FileIdentity::of(&std::fs::metadata(&path).unwrap());
-            digest_cache()
-                .lock()
-                .unwrap()
-                .contains_key(&identity.inode())
-        };
+        let known = || has_digest(&path);
         let settle = || {
             std::thread::sleep(std::time::Duration::from_millis(
                 DIGEST_CACHE_SETTLE_SECS as u64 * 1000 + 1200,

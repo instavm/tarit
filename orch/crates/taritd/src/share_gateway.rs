@@ -4871,6 +4871,7 @@ mod tests {
             warm_pool: WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
             cloud: "onprem".into(),

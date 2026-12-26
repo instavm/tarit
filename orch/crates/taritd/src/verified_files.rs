@@ -269,21 +269,67 @@ fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Lets the starts of VMs have the disk: waits while `busy`, for `left` in all.
-/// Limited, so that a node that is never quiet gets its files read too.
-pub(crate) struct GiveWay<F> {
-    pub(crate) busy: F,
-    pub(crate) left: Duration,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Settings {
+    /// Keep the record. Env TARIT_KEEP_VERIFIED_FILES.
+    pub(crate) keep: bool,
+    /// How long [`BackgroundReading`] waits in all, zero for never. Env
+    /// TARIT_DIGEST_PREWARM_MAX_WAIT_SECS.
+    pub(crate) max_wait: Duration,
 }
 
-impl<F: Fn() -> bool> GiveWay<F> {
-    pub(crate) fn wait(&mut self) {
-        const STEP: Duration = Duration::from_millis(50);
-        while !self.left.is_zero() && (self.busy)() {
-            let step = STEP.min(self.left);
-            std::thread::sleep(step);
-            self.left -= step;
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            keep: true,
+            max_wait: Duration::from_secs(600),
         }
+    }
+}
+
+type Condition = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// For what reads files before anybody waits for them. On a disk that is kept
+/// busy, a VM that is being restored gets its memory too slowly to answer in
+/// time, so the reading waits while VMs are `starting`. For a limited time in
+/// all: a node that is never quiet gets its files read too.
+pub(crate) struct BackgroundReading {
+    starting: Condition,
+    stopping: Condition,
+    left: Mutex<Duration>,
+}
+
+impl BackgroundReading {
+    pub(crate) fn new(
+        max_wait: Duration,
+        starting: impl Fn() -> bool + Send + Sync + 'static,
+        stopping: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            starting: Box::new(starting),
+            stopping: Box::new(stopping),
+            left: Mutex::new(max_wait),
+        })
+    }
+
+    /// Called before each step of the reading, on a thread that may block. An
+    /// error ends the reading: taritd does not end before that thread does.
+    pub(crate) fn step(&self) -> Result<()> {
+        const LOOK_AGAIN: Duration = Duration::from_millis(50);
+        while (self.starting)() && !(self.stopping)() {
+            let wait = {
+                let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+                let wait = LOOK_AGAIN.min(*left);
+                *left -= wait;
+                wait
+            };
+            if wait.is_zero() {
+                break;
+            }
+            std::thread::sleep(wait);
+        }
+        ensure!(!(self.stopping)(), "taritd is stopping");
+        Ok(())
     }
 }
 
@@ -514,21 +560,21 @@ mod tests {
     }
 
     #[test]
-    fn giving_way_ends() {
+    fn reading_in_the_background_waits_for_a_limited_time_and_ends_with_taritd() {
+        let left = |reading: &BackgroundReading| *reading.left.lock().unwrap();
         let started = std::time::Instant::now();
-        let mut always = GiveWay {
-            busy: || true,
-            left: Duration::from_millis(200),
-        };
-        always.wait();
-        assert!(started.elapsed() >= Duration::from_millis(200));
-        assert!(always.left.is_zero());
-        always.wait(); // spent: no more waiting
-        let mut never = GiveWay {
-            busy: || false,
-            left: Duration::from_secs(60),
-        };
-        never.wait();
-        assert_eq!(never.left, Duration::from_secs(60));
+        let always = BackgroundReading::new(Duration::from_millis(220), || true, || false);
+        always.step().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(220));
+        assert!(left(&always).is_zero());
+        always.step().unwrap(); // spent: no more waiting
+
+        let quiet = BackgroundReading::new(Duration::from_secs(60), || false, || false);
+        quiet.step().unwrap();
+        assert_eq!(left(&quiet), Duration::from_secs(60));
+
+        let ending = BackgroundReading::new(Duration::from_secs(60), || true, || true);
+        assert!(ending.step().is_err());
+        assert_eq!(left(&ending), Duration::from_secs(60));
     }
 }
