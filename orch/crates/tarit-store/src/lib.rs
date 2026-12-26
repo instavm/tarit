@@ -1,7 +1,7 @@
 //! SQLite persistence for VM and execution records.
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tarit_types::Timestamp;
 use tarit_types::{
@@ -275,6 +275,36 @@ impl Checkpointer {
         // Passive: works alongside readers and writers and waits for neither.
         pages("PASSIVE")?;
         Ok(true)
+    }
+}
+
+/// The write-ahead log of a store. A commit is only in the page cache of the
+/// host until the log is synced: it outlives the process, but a host that
+/// loses power or is reset within the next seconds forgets it.
+pub struct CommitLog {
+    path: PathBuf,
+}
+
+impl CommitLog {
+    /// Put everything the store has committed so far on disk. Holds no lock of
+    /// the store, so readers and writers go on meanwhile.
+    ///
+    /// The log is opened by itself, which is safe: SQLite keeps no file locks
+    /// on it. A commit no longer in it was moved to the database by a
+    /// checkpoint, which syncs the database before the log is used again.
+    pub fn sync(&self) -> std::io::Result<()> {
+        match std::fs::File::open(&self.path) {
+            Ok(log) => log.sync_all()?,
+            // No log: a store that fell back to a rollback journal, whose
+            // commits sync the database themselves.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        // The names of the files, for a store created moments ago.
+        if let Some(directory) = self.path.parent() {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+        Ok(())
     }
 }
 
@@ -1033,6 +1063,17 @@ impl Store {
             params![Timestamp::now().to_rfc3339()],
         )?;
         Ok(Self { conn })
+    }
+
+    /// The log to sync for what must survive the host losing power right after
+    /// its commit. `None` for a store in memory.
+    pub fn commit_log(&self) -> Option<CommitLog> {
+        // SQLite's own absolute name of the database, next to which it keeps
+        // the log.
+        let database = self.conn.path().filter(|path| !path.is_empty())?;
+        Some(CommitLog {
+            path: PathBuf::from(format!("{database}-wal")),
+        })
     }
 
     /// Leave checkpoints to a [`Checkpointer`]. By default SQLite checkpoints
@@ -8518,6 +8559,39 @@ mod tests {
         for id in ids {
             assert!(reopened.get_vm(id).is_ok());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_commit_log_is_the_file_that_holds_a_commit() {
+        assert!(Store::open(":memory:").unwrap().commit_log().is_none());
+        let dir = std::env::temp_dir().join(format!("tarit-commit-log-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let store = Store::open(&path).unwrap();
+        store.defer_checkpoints().unwrap();
+        let vm = test_vm(Uuid::new_v4(), "owner-a");
+        store.insert_vm(&vm).unwrap();
+        let log = store.commit_log().unwrap();
+        // The commit is in this file and not yet in the database.
+        let holds = |path: &Path| {
+            let id = vm.id.to_string();
+            let bytes = std::fs::read(path).unwrap();
+            bytes.windows(id.len()).any(|part| part == id.as_bytes())
+        };
+        assert!(holds(&log.path));
+        assert!(!holds(&path));
+        // Others keep reading and writing the store while it is synced.
+        store
+            .in_one_transaction(|store| {
+                store.insert_vm(&vm).unwrap();
+                log.sync().unwrap();
+            })
+            .unwrap();
+        drop(store);
+        // The last connection removed the log after moving it to the database.
+        assert!(!log.path.exists() && holds(&path));
+        log.sync().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

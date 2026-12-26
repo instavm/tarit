@@ -522,7 +522,9 @@ transition, or [busy](#busy-vm)), `500`.
 Capture and authenticate a live RAM, device, and private-disk artifact, satisfy
 the configured replication policy, stop the resident VMM, and release CPU,
 memory, cgroup, network, and scheduler capacity. The logical VM and its tenant
-ownership remain durable for later activation.
+ownership remain durable for later activation: the artifact and the records that
+name it are synced to disk before the VMM is stopped, so that a reset of the
+host does not lose them.
 
 Response `200`: updated `VmRecord` with `status: "hibernated"`.
 
