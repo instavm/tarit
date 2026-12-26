@@ -473,19 +473,24 @@ impl GuestMemory {
     /// snapshot. `None` when the map cannot be read.
     #[cfg(target_os = "linux")]
     pub fn populated_pages(&self) -> Option<Vec<bool>> {
+        self.populated_pages_in(0..usize::try_from(self.size_bytes / 4096).ok()?)
+    }
+
+    /// [`Self::populated_pages`] for the pages in `pages` only.
+    #[cfg(target_os = "linux")]
+    pub fn populated_pages_in(&self, pages: std::ops::Range<usize>) -> Option<Vec<bool>> {
         use std::os::unix::fs::FileExt;
         const PAGE: usize = 4096;
         const PRESENT: u64 = 1 << 63;
         const SWAPPED: u64 = 1 << 62;
         let addr = self.as_ptr() as usize;
-        let len = usize::try_from(self.size_bytes).ok()?;
-        if !addr.is_multiple_of(PAGE) {
+        if !addr.is_multiple_of(PAGE) || pages.end as u64 > self.size_bytes / PAGE as u64 {
             return None;
         }
         let pagemap = std::fs::File::open("/proc/self/pagemap").ok()?;
-        let mut raw = vec![0u8; len / PAGE * 8];
+        let mut raw = vec![0u8; pages.len() * 8];
         pagemap
-            .read_exact_at(&mut raw, (addr / PAGE * 8) as u64)
+            .read_exact_at(&mut raw, ((addr / PAGE + pages.start) * 8) as u64)
             .ok()?;
         Some(
             raw.as_chunks::<8>()

@@ -435,25 +435,28 @@ pub(crate) fn write_nonzero_pages(dest: &File, source: &[u8], at: u64) -> std::i
     Ok(written)
 }
 
-/// Staged RAM a running guest's copy writes between two writebacks, the same
-/// interval the publish step uses. Dirty page cache is charged to the VMM's
-/// memory cgroup and cannot be reclaimed until it is on disk; a filesystem on a
-/// buffered loop device adds the cache of the loop's backing file to it. With
-/// one sync at the end, copying most of a guest's RAM could use up the cgroup's
-/// memory, and the kernel then killed the VMM.
+/// Staged RAM a running guest's copy writes before it starts a writeback, the
+/// same interval the publish step uses. It is checked after each write of up to
+/// [`STAGED_SLICE_BYTES`], so just under 36 MiB can be pending. Dirty page cache
+/// is charged to the VMM's memory cgroup and cannot be reclaimed until it is on
+/// disk; a filesystem on a buffered loop device adds the cache of the loop's
+/// backing file to it. With one sync at the end, copying most of a guest's RAM
+/// could use up the cgroup's memory, and the kernel then killed the VMM.
 const STAGED_WRITEBACK_BYTES: u64 = 32 << 20;
-/// The most guest RAM written before the bound above is checked, so it also
-/// holds in one long run of pages. Page-aligned: the same pages are written and
-/// the same holes kept.
+/// The most guest RAM written before the interval above is checked, also in one
+/// long run of pages. Page-aligned: the same pages are written and the same
+/// holes kept.
 const STAGED_SLICE_BYTES: usize = 4 << 20;
 const _: () = assert!(STAGED_SLICE_BYTES.is_multiple_of(PAGE_SIZE as usize));
 
 /// Bounds the page cache of the bulk copy and of each pre-copy round. It holds
 /// the discard fence of lazily restored RAM whenever guest pages are read, and
 /// releases it only for a writeback: a guest vCPU that returns free pages waits
-/// for that fence, and must not wait for a sync. A page discarded in such a gap
-/// reads as zero from then on, even if a page map read earlier calls it
-/// populated, and is in the host-dirty log for the next round or final stop.
+/// for that fence, and must not wait for a sync. What the pass writes for a page
+/// discarded in such a gap does not matter: the discard puts it in the
+/// host-dirty log, so the next round or the final stop copies it again. A page
+/// map read before the gap may still name it; see
+/// [`PopulatedPages`](crate::snapshot_memory::PopulatedPages).
 struct StagedWriter<'a, F> {
     file: &'a File,
     fence: Option<&'a RwLock<()>>,
@@ -548,6 +551,7 @@ fn write_lazy_restored_pages<F: FnMut(&File) -> std::io::Result<()>>(
         // concurrent writes.
         return writer.write(source, 0);
     };
+    let mut populated = crate::snapshot_memory::PopulatedPages::new(populated, lazy);
     let chunk = lazy.untouched_chunk();
     let mut buffer = vec![0u8; chunk];
     let mut written = 0u64;
@@ -557,6 +561,8 @@ fn write_lazy_restored_pages<F: FnMut(&File) -> std::io::Result<()>>(
     // of written: nothing to copy now or to sync later.
     let mut cloning = true;
     while start < source.len() {
+        let looked_at = (start + CLONE_RUN_BYTES + chunk).min(source.len());
+        let populated = populated.current(mem, lazy, start / page..looked_at / page);
         if cloning {
             let untouched = |at: usize| {
                 let end = (at + chunk).min(source.len());
@@ -605,8 +611,8 @@ fn write_lazy_restored_pages<F: FnMut(&File) -> std::io::Result<()>>(
     Ok(written)
 }
 
-/// Copy every page named by `dirty` into the staged file.
-/// Copy the `dirty` pages; `wrote` hears of every few MiB written.
+/// Copy every page named by `dirty` into the staged file; `wrote` hears of
+/// every few MiB written.
 fn copy_dirty_pages(
     mem: &GuestMemory,
     dest: &File,
@@ -615,13 +621,19 @@ fn copy_dirty_pages(
 ) -> Result<u64> {
     const MAX_RUN_PAGES: u64 = STAGED_SLICE_BYTES as u64 / PAGE_SIZE;
     // One page map for the pass, read under the caller's discard fence: a
-    // page cannot leave it before the copy except by a discard, which the
-    // fence excludes or, in the gaps `wrote` may leave, [`StagedWriter`]
-    // accounts for. Unreadable (a jail without /proc): `None`, and the runs
-    // are read through the mapping as before.
-    let reader = crate::snapshot_memory::LazySnapshotReader::new(mem);
-    let reader = reader.as_ref();
+    // page cannot leave it before the copy except by a discard in a gap that
+    // `wrote` leaves in the fence, which the map is then read again for.
+    // Unreadable (a jail without /proc): `None`, and the runs are read through
+    // the mapping as before.
+    let mut reader = crate::snapshot_memory::LazySnapshotReader::new(mem);
     let mut copied = 0u64;
+    let mut copy_run = |start: u64, end: u64| -> Result<()> {
+        if let Some(reader) = reader.as_mut() {
+            reader.allow_for_discards(mem, start as usize..end as usize);
+        }
+        copied += copy_page_run(mem, reader.as_ref(), dest, start, end)?;
+        wrote((end - start) * PAGE_SIZE)
+    };
     let max_pfn = mem.size_bytes / PAGE_SIZE;
     let mut run_start = None;
     let mut run_end = 0u64;
@@ -636,8 +648,7 @@ fn copy_dirty_pages(
         match run_start {
             Some(start) if pfn == run_end && run_end - start < MAX_RUN_PAGES => run_end += 1,
             Some(start) => {
-                copied += copy_page_run(mem, reader, dest, start, run_end)?;
-                wrote((run_end - start) * PAGE_SIZE)?;
+                copy_run(start, run_end)?;
                 run_start = Some(pfn);
                 run_end = pfn + 1;
             }
@@ -648,8 +659,7 @@ fn copy_dirty_pages(
         }
     }
     if let Some(start) = run_start {
-        copied += copy_page_run(mem, reader, dest, start, run_end)?;
-        wrote((run_end - start) * PAGE_SIZE)?;
+        copy_run(start, run_end)?;
     }
     Ok(copied)
 }
@@ -1230,6 +1240,63 @@ mod tests {
         writer.finish().unwrap();
         assert!(fence.try_read().is_ok());
         assert_eq!(syncs, 4);
+    }
+
+    #[test]
+    #[ignore = "requires permitted userfaultfd"]
+    fn copies_leave_memory_returned_during_a_writeback_with_the_host() {
+        use std::io::Write as _;
+        use vmm_memory_backend::uffd_restore::start_lazy_restore;
+        let page = PAGE_SIZE as usize;
+        let slice = STAGED_SLICE_BYTES;
+        let len = 3 * slice;
+        let mut restored_from = tempfile::tempfile().unwrap();
+        restored_from.write_all(&vec![0x5a; len]).unwrap();
+        let mem = GuestMemory::new(len as u64).unwrap();
+        let base = mem.as_ptr() as *mut u8;
+        let restore = start_lazy_restore(base, len, &restored_from, 0, len as u64, None)
+            .expect("requires permitted userfaultfd");
+        let lazy = restore.page_discard();
+        mem.set_lazy_page_discard(lazy.clone());
+        let fence = mem.lazy_snapshot_fence();
+        // SAFETY: the mapping stays live for the whole test.
+        let source = unsafe { std::slice::from_raw_parts(mem.as_ptr(), len) };
+        let mut dirty = DirtyBitmap::new();
+        for at in (0..len).step_by(page) {
+            dirty.mark(at as u64);
+        }
+
+        for bulk in [true, false] {
+            // The guest uses all of its RAM, and returns the last third while
+            // the first is written back.
+            mem.write_phys(0, &vec![0xa5; len]).unwrap();
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(len as u64).unwrap();
+            let mut returned = false;
+            let mut writer =
+                StagedWriter::new(&file, fence.as_deref(), slice as u64, |_: &File| {
+                    if !std::mem::replace(&mut returned, true) {
+                        mem.discard_range(2 * slice as u64, slice as u64).unwrap();
+                    }
+                    Ok(())
+                });
+            if bulk {
+                let mut cloning = Duration::ZERO;
+                write_lazy_restored_pages(&mut writer, &mem, source, &lazy, &mut cloning).unwrap();
+            } else {
+                copy_dirty_pages(&mem, &file, &dirty, |bytes| writer.wrote(bytes)).unwrap();
+            }
+            writer.finish().unwrap();
+            let populated = mem.populated_pages().unwrap();
+            let taken_back = populated[2 * slice / page..].iter().filter(|p| **p).count();
+            assert_eq!(taken_back, 0, "bulk={bulk}: pages the guest had returned");
+            let mut back = vec![0xffu8; len];
+            file.read_exact_at(&mut back, 0).unwrap();
+            assert!(back[..2 * slice].iter().all(|byte| *byte == 0xa5));
+            assert!(back[2 * slice..].iter().all(|byte| *byte == 0));
+        }
+        mem.clear_lazy_page_discard();
+        drop(restore);
     }
 
     #[test]

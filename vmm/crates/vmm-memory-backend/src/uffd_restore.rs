@@ -52,6 +52,8 @@ pub struct LazyPageDiscard {
     guest_base: usize,
     guest_len: usize,
     discarded_pages: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    // Discards so far, each counted before it releases a page.
+    discards: std::sync::Arc<std::sync::atomic::AtomicU64>,
     // Excludes MADV_DONTNEED while a host-side snapshot reader is walking the
     // UFFD-backed range. The fault handler intentionally does not take this
     // fence: it must always remain able to resolve the snapshot reader's
@@ -137,6 +139,13 @@ const UNTOUCHED_READ_CHUNK: usize = 2 * 1024 * 1024;
 impl LazyPageDiscard {
     pub fn snapshot_fence(&self) -> std::sync::Arc<std::sync::RwLock<()>> {
         self.snapshot_fence.clone()
+    }
+
+    /// How many discards this guest has made. While the write side of
+    /// [`Self::snapshot_fence`] is held, a count that differs from an earlier
+    /// one means a page map read back then may name released pages.
+    pub fn discards(&self) -> u64 {
+        self.discards.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Integrity chunks this guest has needed since its restore, together
@@ -455,6 +464,8 @@ impl LazyPageDiscard {
             .snapshot_fence
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.discards
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut discarded = self
             .discarded_pages
             .lock()
@@ -1040,6 +1051,7 @@ pub fn start_lazy_restore_with_integrity(
             guest_base: guest_mem_ptr as usize,
             guest_len: guest_mem_len,
             discarded_pages,
+            discards: std::sync::Arc::default(),
             snapshot_fence,
             source: LazySource {
                 file: std::sync::Arc::new(source_file),
