@@ -517,6 +517,21 @@ impl<'a, F: FnMut(&File) -> std::io::Result<()>> StagedWriter<'a, F> {
     }
 }
 
+/// For the snapshot of a guest that does not run while its RAM is written, so
+/// that has no discards to let in: the returned function hears of each few MiB
+/// written to `file`, and once an interval is full it writes them back and drops
+/// them from the page cache, like the bulk copy above. A cache at the cgroup's
+/// limit slows every further write.
+pub(crate) fn write_back_in_steps(file: &File) -> impl FnMut(u64) -> std::io::Result<()> + '_ {
+    let write_back = |file: &File| {
+        file.sync_data()?;
+        drop_staged_cache(file, 0); // 0: up to the end of the file
+        Ok(())
+    };
+    let mut writer = StagedWriter::new(file, None, STAGED_WRITEBACK_BYTES, write_back);
+    move |bytes| writer.wrote(bytes).map_err(std::io::Error::other)
+}
+
 fn hold_fence(fence: &RwLock<()>) -> RwLockWriteGuard<'_, ()> {
     fence
         .write()

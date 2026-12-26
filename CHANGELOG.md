@@ -24,6 +24,13 @@ versions may contain breaking changes.
   returned to the host, when the host failed to release part of the returned
   range: the range was then missing from the log of changed pages. It is now
   logged whether or not the release succeeds. (#301)
+- Hibernating a VM could get it killed instead, for the same reason as the live
+  snapshot above. The VM's RAM was written to a file with one sync at the end,
+  and that file's page cache could use up the memory limit of the VM's cgroup.
+  The hibernate then failed and the VM was gone. RAM is now written back every
+  32 MiB. The same goes for suspending a VM and for a checkpoint of a paused one.
+  The fix is in `vmm`, so it applies to VMs started or resumed after the upgrade.
+  (#304)
 
 ## [0.2.3] - 2026-12-25
 
