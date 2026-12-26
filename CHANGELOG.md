@@ -10,6 +10,34 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-26
+
+### Upgrading from 0.2.2
+
+- Replace `taritd`, `vmm` and `vmm-agent` on each node and restart `taritd`. A
+  rolling upgrade works. The agent protocol, the snapshot format and the
+  database schema are unchanged, and running VMs keep their networks, except on
+  nodes with a per-VM bandwidth limit.
+- Images hold their own copy of the agent: import an image again to give it the
+  new one, which the read-only root fix below needs.
+- Install the new `taritd.service` too, and run `systemctl daemon-reload` before
+  the restart (see the cgroup fix below).
+- The fixes for a deleted TAP and for a VM killed while it is snapshotted or
+  hibernated are in `vmm`, so they apply to VMs started or resumed after the
+  upgrade.
+- Going back to 0.2.2 is possible. It rebuilds the networks of running VMs, which
+  interrupts them for a few seconds.
+- With VM jails on, an idle pooled VM uses more memory than before (see Changed).
+  Check the size of the warm pool against the node's memory.
+- Some requests that answered 500 now answer 404, 409, 429 or 503 (see Fixed).
+
+### Added
+
+- `prewarm_clones` under `[warm_pool]` (or `TARIT_WARM_POOL_PREWARM_CLONES=1`)
+  also runs a class's prewarm command in every pooled VM, not only in the golden
+  VM they are restored from. The first command in a sandbox is then faster; each
+  pooled VM keeps the memory the command touched. Off by default. (#293)
+
 ### Fixed
 
 - A VM hibernated in the last seconds before its host lost power or was reset
@@ -40,10 +68,7 @@ versions may contain breaking changes.
   restore from a snapshot reads its disk once, and on a file system without
   reflink every restore reads its own copy, as before. Damage below the file
   system that happens after that first read is noticed after the next boot of the
-  machine, not at the next restore.
-- On XFS, Linux before 6.13 (without the fix that 6.12.6 and other stable releases
-  carry) can report success for a reflink that a full disk ended halfway. taritd
-  now compares the length of every copy it makes that way and refuses a short one.
+  machine, not at the next restore. (#298)
 - After a restart of taritd, by a crash or an upgrade, the first starts were slow
   and could fail with `guest network repair timed out`. taritd read every image,
   kernel and snapshot disk again, and a VM that was restored meanwhile did not get
@@ -52,11 +77,11 @@ versions may contain breaking changes.
   only. `TARIT_KEEP_VERIFIED_FILES=0` turns that off. After a boot of the machine
   the files are still read, and the reading in the background now pauses while a VM
   is started (`TARIT_DIGEST_PREWARM_MAX_WAIT_SECS`, 600 in all). An older taritd
-  leaves the record alone.
+  leaves the record alone. (#300)
 - API requests no longer wait while a restore reads a snapshot's disk for the
   first time, and stopping taritd no longer waits until it has read all images.
   When many VMs are started from one snapshot at once, one of them reads its disk
-  and the others wait for that.
+  and the others wait for that. (#300)
 - A live snapshot could get its VM killed. While the guest runs, the snapshot
   copies its RAM to a file, first all of it and then what changed. Each of these
   copies was synced only once, at its end, and until then its page cache counted
@@ -71,13 +96,14 @@ versions may contain breaking changes.
   logged whether or not the release succeeds. (#301)
 - On XFS, Linux before 6.13 (without the fix that 6.12.6 and other stable releases
   carry) can report success for a reflink that a full disk ended halfway. The disk
-  in a snapshot, and a copy, checkpoint or rollback of a volume, could then be cut
-  short. The length of each such copy is now compared with its source, and a short
-  one fails the operation and is removed. (#303)
+  in a snapshot, the disk of a VM restored from one, and a copy, checkpoint or
+  rollback of a volume could then be cut short. The length of each such copy is now
+  compared with its source, and a short one fails the operation and is removed.
+  (#300, #303)
 - Creating the first disks on a new node could answer one of several simultaneous
   requests with a 500 `internal error`. The node's volume folder is now private
   from the moment it is created, so a request that arrives while another creates
-  it no longer refuses it.
+  it no longer refuses it. (#297)
 - Hibernating a VM could get it killed instead, for the same reason as the live
   snapshot above. The VM's RAM was written to a file with one sync at the end,
   and that file's page cache could use up the memory limit of the VM's cgroup.
@@ -93,36 +119,6 @@ versions may contain breaking changes.
   reads the file instead, so that cache can be reclaimed at once. Every chunk is
   still checked against its hash each time it is read. Restores without an
   integrity manifest still use the mapping. (#304)
-
-## [0.2.3] - 2026-12-25
-
-### Upgrading from 0.2.2
-
-- Replace `taritd`, `vmm` and `vmm-agent` on each node and restart `taritd`. A
-  rolling upgrade works. The agent protocol, the snapshot format and the
-  database schema are unchanged, and running VMs keep their networks, except on
-  nodes with a per-VM bandwidth limit.
-- Images hold their own copy of the agent: import an image again to give it the
-  new one, which the read-only root fix below needs.
-- Install the new `taritd.service` too, and run `systemctl daemon-reload` before
-  the restart (see the cgroup fix below).
-- The fix for a deleted TAP is in `vmm`, so it applies to VMs started or resumed
-  after the upgrade.
-- Going back to 0.2.2 is possible. It rebuilds the networks of running VMs, which
-  interrupts them for a few seconds.
-- With VM jails on, an idle pooled VM uses more memory than before (see Changed).
-  Check the size of the warm pool against the node's memory.
-- Some requests that answered 500 now answer 404, 409, 429 or 503 (see Fixed).
-
-### Added
-
-- `prewarm_clones` under `[warm_pool]` (or `TARIT_WARM_POOL_PREWARM_CLONES=1`)
-  also runs a class's prewarm command in every pooled VM, not only in the golden
-  VM they are restored from. The first command in a sandbox is then faster; each
-  pooled VM keeps the memory the command touched. Off by default. (#293)
-
-### Fixed
-
 - Checkpoint, fork, hibernate and usage requests for a VM that came from the
   warm pool no longer fail with 500. (#293)
 - An exec or file request that meets a VM being deleted, paused, hibernated or
@@ -212,6 +208,8 @@ versions may contain breaking changes.
   overlap. (#287)
 - The network tests no longer fail now and then on Ubuntu 26.04, whose `mkdir`
   can let two processes take the same lock. (#296)
+- The seccomp test no longer fails when a thread ends while the test reads its
+  status. (#241)
 
 ## [0.2.2] - 2026-12-19
 
