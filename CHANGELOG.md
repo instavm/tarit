@@ -74,6 +74,10 @@ versions may contain breaking changes.
   in a snapshot, and a copy, checkpoint or rollback of a volume, could then be cut
   short. The length of each such copy is now compared with its source, and a short
   one fails the operation and is removed. (#303)
+- Creating the first disks on a new node could answer one of several simultaneous
+  requests with a 500 `internal error`. The node's volume folder is now private
+  from the moment it is created, so a request that arrives while another creates
+  it no longer refuses it.
 
 ## [0.2.3] - 2026-12-25
 
