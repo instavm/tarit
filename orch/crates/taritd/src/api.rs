@@ -217,8 +217,8 @@ pub(crate) enum LifecycleFault {
     CacheCommit,
     /// The next execution record write fails as in a fleet store outage.
     ExecutionRecord,
-    /// The next sync of a VM's wake binding to disk fails.
-    WakeBindingSync,
+    /// The next sync of the store's commits to disk fails.
+    CommitSync,
 }
 
 #[cfg(test)]
@@ -2498,6 +2498,7 @@ pub(crate) async fn create_volume(
                 } else {
                     StatusCode::CREATED
                 };
+                ops::sync_commits(&state).await?;
                 return Ok((status, Json(public_volume(published))));
             }
             Err(error) => return Err(error.into()),
@@ -2711,6 +2712,7 @@ pub(crate) async fn create_volume(
     } else {
         StatusCode::CREATED
     };
+    ops::sync_commits(&state).await?;
     Ok((status, Json(public_volume(record))))
 }
 
@@ -3166,6 +3168,7 @@ pub(crate) async fn delete_volume_local(
         audit_outcome::OK,
         None,
     );
+    ops::sync_commits(state).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -6099,6 +6102,7 @@ async fn delete_branch(
         audit_outcome::OK,
         Some(format!("branch_id={id}")),
     );
+    ops::sync_commits(&state).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -9341,43 +9345,43 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
+    fn snapshot_artifact(
+        owner: &str,
+        state: tarit_types::ArtifactReplicationState,
+    ) -> tarit_types::ArtifactRecord {
+        let now = Timestamp::now();
+        tarit_types::ArtifactRecord {
+            artifact_id: Uuid::new_v4(),
+            owner_key: owner.into(),
+            host_id: "test-host".into(),
+            storage_locator: format!("/private/{}", Uuid::new_v4()),
+            kind: tarit_types::ArtifactKind::VmSnapshot,
+            status: tarit_types::ArtifactStatus::Available,
+            content_digest: format!("sha256:{}", "1".repeat(64)),
+            size_bytes: 4096,
+            immutable_image_digest: format!("sha256:{}", "2".repeat(64)),
+            agent_digest: format!("sha256:{}", "3".repeat(64)),
+            boot_manifest_digest: format!("sha256:{}", "5".repeat(64)),
+            parent_artifact_id: None,
+            source_vm_id: None,
+            creation_revision: 1,
+            integrity_manifest_digest: format!("sha256:{}", "4".repeat(64)),
+            chunk_size_bytes: 65536,
+            chunk_count: 1,
+            replication_state: state,
+            reference_count: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
     #[test]
     fn branch_api_is_idempotent_tenant_scoped_cas_and_reference_safe() {
-        fn artifact(
-            owner: &str,
-            state: tarit_types::ArtifactReplicationState,
-        ) -> tarit_types::ArtifactRecord {
-            let now = Timestamp::now();
-            tarit_types::ArtifactRecord {
-                artifact_id: Uuid::new_v4(),
-                owner_key: owner.into(),
-                host_id: "test-host".into(),
-                storage_locator: format!("/private/{}", Uuid::new_v4()),
-                kind: tarit_types::ArtifactKind::VmSnapshot,
-                status: tarit_types::ArtifactStatus::Available,
-                content_digest: format!("sha256:{}", "1".repeat(64)),
-                size_bytes: 4096,
-                immutable_image_digest: format!("sha256:{}", "2".repeat(64)),
-                agent_digest: format!("sha256:{}", "3".repeat(64)),
-                boot_manifest_digest: format!("sha256:{}", "5".repeat(64)),
-                parent_artifact_id: None,
-                source_vm_id: None,
-                creation_revision: 1,
-                integrity_manifest_digest: format!("sha256:{}", "4".repeat(64)),
-                chunk_size_bytes: 65536,
-                chunk_count: 1,
-                replication_state: state,
-                reference_count: 0,
-                created_at: now,
-                updated_at: now,
-            }
-        }
-
         let state = test_state();
-        let first = artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
-        let second = artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
-        let pending = artifact("tenant-a", tarit_types::ArtifactReplicationState::Pending);
-        let foreign = artifact("tenant-b", tarit_types::ArtifactReplicationState::Ready);
+        let first = snapshot_artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
+        let second = snapshot_artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
+        let pending = snapshot_artifact("tenant-a", tarit_types::ArtifactReplicationState::Pending);
+        let foreign = snapshot_artifact("tenant-b", tarit_types::ArtifactReplicationState::Ready);
         {
             let store = state.store.lock().unwrap();
             for artifact in [&first, &second, &pending, &foreign] {
@@ -9557,6 +9561,122 @@ pub(crate) mod tests {
             state.store.lock().unwrap().get_volume("tenant-a", id),
             Err(tarit_store::StoreError::NotFound)
         ));
+    }
+
+    /// What a client keeps or has deleted is on disk before it is told so: a
+    /// host reset right after must not take it back.
+    #[test]
+    fn a_change_that_must_last_fails_when_it_cannot_be_put_on_disk() {
+        let state = test_state();
+        let runtime = test_runtime();
+        let app = router(state.clone());
+        let send = |method: &str, path: &str, body: serde_json::Value| {
+            runtime
+                .block_on(request_json(
+                    app.clone(),
+                    method,
+                    path,
+                    "tenant-a-key",
+                    body,
+                ))
+                .status()
+        };
+        let fail_next_sync = || {
+            let mut faults = state.lifecycle_faults.lock().unwrap();
+            assert!(faults.is_empty(), "the last sync was never reached");
+            faults.push(LifecycleFault::CommitSync);
+        };
+        let vm = Uuid::new_v4();
+        insert_vm(&state, vm, "tenant-a", VmStatus::Running);
+        let volume = Uuid::new_v4();
+        let create = serde_json::json!({
+            "id": volume, "name": volume.to_string(), "size_bytes": 4 * 1024 * 1024,
+        });
+        fail_next_sync();
+        assert_eq!(
+            send("POST", "/v1/volumes", create.clone()),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        // The volume is there, and the retry says so.
+        assert_eq!(send("POST", "/v1/volumes", create), StatusCode::OK);
+
+        let share = runtime.block_on(async {
+            let request = serde_json::json!({"vm_id": vm, "guest_port": 8080});
+            let created =
+                request_json(app.clone(), "POST", "/v1/shares", "tenant-a-key", request).await;
+            response_json(created).await["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        let key = Uuid::new_v4();
+        let recording = Uuid::new_v4();
+        let artifact = snapshot_artifact("tenant-a", tarit_types::ArtifactReplicationState::Ready);
+        let branch = Uuid::new_v4();
+        let now = Timestamp::now();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .insert_ssh_key(&tarit_types::SshKeyRecord {
+                    id: key,
+                    owner_key: "tenant-a".into(),
+                    fingerprint: format!("SHA256:{key}"),
+                    public_key: "key".into(),
+                    key_type: "ssh-ed25519".into(),
+                    created_at: now,
+                    is_active: true,
+                })
+                .unwrap();
+            let spec = tarit_store::SecretSpec {
+                hosts: vec!["api.example.com".into()],
+                header: "authorization".into(),
+                format: "{value}".into(),
+            };
+            let sealed = tarit_store::SealedValue {
+                nonce: Vec::new(),
+                ciphertext: Vec::new(),
+            };
+            store
+                .put_secret("tenant-a", "llm", &spec, now, |_| Ok(sealed))
+                .unwrap();
+            store
+                .insert_recording(&tarit_store::RecordingRecord {
+                    id: recording,
+                    vm_id: vm,
+                    owner_key: "tenant-a".into(),
+                    kind: "exec".into(),
+                    summary: "true".into(),
+                    started_at: now,
+                    ended_at: None,
+                    bytes: 0,
+                    truncated: false,
+                })
+                .unwrap();
+            store.insert_artifact(&artifact).unwrap();
+        }
+        assert_eq!(
+            send(
+                "POST",
+                "/v1/branches",
+                serde_json::json!({
+                    "branch_id": branch, "name": "main", "head_artifact_id": artifact.artifact_id,
+                }),
+            ),
+            StatusCode::CREATED
+        );
+        for path in [
+            format!("/v1/volumes/{volume}"),
+            format!("/v1/shares/{share}"),
+            format!("/v1/ssh-keys/{key}"),
+            "/v1/secrets/llm".into(),
+            format!("/v1/vms/{vm}/recordings/{recording}"),
+            format!("/v1/branches/{branch}"),
+        ] {
+            fail_next_sync();
+            let status = send("DELETE", &path, serde_json::json!({}));
+            assert!(status.is_server_error(), "{path}: {status}");
+        }
+        assert!(state.lifecycle_faults.lock().unwrap().is_empty());
     }
 
     #[test]

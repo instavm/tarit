@@ -308,8 +308,12 @@ pub async fn revoke(
     identity: &ApiIdentity,
     share_id: Uuid,
 ) -> Result<ShareRecord, OrchError> {
-    let _mutation = state.shares.mutation_lock.lock().await;
-    revoke_for_share(&state.shares, identity, share_id, Timestamp::now()).await
+    let share = {
+        let _mutation = state.shares.mutation_lock.lock().await;
+        revoke_for_share(&state.shares, identity, share_id, Timestamp::now()).await?
+    };
+    crate::ops::sync_commits(state).await?;
+    Ok(share)
 }
 
 pub async fn list(state: &AppState, identity: &ApiIdentity) -> Result<Vec<ShareRecord>, OrchError> {

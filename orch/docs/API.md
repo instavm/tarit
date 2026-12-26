@@ -572,6 +572,12 @@ Device workers must leave their parked state before vCPUs restart, and the
 operation returns only after guest readiness succeeds. The public handler does
 not require a JSON body.
 
+Once awake, the VM is a running VM again and, like any other, does not survive
+a reset of its host. A reset shortly after the wake usually brings it back
+hibernated, in the state it was woken from: for at most about half a minute, and
+for less when anything else on the node syncs taritd's database. In rare cases it
+then says `hibernated` but its files are gone, and it cannot wake.
+
 Response `200`: updated `VmRecord` with `status: "running"`.
 
 Status codes: `200`, `401`, `403`, `404`, `409` (invalid lifecycle state, or
@@ -612,6 +618,9 @@ Status codes: `200`, `400` (target larger than the VM's `memory_mib`), `401`,
 
 Resolve the owner and publish an authenticated snapshot behind an opaque UUID.
 Host paths, physical host identity, and artifact locators remain private.
+
+The snapshot's files and records are synced to disk before the call answers, so
+that a reset of the host does not lose them.
 
 Every snapshot is a standalone full snapshot: it can be restored, forked or
 deleted without any other snapshot. Capture is incremental anyway. After the
@@ -870,8 +879,8 @@ Like listing, deletion is scoped to the caller's own tenant for `admin` keys
 too. Another tenant's snapshot answers exactly like one that does not exist.
 
 Status codes: `204`, `401`, `404` (unknown, or another tenant's), `409`
-(still referenced), `422` (held by another node), `503` (fleet store
-unavailable).
+(still referenced), `422` (held by another node), `500` (the deletion could not
+be synced to disk), `503` (fleet store unavailable).
 
 ### `POST /v1/restore`
 

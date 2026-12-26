@@ -493,6 +493,7 @@ pub(crate) async fn delete_secret(
         Some(format!("secret={name}")),
     );
     state.egress_proxy.secrets_changed();
+    crate::ops::sync_commits(&state).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

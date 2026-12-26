@@ -1051,6 +1051,30 @@ pub async fn delete_snapshot_local(
     tenant: Option<&str>,
     snapshot_id: Uuid,
 ) -> Result<(), OrchError> {
+    let snapshot = retire_snapshot_local(state, tenant, snapshot_id).await?;
+    sync_commits(state).await?;
+    crate::disk::delete_owned_snapshot_components(&state.config.socket_dir, &snapshot)?;
+    Ok(())
+}
+
+/// Delete a snapshot no caller was given: one a batch fork took for itself, or
+/// one that could not be kept. Nobody minds if a host reset brings it back.
+pub(crate) async fn discard_snapshot_local(
+    state: &AppState,
+    owner_key: &str,
+    snapshot_id: Uuid,
+) -> Result<(), OrchError> {
+    let snapshot = retire_snapshot_local(state, Some(owner_key), snapshot_id).await?;
+    crate::disk::delete_owned_snapshot_components(&state.config.socket_dir, &snapshot)?;
+    Ok(())
+}
+
+/// The first half of deleting a snapshot: every check, and its records.
+async fn retire_snapshot_local(
+    state: &AppState,
+    tenant: Option<&str>,
+    snapshot_id: Uuid,
+) -> Result<tarit_store::SnapshotRecord, OrchError> {
     let not_found = || OrchError::NotFound(format!("snapshot {snapshot_id} not found"));
     let snapshot = {
         let store = state
@@ -1174,8 +1198,7 @@ pub async fn delete_snapshot_local(
             tracing::warn!(%snapshot_id, %error, "deleted snapshot kept its lineage node");
         }
     }
-    crate::disk::delete_owned_snapshot_components(&state.config.socket_dir, &snapshot)?;
-    Ok(())
+    Ok(snapshot)
 }
 
 /// A user snapshot with its place in the tenant's snapshot tree.
@@ -1985,7 +2008,7 @@ pub(crate) async fn remove_interrupted_setups(state: &AppState) -> Result<(), Or
         .list_batch_fork_captures()
         .map_err(crate::api::store_err)?;
     for (id, owner) in captures {
-        match delete_snapshot_local(state, Some(&owner), id).await {
+        match discard_snapshot_local(state, &owner, id).await {
             Ok(()) | Err(OrchError::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
@@ -3165,6 +3188,17 @@ async fn lock_operation_gate(
 /// under the VM's gates: forgetting it after they are released could clear
 /// the exit a restore under the same id has just been given.
 pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
+    // A host reset ends a running VM by itself. One that sleeps would be back,
+    // able to wake.
+    let asleep = vm_get(state, id).is_ok_and(|vm| vm.status == VmStatus::Hibernated);
+    end_vm_local(state, id).await?;
+    if asleep {
+        sync_commits(state).await?;
+    }
+    Ok(())
+}
+
+async fn end_vm_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
     let policy_owner = vm_get(state, id).ok().and_then(|vm| vm.owner_key);
     // Mark and await the supervisor-owned worker before taking the terminal
     // gate. That worker finishes its current publication operation and either
@@ -3661,23 +3695,7 @@ async fn prepare_hibernation(
 /// Runs before the only running copy is stopped: on failure the binding is
 /// taken back and the VM must go on.
 async fn sync_wake_binding(state: &AppState, owner_key: &str, id: Uuid) -> Result<(), OrchError> {
-    let log = state
-        .store
-        .lock()
-        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
-        .commit_log();
-    // The sync can wait for a busy disk: not on an async worker, and not with
-    // the store held.
-    let synced = tokio::task::spawn_blocking(move || log.map_or(Ok(()), |log| log.sync()))
-        .await
-        .unwrap_or_else(|join| Err(std::io::Error::other(join)));
-    #[cfg(test)]
-    let synced = if take_lifecycle_fault(state, LifecycleFault::WakeBindingSync) {
-        Err(std::io::Error::other("injected sync failure"))
-    } else {
-        synced
-    };
-    let Err(error) = synced else {
+    let Err(error) = sync_commits(state).await else {
         return Ok(());
     };
     // Left behind, the binding would bring the VM back as it is now if its
@@ -3691,6 +3709,29 @@ async fn sync_wake_binding(state: &AppState, owner_key: &str, id: Uuid) -> Resul
     Err(OrchError::Internal(format!(
         "VM {id} keeps running: its hibernation could not be put on disk: {error}"
     )))
+}
+
+/// Put everything the store has committed so far on disk. A commit alone
+/// outlives this process, not the host: one that is reset within the next
+/// seconds forgets it. For what a client keeps or has deleted, before it is
+/// told so. Creates and commands do not wait for this: a running VM does not
+/// outlive its host anyway.
+pub(crate) async fn sync_commits(state: &AppState) -> Result<(), OrchError> {
+    #[cfg(test)]
+    if take_lifecycle_fault(state, LifecycleFault::CommitSync) {
+        return Err(OrchError::Internal("injected sync failure".into()));
+    }
+    let log = state
+        .store
+        .lock()
+        .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+        .commit_log();
+    // The sync can wait for a busy disk: not on an async worker, and not with
+    // the store held.
+    tokio::task::spawn_blocking(move || log.map_or(Ok(()), |log| log.sync()))
+        .await
+        .map_err(|join| OrchError::Internal(format!("sync the store: {join}")))?
+        .map_err(|error| OrchError::Internal(format!("sync the store: {error}")))
 }
 
 /// Caller holds terminal_transition_gate (and the runtime gate if present).
@@ -4527,7 +4568,25 @@ pub(crate) async fn snapshot_local_named(
     tenant: &str,
     name: Option<String>,
 ) -> Result<SnapshotNode, OrchError> {
-    snapshot_local_named_with_id(state, id, tenant, name, None).await
+    let node = snapshot_local_named_with_id(state, id, tenant, name, None).await?;
+    keep_snapshot_local(state, tenant, node).await
+}
+
+/// Put a new snapshot's records on disk; its files are there already. If that
+/// fails there is no snapshot: only what was just captured is removed.
+async fn keep_snapshot_local(
+    state: &AppState,
+    tenant: &str,
+    node: SnapshotNode,
+) -> Result<SnapshotNode, OrchError> {
+    let Err(error) = sync_commits(state).await else {
+        return Ok(node);
+    };
+    let snapshot_id = node.snapshot.snapshot_id;
+    if let Err(discard) = discard_snapshot_local(state, tenant, snapshot_id).await {
+        tracing::warn!(%snapshot_id, error = %discard, "snapshot that could not be put on disk remains listed");
+    }
+    Err(error)
 }
 
 pub(crate) async fn snapshot_local_named_with_id(
@@ -8520,7 +8579,7 @@ mod tests {
                 }
             }
         });
-        if fault == Some(LifecycleFault::WakeBindingSync) {
+        if fault == Some(LifecycleFault::CommitSync) {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("keeps running"), "{error}");
             assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Running);
@@ -8800,7 +8859,7 @@ mod tests {
     #[test]
     fn a_vm_keeps_running_when_its_wake_binding_cannot_be_put_on_disk() {
         for trigger in [HibernateTrigger::Request, HibernateTrigger::Rollback] {
-            check_hibernation_capture(Some(LifecycleFault::WakeBindingSync), false, false, trigger);
+            check_hibernation_capture(Some(LifecycleFault::CommitSync), false, false, trigger);
         }
     }
 
@@ -12311,6 +12370,120 @@ mod tests {
                 .unwrap();
         crate::supervisor::verify_snapshot_integrity(&snapshot).unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Owned files for `snapshot`, so that removing them can be seen.
+    fn write_snapshot_files(
+        state: &AppState,
+        snapshot: &tarit_store::SnapshotRecord,
+    ) -> [PathBuf; 2] {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = state.config.socket_dir.join("snapshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let files = [
+            PathBuf::from(&snapshot.path),
+            PathBuf::from(format!("{}.integrity", snapshot.path)),
+        ];
+        for file in &files {
+            std::fs::write(file, b"state").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        files
+    }
+
+    /// Whether `run` put the store's commits on disk.
+    fn syncs(state: &AppState, run: impl FnOnce()) -> bool {
+        inject_lifecycle_fault(state, LifecycleFault::CommitSync);
+        run();
+        !take_lifecycle_fault(state, LifecycleFault::CommitSync)
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_put_on_disk_is_discarded_alone() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let runtime = test_runtime();
+        let id = insert_running_vm(&state);
+        let vm = get_local(&state, id).unwrap();
+        let take = |name: &str| {
+            let snapshot = crate::api::tests::snapshot_fixture(&state, "test", false);
+            let files = write_snapshot_files(&state, &snapshot);
+            let parent = state
+                .store
+                .lock()
+                .unwrap()
+                .record_snapshot_lineage(
+                    "test",
+                    id,
+                    snapshot.snapshot_id,
+                    Some(name),
+                    Timestamp::now(),
+                )
+                .unwrap();
+            let node = SnapshotNode {
+                snapshot,
+                parent_snapshot_id: parent,
+                name: Some(name.into()),
+            };
+            (
+                files,
+                runtime.block_on(keep_snapshot_local(&state, "test", node)),
+            )
+        };
+        let (kept_files, kept) = take("kept");
+        let kept = kept.unwrap().snapshot.snapshot_id;
+
+        inject_lifecycle_fault(&state, LifecycleFault::CommitSync);
+        let (lost_files, lost) = take("lost");
+        assert!(matches!(lost, Err(OrchError::Internal(_))), "{lost:?}");
+        assert!(!lost_files.iter().any(|file| file.exists()));
+        assert!(kept_files.iter().all(|file| file.exists()));
+        let listed = list_snapshots_local(&state, Some("test")).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].snapshot_id, kept);
+        assert_eq!(snapshot_head_local(&state, &vm).unwrap(), Some(kept));
+
+        // A deleted one leaves its files until that is on disk.
+        let delete = || runtime.block_on(delete_snapshot_local(&state, Some("test"), kept));
+        assert!(syncs(&state, || assert!(delete().is_err())));
+        assert!(kept_files.iter().all(|file| file.exists()));
+        assert!(list_snapshots_local(&state, Some("test"))
+            .unwrap()
+            .is_empty());
+        for file in kept_files {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    /// Deleting a VM waits for the disk only when a host reset could bring it
+    /// back able to run, and a batch fork's own snapshot never does.
+    #[test]
+    fn only_the_delete_of_a_sleeping_vm_waits_for_the_disk() {
+        let (state, writes) = test_state_with_durable_writer();
+        // No queue: records are stored by the request itself.
+        drop(writes);
+        let runtime = test_runtime();
+        let root = PathBuf::from(format!("target/deleted-asleep-{}", Uuid::new_v4()));
+        let asleep = insert_hibernated_vm(&state, &root).id;
+        assert!(syncs(&state, || {
+            let error = runtime.block_on(stop_local(&state, asleep)).unwrap_err();
+            assert!(error.to_string().contains("sync"), "{error}");
+        }));
+        assert_eq!(vm_get(&state, asleep).unwrap().status, VmStatus::Stopped);
+        std::fs::remove_dir_all(root).unwrap();
+
+        let running = insert_running_vm(&state);
+        assert!(!syncs(&state, || runtime
+            .block_on(stop_local(&state, running))
+            .unwrap()));
+
+        let capture = crate::api::tests::snapshot_fixture(&state, "test", false);
+        let files = write_snapshot_files(&state, &capture);
+        assert!(!syncs(&state, || runtime
+            .block_on(discard_snapshot_local(&state, "test", capture.snapshot_id))
+            .unwrap()));
+        assert!(!files.iter().any(|file| file.exists()));
     }
 
     #[test]

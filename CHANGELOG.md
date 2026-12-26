@@ -19,6 +19,12 @@ versions may contain breaking changes.
   later removed as unreferenced. Those records are now on disk before the VM is
   stopped. If they cannot be, the hibernation fails and the VM keeps running.
   Rollback to a snapshot does the same. (#299)
+- A snapshot or volume created in the last seconds before the host lost power or
+  was reset could be lost, and a deleted snapshot, sleeping VM, volume, branch,
+  share, SSH key, secret or recording could be back. taritd now syncs its
+  database before it answers these calls. If that fails, the call fails, and a
+  new snapshot is removed again. Creating a VM, running commands and waking a VM
+  do not wait for the disk.
 
 ## [0.2.3] - 2026-12-25
 
