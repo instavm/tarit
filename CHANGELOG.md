@@ -10,6 +10,14 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- A VM could be reported ready up to a second after its agent was up. `taritd`
+  asks one readiness question per second, and one that reached the guest before
+  its agent had the serial port open was lost. The VMM now asks again when the
+  agent says on that port that it is ready. This affects cold boots whose init
+  takes a while. The fix is in `vmm`; guests need no new agent.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2
