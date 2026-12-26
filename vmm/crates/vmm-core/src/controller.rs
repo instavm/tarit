@@ -5405,9 +5405,6 @@ fn with_snapshot_volumes(blob: &[u8], rewrites: &[(usize, CapturedDisk)]) -> Res
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 fn capture_overlay(source: &Path, require_reflink: bool) -> Result<OwnedScratchFile> {
-    use std::os::fd::AsRawFd;
-
-    const FICLONE: libc::Ioctl = 0x4004_9409;
     let source_owned = OwnedScratchFile::adopt_private(source).map_err(|error| {
         VmmError::Snapshot(format!(
             "adopt live overlay {} for atomic snapshot: {error}",
@@ -5433,20 +5430,8 @@ fn capture_overlay(source: &Path, require_reflink: bool) -> Result<OwnedScratchF
         0,
     );
     let mut captured = staged_owned_output(&target)?;
-    let cloned = unsafe {
-        libc::ioctl(
-            captured.file().as_raw_fd(),
-            FICLONE,
-            source_owned.file().as_raw_fd(),
-        )
-    };
-    if cloned != 0 {
-        let error = std::io::Error::last_os_error();
-        let unsupported = matches!(
-            error.raw_os_error(),
-            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) | Some(libc::EXDEV) | Some(libc::EINVAL)
-        );
-        let copied = if require_reflink || !unsupported {
+    if let Err(error) = clone_file(source_owned.file(), captured.file()) {
+        let copied = if require_reflink || !clone_is_unsupported(&error) {
             Err(error)
         } else {
             (|| -> std::io::Result<()> {
@@ -5839,22 +5824,14 @@ fn copy_restore_overlay(
     source: &mut std::fs::File,
     target: &mut std::fs::File,
 ) -> std::io::Result<()> {
+    match clone_file(source, target) {
+        Ok(()) => return Ok(()),
+        Err(error) if clone_is_unsupported(&error) => {}
+        Err(error) => return Err(error),
+    }
+
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
-
-        const FICLONE: libc::Ioctl = 0x4004_9409;
-        let cloned = unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) };
-        if cloned == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if !matches!(
-            error.raw_os_error(),
-            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) | Some(libc::EXDEV) | Some(libc::EINVAL)
-        ) {
-            return Err(error);
-        }
         copy_sparse_restore_overlay(source, target)
     }
 
@@ -5862,6 +5839,76 @@ fn copy_restore_overlay(
     {
         copy_dense_restore_overlay(source, target)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A clone made on this thread reports success after this many bytes.
+    static TEST_CLONE_ENDS_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make the new file `target` a reflink of the whole of `source`, which nothing
+/// writes meanwhile: a disk is captured with its device workers parked.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn clone_file(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    // An overlay grows as the guest writes, so its length is known only now.
+    let expected = source.metadata()?.len();
+    ficlone(source, target)?;
+    // Linux before 6.13, and stable releases without that fix, report success
+    // for a clone on XFS that an error, such as a full disk, ended halfway.
+    let cloned = target.metadata()?.len();
+    if cloned != expected {
+        return Err(std::io::Error::other(format!(
+            "the reflink ended after {cloned} of {expected} bytes"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn ficlone(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_CLONE_ENDS_AFTER.with(std::cell::Cell::get) {
+        use std::os::unix::fs::FileExt as _;
+
+        let mut begin = vec![0u8; bytes];
+        source.read_exact_at(&mut begin, 0)?;
+        return target.write_all_at(&begin, 0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        const FICLONE: libc::Ioctl = 0x4004_9409;
+        // SAFETY: both descriptors are open files this function borrows.
+        if unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, target);
+        Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
+}
+
+/// Whether these files cannot be reflinked at all, and must be copied.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn clone_is_unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::EXDEV | libc::EINVAL)
+    )
 }
 
 #[cfg(all(
@@ -12765,6 +12812,53 @@ mod tests {
         for path in cleanup {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// Runs `clone` with every reflink ending after `bytes`, as success.
+    fn with_clone_ending_after<T>(bytes: usize, clone: impl FnOnce() -> T) -> T {
+        TEST_CLONE_ENDS_AFTER.with(|end| end.set(Some(bytes)));
+        let result = clone();
+        TEST_CLONE_ENDS_AFTER.with(|end| end.set(None));
+        result
+    }
+
+    /// Older kernels report success for a reflink a full disk ended halfway.
+    #[test]
+    fn a_reflink_that_ended_halfway_is_no_copy_of_a_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = private_runtime_dir()
+            .unwrap()
+            .join(format!("t-short-clone-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let source = dir.join("source.cow");
+        let bytes = vec![7u8; 128 * 1024];
+        write_private(&source, &bytes);
+        let left = || std::fs::read_dir(&dir).unwrap().count();
+        type Copy = fn(&Path, &Path) -> Result<OwnedScratchFile>;
+        let copies: &[Copy] = &[
+            seed_restore_overlay,
+            #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+            |source, _| capture_snapshot_overlay(source),
+            #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+            |source, _| capture_live_overlay(source),
+            #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
+            |source, _| capture_snapshot_disk(source),
+        ];
+        for copy in copies {
+            let run = |end| with_clone_ending_after(end, || copy(&source, &dir.join("copy.cow")));
+            for end in [0, 64 * 1024, bytes.len() - 1] {
+                let error = run(end).unwrap_err().to_string();
+                assert!(error.contains("the reflink ended after"), "{error}");
+                assert_eq!(left(), 1, "a partial copy was left");
+            }
+            let whole = run(bytes.len()).unwrap();
+            assert_eq!(std::fs::read(whole.path()).unwrap(), bytes);
+            remove_owned_scratch_file(&whole);
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
