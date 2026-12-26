@@ -21,10 +21,12 @@ versions may contain breaking changes.
   Rollback to a snapshot does the same. (#299)
 - A snapshot or volume created in the last seconds before the host lost power or
   was reset could be lost, and a deleted snapshot, sleeping VM, volume, branch,
-  share, SSH key, secret or recording could be back. taritd now syncs its
-  database before it answers these calls. If that fails, the call fails, and a
-  new snapshot is removed again. Creating a VM, running commands and waking a VM
-  do not wait for the disk. (#302)
+  share, SSH key, secret or recording could be back. After a change to an egress
+  policy, a secret or the secrets a VM may use, the previous value could apply
+  again. taritd now syncs its database before it answers these calls. If that
+  fails, the call fails: a new snapshot is removed again, and a changed policy or
+  secret stays in force. Creating a VM, running commands and waking a VM do not
+  wait for the disk. (#302)
 
 ## [0.2.3] - 2026-12-25
 

@@ -1288,6 +1288,7 @@ async fn internal_egress(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     enforce_peer_vm_access(&state, id, identity.as_ref().map(|i| &i.0))?;
     let rules = ops::egress_local(&state, id, body.allowlist, body.allow_existing).await?;
+    ops::sync_commits(&state).await?;
     Ok(Json(serde_json::json!({ "rules_applied": rules })))
 }
 
@@ -1337,17 +1338,17 @@ async fn internal_put_egress_policy(
     let owner = vm.owner_key.ok_or_else(|| {
         tarit_types::OrchError::BadRequest("admin-owned VM has no durable tenant policy".into())
     })?;
-    Ok(Json(
-        ops::put_egress_policy_local(
-            &state,
-            id,
-            &owner,
-            body.expected_revision,
-            body.allowlist,
-            body.allow_existing,
-        )
-        .await?,
-    ))
+    let policy = ops::put_egress_policy_local(
+        &state,
+        id,
+        &owner,
+        body.expected_revision,
+        body.allowlist,
+        body.allow_existing,
+    )
+    .await?;
+    ops::sync_commits(&state).await?;
+    Ok(Json(policy))
 }
 
 #[cfg(test)]
@@ -1373,6 +1374,60 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn a_policy_changed_for_a_peer_stays_when_it_cannot_be_put_on_disk() {
+        let state = crate::api::tests::test_state();
+        let vm = Uuid::new_v4();
+        crate::api::tests::insert_vm(&state, vm, "tenant-a", VmStatus::Hibernated);
+        let identity = || {
+            Some(Extension(ApiIdentity {
+                tenant: "tenant-a".into(),
+                api_key_id: "key-id".into(),
+                role: ApiRole::User,
+                max_vms: None,
+            }))
+        };
+        let revision = || {
+            ops::get_egress_policy_local(&state, vm, "tenant-a")
+                .unwrap()
+                .revision
+        };
+        let fail_next_sync = || {
+            let mut faults = state.lifecycle_faults.lock().unwrap();
+            assert!(faults.is_empty(), "the last sync was never reached");
+            faults.push(crate::api::LifecycleFault::CommitSync);
+        };
+        crate::api::tests::test_runtime().block_on(async {
+            fail_next_sync();
+            let body = serde_json::from_value(serde_json::json!({
+                "expected_revision": 1, "allowlist": ["1.1.1.1"], "allow_existing": false,
+            }));
+            internal_put_egress_policy(
+                State(state.clone()),
+                identity(),
+                Path(vm),
+                Json(body.unwrap()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(revision(), 2);
+            fail_next_sync();
+            let body = serde_json::from_value(serde_json::json!({
+                "allowlist": [], "allow_existing": false,
+            }));
+            internal_egress(
+                State(state.clone()),
+                identity(),
+                Path(vm),
+                Json(body.unwrap()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(revision(), 3);
+        });
+        assert!(state.lifecycle_faults.lock().unwrap().is_empty());
     }
 
     #[test]

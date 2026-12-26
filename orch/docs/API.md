@@ -1415,6 +1415,10 @@ The same policy can be given as `egress` on `POST /v1/vms`, and read or
 replaced with compare-and-swap at `GET`/`PUT /v1/vms/{id}/egress-policy`. It
 survives hibernation and is inherited by forks.
 
+A changed policy is synced to disk before the call answers, so that after a reset
+of the host the previous one does not apply again. If the sync fails the answer is
+`500` and the new policy stays in force.
+
 #### Host names
 
 taritd resolves each host name and allows the public IPv4 addresses it
@@ -1520,6 +1524,10 @@ can be bound to at most 16 secrets, of its own tenant, and no two of them may
 share a host. A fork inherits its source's bindings. Responses carry a
 `version` that starts at 1 and goes up with every replacement; no response
 contains a value, and audit events name secrets without their values.
+
+Like a policy, a stored, replaced or deleted secret and a VM's changed bindings are
+synced to disk before the call answers. If the sync fails the answer is `500` and
+the change stays in force.
 
 How it works, for a running VM bound to secrets:
 
