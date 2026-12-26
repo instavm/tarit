@@ -25,6 +25,9 @@ versions may contain breaking changes.
   database before it answers these calls. If that fails, the call fails, and a
   new snapshot is removed again. Creating a VM, running commands and waking a VM
   do not wait for the disk.
+- A host reset shortly after a wake could leave the VM `hibernated` with its files
+  gone, so that it could never be woken. A wake no longer removes them. A
+  periodic sweep does, once the wake is on disk, or the VM's next hibernation.
 
 ## [0.2.3] - 2026-12-25
 

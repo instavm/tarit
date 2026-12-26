@@ -575,8 +575,8 @@ not require a JSON body.
 Once awake, the VM is a running VM again and, like any other, does not survive
 a reset of its host. A reset shortly after the wake usually brings it back
 hibernated, in the state it was woken from: for at most about half a minute, and
-for less when anything else on the node syncs taritd's database. In rare cases it
-then says `hibernated` but its files are gone, and it cannot wake.
+for less when anything else on the node syncs taritd's database. Its files are
+kept until a periodic sweep, or its next hibernation, has the wake on disk.
 
 Response `200`: updated `VmRecord` with `status: "running"`.
 

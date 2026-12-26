@@ -1388,6 +1388,15 @@ fn spawn_artifact_gc(
                 _ = wait_for_shutdown(shutdown_rx.clone()) => break,
                 _ = interval.tick() => {}
             }
+            match ops::sweep_wake_images(&state).await {
+                Ok(0) => {}
+                Ok(removed_files) => {
+                    tracing::info!(removed_files, "removed wake images of VMs that have woken")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "wake images of VMs that have woken were kept")
+                }
+            }
             let vms = state
                 .vm_cache
                 .read()

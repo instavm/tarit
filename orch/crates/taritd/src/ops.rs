@@ -998,7 +998,64 @@ pub async fn cleanup_ephemeral_snapshots_for_vm(
     cleanup_ephemeral_snapshots(state, snapshots).await
 }
 
-/// Retry cleanup left after a successful hibernation activation. A
+/// Remove the files that VMs running here slept on. A wake leaves them: until
+/// its record is on disk, a host reset brings the VM back asleep, to wake from
+/// them again. This is the only sync that removing them takes, and it is kept
+/// away from wakes: a VM that changed within the last sweep interval is passed
+/// over, so as not to cut that time short.
+pub(crate) async fn sweep_wake_images(state: &AppState) -> Result<u64, OrchError> {
+    let store = || {
+        state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))
+    };
+    let owners = store()?
+        .list_snapshots()
+        .map_err(crate::api::store_err)?
+        .into_iter()
+        .filter(|image| image.ephemeral_owner_vm_id == Some(image.vm_id))
+        .map(|image| image.vm_id)
+        .collect::<std::collections::HashSet<_>>();
+    let interval = state.supervisor.disk_sweep_interval();
+    let mut woken = Vec::new();
+    for id in owners {
+        let Ok(vm) = vm_get(state, id) else { continue };
+        let settled = (Timestamp::now() - vm.updated_at).unsigned_abs() >= interval;
+        let has_runtime = matches!(
+            vm.status,
+            VmStatus::Running | VmStatus::Paused | VmStatus::Suspended
+        );
+        if settled
+            && has_runtime
+            && !store()?
+                .list_unbound_hibernation_snapshots_for_vm(id)
+                .map_err(crate::api::store_err)?
+                .is_empty()
+        {
+            woken.push(vm);
+        }
+    }
+    if woken.is_empty() {
+        return Ok(0);
+    }
+    sync_commits(state).await?;
+    let mut removed_files = 0;
+    for vm in woken {
+        // Held while the VM is being hibernated or woken. If it was since the
+        // sync, its revision is another, and that may not be on disk.
+        let Some(_activation) = activation_gate(state, vm.id)?.try_lock_owned() else {
+            continue;
+        };
+        if vm_get(state, vm.id).is_ok_and(|current| current.revision == vm.revision) {
+            removed_files += cleanup_hibernation_snapshots_for_vm(state, vm.id).await?;
+        }
+    }
+    Ok(removed_files)
+}
+
+/// Remove the images no wake binding names. That must be on disk: a binding
+/// that a host reset brings back needs its image. A
 /// hibernation lease names the same VM as both snapshot source and owner;
 /// live-fork leases name distinct source and child VMs and are retained until
 /// child deletion.
@@ -3189,10 +3246,17 @@ async fn lock_operation_gate(
 /// the exit a restore under the same id has just been given.
 pub async fn stop_local(state: &AppState, id: Uuid) -> Result<(), OrchError> {
     // A host reset ends a running VM by itself. One that sleeps would be back,
-    // able to wake.
-    let asleep = vm_get(state, id).is_ok_and(|vm| vm.status == VmStatus::Hibernated);
+    // and so would one that woke just now: its image has not been swept yet.
+    let may_sleep_on_disk = vm_get(state, id).is_ok_and(|vm| vm.status == VmStatus::Hibernated)
+        || !state
+            .store
+            .lock()
+            .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+            .list_unbound_hibernation_snapshots_for_vm(id)
+            .map_err(crate::api::store_err)?
+            .is_empty();
     end_vm_local(state, id).await?;
-    if asleep {
+    if may_sleep_on_disk {
         sync_commits(state).await?;
     }
     Ok(())
@@ -3626,7 +3690,7 @@ async fn hibernate_local_owned(
 
     // The durable binding now owns the captured state. Never discard it after
     // teardown starts: stop, publication and release are retryable as one unit.
-    let _terminal_gate = state.terminal_transition_gate.lock().await;
+    let terminal_gate = state.terminal_transition_gate.lock().await;
     set_lifecycle_state(
         state,
         id,
@@ -3636,6 +3700,12 @@ async fn hibernate_local_owned(
         },
     )?;
     finish_hibernation(state, id).await?;
+    drop(terminal_gate);
+    // The new binding is on disk, so an image from an earlier sleep is of no
+    // more use. A VM that sleeps and wakes often may never meet the sweep.
+    if let Err(error) = cleanup_hibernation_snapshots_for_vm(state, id).await {
+        tracing::warn!(vm = %id, %error, "an earlier wake image was kept");
+    }
     Ok(record)
 }
 
@@ -4201,9 +4271,6 @@ async fn ensure_active_local_checked(
         // The wake worker stamps the use before it releases the gate.
         wake_hibernated_local(state, current, wake_tenant, false, activation).await?
     } else {
-        if current.status == VmStatus::Running {
-            cleanup_hibernation_snapshots_for_vm(state, id).await?;
-        }
         current
     };
     // Every way into a VM passes here. Stamping the use while the gate is
@@ -4508,15 +4575,14 @@ async fn restore_hibernated_vm(
     }
 
     // The relation is removed only after the replacement runtime is ready and
-    // its Running record is durable. Snapshot GC remains separately governed
-    // by its snapshot ownership row.
+    // its Running record is stored. The snapshot itself is left to
+    // `sweep_wake_images`.
     state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
         .delete_hibernation(&owner_key, id)
         .map_err(crate::api::store_err)?;
-    cleanup_hibernation_snapshots_for_vm(state, id).await?;
     Ok(record)
 }
 
@@ -8475,6 +8541,8 @@ mod tests {
             .scheduler
             .reserve_existing(id, crate::scheduler::ResourceShape::new(1, 256))
             .unwrap();
+        let earlier_image =
+            (fault.is_none() && !fail_snapshot).then(|| insert_wake_image(&state, id).1);
         if let Some(fault) = fault {
             inject_lifecycle_fault(&state, fault);
         }
@@ -8744,6 +8812,7 @@ mod tests {
                 assert!(failures.is_empty(), "{failures:?}");
             } else {
                 assert_eq!(result.unwrap().status, VmStatus::Hibernated);
+                assert!(!earlier_image.unwrap().iter().any(|file| file.exists()));
             }
             assert_eq!(get_local(&state, id).unwrap().status, VmStatus::Hibernated);
             assert_eq!(
@@ -12393,11 +12462,94 @@ mod tests {
         files
     }
 
+    /// The image a VM slept on, as a wake leaves it: its path and files.
+    fn insert_wake_image(state: &AppState, id: Uuid) -> (String, [PathBuf; 2]) {
+        let mut image = crate::api::tests::snapshot_fixture(state, "test", false);
+        let store = state.store.lock().unwrap();
+        store.delete_snapshot(&image.path).unwrap();
+        image.vm_id = id;
+        image.ephemeral_owner_vm_id = Some(id);
+        store.insert_snapshot(&image).unwrap();
+        drop(store);
+        let files = write_snapshot_files(state, &image);
+        (image.path, files)
+    }
+
     /// Whether `run` put the store's commits on disk.
     fn syncs(state: &AppState, run: impl FnOnce()) -> bool {
         inject_lifecycle_fault(state, LifecycleFault::CommitSync);
         run();
         !take_lifecycle_fault(state, LifecycleFault::CommitSync)
+    }
+
+    /// While a host reset could still bring a woken VM back asleep, the files
+    /// it would wake from stay, and nothing that may still name them loses them.
+    #[test]
+    fn a_wake_image_is_swept_only_once_the_wake_is_on_disk() {
+        let (state, _writes) = test_state_with_durable_writer();
+        let runtime = test_runtime();
+        let id = insert_running_vm(&state);
+        let (path, files) = insert_wake_image(&state, id);
+        let store = || state.store.lock().unwrap();
+        let kept = || {
+            assert!(files.iter().all(|file| file.exists()));
+            assert!(store().get_snapshot(&path).unwrap().is_some());
+        };
+        let sweep = || runtime.block_on(sweep_wake_images(&state));
+
+        // Woken just now. Neither the sweep nor a use of the VM touches them.
+        assert!(!syncs(&state, || {
+            runtime
+                .block_on(ensure_active_local_for_owner(&state, id, "test"))
+                .unwrap();
+            assert_eq!(sweep().unwrap(), 0);
+        }));
+        kept();
+
+        let old = Timestamp::now() - time::Duration::hours(1);
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .updated_at = old;
+        // Asleep on them.
+        let hibernation = tarit_store::HibernationRecord {
+            vm_id: id,
+            owner_key: "test".into(),
+            snapshot_path: path.clone(),
+            created_at: old,
+            updated_at: old,
+        };
+        store().upsert_hibernation(&hibernation).unwrap();
+        assert!(!syncs(&state, || assert_eq!(sweep().unwrap(), 0)));
+        kept();
+        store().delete_hibernation("test", id).unwrap();
+
+        // The wake is not on disk.
+        assert!(syncs(&state, || assert!(sweep().is_err())));
+        kept();
+        // A hibernation or a wake is in progress.
+        let busy = activation_gate(&state, id)
+            .unwrap()
+            .try_lock_owned()
+            .unwrap();
+        assert_eq!(sweep().unwrap(), 0);
+        kept();
+        drop(busy);
+        // Its runtime is not here.
+        let set_status = |status| {
+            state.vm_cache.write().unwrap().get_mut(&id).unwrap().status = status;
+        };
+        set_status(VmStatus::Error);
+        assert_eq!(sweep().unwrap(), 0);
+        kept();
+        set_status(VmStatus::Running);
+
+        assert_eq!(sweep().unwrap(), 2);
+        assert!(!files.iter().any(|file| file.exists()));
+        assert!(store().get_snapshot(&path).unwrap().is_none());
     }
 
     #[test]
@@ -12477,6 +12629,14 @@ mod tests {
         assert!(!syncs(&state, || runtime
             .block_on(stop_local(&state, running))
             .unwrap()));
+
+        // On disk it may still be asleep.
+        let woken = insert_running_vm(&state);
+        let (_, image) = insert_wake_image(&state, woken);
+        assert!(syncs(&state, || {
+            runtime.block_on(stop_local(&state, woken)).unwrap_err();
+        }));
+        assert!(!image.iter().any(|file| file.exists()));
 
         let capture = crate::api::tests::snapshot_fixture(&state, "test", false);
         let files = write_snapshot_files(&state, &capture);
