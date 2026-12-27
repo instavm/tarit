@@ -6880,15 +6880,13 @@ mod tests {
         assert!(store.get_vm_labels("tenant-b", vm.id).unwrap().is_empty());
         assert_eq!(store.list_vm_labels(Some("tenant-a")).unwrap().len(), 1);
         assert_eq!(store.list_vm_labels(None).unwrap().len(), 2);
-        assert!(matches!(
-            store.set_vm_labels("tenant-b", vm.id, &labels, Timestamp::now()),
-            Err(StoreError::Conflict(_))
-        ));
         let none = std::collections::BTreeMap::new();
-        assert!(matches!(
-            store.set_vm_labels("tenant-b", vm.id, &none, Timestamp::now()),
-            Err(StoreError::Conflict(_))
-        ));
+        for theirs in [[("team".into(), "b".into())].into(), none.clone()] {
+            assert!(matches!(
+                store.set_vm_labels("tenant-b", vm.id, &theirs, Timestamp::now()),
+                Err(StoreError::Conflict(_))
+            ));
+        }
         assert_eq!(store.get_vm_labels("tenant-a", vm.id).unwrap(), labels);
         // A stopped VM keeps its labels, so its record still says what it was.
         vm.status = VmStatus::Stopped;

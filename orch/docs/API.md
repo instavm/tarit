@@ -329,8 +329,9 @@ in `TARIT_GUEST_DNS`; allow them in the egress policy (for example
 
 Response `201`: `VmRecord`, with the VM's labels as they are stored. A caller
 that lets taritd choose the VM can match the answer to its request by a label of
-its own. While a fleet is upgraded, a create that runs on a node of an earlier
-release is answered without them; `GET /v1/vms/{id}` has them.
+its own. While a fleet is upgraded, the answer has them only if both the node
+that receives the create and the one that runs the VM have this release;
+`GET /v1/vms/{id}` has them on either.
 
 Status codes:
 
@@ -1779,8 +1780,9 @@ api "$TARIT_URL/v1/vms?label=user=u-123&label=session"      # all selectors must
 - At most 16. Keys are 1-63 lower-case letters, digits, `.`, `_`, `/` or `-`,
   starting with a letter or digit; values at most 255 bytes without control
   characters.
-- They are kept by the node that runs the VM. In a fleet, listings do not
-  include them and a `label` filter is refused with `400`.
+- They are kept by the node that runs the VM and, in a fleet, in its database,
+  so every node lists and filters by the same labels. `GET` and `PUT` here still
+  need the node that runs the VM.
 
 ### Recordings: `/v1/vms/{id}/recordings`
 

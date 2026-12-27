@@ -832,7 +832,9 @@ impl PostgresFleet {
         vm_id: Uuid,
         labels: &std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, FleetError> {
-        self.write_vm_labels(owner_key, vm_id, labels, true).await
+        let stored = self.write_vm_labels(owner_key, vm_id, labels, true).await?;
+        serde_json::from_str(&stored)
+            .map_err(|error| FleetError::Config(format!("decode VM labels: {error}")))
     }
 
     /// Publish a node's labels for a VM the fleet has none for. Used once at
@@ -848,13 +850,14 @@ impl PostgresFleet {
         Ok(())
     }
 
+    /// Returns the row's labels as stored, not decoded.
     async fn write_vm_labels(
         &self,
         owner_key: &str,
         vm_id: Uuid,
         labels: &std::collections::BTreeMap<String, String>,
         replace: bool,
-    ) -> Result<std::collections::BTreeMap<String, String>, FleetError> {
+    ) -> Result<String, FleetError> {
         let client = self.pool.get().await?;
         let json = serde_json::to_string(labels)
             .map_err(|error| FleetError::Config(format!("encode VM labels: {error}")))?;
@@ -879,8 +882,7 @@ impl PostgresFleet {
                 "VM labels belong to another tenant".into(),
             ));
         }
-        serde_json::from_str(&row.get::<_, String>(1))
-            .map_err(|error| FleetError::Config(format!("decode VM labels: {error}")))
+        Ok(row.get(1))
     }
 
     /// A VM's labels as the fleet has them, or `None` when the fleet has no
@@ -5584,10 +5586,14 @@ mod tests {
         assert_eq!(stored, labels);
         assert_eq!(fleet.get_vm_labels(&owner, vm).await?, Some(labels.clone()));
         assert_eq!(fleet.get_vm_labels("someone-else", vm).await?, None);
-        assert!(fleet
-            .set_vm_labels("someone-else", vm, &labels)
-            .await
-            .is_err());
+        let theirs = std::collections::BTreeMap::from([("user".to_owned(), "u-2".to_owned())]);
+        for write in [theirs, Default::default()] {
+            let refused = fleet.set_vm_labels("someone-else", vm, &write).await;
+            assert!(
+                matches!(refused, Err(FleetError::Conflict(_))),
+                "{refused:?}"
+            );
+        }
         let listed = fleet.list_vm_labels(Some(&owner)).await?;
         assert_eq!(listed.get(&vm), Some(&labels));
         // Clearing keeps a row, and a startup seed does not bring old labels back.

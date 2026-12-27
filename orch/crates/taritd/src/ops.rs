@@ -14777,6 +14777,7 @@ mod tests {
                         }
                         _ => {}
                     }
+                    let chosen = body.get("id").cloned();
                     let labels = match labelled {
                         true => serde_json::json!({"request": format!("r-{n}-{from_peer}")}),
                         false => serde_json::json!({}),
@@ -14808,6 +14809,7 @@ mod tests {
                     let path = if way == "cold" { "cold" } else { "warm" };
                     assert_eq!(answer["startup_path"], path, "{what}");
                     assert_eq!(answer.get("labels"), labelled.then_some(&labels), "{what}");
+                    assert!(chosen.is_none_or(|id| id == answer["id"]), "{what}");
                     let vm = answer["id"].as_str().unwrap().parse().unwrap();
                     let path = format!("/v1/vms/{vm}");
                     let read = crate::api::tests::request_json(
@@ -14821,10 +14823,11 @@ mod tests {
                     let read: serde_json::Value = serde_json::from_slice(&read.unwrap()).unwrap();
                     assert_eq!(read.get("labels"), answer.get("labels"), "{what}");
                     if !from_peer {
-                        let fields = |of: &serde_json::Value| {
-                            of.as_object().unwrap().keys().cloned().collect::<Vec<_>>()
-                        };
-                        assert_eq!(fields(&answer), fields(&read), "{what}");
+                        // The rest is as it was. A create may answer before
+                        // the last revision of its record.
+                        let mut read = read;
+                        read["revision"] = answer["revision"].clone();
+                        assert_eq!(answer, read, "{what}");
                     }
                     stop_local(&state, vm).await.unwrap();
                 }
@@ -14943,7 +14946,9 @@ mod tests {
                 serde_json::json!([{"volume_id": disk.id, "mode": "read_write"}]);
             for body in [body, with_disk] {
                 // What an earlier release answers, and what this one does.
-                let older = serde_json::to_value(&vm).unwrap();
+                let mut older = serde_json::to_value(&vm).unwrap();
+                older["owner_key"] = "test".into();
+                older["api_key_id"] = vm.api_key_id.clone().into();
                 let mut newer = older.clone();
                 newer["labels"] = serde_json::json!({"stored": "there"});
                 for answers in [older, newer] {
