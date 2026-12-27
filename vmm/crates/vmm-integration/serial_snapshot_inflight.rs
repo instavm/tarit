@@ -8,7 +8,9 @@ use std::time::Duration;
 use vmm_core::controller::VmmController;
 
 mod test_support;
-use test_support::{agent_vm_config, assert_guest_exec, private_overlay_path};
+use test_support::{
+    agent_vm_config, assert_guest_exec, private_overlay_path, snapshot_with_own_disk,
+};
 
 fn retain_snapshot(controller: &VmmController, path: &str) {
     let identity = vmm_core::gc::OwnedScratchFile::identity_for(std::path::Path::new(path))
@@ -39,9 +41,7 @@ fn serial_inflight_snapshot_restore() {
         )
     });
     std::thread::sleep(Duration::from_millis(250));
-    let snapshot = source
-        .snapshot(false)
-        .expect("snapshot during serial transmission");
+    let snapshot = snapshot_with_own_disk(&source, false);
     retain_snapshot(&source, &snapshot);
 
     let (code, output, stderr, _) = active_exec
@@ -103,7 +103,7 @@ fn serial_irq_registration_failure_refuses_boot_and_restore() {
 
     source.create_live(agent_vm_config(256)).unwrap();
     assert_guest_exec(&source, "printf ready", "ready");
-    let snapshot = source.snapshot(false).unwrap();
+    let snapshot = snapshot_with_own_disk(&source, false);
 
     let restored = VmmController::new();
     test_fail_next_serial_irqfd();

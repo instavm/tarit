@@ -12,7 +12,7 @@ use vmm_core::live_snapshot::LiveSnapshotConfig;
 use vmm_core::vcpu_setup::VcpuFullState;
 
 mod test_support;
-use test_support::{agent_vm_config, guest_stdout, private_overlay_path};
+use test_support::{agent_vm_config, guest_stdout, private_overlay_path, snapshot_with_own_disk};
 
 const FULL_HEADER_LEN: usize = 32;
 const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
@@ -111,7 +111,7 @@ fn run_offline_restore_online() {
         )
     });
     std::thread::sleep(Duration::from_millis(200));
-    let snapshot = source.snapshot(false).expect("snapshot source");
+    let snapshot = snapshot_with_own_disk(&source, false);
     let (exit_code, stdout, stderr, _) = active_exec
         .join()
         .expect("join active vsock exec")

@@ -7,7 +7,9 @@ use std::time::Instant;
 use vmm_core::controller::VmmController;
 
 mod test_support;
-use test_support::{agent_vm_config, assert_guest_exec, private_overlay_path};
+use test_support::{
+    agent_vm_config, assert_guest_exec, private_overlay_path, snapshot_with_own_disk,
+};
 
 fn retain_snapshot(controller: &VmmController, path: &str) {
     let identity = vmm_core::gc::OwnedScratchFile::identity_for(std::path::Path::new(path))
@@ -37,7 +39,7 @@ fn e2e_boot_snapshot_restore() {
 
     // 2. Snapshot.
     let t1 = Instant::now();
-    let snap_path = controller.snapshot(false).expect("snapshot");
+    let snap_path = snapshot_with_own_disk(&controller, false);
     retain_snapshot(&controller, &snap_path);
     let snap_ms = t1.elapsed().as_millis();
     let snap_size = std::fs::metadata(&snap_path).map(|m| m.len()).unwrap_or(0);
@@ -45,7 +47,7 @@ fn e2e_boot_snapshot_restore() {
 
     // 3. Restore. One controller owns one VM: restore into a second, empty
     // controller. The source keeps running: stopping it would delete the
-    // disk overlay the restore seeds its private upper from.
+    // captured disk the restore seeds its private upper from.
     let restored = VmmController::new();
     let t2 = Instant::now();
     restored
@@ -169,10 +171,10 @@ fn stability_soak_10_cycles() {
             "bash -c 'echo soak-create-ok'",
             "soak-create-ok",
         );
-        let snap_path = controller.snapshot(false).expect("snapshot");
+        let snap_path = snapshot_with_own_disk(&controller, false);
         retain_snapshot(&controller, &snap_path);
-        // Restore into a second controller while the source still owns the
-        // disk overlay the restore seeds from.
+        // Restore into a second controller while the source still runs and
+        // owns the captured disk the restore seeds from.
         let restored = VmmController::new();
         restored
             .restore(
