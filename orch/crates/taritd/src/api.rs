@@ -3186,20 +3186,39 @@ async fn metrics_handler(
         .into_response())
 }
 
+/// The answer to a create, and to nothing else: `handover` is a secret that is
+/// returned once, so it must not become part of the record.
+#[derive(Serialize)]
+struct CreatedVm {
+    #[serde(flatten)]
+    vm: PublicVmRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handover: Option<crate::handover::Handover>,
+}
+
+impl From<VmRecord> for CreatedVm {
+    fn from(record: VmRecord) -> Self {
+        Self {
+            vm: record.into(),
+            handover: None,
+        }
+    }
+}
+
 async fn create_vm(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
     Json(req): Json<CreateVmRequest>,
-) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
+) -> Result<(StatusCode, Json<CreatedVm>), ApiError> {
     let result = create_vm_impl(&state, &identity, req).await;
     match &result {
-        Ok((_, Json(rec))) => {
+        Ok((_, Json(created))) => {
             state.metrics.inc_vm_create_total();
             audit::record(
                 &state,
                 &identity,
                 audit_action::CREATE,
-                Some(rec.id),
+                Some(created.vm.id),
                 audit_outcome::OK,
                 None,
             );
@@ -3225,7 +3244,7 @@ async fn create_vm_impl(
     state: &AppState,
     identity: &ApiIdentity,
     mut req: CreateVmRequest,
-) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
+) -> Result<(StatusCode, Json<CreatedVm>), ApiError> {
     ensure_create_admission_open(state)?;
     req.owner_key = Some(identity.tenant.clone());
     req.api_key_id = Some(identity.api_key_id.clone());
@@ -3525,7 +3544,7 @@ async fn create_vm_after_quota(
     state: &AppState,
     identity: &ApiIdentity,
     req: CreateVmRequest,
-) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
+) -> Result<(StatusCode, Json<CreatedVm>), ApiError> {
     let exact_volume_host = requested_volume_host(state, identity, &req).await?;
     // Secrets are kept per node: another node's secret of the same name can
     // be a different credential. A create that binds secrets runs here, on
@@ -3560,7 +3579,7 @@ async fn create_vm_after_quota(
             })
             .await
             .map_err(|error| OrchError::Internal(format!("volume placement join: {error}")))??;
-            return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))));
+            return Ok((StatusCode::CREATED, Json(record.into())));
         }
     }
     // Cluster admission: place locally (warm/cold) if this node has room; else
@@ -3571,12 +3590,16 @@ async fn create_vm_after_quota(
     let deadline = Instant::now() + Duration::from_millis(state.config.admission_timeout_ms);
     let mut capacity_wait = None;
     loop {
-        let (last_overloaded, host_capacity) = match ops::create_local(state, &req).await {
-            Ok(record) => return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record)))),
-            Err(OrchError::Overloaded { message, .. }) => (message, false),
-            Err(OrchError::HostCapacity { message, .. }) => (message, true),
-            Err(e) => return Err(e.into()),
-        };
+        let (last_overloaded, host_capacity) =
+            match ops::create_local_with_handover(state, &req).await {
+                Ok((record, handover)) => {
+                    let vm = record.into();
+                    return Ok((StatusCode::CREATED, Json(CreatedVm { vm, handover })));
+                }
+                Err(OrchError::Overloaded { message, .. }) => (message, false),
+                Err(OrchError::HostCapacity { message, .. }) => (message, true),
+                Err(e) => return Err(e.into()),
+            };
 
         if exact_volume_host.is_some() {
             return Err(OrchError::Overloaded {
@@ -3593,7 +3616,7 @@ async fn create_vm_after_quota(
         // a create waits for room here instead.
         if state.fleet.is_some() && !pinned_by_secrets && !pinned_by_exit {
             if let Some(record) = place_on_peer(state, &req, identity).await? {
-                return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))));
+                return Ok((StatusCode::CREATED, Json(record.into())));
             }
         }
 
@@ -6303,6 +6326,7 @@ async fn warm_pool_status(
                 "image": class.image,
                 "egress": class.egress,
                 "require_post_fork_hook": class.require_post_fork_hook,
+                "handover": class.handover,
                 "kernel": spawn.kernel_path,
                 "cmdline": spawn.cmdline,
                 "read_only": spawn.read_only,

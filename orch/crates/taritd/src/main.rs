@@ -13,6 +13,7 @@ mod egress_names;
 mod egress_proxy;
 mod events;
 mod gateway;
+mod handover;
 mod idle;
 mod image;
 mod internal;

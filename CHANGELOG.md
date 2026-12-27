@@ -21,6 +21,11 @@ versions may contain breaking changes.
   create of such a class is forwarded only to nodes that set that variable. taritd does
   not start if the class also has `restore = false`. Without the setting nothing
   changes. taritd 0.2.3 and older ignore it, so upgrade before relying on it.
+- With `handover = true` as well, the hook can leave a short text, for example a
+  password it made for this copy, in `/run/tarit/handover`. taritd removes the
+  file before the VM enters the pool and returns the text once, as `handover` in
+  the answer to the create that gets the VM. It is not stored, logged or shown
+  anywhere else. In a fleet the field is left out.
 - The metric `taritd_warm_pool_restore_failures_total` counts, by class, the
   restores for the warm pool that failed.
 

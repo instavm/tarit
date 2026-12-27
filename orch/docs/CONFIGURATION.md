@@ -184,6 +184,28 @@ require_post_fork_hook = true
 - It needs `restore = true`, the default. With `restore = false`, taritd does not start. It also needs a VMM and a guest agent that know the required-hook mode; with older ones no VM enters the pool.
 - `GET /v1/warm-pool` shows the setting. Classes taritd learned do not have it. taritd 0.2.3 and older ignore the setting without a message.
 
+### Handover from the hook to the create
+
+With `handover = true`, only together with `require_post_fork_hook = true`, the hook of a pooled VM can give a short text to whoever gets the VM, for example a password it made for this copy. taritd returns it as `handover` in the answer to the `POST /v1/vms` that gets the VM, and nowhere else.
+
+The hook writes `/run/tarit/handover`: the clone id from `TARIT_CLONE_ID`, a newline, then the text.
+
+```sh
+#!/bin/sh
+set -eu
+umask 077
+password=$(head -c 24 /dev/urandom | base64)
+# ... set the password in the service ...
+printf '%s\n%s\n' "$TARIT_CLONE_ID" "$password" > /run/tarit/handover
+```
+
+- The file must be a regular file, owned by root, with no access for others, and have at most 4096 bytes of UTF-8 text, clone id included. One newline at the end is dropped. taritd removes it before the VM enters the pool.
+- A VM whose file is missing, empty, too large, readable by others or from another copy is destroyed, as if its hook had failed.
+- The text is returned once. taritd keeps it only in memory while the VM waits, and does not store or log it. If the answer to the create is lost, so is the text: delete the VM and create another one.
+- A VM that did not come out of such a class has no `handover`. That includes one that booted cold because none could be restored, so callers must expect the field to be absent.
+- taritd takes the file only from VMs it restores for the pool. The hook also runs in later snapshots, forks and wakes, where the file stays in the guest.
+- In a fleet (`TARIT_DATABASE_URL`) the field is left out, because another node may answer the create. The file is still required and removed.
+
 ## VMM jail
 
 | Variable | Type | Default | Description |

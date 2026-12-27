@@ -298,6 +298,26 @@ impl AgentSession {
         }
     }
 
+    /// Open a session on a VM that is not handed out yet, so that no record
+    /// has to authorise it. The caller is on a thread that may block: waiting
+    /// here for another one could exhaust them.
+    pub(crate) async fn open_unowned(
+        socket_path: &std::path::Path,
+        request: SessionOpen,
+    ) -> Result<Self, OrchError> {
+        let payload = request
+            .finish()
+            .map_err(|error| OrchError::BadRequest(error.to_string()))?;
+        let stream = tarit_vmm_client::VmmClient::new(socket_path)
+            .attach_agent()
+            .map_err(|error| OrchError::Vmm(error.to_string()))?;
+        stream.set_nonblocking(true).map_err(stream_error)?;
+        let stream = tokio::net::UnixStream::from_std(stream).map_err(stream_error)?;
+        let mut session = Self::from_stream(stream, None, None);
+        session.unsent = session.writer.send(FRAME_OPEN, &payload).await.err();
+        Ok(session)
+    }
+
     /// The next frame. A session the VMM refused because the VM was paused for
     /// a moment is opened again once it runs; a VM its owner paused is not
     /// waited for.

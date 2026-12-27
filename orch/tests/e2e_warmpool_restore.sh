@@ -114,6 +114,7 @@ metric() {
   "$TARIT" metrics 2>/dev/null | awk -v prefix="$1{class=\"$LABEL_PREFIX" \
     'index($1, prefix) == 1 { print $2; exit }'
 }
+CLASS_EXTRA=
 start_with_hook() { # $1: line of the hook script; empty for no hook
   kill "$SP" 2>/dev/null; wait "$SP" 2>/dev/null
   LOG_START=$(($(wc -l < "$LOG") + 1))
@@ -130,6 +131,7 @@ memory_mib = 512
 target = 1
 rootfs = "$ROOTFS"
 require_post_fork_hook = true
+$CLASS_EXTRA
 prewarm = '''
 $prewarm
 '''
@@ -217,6 +219,29 @@ curl -fsS --max-time 120 -H "X-API-Key: $TARIT_API_KEY" -H 'Content-Type: applic
 "$TARIT" exec "$VM" "test ! -e $HOOK && echo AWAKE" | grep -q AWAKE \
   || fail "wake without a hook"
 "$TARIT" vm delete "$VM" >/dev/null 2>&1 || true
+
+echo ""
+echo "=== the hook hands a text to the create ==="
+CLASS_EXTRA="handover = true"
+SECRET="handed-over-$$"
+start_with_hook "umask 077; echo \"\$TARIT_CLONE_ID\" > /run/tarit/handover; echo $SECRET-\$TARIT_CLONE_ID >> /run/tarit/handover"
+wait_for taritd_warm_pool_depth 1 75 || fail "the pool did not fill"
+ANSWER=$(curl -fsS --max-time 60 -H "X-API-Key: $TARIT_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"vcpus":1,"memory_mib":512}' "$TARIT_BASE_URL/v1/vms")
+VM=$(python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])' <<<"$ANSWER")
+GIVEN=$(python3 -c 'import sys,json;print(json.load(sys.stdin).get("handover"))' <<<"$ANSWER")
+"$TARIT" exec "$VM" 'echo "ID=$(cat /run/tarit/clone-id)"; test ! -e /run/tarit/handover && echo REMOVED' >/tmp/warmpool-handover.txt
+grep -qF "ID=${GIVEN#"$SECRET-"}" /tmp/warmpool-handover.txt && [ "$GIVEN" != None ] \
+  || fail "the create did not get the text of its VM"
+grep -q REMOVED /tmp/warmpool-handover.txt || fail "the file is still in the guest"
+curl -fsS --max-time 10 -H "X-API-Key: $TARIT_API_KEY" "$TARIT_BASE_URL/v1/vms/$VM" | grep -q handover \
+  && fail "the text is returned again"
+"$TARIT" vm delete "$VM" >/dev/null 2>&1 || true
+start_with_hook "true"
+wait_for taritd_warm_pool_restore_failures_total 1 75 || fail "a missing text was accepted"
+logged "warm restore spawn failed" "post-fork handover" || fail "the restore did not fail for the missing text"
+[ "$(metric taritd_warm_pool_depth)" = 0 ] || fail "a clone without its text is in the pool"
+grep -qaF -- "$GIVEN" "$LOG" "$TARIT_DB"* && fail "the text is in the log or the database"
 
 echo ""
 if [ "$PASS" = 1 ]; then echo "RESULT: WARMPOOL_RESTORE_PASS"; exit 0; else echo "RESULT: WARMPOOL_RESTORE_FAIL"; exit 1; fi

@@ -1813,6 +1813,8 @@ export interface components {
             labels?: {
                 [key: string]: string;
             };
+            /** @description Secret text the VM's post-fork hook left for this create. Only in the answer to `POST /v1/vms`, once, and only for a VM from a warm-pool class with `handover = true`; absent everywhere else. */
+            handover?: string;
         };
         VmLabels: {
             /**

@@ -746,6 +746,13 @@ class SecretTests(unittest.TestCase):
         self.assertNotIn("sk-very-secret", repr(request))
         self.assertEqual(request.to_dict()["value"], "sk-very-secret")
 
+    def test_a_created_vm_does_not_show_its_handover(self) -> None:
+        from tarit_sdk.models.vm_record import VmRecord
+
+        created = VmRecord.from_dict({**vm(), "handover": "sk-very-secret"})
+        self.assertNotIn("sk-very-secret", repr(created))
+        self.assertEqual(created.handover, "sk-very-secret")
+
     def test_a_sandbox_is_created_with_its_secrets_and_can_change_them(self) -> None:
         server = Server(
             {

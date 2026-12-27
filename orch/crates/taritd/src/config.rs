@@ -46,6 +46,9 @@ pub struct WarmClass {
     /// where the node does not require one. Like `egress`, not part of what a
     /// create is matched by.
     pub require_post_fork_hook: bool,
+    /// Pool a restored VM only with the text its hook left for the create that
+    /// gets the VM (`crate::handover`).
+    pub handover: bool,
 }
 
 impl WarmClass {
@@ -72,6 +75,7 @@ impl WarmClass {
             prewarm,
             egress: Vec::new(),
             require_post_fork_hook: false,
+            handover: false,
         }
     }
 
@@ -96,6 +100,7 @@ impl WarmClass {
                 )
             })?,
             require_post_fork_hook: spec.require_post_fork_hook,
+            handover: spec.handover,
         };
         class.validate_watermarks()?;
         class.validate_image_rootfs()?;
@@ -138,6 +143,13 @@ impl WarmClass {
         if self.require_post_fork_hook && !self.restore {
             bail!(
                 "warm-pool class for {} vCPU/{} MiB cannot set require_post_fork_hook with restore = false: the hook runs only in restored VMs",
+                self.vcpus,
+                self.memory_mib
+            );
+        }
+        if self.handover && !self.require_post_fork_hook {
+            bail!(
+                "warm-pool class for {} vCPU/{} MiB cannot set handover without require_post_fork_hook = true: the hook writes the handover",
                 self.vcpus,
                 self.memory_mib
             );
@@ -726,6 +738,8 @@ struct WarmClassFile {
     egress: Vec<String>,
     #[serde(default)]
     require_post_fork_hook: bool,
+    #[serde(default)]
+    handover: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -742,6 +756,7 @@ struct WarmClassSpec {
     prewarm: Option<String>,
     egress: Vec<String>,
     require_post_fork_hook: bool,
+    handover: bool,
 }
 
 impl WarmClassSpec {
@@ -759,6 +774,7 @@ impl WarmClassSpec {
             prewarm: None,
             egress: Vec::new(),
             require_post_fork_hook: false,
+            handover: false,
         }
     }
 
@@ -776,6 +792,7 @@ impl WarmClassSpec {
             prewarm: file.prewarm.clone(),
             egress: file.egress.clone(),
             require_post_fork_hook: file.require_post_fork_hook,
+            handover: file.handover,
         }
     }
 
@@ -3630,6 +3647,12 @@ mod tests {
             std::env::remove_var("TARIT_WARM_POOL_RESTORE");
             config.map(|config| config.classes[0].require_post_fork_hook)
         };
+        assert!(class_with("require_post_fork_hook = true\nhandover = true", None).unwrap());
+        let error = class_with("handover = true", None).unwrap_err().to_string();
+        assert!(
+            error.contains("handover without require_post_fork_hook"),
+            "{error}"
+        );
         assert!(!class_with("", None).unwrap());
         assert!(!class_with("require_post_fork_hook = false\nrestore = false", None).unwrap());
         assert!(class_with("require_post_fork_hook = true", None).unwrap());
