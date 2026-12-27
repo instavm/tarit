@@ -3305,7 +3305,7 @@ async fn create_vm_impl(
     crate::volume_mounts::validate(&req.volumes)?;
     // Before anything is reserved, and before volumes place the create.
     if req.warm_only {
-        ops::look_for_warm_vm(state, &req).await?;
+        ops::refuse_hopeless_warm_only(state, &req)?;
     }
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let result = create_vm_after_quota(state, identity, req).await;
@@ -9429,30 +9429,21 @@ pub(crate) mod tests {
     fn a_warm_only_create_of_a_tenant_at_its_quota_is_told_so() {
         let mut state = test_state();
         state.config.warm_pool.enabled = true;
-        let runtime = test_runtime();
-        let create = |state: &AppState| {
-            let app = router(state.clone());
-            let body = serde_json::json!({"warm_only": true});
-            async move {
-                let answer = request_json(app, "POST", "/v1/vms", "tenant-a-key", body).await;
-                answer.status().as_u16()
-            }
-        };
-        // A refusal reserves none of the quota, not even for a moment.
-        let statements = Arc::new(Mutex::new(Vec::new()));
-        let trace = |to| state.store.lock().unwrap().trace_statements(to).unwrap();
-        trace(Some(Arc::clone(&statements)));
-        assert_eq!(runtime.block_on(create(&state)), 429);
-        trace(None);
-        let reserved = |sql: &String| sql.contains("INSERT INTO vm_quota_reservations");
-        assert!(!statements.lock().unwrap().iter().any(reserved));
-        // With a VM waiting, the quota decides.
-        let request = serde_json::from_value(serde_json::json!({})).unwrap();
-        let spec = crate::supervisor::VmSpawnConfig::from_defaults(&state.config, &request);
-        let waiting = Uuid::new_v4();
-        state.supervisor.seed_warm_for_test(waiting, spec).unwrap();
         insert_vm(&state, Uuid::new_v4(), "tenant-a", VmStatus::Running);
-        assert_eq!(runtime.block_on(create(&state)), 403);
+        test_runtime().block_on(async {
+            for (body, status) in [
+                (serde_json::json!({"warm_only": true}), 403),
+                // No pool VM could serve this one, quota or not.
+                (
+                    serde_json::json!({"warm_only": true, "id": Uuid::new_v4()}),
+                    429,
+                ),
+            ] {
+                let app = router(state.clone());
+                let answer = request_json(app, "POST", "/v1/vms", "tenant-a-key", body).await;
+                assert_eq!(answer.status().as_u16(), status);
+            }
+        });
     }
 
     #[test]

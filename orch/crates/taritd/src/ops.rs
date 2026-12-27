@@ -2196,10 +2196,7 @@ pub(crate) fn set_idle_timeout_local(
 }
 
 /// Why no VM of the warm pool can serve `req`, whichever VMs wait in it.
-pub(crate) fn never_from_warm_pool(
-    state: &AppState,
-    req: &CreateVmRequest,
-) -> Option<&'static str> {
+fn never_from_warm_pool(state: &AppState, req: &CreateVmRequest) -> Option<&'static str> {
     if !state.config.warm_pool.enabled {
         Some("this node keeps no warm pool")
     } else if req.id.is_some() {
@@ -2213,39 +2210,18 @@ pub(crate) fn never_from_warm_pool(
     }
 }
 
-/// Refuse a create with `warm_only` that the pool has no VM for, before it
-/// holds anything. Only a look: a VM seen here can be another's by the time
-/// this create claims one.
-pub(crate) async fn look_for_warm_vm(
+/// Refuse a create with `warm_only` that needs no look at the pool to be
+/// refused: whichever VMs wait in it, none can be handed to this one.
+pub(crate) fn refuse_hopeless_warm_only(
     state: &AppState,
     req: &CreateVmRequest,
 ) -> Result<(), OrchError> {
-    if let Some(reason) = never_from_warm_pool(state, req) {
-        return Err(OrchError::NoWarmVm(reason.into()));
-    }
-    if state.supervisor.is_cordoned() {
-        return Err(OrchError::NoWarmVm("this node is cordoned".into()));
-    }
-    check_memory(req)?;
-    let spec = warm_pool_spawn_config(state, req)
-        .await?
-        .unwrap_or_else(|| VmSpawnConfig::from_defaults(&state.config, req));
-    // Keeps a learned class. A new one is not learned: that would boot VMs.
-    state.supervisor.note_learned_demand(&spec);
-    if state.supervisor.warm_count(&spec) == 0 {
-        return Err(no_warm_vm(state, &spec));
-    }
-    Ok(())
-}
-
-fn check_memory(req: &CreateVmRequest) -> Result<(), OrchError> {
-    tarit_proto::MemoryConfig {
-        size_mib: req.memory_mib,
-        boot_size_mib: req.boot_memory_mib,
-    }
-    .size_bytes()
-    .map(|_| ())
-    .map_err(|e| OrchError::BadRequest(e.to_string()))
+    let reason = match never_from_warm_pool(state, req) {
+        Some(reason) => reason,
+        None if state.supervisor.is_cordoned() => "this node is cordoned",
+        None => return Ok(()),
+    };
+    Err(OrchError::NoWarmVm(reason.into()))
 }
 
 /// Why a create that the pool could serve finds no VM for `spec` in it.
@@ -2446,11 +2422,19 @@ async fn create_local_owned(
     task: &OwnedTaskControl,
 ) -> Result<(VmRecord, bool, Option<Handover>), OrchError> {
     let now = Timestamp::now();
-    check_memory(req)?;
+    tarit_proto::MemoryConfig {
+        size_mib: req.memory_mib,
+        boot_size_mib: req.boot_memory_mib,
+    }
+    .size_bytes()
+    .map_err(|e| OrchError::BadRequest(e.to_string()))?;
     let unverified_cfg = VmSpawnConfig::from_defaults(&state.config, req);
 
     if let Some(warm_cfg) = warm_pool_spawn_config(state, req).await? {
-        if !req.warm_only {
+        if req.warm_only {
+            // Keeps a learned class, but never starts one: that boots VMs.
+            state.supervisor.note_learned_demand(&warm_cfg);
+        } else {
             learn_warm_class(state, &warm_cfg);
         }
         let egress = egress_at_handover(req)?;
@@ -14575,12 +14559,6 @@ mod tests {
                     assert_eq!(retry.as_deref(), Some("1"));
                     let admission = Duration::from_millis(state.config.admission_timeout_ms);
                     assert!(asked.elapsed() < admission, "{reason}: waited");
-                }
-                // As refused if the last VM went between the look and the claim.
-                if !reason.contains("leave out") && !["volumes", "cordoned"].contains(&reason) {
-                    let request = serde_json::from_value(body).unwrap();
-                    let refused = create_local(&state, &request).await.unwrap_err();
-                    assert_eq!(refused.code(), Some("no_warm_vm"), "{reason}: {refused}");
                 }
                 assert_eq!(state.supervisor.warm_count(&other_spec), 1, "{reason}");
                 assert_eq!(state.supervisor.warm_spawn_attempts_for_test(), attempts);
