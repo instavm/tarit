@@ -10,59 +10,6 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
-### Added
-
-- A warm-pool class can require the guest's post-fork hook:
-  `require_post_fork_hook = true` in `[[warm_pool.class]]`. A VM restored for the
-  class enters the pool only after `/usr/libexec/tarit/post-fork` succeeded in
-  it; one whose hook is missing, fails or hangs is destroyed and never handed
-  out. `TARIT_REQUIRE_POST_FORK_HOOK` does the same for every restore on a node,
-  including snapshots, forks and wakes, and those keep following it. In a fleet, a
-  create of such a class is forwarded only to nodes that set that variable. taritd does
-  not start if the class also has `restore = false`. Without the setting nothing
-  changes. taritd 0.2.3 and older ignore it, so upgrade before relying on it.
-- With `handover = true` as well, the hook can leave a short text, for example a
-  password it made for this copy, in `/run/tarit/handover`. taritd removes the
-  file before the VM enters the pool and returns the text once, as `handover` in
-  the answer to the create that gets the VM. It is not stored, logged or shown
-  anywhere else. The field can be missing, for example after a cold boot, so
-  callers must be ready to set up their own secret. It needs `vmm` of the same
-  release and does not work in a fleet, where taritd refuses to start with it.
-- The metric `taritd_warm_pool_restore_failures_total` counts, by class, the
-  restores for the warm pool that failed.
-
-### Changed
-
-- The released `taritd` (static musl binary) uses jemalloc for its Rust code
-  instead of musl's allocator, which has one lock for the whole process. With 100
-  creates at once from a full warm pool on 32 CPUs, the median create took 60 to
-  68 ms instead of 92 to 96 ms. taritd uses more memory after such a burst: about
-  135 to 155 MB in that test, 71 MB before it. `_RJEM_MALLOC_CONF` changes the
-  allocator's settings (`orch/docs/CONFIGURATION.md`). Builds for glibc do not
-  change.
-- A create with settings (labels, egress, secrets and so on) that is served from
-  the warm pool writes two commits fewer to the node's database. taritd recorded
-  the create under an id that only a cold boot uses, and then removed that record
-  again. The record under the VM's own id stays, so a VM whose create was
-  interrupted is still removed at the next start.
-
-### Fixed
-
-- With PostgreSQL, a node killed while it forked a VM into several children could
-  fail every later start with `clean up interrupted VM setup before serving
-  requests ... is still referenced`. It now starts, keeps the fork's snapshot
-  while a failed child still holds it, and removes it at a later start.
-- A pooled VM whose failed create could not be cleared from the create journal
-  is torn down. A later create could be given it, and the next start of `taritd`
-  then stopped that VM. Without PostgreSQL, a request for a new VM under that id
-  is refused with 409 until then.
-- Many simultaneous creates that found their warm pool empty could use up all of
-  taritd's blocking threads and wait for each other forever. It took about 512
-  such creates at once, on a node with room for as many VMs.
-- A VM that failed to start or restore for the warm pool left a small file in
-  `runtime-deaths` below the socket directory. A class whose restores kept
-  failing added thousands a day. Existing files are not removed.
-
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2
@@ -102,6 +49,24 @@ versions may contain breaking changes.
   create still gets exactly the egress it asks for, and none if it asks for none:
   taritd replaces the class's list before it hands the VM over. IPv4 addresses
   and CIDRs only. Without the setting nothing changes.
+- A warm-pool class can require the guest's post-fork hook:
+  `require_post_fork_hook = true` in `[[warm_pool.class]]`. A VM restored for the
+  class enters the pool only after `/usr/libexec/tarit/post-fork` succeeded in
+  it; one whose hook is missing, fails or hangs is destroyed and never handed
+  out. `TARIT_REQUIRE_POST_FORK_HOOK` does the same for every restore on a node,
+  including snapshots, forks and wakes, and those keep following it. In a fleet, a
+  create of such a class is forwarded only to nodes that set that variable. taritd does
+  not start if the class also has `restore = false`. Without the setting nothing
+  changes. taritd 0.2.2 and older ignore it, so upgrade before relying on it.
+- With `handover = true` as well, the hook can leave a short text, for example a
+  password it made for this copy, in `/run/tarit/handover`. taritd removes the
+  file before the VM enters the pool and returns the text once, as `handover` in
+  the answer to the create that gets the VM. It is not stored, logged or shown
+  anywhere else. The field can be missing, for example after a cold boot, so
+  callers must be ready to set up their own secret. It needs `vmm` of the same
+  release and does not work in a fleet, where taritd refuses to start with it.
+- The metric `taritd_warm_pool_restore_failures_total` counts, by class, the
+  restores for the warm pool that failed.
 
 ### Fixed
 
@@ -245,6 +210,20 @@ versions may contain breaking changes.
   not be recorded, for example on a full disk, left that VM behind: once the
   record could be written, it ran without its labels and settings and counted
   against the quota until taritd was restarted. It is now removed.
+- With PostgreSQL, a node killed while it forked a VM into several children could
+  fail every later start with `clean up interrupted VM setup before serving
+  requests ... is still referenced`. It now starts, keeps the fork's snapshot
+  while a failed child still holds it, and removes it at a later start.
+- A pooled VM whose failed create could not be cleared from the create journal
+  is torn down. A later create could be given it, and the next start of `taritd`
+  then stopped that VM. Without PostgreSQL, a request for a new VM under that id
+  is refused with 409 until then.
+- Many simultaneous creates that found their warm pool empty could use up all of
+  taritd's blocking threads and wait for each other forever. It took about 512
+  such creates at once, on a node with room for as many VMs.
+- A VM that failed to start or restore for the warm pool left a small file in
+  `runtime-deaths` below the socket directory. A class whose restores kept
+  failing added thousands a day. Existing files are not removed.
 
 ### Changed
 
@@ -275,6 +254,18 @@ versions may contain breaking changes.
   during startup leaves verified TAPs up under their saved policy, as a stopped
   taritd does. Nodes with a per-VM bandwidth limit keep the old behaviour.
   (#289)
+- The released `taritd` (static musl binary) uses jemalloc for its Rust code
+  instead of musl's allocator, which has one lock for the whole process. With 100
+  creates at once from a full warm pool on 32 CPUs, the median create took 60 to
+  68 ms instead of 92 to 96 ms. taritd uses more memory after such a burst: about
+  135 to 155 MB in that test, 71 MB before it. `_RJEM_MALLOC_CONF` changes the
+  allocator's settings (`orch/docs/CONFIGURATION.md`). Builds for glibc do not
+  change.
+- A create with settings (labels, egress, secrets and so on) that is served from
+  the warm pool writes two commits fewer to the node's database. taritd recorded
+  the create under an id that only a cold boot uses, and then removed that record
+  again. The record under the VM's own id stays, so a VM whose create was
+  interrupted is still removed at the next start.
 
 ### CI
 

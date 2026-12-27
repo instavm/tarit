@@ -197,7 +197,7 @@ require_post_fork_hook = true
 - The hook does not run in a VM that boots cold. When no VM can be restored, a create still falls back to a cold boot, so the image must set up at boot what the hook sets up in a copy.
 - Each failure is logged and counted in `taritd_warm_pool_restore_failures_total`, by class. The metric counts every failed restore of the class, not only failed hooks; the log has the reason. taritd tries again after 1 second, then waits twice as long each time, up to a minute.
 - It needs `restore = true`, the default. With `restore = false`, taritd does not start. It also needs a VMM and a guest agent that know the required-hook mode; with older ones no VM enters the pool.
-- `GET /v1/warm-pool` shows the setting. Classes taritd learned do not have it. taritd 0.2.3 and older ignore the setting without a message.
+- `GET /v1/warm-pool` shows the setting. Classes taritd learned do not have it. taritd 0.2.2 and older ignore the setting without a message.
 
 ### Handover from the hook to the create
 
