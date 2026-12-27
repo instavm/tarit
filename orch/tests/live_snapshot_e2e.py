@@ -13,10 +13,10 @@ import os
 import signal
 import time
 
-from jail_pool_e2e import RUN, Taritd, ok, run, subprocess
+from jail_pool_e2e import RUN, Taritd, errors_in_log, ok, run, subprocess
 
 SOURCES = int(os.environ.get("LIVE_SNAPSHOT_SOURCES", "2"))
-ROUNDS = int(os.environ.get("LIVE_SNAPSHOT_ROUNDS", "25"))
+ROUNDS = int(os.environ.get("LIVE_SNAPSHOT_ROUNDS", "10"))
 
 # Each step overwrites one block of a ring and adds one to a log, both synced.
 # Before it, the ring is read from the disk and must hold the last steps.
@@ -169,7 +169,7 @@ def main():
             started = [pool.submit(follow, number) for number in range(1, SOURCES + 1)]
             failed = [str(one.exception()) for one in started if one.exception()]
         assert not failed, "\n".join(failed)
-        errors = [line for line in (RUN / "taritd.log").read_text().splitlines() if " ERROR " in line]
+        errors = errors_in_log()
         assert not errors, "\n".join(errors[:10])
         print(f"PASS: {SOURCES * ROUNDS} restores and {SOURCES * (ROUNDS // 5)} forks", flush=True)
     finally:

@@ -117,6 +117,12 @@ class Taritd:
             self.process.wait(timeout=60)
 
 
+def errors_in_log():
+    # The guests' consoles are in it too. Two that write at once can split a character.
+    log = (RUN / "taritd.log").read_text(errors="replace")
+    return [line for line in log.splitlines() if " ERROR " in line]
+
+
 def depth():
     return sum(int(c["depth"]) for c in ok("GET", "/v1/warm-pool")["classes"])
 
@@ -279,7 +285,7 @@ def main():
         left = [path.name for path in JAILS.glob("tarit-*")]
         assert not left, f"jails left after shutdown: {left}"
         assert digest() == base, "the base image changed"
-        errors = [line for line in (RUN / "taritd.log").read_text().splitlines() if " ERROR " in line]
+        errors = errors_in_log()
         assert not errors, "\n".join(errors[:10])
     finally:
         taritd.stop(signal.SIGTERM)
