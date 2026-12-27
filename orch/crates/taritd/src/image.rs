@@ -1526,6 +1526,7 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: None,
             size_bytes: None,
+            allocated_bytes: None,
             created_at: now,
         };
         let rootless_snapshot = SnapshotRecord {

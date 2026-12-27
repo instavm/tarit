@@ -37,6 +37,11 @@ versions may contain breaking changes.
   also runs a class's prewarm command in every pooled VM, not only in the golden
   VM they are restored from. The first command in a sandbox is then faster; each
   pooled VM keeps the memory the command touched. Off by default. (#293)
+- The snapshot lists (`GET /v1/snapshots`, `GET /v1/vms/{id}/snapshots`) and
+  both SDKs report `allocated_bytes`: the space a snapshot's files take on disk.
+  `size_bytes` stays the length of those files, which for a sparse disk can be
+  many times more. The space is measured once, when the snapshot is complete.
+  The field is absent for snapshots taken before the upgrade. (#308)
 
 ### Fixed
 

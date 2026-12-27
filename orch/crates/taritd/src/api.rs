@@ -5937,6 +5937,9 @@ pub(crate) struct PublicSnapshot {
     parent_snapshot_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    /// Space the files take on disk. `size_bytes` is their length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allocated_bytes: Option<u64>,
 }
 
 impl From<ops::SnapshotNode> for PublicSnapshot {
@@ -5950,6 +5953,7 @@ impl From<ops::SnapshotNode> for PublicSnapshot {
             vcpus: node.snapshot.vcpus,
             parent_snapshot_id: node.parent_snapshot_id,
             name: node.name,
+            allocated_bytes: node.snapshot.allocated_bytes,
         }
     }
 }
@@ -6736,6 +6740,7 @@ pub(crate) mod tests {
             cmdline: None,
             content_digest: None,
             size_bytes: Some(3),
+            allocated_bytes: None,
             created_at: Timestamp::now(),
         };
         state

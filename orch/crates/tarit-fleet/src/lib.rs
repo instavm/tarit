@@ -7030,6 +7030,7 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: Some("sha256:test".into()),
             size_bytes: Some(4096),
+            allocated_bytes: None,
             created_at: Timestamp::now(),
         };
         fleet.upsert_snapshot(&snapshot).await?;
@@ -7160,6 +7161,7 @@ mod tests {
             cmdline: None,
             content_digest: None,
             size_bytes: Some(4096),
+            allocated_bytes: None,
             created_at: Timestamp::now(),
         };
         let kept = [
@@ -7440,6 +7442,7 @@ mod tests {
                 cmdline: None,
                 content_digest: Some(artifact.content_digest.clone()),
                 size_bytes: Some(artifact.size_bytes),
+                allocated_bytes: None,
                 created_at: artifact.created_at,
             };
             // Match production's locator-before-artifact publication order.

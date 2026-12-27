@@ -179,6 +179,8 @@ export interface Checkpoint {
   sourceVmId?: string;
   createdAt?: string;
   sizeBytes?: number;
+  /** Space its files take on disk; `sizeBytes` is their length. Absent when not known. */
+  allocatedBytes?: number;
   /** The sandbox currently descends from this checkpoint. */
   isHead: boolean;
 }
@@ -612,6 +614,7 @@ function checkpointOf(body: Json, head?: string): Checkpoint {
   const sourceVmId = text(body.source_vm_id);
   const createdAt = text(body.created_at);
   const sizeBytes = integer(body.size_bytes);
+  const allocatedBytes = integer(body.allocated_bytes);
   return {
     id,
     ...(name === undefined ? {} : { name }),
@@ -619,6 +622,7 @@ function checkpointOf(body: Json, head?: string): Checkpoint {
     ...(sourceVmId === undefined ? {} : { sourceVmId }),
     ...(createdAt === undefined ? {} : { createdAt }),
     ...(sizeBytes === null ? {} : { sizeBytes }),
+    ...(allocatedBytes === null ? {} : { allocatedBytes }),
     isHead: id === head,
   };
 }

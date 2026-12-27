@@ -697,14 +697,16 @@ Response `200`:
       "memory_mib": 256,
       "vcpus": 1,
       "parent_snapshot_id": "uuid",
-      "name": "attempt-2"
+      "name": "attempt-2",
+      "allocated_bytes": 91226112
     }
   ]
 }
 ```
 
 `head_snapshot_id` is omitted for a VM that has no snapshot and was not
-restored from one.
+restored from one. The fields of a snapshot are described under
+[`GET /v1/snapshots`](#get-v1snapshots).
 
 A fleet peer forwards this request to the owner. A concurrent ownership change can return `409`.
 
@@ -841,13 +843,27 @@ Response `200`:
     "memory_mib": 256,
     "vcpus": 1,
     "parent_snapshot_id": "uuid",
-    "name": "deps-installed"
+    "name": "deps-installed",
+    "allocated_bytes": 14680064
   }
 ]
 ```
 
 `parent_snapshot_id` and `name` are omitted when there is none; see
 [Snapshots as checkpoints](#snapshots-as-checkpoints).
+
+`size_bytes` is the length of the snapshot's files, `allocated_bytes` the space
+they take on disk. The two differ because the files can be sparse: a disk keeps
+each block at its own position, so one small write near the end of a large disk
+makes a long file that takes little space.
+
+- `allocated_bytes` is measured once, when the snapshot is complete, for the
+  files on the node that lists it.
+- On a file system where files share blocks (reflink on XFS or btrfs), a shared
+  block counts in full for each file. The sum over several snapshots can
+  therefore be more than the disk space they use together.
+- It is omitted for snapshots taken before this field existed, and when the file
+  system does not report it. Omitted means not known, not zero.
 
 In cluster mode the list covers every node that holds one of the caller's
 snapshots. A node that cannot answer (down, unhealthy, stale, deregistered,
