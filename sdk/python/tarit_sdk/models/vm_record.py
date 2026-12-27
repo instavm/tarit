@@ -34,7 +34,8 @@ class VmRecord:
             updated_at (datetime.datetime):
             startup_path (VmRecordStartupPath | Unset): Definitive lifecycle branch used to start this VM. Absent only on
                 legacy records.
-            labels (VmRecordLabels | Unset): The VM's labels. Absent when it has none.
+            labels (VmRecordLabels | Unset): The VM's labels as stored, in the answers to a create, a list and a read of one
+                VM. Absent when it has none and in every other answer.
             handover (str | Unset): Secret text the VM's post-fork hook left for this create. Only in the answer to `POST
                 /v1/vms`, once, and only for a VM from a warm-pool class with `handover = true`; absent everywhere else.
     """

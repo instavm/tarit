@@ -75,6 +75,10 @@ versions may contain breaking changes.
   default. 0.2.0 to 0.2.2 refuse the field with `422`; 0.1 releases ignore it.
   The SDKs take it as `warm_only` and `warmOnly`, and send it only when it is
   set.
+- A create's answer (`POST /v1/vms`) now includes the VM's `labels`, as
+  `GET /v1/vms/{id}` does, so a caller that lets taritd choose the VM can match
+  the answer to its request. They are read back from where they are stored, not
+  repeated from the request. Without labels the answer is unchanged.
 - `TaritApiError.code` in the Python SDK: the server's machine-readable reason,
   such as `busy` or `no_warm_vm`, or `None`.
 

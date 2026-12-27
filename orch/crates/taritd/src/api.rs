@@ -89,6 +89,7 @@ use uuid::Uuid;
 
 use crate::cluster::Owner;
 use crate::config::{ApiIdentity, ApiRole, AsyncExecutionLimits, Config};
+use crate::labels::LabelledVm;
 use crate::openapi;
 use crate::peer::PeerClient;
 use crate::scheduler::Scheduler;
@@ -3204,10 +3205,13 @@ struct CreatedVm {
     handover: Option<crate::handover::Handover>,
 }
 
-impl From<VmRecord> for CreatedVm {
-    fn from(record: VmRecord) -> Self {
+impl From<LabelledVm> for CreatedVm {
+    fn from(vm: LabelledVm) -> Self {
         Self {
-            vm: record.into(),
+            vm: PublicVmRecord {
+                labels: vm.labels,
+                ..vm.record.into()
+            },
             handover: None,
         }
     }
@@ -3590,12 +3594,12 @@ async fn create_vm_after_quota(
             let peer = Arc::clone(&state.peer);
             let forwarded = req.clone();
             let identity = identity.clone();
-            let record = tokio::task::spawn_blocking(move || {
+            let vm = tokio::task::spawn_blocking(move || {
                 peer.create_remote(&target, &forwarded, &identity)
             })
             .await
             .map_err(|error| OrchError::Internal(format!("volume placement join: {error}")))??;
-            return Ok((StatusCode::CREATED, Json(record.into())));
+            return Ok((StatusCode::CREATED, Json(vm.into())));
         }
     }
     // Cluster admission: place locally (warm/cold) if this node has room; else
@@ -3608,9 +3612,12 @@ async fn create_vm_after_quota(
     loop {
         let (last_overloaded, host_capacity) =
             match ops::create_local_with_handover(state, &req).await {
-                Ok((record, handover)) => {
-                    let vm = record.into();
-                    return Ok((StatusCode::CREATED, Json(CreatedVm { vm, handover })));
+                Ok((vm, handover)) => {
+                    let vm = CreatedVm {
+                        handover,
+                        ..vm.into()
+                    };
+                    return Ok((StatusCode::CREATED, Json(vm)));
                 }
                 // Asked of this node's pool alone: no peer, no waiting for
                 // room. The error stays what it is: a VM may have existed.
@@ -3634,8 +3641,8 @@ async fn create_vm_after_quota(
         // secrets of the same names, or use its own exit of that name. Such
         // a create waits for room here instead.
         if state.fleet.is_some() && !pinned_by_secrets && !pinned_by_exit {
-            if let Some(record) = place_on_peer(state, &req, identity).await? {
-                return Ok((StatusCode::CREATED, Json(record.into())));
+            if let Some(vm) = place_on_peer(state, &req, identity).await? {
+                return Ok((StatusCode::CREATED, Json(vm.into())));
             }
         }
 
@@ -3754,7 +3761,7 @@ async fn place_on_peer(
     state: &AppState,
     req: &CreateVmRequest,
     identity: &ApiIdentity,
-) -> Result<Option<VmRecord>, ApiError> {
+) -> Result<Option<LabelledVm>, ApiError> {
     let candidates = cluster::place_candidates(state, req.vcpus, req.memory_mib).await;
     // A peer serves the create from its own warm classes, which may hand out a
     // clone restored without the hook that this node or its class requires.
@@ -3787,9 +3794,9 @@ async fn place_on_peer(
             .await
             .map_err(|e| OrchError::Internal(format!("join: {e}")))?;
         match res {
-            Ok(record) => {
-                tracing::info!(peer = %rpc_for_log, id = %record.id, "create: placed on peer");
-                return Ok(Some(record));
+            Ok(vm) => {
+                tracing::info!(peer = %rpc_for_log, id = %vm.record.id, "create: placed on peer");
+                return Ok(Some(vm));
             }
             // Peer filled up or the VM vanished between the capacity read and the
             // call — just try the next candidate. A peer 409 is a real conflict

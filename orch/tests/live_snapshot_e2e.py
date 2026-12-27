@@ -115,7 +115,10 @@ def check(vm, least, what):
 
 
 def follow(number):
-    vm = ok("POST", "/v1/vms", {"vcpus": 1, "memory_mib": 256})["id"]
+    labels = {"source": str(number)}
+    created = ok("POST", "/v1/vms", {"vcpus": 1, "memory_mib": 256, "labels": labels})
+    assert created.get("labels") == labels, f"source {number}: the create answered {created}"
+    vm = created["id"]
     start_writer(vm)
     times = []
     for turn in range(1, ROUNDS + 1):

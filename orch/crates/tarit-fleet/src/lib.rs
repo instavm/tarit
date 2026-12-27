@@ -823,14 +823,15 @@ impl PostgresFleet {
         .transpose()
     }
 
-    /// Replace a VM's labels for the whole fleet. An empty map is kept as a
-    /// row, so it overrides an older copy on some node.
+    /// Replace a VM's labels for the whole fleet, and return the ones it has
+    /// now, as read back. An empty map is kept as a row, so it overrides an
+    /// older copy on some node.
     pub async fn set_vm_labels(
         &self,
         owner_key: &str,
         vm_id: Uuid,
         labels: &std::collections::BTreeMap<String, String>,
-    ) -> Result<(), FleetError> {
+    ) -> Result<std::collections::BTreeMap<String, String>, FleetError> {
         self.write_vm_labels(owner_key, vm_id, labels, true).await
     }
 
@@ -842,7 +843,9 @@ impl PostgresFleet {
         vm_id: Uuid,
         labels: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), FleetError> {
-        self.write_vm_labels(owner_key, vm_id, labels, false).await
+        self.write_vm_labels(owner_key, vm_id, labels, false)
+            .await?;
+        Ok(())
     }
 
     async fn write_vm_labels(
@@ -851,7 +854,7 @@ impl PostgresFleet {
         vm_id: Uuid,
         labels: &std::collections::BTreeMap<String, String>,
         replace: bool,
-    ) -> Result<(), FleetError> {
+    ) -> Result<std::collections::BTreeMap<String, String>, FleetError> {
         let client = self.pool.get().await?;
         let json = serde_json::to_string(labels)
             .map_err(|error| FleetError::Config(format!("encode VM labels: {error}")))?;
@@ -867,7 +870,7 @@ impl PostgresFleet {
             .await?;
         let row = client
             .query_one(
-                "SELECT owner_key FROM fleet_vm_labels WHERE vm_id = $1",
+                "SELECT owner_key, labels_json FROM fleet_vm_labels WHERE vm_id = $1",
                 &[&vm_id],
             )
             .await?;
@@ -876,7 +879,8 @@ impl PostgresFleet {
                 "VM labels belong to another tenant".into(),
             ));
         }
-        Ok(())
+        serde_json::from_str(&row.get::<_, String>(1))
+            .map_err(|error| FleetError::Config(format!("decode VM labels: {error}")))
     }
 
     /// A VM's labels as the fleet has them, or `None` when the fleet has no
@@ -5576,7 +5580,8 @@ mod tests {
         let vm = Uuid::new_v4();
         let labels = std::collections::BTreeMap::from([("user".to_owned(), "u-1".to_owned())]);
         assert_eq!(fleet.get_vm_labels(&owner, vm).await?, None);
-        fleet.set_vm_labels(&owner, vm, &labels).await?;
+        let stored = fleet.set_vm_labels(&owner, vm, &labels).await?;
+        assert_eq!(stored, labels);
         assert_eq!(fleet.get_vm_labels(&owner, vm).await?, Some(labels.clone()));
         assert_eq!(fleet.get_vm_labels("someone-else", vm).await?, None);
         assert!(fleet

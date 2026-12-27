@@ -11,7 +11,10 @@ T = TypeVar("T", bound="VmRecordLabels")
 
 @_attrs_define
 class VmRecordLabels:
-    """The VM's labels. Absent when it has none."""
+    """The VM's labels as stored, in the answers to a create, a list and a read of one VM. Absent when it has none and in
+    every other answer.
+
+    """
 
     additional_properties: dict[str, str] = _attrs_field(init=False, factory=dict)
 

@@ -1809,7 +1809,7 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             updated_at: string;
-            /** @description The VM's labels. Absent when it has none. */
+            /** @description The VM's labels as stored, in the answers to a create, a list and a read of one VM. Absent when it has none and in every other answer. */
             labels?: {
                 [key: string]: string;
             };

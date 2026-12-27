@@ -84,6 +84,7 @@ struct ReplayLimits {
 #[derive(Clone)]
 pub(crate) struct VerifiedPeerSource(String);
 use crate::config::{ApiIdentity, ApiRole};
+use crate::labels::Labels;
 use crate::ops;
 
 #[derive(serde::Serialize)]
@@ -92,6 +93,9 @@ struct InternalVmRecord {
     record: VmRecord,
     owner_key: Option<String>,
     api_key_id: Option<String>,
+    /// Only in the answer to a create; see [`crate::labels::LabelledVm`].
+    #[serde(skip_serializing_if = "Labels::is_empty")]
+    labels: Labels,
 }
 
 impl From<VmRecord> for InternalVmRecord {
@@ -102,6 +106,7 @@ impl From<VmRecord> for InternalVmRecord {
             record,
             owner_key,
             api_key_id,
+            labels: Labels::new(),
         }
     }
 }
@@ -1057,8 +1062,14 @@ async fn internal_create(
         req.owner_key = Some(identity.tenant.clone());
         req.api_key_id = Some(identity.api_key_id.clone());
     }
-    let rec = ops::create_local(&state, &req).await?;
-    Ok((StatusCode::CREATED, Json(rec.into())))
+    let (vm, _) = ops::create_local_with_handover(&state, &req).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(InternalVmRecord {
+            labels: vm.labels,
+            ..vm.record.into()
+        }),
+    ))
 }
 
 async fn internal_delete_volume(
@@ -2111,6 +2122,11 @@ mod tests {
         assert_eq!(value["owner_key"], serde_json::json!("tenant-a"));
         assert_eq!(value["api_key_id"], serde_json::json!("key-1"));
 
+        // A node that does not know the labels in the answer to a create reads
+        // the rest as before.
+        assert!(value.get("labels").is_none());
+        let mut value = value;
+        value["labels"] = serde_json::json!({"team": "a"});
         let decoded: VmRecord = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.owner_key.as_deref(), Some("tenant-a"));
         assert_eq!(decoded.api_key_id.as_deref(), Some("key-1"));

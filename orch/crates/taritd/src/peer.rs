@@ -40,6 +40,7 @@ use uuid::Uuid;
 use crate::{
     cluster::PeerTarget,
     config::{ApiIdentity, PeerTlsConfig},
+    labels::LabelledVm,
     peer_tls,
 };
 
@@ -1029,7 +1030,7 @@ impl PeerClient {
         target: &PeerTarget,
         req: &CreateVmRequest,
         identity: &ApiIdentity,
-    ) -> Result<VmRecord, OrchError> {
+    ) -> Result<LabelledVm, OrchError> {
         // An older peer accepts the legacy request but only the ingress used
         // to apply its egress policy after creation. A distinct signed route
         // makes durable policy an explicit requirement before any VM exists.
