@@ -15,9 +15,9 @@ versions may contain breaking changes.
 ### Upgrading from 0.2.2
 
 - Replace `taritd`, `vmm` and `vmm-agent` on each node and restart `taritd`. A
-  rolling upgrade works. The agent protocol, the snapshot format and the
-  database schema are unchanged, and running VMs keep their networks, except on
-  nodes with a per-VM bandwidth limit.
+  rolling upgrade works. The agent protocol and the snapshot format are
+  unchanged; the database gets one new column, which 0.2.2 ignores. Running VMs
+  keep their networks, except on nodes with a per-VM bandwidth limit.
 - Images hold their own copy of the agent: import an image again to give it the
   new one, which the read-only root fix below needs.
 - Install the new `taritd.service` too, and run `systemctl daemon-reload` before
