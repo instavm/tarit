@@ -812,6 +812,7 @@ impl From<OrchError> for GatewayError {
             | OrchError::BadRequest(_)
             | OrchError::Unprocessable(_)
             | OrchError::Conflict(_)
+            | OrchError::SnapshotReferenced(_)
             | OrchError::ShareCollision(_)
             | OrchError::ShareTargetChanged => Self::NotFound,
             OrchError::Forbidden(_)

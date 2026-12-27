@@ -1500,6 +1500,10 @@ pub enum OrchError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// The snapshot cannot be deleted while a VM holds a reference on it.
+    #[error("conflict: {0}")]
+    SnapshotReferenced(String),
+
     #[error("conflict: {0}")]
     ShareCollision(String),
 
@@ -1543,7 +1547,10 @@ impl OrchError {
             Self::NotFound(_) => 404,
             Self::BadRequest(_) => 400,
             Self::Unprocessable(_) => 422,
-            Self::Conflict(_) | Self::ShareCollision(_) | Self::ShareTargetChanged => 409,
+            Self::Conflict(_)
+            | Self::SnapshotReferenced(_)
+            | Self::ShareCollision(_)
+            | Self::ShareTargetChanged => 409,
             Self::Overloaded { .. } | Self::HostCapacity { .. } => 429,
             Self::Unauthorized => 401,
             Self::Forbidden(_) => 403,
@@ -1593,6 +1600,7 @@ mod tests {
         assert_eq!(capacity.retry_after_secs(), Some(1));
         assert_eq!(capacity.to_string(), "overloaded: any wording");
         for error in [
+            OrchError::SnapshotReferenced("referenced".into()),
             OrchError::ShareCollision("collision".into()),
             OrchError::ShareTargetChanged,
         ] {

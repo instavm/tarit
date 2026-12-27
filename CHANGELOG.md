@@ -24,6 +24,16 @@ versions may contain breaking changes.
   the create under an id that only a cold boot uses, and then removed that record
   again. The record under the VM's own id stays, so a VM whose create was
   interrupted is still removed at the next start.
+### Fixed
+
+- With PostgreSQL, a node killed while it forked a VM into several children could
+  fail every later start with `clean up interrupted VM setup before serving
+  requests ... is still referenced`. It now starts, keeps the fork's snapshot
+  while a failed child still holds it, and removes it at a later start.
+- A pooled VM whose failed create could not be cleared from the create journal
+  is torn down. A later create could be given it, and the next start of `taritd`
+  then stopped that VM. Without PostgreSQL, a request for a new VM under that id
+  is refused with 409 until then.
 
 ## [0.2.3] - 2026-12-26
 

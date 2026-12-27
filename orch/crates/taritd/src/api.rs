@@ -217,6 +217,8 @@ pub(crate) enum LifecycleFault {
     CacheCommit,
     /// The next execution record write fails as in a fleet store outage.
     ExecutionRecord,
+    /// The next removal of a create's journal entry fails.
+    JournalClear,
     /// The next sync of the store's commits to disk fails.
     CommitSync,
     /// The next policy stored with a new VM's record fails.
@@ -656,6 +658,7 @@ impl ShareApiError {
                 Self::NotFound
             }
             error @ (OrchError::Conflict(_)
+            | OrchError::SnapshotReferenced(_)
             | OrchError::ShareCollision(_)
             | OrchError::ShareTargetChanged) => {
                 tracing::debug!(%error, "share request conflicted");
