@@ -1529,8 +1529,9 @@ pub enum OrchError {
         retry_after_secs: u64,
     },
 
-    /// Why the warm pool cannot serve a create with `warm_only`. Not one of
-    /// the capacity errors: those make a create wait, or go to a peer.
+    /// Why the warm pool cannot serve a create with `warm_only`. Return it
+    /// only where nothing of that create was recorded or started yet: it
+    /// tells the caller that no VM of theirs exists or existed.
     #[error("no warm VM: {0}")]
     NoWarmVm(String),
 

@@ -44,6 +44,7 @@ from .high_level import (
     PtyConnection,
     TaritApiError,
     TaritClient,
+    _error_code,
     _error_message,
 )
 from .models.create_volume_request import CreateVolumeRequest
@@ -332,7 +333,8 @@ def _snapshot_id(checkpoint: Checkpoint | UUID | str) -> str:
 
 
 def _fail(operation: str, response: httpx.Response) -> TaritApiError:
-    return TaritApiError(operation, response.status_code, _error_message(response.content))
+    content = response.content
+    return TaritApiError(operation, response.status_code, _error_message(content), code=_error_code(content))
 
 
 def _object(operation: str, response: httpx.Response, *expected: int) -> dict[str, Any]:
@@ -1053,7 +1055,7 @@ class Sandbox:
         every command and shell in it. ``labels`` let :meth:`find` find it again.
         ``record`` records its commands, shells and file operations; see :meth:`recordings`.
         ``warm_only`` takes a VM waiting in the node's warm pool or raises :class:`TaritApiError`
-        with status 429 at once, having created nothing.
+        with ``code`` ``"no_warm_vm"`` at once, having created nothing.
         """
         opened, owned = cls._open(client, base_url, api_key)
         try:

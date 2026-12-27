@@ -464,10 +464,12 @@ components:
           type: boolean
           default: false
           description: Record the VM's commands, shells and file operations, as with `PUT /v1/vms/{id}/recording`.
+        # No default here: generators send a field that has one in every request, and
+        # releases that do not know this field refuse such a request.
         warm_only:
           type: boolean
-          default: false
           description: |
+            Off when absent.
             Take a VM that waits in the warm pool of the node that receives this request, or refuse at
             once with `429` and code `no_warm_vm`, creating nothing. The request is not forwarded to
             another node. A request with `id`, `volumes` or `egress_exit` is always refused, as a warm VM

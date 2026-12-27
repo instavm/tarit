@@ -361,10 +361,17 @@ a cold start. The refusal is `429` with `Retry-After` and its own code:
   For a class already learned it counts as use. The pool refills as it always
   does.
 - A refusal is not remembered. The same request may succeed later.
-- A request that is wrong on every try, such as one with an unknown image, gets
-  the same error as without the field. A tenant at its quota gets `403`, unless
-  the pool could never serve the request. A node that is shutting down answers
-  `429`, possibly without the code; nothing was created then either.
+- `no_warm_vm` is only given when no VM was recorded or started. Any other
+  failure keeps the error it has without the field, which can be another `429`.
+- Without a pool, and for a request with `id`, `volumes` or `egress_exit`, the
+  refusal comes before the image and the memory size are checked. Otherwise a
+  request with an unknown image or a wrong size gets the same error as without
+  the field.
+- With a fitting VM waiting, a tenant at its quota gets `403`. Requests that
+  race for the last waiting VM each hold a place in the quota for a moment, as
+  any create does, so another create near the quota can get `403`.
+- A refusal shows whether the node keeps the shape at all. With learned classes
+  that depends on what all tenants of the node create.
 - In a fleet, `warm_only` asks the node that receives the request and no other.
   It is never forwarded to a peer. To try the others, send it to each.
 - Releases without this field: 0.2.0 and later refuse the request with `422`

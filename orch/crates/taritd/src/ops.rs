@@ -2213,6 +2213,41 @@ pub(crate) fn never_from_warm_pool(
     }
 }
 
+/// Refuse a create with `warm_only` that the pool has no VM for, before it
+/// holds anything. Only a look: a VM seen here can be another's by the time
+/// this create claims one.
+pub(crate) async fn look_for_warm_vm(
+    state: &AppState,
+    req: &CreateVmRequest,
+) -> Result<(), OrchError> {
+    if let Some(reason) = never_from_warm_pool(state, req) {
+        return Err(OrchError::NoWarmVm(reason.into()));
+    }
+    if state.supervisor.is_cordoned() {
+        return Err(OrchError::NoWarmVm("this node is cordoned".into()));
+    }
+    check_memory(req)?;
+    let spec = warm_pool_spawn_config(state, req)
+        .await?
+        .unwrap_or_else(|| VmSpawnConfig::from_defaults(&state.config, req));
+    // Keeps a learned class. A new one is not learned: that would boot VMs.
+    state.supervisor.note_learned_demand(&spec);
+    if state.supervisor.warm_count(&spec) == 0 {
+        return Err(no_warm_vm(state, &spec));
+    }
+    Ok(())
+}
+
+fn check_memory(req: &CreateVmRequest) -> Result<(), OrchError> {
+    tarit_proto::MemoryConfig {
+        size_mib: req.memory_mib,
+        boot_size_mib: req.boot_memory_mib,
+    }
+    .size_bytes()
+    .map(|_| ())
+    .map_err(|e| OrchError::BadRequest(e.to_string()))
+}
+
 /// Why a create that the pool could serve finds no VM for `spec` in it.
 fn no_warm_vm(state: &AppState, spec: &VmSpawnConfig) -> OrchError {
     let classes = &state.config.warm_pool.classes;
@@ -2411,19 +2446,11 @@ async fn create_local_owned(
     task: &OwnedTaskControl,
 ) -> Result<(VmRecord, bool, Option<Handover>), OrchError> {
     let now = Timestamp::now();
-    tarit_proto::MemoryConfig {
-        size_mib: req.memory_mib,
-        boot_size_mib: req.boot_memory_mib,
-    }
-    .size_bytes()
-    .map_err(|e| OrchError::BadRequest(e.to_string()))?;
+    check_memory(req)?;
     let unverified_cfg = VmSpawnConfig::from_defaults(&state.config, req);
 
     if let Some(warm_cfg) = warm_pool_spawn_config(state, req).await? {
-        if req.warm_only {
-            // Keeps a learned class, but never starts one: that boots VMs.
-            state.supervisor.note_learned_demand(&warm_cfg);
-        } else {
+        if !req.warm_only {
             learn_warm_class(state, &warm_cfg);
         }
         let egress = egress_at_handover(req)?;
@@ -2599,10 +2626,7 @@ async fn create_local_owned(
     }
 
     if req.warm_only {
-        return Err(match never_from_warm_pool(state, req) {
-            Some(reason) => OrchError::NoWarmVm(reason.into()),
-            None => no_warm_vm(state, &unverified_cfg),
-        });
+        return Err(no_warm_vm(state, &unverified_cfg));
     }
 
     let mut initial_record = creating_record(
@@ -14552,6 +14576,12 @@ mod tests {
                     let admission = Duration::from_millis(state.config.admission_timeout_ms);
                     assert!(asked.elapsed() < admission, "{reason}: waited");
                 }
+                // As refused if the last VM went between the look and the claim.
+                if !reason.contains("leave out") && !["volumes", "cordoned"].contains(&reason) {
+                    let request = serde_json::from_value(body).unwrap();
+                    let refused = create_local(&state, &request).await.unwrap_err();
+                    assert_eq!(refused.code(), Some("no_warm_vm"), "{reason}: {refused}");
+                }
                 assert_eq!(state.supervisor.warm_count(&other_spec), 1, "{reason}");
                 assert_eq!(state.supervisor.warm_spawn_attempts_for_test(), attempts);
                 if attempts == 0 {
@@ -14621,6 +14651,56 @@ mod tests {
             assert_only_created(&state, WAITING + 1, 0, "repeated").await;
         });
         state.supervisor.stop_all().unwrap();
+    }
+
+    /// `no_warm_vm` says that no VM was there. A create whose VM was handed
+    /// over and then taken back by a shutdown gets another error.
+    #[test]
+    fn a_warm_only_create_that_loses_its_vm_is_not_told_that_there_was_none() {
+        let runtime = Log::default().runtime();
+        let state = warm_only_node(&runtime, |_| {});
+        runtime.block_on(async {
+            let class = class_with_egress(&[]);
+            let id = state.supervisor.refill_for_test(class).await.unwrap();
+            let publication = pause_lifecycle(&state, LifecyclePause::Fleet);
+            let asked = state.clone();
+            let create = tokio::spawn(async move {
+                post_create(&asked, serde_json::json!({"warm_only": true})).await
+            });
+            publication.entered.notified().await;
+            state.supervisor.begin_shutdown();
+            let stopped = state.clone();
+            let stop = tokio::spawn(async move { stop_local(&stopped, id).await });
+            while !state.supervisor.owned_task_is_cancelled_for_test(id) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            publication.release.notify_one();
+            let (status, _, answer) = create.await.unwrap();
+            assert_eq!((status, answer.get("code")), (429, None), "{answer}");
+            stop.await.unwrap().unwrap();
+            assert!(!state.supervisor.is_running(id));
+            // It was a VM of the caller's, and is recorded as one.
+            let vm = state.store.lock().unwrap().get_vm(id).unwrap();
+            assert_eq!(vm.status, VmStatus::Stopped);
+        });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    #[test]
+    fn a_refused_warm_only_create_keeps_a_learned_class_in_use() {
+        let runtime = test_runtime();
+        let state = warm_only_node(&runtime, |_| {});
+        let class = crate::config::WarmClass::learned(2, 256, None, 1, None);
+        let spec = VmSpawnConfig::from_warm_class(&state.config, &class);
+        assert!(state.supervisor.learn_warm_class(spec, class, 4));
+        std::thread::sleep(Duration::from_millis(1100));
+        let body = serde_json::json!({"warm_only": true, "vcpus": 2});
+        let (status, _, answer) = runtime.block_on(post_create(&state, body));
+        assert_eq!((status, &answer["code"]), (429, &"no_warm_vm".into()));
+        let kept = state
+            .supervisor
+            .learned_warm_classes(Duration::from_secs(1));
+        assert_eq!(kept.len(), 1, "the class was retired");
     }
 
     /// Labels, environment, egress and recording are set on a pool VM as it

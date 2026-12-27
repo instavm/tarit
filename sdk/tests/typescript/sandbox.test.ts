@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { CommandFailed, EventsTruncated, Sandbox, Secrets, Volumes, followEvents, TaritApiError, type ExecEvent } from "../../typescript/src/index.js";
+import type { components } from "../../typescript/src/generated/schema.js";
 
 const vmId = "11111111-1111-4111-8111-111111111111";
 const childA = "22222222-2222-4222-8222-222222222222";
@@ -695,7 +696,12 @@ test("labels find sandboxes and delete can keep a checkpoint", async () => {
   assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ labels: { user: "u-1" } }]);
 });
 
+// Servers that do not know `warm_only` refuse a request that has it, so the generated type must
+// not ask for it. This fails to compile if it does.
+const plainCreate: components["schemas"]["CreateVmRequest"] = { memory_mib: 256, vcpus: 1, record: false };
+
 test("a refused warm-only create rejects at once", async () => {
+  assert.ok(!("warm_only" in plainCreate));
   const fake = server({
     "POST /v1/vms": () => json(429, { error: "no warm VM: this node keeps no warm pool", code: "no_warm_vm" }),
   });

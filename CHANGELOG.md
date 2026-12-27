@@ -18,7 +18,10 @@ versions may contain breaking changes.
   for a cold start. The refusal names its reason, and the same request may
   succeed later. In a fleet it asks only the node that receives it. Off by
   default. Releases since 0.2.0 without the field refuse it with `422`; 0.1
-  releases ignore it. The SDKs take it as `warm_only` and `warmOnly`.
+  releases ignore it. The SDKs take it as `warm_only` and `warmOnly`, and send it
+  only when it is set.
+- `TaritApiError.code` in the Python SDK: the server's machine-readable reason,
+  such as `busy` or `no_warm_vm`, or `None`.
 
 ## [0.2.3] - 2026-12-26
 

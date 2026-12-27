@@ -1895,13 +1895,13 @@ export interface components {
              */
             record: boolean;
             /**
-             * @description Take a VM that waits in the warm pool of the node that receives this request, or refuse at
+             * @description Off when absent.
+             *     Take a VM that waits in the warm pool of the node that receives this request, or refuse at
              *     once with `429` and code `no_warm_vm`, creating nothing. The request is not forwarded to
              *     another node. A request with `id`, `volumes` or `egress_exit` is always refused, as a warm VM
              *     cannot be given them.
-             * @default false
              */
-            warm_only: boolean;
+            warm_only?: boolean;
         };
         VmEgressExit: {
             /** @description A name from `GET /v1/egress-exits`, or `null` for the node's default address. */
