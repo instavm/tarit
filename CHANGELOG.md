@@ -27,6 +27,10 @@ versions may contain breaking changes.
   restore one each before they boot cold. Every such create waited for the same
   failure first, up to 30 seconds with a hook that hangs. Creates now boot cold
   at once until a clone restores again, which the refill keeps trying.
+- A create with labels or other settings that failed because its running VM could
+  not be recorded, for example on a full disk, left that VM behind: once the
+  record could be written, it ran without its labels and settings and counted
+  against the quota until taritd was restarted. It is now removed.
 
 ## [0.2.3] - 2026-12-26
 

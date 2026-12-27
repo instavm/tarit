@@ -2469,11 +2469,20 @@ async fn create_local_owned(
                     return Err(error);
                 }
                 WarmClaimOutcome::RetainedPublicationFailure(error) => {
-                    if task.is_cancelled() {
+                    // The retry of the publication knows nothing of what this
+                    // create asked for (labels, environment, volumes). Its
+                    // caller is told that it failed, so the VM goes.
+                    if durable_setup || task.is_cancelled() {
                         let lifecycle_id = *lifecycle_id.lock().map_err(|_| {
                             OrchError::Internal("warm lifecycle id lock poisoned".into())
                         })?;
-                        return finish_cancelled_lifecycle(state, lifecycle_id, task, error).await;
+                        let failed =
+                            finish_cancelled_lifecycle(state, lifecycle_id, task, error).await;
+                        if durable_setup && !crate::egress_exits::is_live_here(state, lifecycle_id)
+                        {
+                            log_clear_pending_setup(state, lifecycle_id);
+                        }
+                        return failed;
                     }
                     return Err(error);
                 }
@@ -2624,7 +2633,8 @@ async fn create_local_owned(
                 rollback_shutdown_rejected_lifecycle(state, id, Some(task), error).await?;
                 unreachable!("shutdown lifecycle rollback always returns an error")
             }
-            if task.is_cancelled() {
+            // As for a warm VM: no VM without what its create asked for.
+            if durable_setup || task.is_cancelled() {
                 return finish_cancelled_lifecycle(state, id, task, error).await;
             }
             return Err(error);
@@ -11152,6 +11162,67 @@ mod tests {
         });
         drop(runtime);
         drop(state);
+    }
+
+    /// A create whose VM could not be published answers with an error. The
+    /// publication is retried, but only the create knew its labels and other
+    /// settings: a VM that was to have some is removed instead.
+    #[test]
+    fn a_vm_whose_create_failed_is_not_published_without_its_settings() {
+        // What the create asks for, and how many writes the store refuses: the
+        // publication, and then also the record of the VM's end.
+        for (body, refused) in [
+            (serde_json::json!({}), 1),
+            (serde_json::json!({"labels": {"team": "blue"}}), 1),
+            (serde_json::json!({"labels": {"team": "blue"}}), 2),
+            (serde_json::json!({"idle_timeout_secs": 120}), 1),
+        ] {
+            let plain = body == serde_json::json!({});
+            let (state, writes) = test_state_with_config(|config| config.warm_pool.enabled = true);
+            drop(writes);
+            let mut request: CreateVmRequest = serde_json::from_value(body).unwrap();
+            request.owner_key = Some("test".into());
+            let id = Uuid::new_v4();
+            state
+                .supervisor
+                .seed_warm_for_test(id, VmSpawnConfig::from_defaults(&state.config, &request))
+                .unwrap();
+            let pause = pause_lifecycle(&state, LifecyclePause::SQLite);
+            test_runtime().block_on(async {
+                let mut create = Box::pin(create_local(&state, &request));
+                tokio::select! {
+                    _ = pause.entered.notified() => {}
+                    result = &mut create => panic!("create ended before publication: {result:?}"),
+                }
+                for _ in 0..refused {
+                    inject_lifecycle_fault(&state, LifecycleFault::SQLite);
+                }
+                pause.release.notify_one();
+                assert!(matches!(create.await, Err(OrchError::Internal(_))));
+                assert_eq!(state.supervisor.is_running(id), plain);
+                assert!(retry_pending_lifecycle(&state, false).await.is_empty());
+
+                let (status, count) = if plain {
+                    (VmStatus::Running, 1)
+                } else {
+                    (VmStatus::Stopped, 0)
+                };
+                assert_eq!(vm_get(&state, id).unwrap().status, status);
+                assert_eq!(
+                    state.store.lock().unwrap().get_vm(id).unwrap().status,
+                    status
+                );
+                assert_eq!(state.supervisor.is_running(id), plain);
+                assert_eq!(state.scheduler.local_capacity(1, 1).sandbox_count, count);
+                if refused == 1 {
+                    let journal = state.store.lock().unwrap().list_create_operations();
+                    assert!(journal.unwrap().is_empty());
+                }
+                if plain {
+                    stop_local(&state, id).await.unwrap();
+                }
+            });
+        }
     }
 
     #[test]
