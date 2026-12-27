@@ -13605,6 +13605,25 @@ mod tests {
             };
             let refused = tarit_store::VmQuotaReservationOutcome::IdConflict;
             assert_eq!(reserve().unwrap(), refused);
+            let now = Timestamp::now();
+            let fork = tarit_types::ForkOperationRecord {
+                child_vm_id: stale,
+                source_vm_id: served,
+                owner_key: "test".into(),
+                source_host_id: state.config.host_id.clone(),
+                target_host_id: state.config.host_id.clone(),
+                target_boot_session_id: None,
+                status: tarit_types::ForkOperationStatus::Preparing,
+                child_created_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let forked = state
+                .store
+                .lock()
+                .unwrap()
+                .claim_fork_operation(&fork, usize::MAX, now);
+            assert!(matches!(forked, Err(tarit_store::StoreError::Conflict(_))));
 
             // The next start removes the entry and no VM.
             remove_interrupted_setups(&state).await.unwrap();

@@ -3104,7 +3104,8 @@ impl Store {
             ForkOperationClaimOutcome::Resumed
         } else {
             let vm_exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM vms WHERE id = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM vms WHERE id = ?1
+                               UNION ALL SELECT 1 FROM create_operations WHERE vm_id = ?1)",
                 params![operation.child_vm_id.to_string()],
                 |row| row.get(0),
             )?;
