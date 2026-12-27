@@ -129,6 +129,7 @@ jobs:
           ./vmm --help > /dev/null
           ./taritd --version
           ./taritd --help > /dev/null
+          bash ../scripts/check-taritd-allocator.sh ./taritd
 
       - name: Attest release artifacts
         uses: actions/attest@a1948c3f048ba23858d222213b7c278aabede763 # v4

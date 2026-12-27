@@ -1,0 +1,53 @@
+name: Static taritd
+
+# The other pull request checks do not build taritd for musl, the target it is
+# released for. This one does, but only for changes to its dependencies, the
+# release build or the allocator check.
+on:
+  pull_request:
+    paths:
+      - "orch/Cargo.lock"
+      - "orch/**/Cargo.toml"
+      - "proto/Cargo.toml"
+      - ".github/workflows/release.yml"
+      - "scripts/check-taritd-allocator.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: taritd-musl-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  taritd-musl:
+    name: build taritd (musl) / allocator check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      # The toolchain, zig and cargo-zigbuild are those of release.yml.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install zig
+        uses: mlugg/setup-zig@53fc45b17fe98b52f92ee5ea08ff48a85a3e7eb7 # v1
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2
+        with:
+          tool: cargo-zigbuild@0.23.0
+
+      - name: Build taritd
+        working-directory: orch
+        run: cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p taritd
+
+      - name: Check its allocator
+        run: bash scripts/check-taritd-allocator.sh orch/target/x86_64-unknown-linux-musl/release/taritd

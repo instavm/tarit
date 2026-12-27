@@ -30,6 +30,21 @@ Boolean environment variables accept `1`, `true`, `yes`, or `on` for true and `0
 | `TARIT_IMAGES_DIR` | path | `~/.taritd/images` | Directory for registered rootfs images. `~/` is expanded. |
 | `TARIT_CONFIG` | path | `~/.taritd/config.toml` | Optional TOML config file. Missing file is allowed. The default path expands `~/`; a path supplied in `TARIT_CONFIG` is used as given. |
 
+### Memory allocator
+
+The released `taritd` (static musl binary) uses jemalloc for its Rust code, with
+`narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0`: few arenas, and freed memory
+goes back to the system after about a second. There is no background thread, so
+memory is only given back while taritd allocates or frees, and an idle taritd can
+keep some of it. SQLite and the other C libraries keep musl's allocator, and a
+`taritd` built for glibc keeps glibc's.
+
+To change a setting, set `_RJEM_MALLOC_CONF` in taritd's environment, for example
+`_RJEM_MALLOC_CONF=narenas:8`. It takes jemalloc's
+[options](https://jemalloc.net/jemalloc.3.html#tuning) and overrides only those it
+names. An option that is not valid is reported on stderr and ignored. To see the
+settings in effect, run `_RJEM_MALLOC_CONF=stats_print:true taritd --version`.
+
 ### Service keys
 
 A `service` key lets one trusted backend, such as a platform that keeps its own

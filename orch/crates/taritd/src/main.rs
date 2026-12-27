@@ -62,6 +62,23 @@ use uuid::Uuid;
 
 use tarit_fleet::PostgresFleet;
 
+/// musl's own allocator takes one lock for the whole process, and a burst of
+/// creates then spends most of its CPU time waiting for it. Only Rust
+/// allocations move: C libraries such as SQLite keep musl's allocator.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// taritd runs blocking work on many short-lived threads. Few arenas and a
+/// short decay give what they freed back to the system. jemalloc reads this
+/// symbol as a `const char *`; `_RJEM_MALLOC_CONF` in the environment overrides
+/// it. `scripts/check-taritd-allocator.sh` checks the values in a built binary.
+#[cfg(target_env = "musl")]
+#[export_name = "_rjem_malloc_conf"]
+static MALLOC_CONF: Option<&libc::c_char> =
+    // SAFETY: the literal is static, not null and ends in NUL.
+    Some(unsafe { &*c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0".as_ptr() });
+
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a shutdown that leaves VMMs running spends finishing VM
 /// publications its workers left half-done.
