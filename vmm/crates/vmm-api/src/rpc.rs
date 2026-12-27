@@ -308,8 +308,8 @@ pub fn dispatch(req: ApiRequest, controller: &VmmController) -> ApiResponse {
             target_memory_mib,
             repair,
         ) {
-            Ok(()) => match repair {
-                Some(policy) => ApiResponse::CloneRepaired { policy },
+            Ok(clone_id) => match repair {
+                Some(policy) => ApiResponse::CloneRepaired { policy, clone_id },
                 None => ApiResponse::Restored,
             },
             Err(e) => error_response(e),

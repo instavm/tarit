@@ -25,7 +25,9 @@ versions may contain breaking changes.
   password it made for this copy, in `/run/tarit/handover`. taritd removes the
   file before the VM enters the pool and returns the text once, as `handover` in
   the answer to the create that gets the VM. It is not stored, logged or shown
-  anywhere else. In a fleet the field is left out.
+  anywhere else. The field can be missing, for example after a cold boot, so
+  callers must be ready to set up their own secret. It needs `vmm` of the same
+  release and does not work in a fleet, where taritd refuses to start with it.
 - The metric `taritd_warm_pool_restore_failures_total` counts, by class, the
   restores for the warm pool that failed.
 

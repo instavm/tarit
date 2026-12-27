@@ -742,6 +742,14 @@ struct WarmClassFile {
     handover: bool,
 }
 
+/// Another node may answer a create, and nodes do not send each other the text.
+fn refuse_handover_in_fleet(warm_pool: &WarmPoolConfig, fleet: bool) -> Result<()> {
+    if fleet && warm_pool.classes.iter().any(|class| class.handover) {
+        bail!("handover = true of a warm-pool class is not supported in a fleet: remove it or TARIT_DATABASE_URL");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct WarmClassSpec {
     vcpus: u8,
@@ -1374,6 +1382,7 @@ impl Config {
         if !enable_net && warm_pool.classes.iter().any(|c| !c.egress.is_empty()) {
             bail!("egress of a warm-pool class requires TARIT_ENABLE_NET=1");
         }
+        refuse_handover_in_fleet(&warm_pool, database_url.is_some())?;
 
         let admission_timeout_ms = env_positive_u64("TARIT_ADMISSION_TIMEOUT_MS", 60_000)?;
         let reap_on_shutdown = env_bool_checked(
@@ -3647,7 +3656,19 @@ mod tests {
             std::env::remove_var("TARIT_WARM_POOL_RESTORE");
             config.map(|config| config.classes[0].require_post_fork_hook)
         };
-        assert!(class_with("require_post_fork_hook = true\nhandover = true", None).unwrap());
+        let file: FileConfig = toml::from_str(
+            "[warm_pool]\nenabled = true\n[[warm_pool.class]]\nvcpus = 1\nmemory_mib = 256\n\
+             target = 8\nrequire_post_fork_hook = true\nhandover = true\n\
+             [[warm_pool.class]]\nvcpus = 2\nmemory_mib = 256\ntarget = 8\n",
+        )
+        .unwrap();
+        let mut config = load_warm_pool(Some(&file)).unwrap();
+        assert!(config.classes[0].handover && !config.classes[1].handover);
+        assert!(refuse_handover_in_fleet(&config, false).is_ok());
+        let error = refuse_handover_in_fleet(&config, true).unwrap_err();
+        assert!(error.to_string().contains("not supported in a fleet"));
+        config.classes[0].handover = false;
+        assert!(refuse_handover_in_fleet(&config, true).is_ok());
         let error = class_with("handover = true", None).unwrap_err().to_string();
         assert!(
             error.contains("handover without require_post_fork_hook"),

@@ -186,7 +186,7 @@ require_post_fork_hook = true
 
 ### Handover from the hook to the create
 
-With `handover = true`, only together with `require_post_fork_hook = true`, the hook of a pooled VM can give a short text to whoever gets the VM, for example a password it made for this copy. taritd returns it as `handover` in the answer to the `POST /v1/vms` that gets the VM, and nowhere else.
+With `handover = true`, only together with `require_post_fork_hook = true`, the hook of a pooled VM can give a short text to whoever gets the VM, for example a password it made for this copy. taritd returns it once, as `handover` in the answer to the `POST /v1/vms` that gets the VM, and nowhere else.
 
 The hook writes `/run/tarit/handover`: the clone id from `TARIT_CLONE_ID`, a newline, then the text.
 
@@ -201,10 +201,17 @@ printf '%s\n%s\n' "$TARIT_CLONE_ID" "$password" > /run/tarit/handover
 
 - The file must be a regular file, owned by root, with no access for others, and have at most 4096 bytes of UTF-8 text, clone id included. One newline at the end is dropped. taritd removes it before the VM enters the pool.
 - A VM whose file is missing, empty, too large, readable by others or from another copy is destroyed, as if its hook had failed.
-- The text is returned once. taritd keeps it only in memory while the VM waits, and does not store or log it. If the answer to the create is lost, so is the text: delete the VM and create another one.
-- A VM that did not come out of such a class has no `handover`. That includes one that booted cold because none could be restored, so callers must expect the field to be absent.
-- taritd takes the file only from VMs it restores for the pool. The hook also runs in later snapshots, forks and wakes, where the file stays in the guest.
-- In a fleet (`TARIT_DATABASE_URL`) the field is left out, because another node may answer the create. The file is still required and removed.
+- The clone id must be the one the VMM made for this restore, so a text that was already in the snapshot is never handed over. This needs `vmm` of the same release; with an older one, no VM of the class enters the pool.
+- taritd keeps the text only in memory while the VM waits. It does not store or log it. Error texts and logs name the step that failed, never what the guest answered.
+- **A successful create can come without `handover`.** Callers must check for the field and otherwise set up their own secret in the VM. It is missing when:
+  - the VM booted cold: the pool was empty and no VM could be restored, for example because its handover failed;
+  - the VM did not come out of such a class;
+  - the create failed while its VM was being recorded. taritd may then keep the VM and finish recording it, and lists show it, but its text is gone;
+  - the answer was lost on its way. The text is returned once and cannot be asked for again.
+- The hook also runs in later snapshots, forks and wakes. taritd does not take the file there; it stays in the guest.
+- A guest that does not answer delays the refill of the other classes by up to 10 seconds per attempt.
+- The high-level `Sandbox` classes of the SDKs do not offer the text. The generated clients have it as a field of the created VM. Their raw answer contains it too: do not log it. In Python, printing a detailed response prints the body.
+- It does not work in a fleet: with `TARIT_DATABASE_URL`, taritd does not start if a class sets `handover = true`.
 
 ## VMM jail
 

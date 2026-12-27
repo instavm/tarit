@@ -7488,6 +7488,7 @@ impl VmmSupervisor {
     /// `require_hook` admits the VM only after the guest's post-fork hook
     /// succeeded, even where the node does not require one.
     #[allow(clippy::too_many_arguments)]
+    /// Returns the clone id the VMM gave this restore along with the VM.
     fn spawn_and_restore(
         &self,
         ticket: BootTicket,
@@ -7497,7 +7498,7 @@ impl VmmSupervisor {
         shape: ResourceShape,
         integrity: Option<VerifiedSnapshotIntegrity>,
         require_hook: bool,
-    ) -> Result<BootedVm, OrchError> {
+    ) -> Result<(BootedVm, Option<String>), OrchError> {
         let id = ticket.id;
         debug_assert_eq!(ticket.shape, shape);
         debug_assert_eq!(vm_config.resource_shape(), shape);
@@ -7678,7 +7679,7 @@ impl VmmSupervisor {
         let client = VmmClient::new(&vm.socket_path).with_request_timeout(LIFECYCLE_OP_TIMEOUT);
         let restore_path = runtime.guest_snapshot.as_deref().unwrap_or(snapshot_path);
         let volume_override = runtime_volume_configs(&runtime.data_volumes);
-        if let Err(e) = client.restore_with_repair_policy(
+        let restored = client.restore_with_repair_policy(
             restore_path,
             overlay.clone(),
             Some(net_override),
@@ -7691,14 +7692,18 @@ impl VmmSupervisor {
             } else {
                 tarit_proto::CloneRepairPolicy::Identity
             }),
-        ) {
-            return Err(self.cleanup_boot_failure(
-                id,
-                &ticket.control,
-                &vm,
-                OrchError::Vmm(format!("restore vm: {e}")),
-            ));
-        }
+        );
+        let clone_id = match restored {
+            Ok(clone_id) => clone_id,
+            Err(e) => {
+                return Err(self.cleanup_boot_failure(
+                    id,
+                    &ticket.control,
+                    &vm,
+                    OrchError::Vmm(format!("restore vm: {e}")),
+                ));
+            }
+        };
         timer.mark("restore_rpc");
         if !boot_can_publish(&ticket.control, self.is_shutting_down()) {
             return Err(self.cleanup_boot_failure(id, &ticket.control, &vm, self.shutdown_error()));
@@ -7736,7 +7741,7 @@ impl VmmSupervisor {
                 ));
             }
         }
-        Ok(booted)
+        Ok((booted, clone_id))
     }
 
     pub(crate) fn restore_vm(
@@ -7761,6 +7766,7 @@ impl VmmSupervisor {
             Some(integrity),
             false,
         )
+        .map(|(booted, _)| booted)
     }
 
     /// Boot one warm-pool VM of `class` and park it in the warm queue. The boot
@@ -8221,7 +8227,7 @@ impl VmmSupervisor {
         let takes_handover = class.handover;
         let booted = tokio::task::spawn_blocking(move || {
             let (snapshot_path, overlay) = bundle.into_restore_parts();
-            let booted = worker.spawn_and_restore(
+            let (booted, clone_id) = worker.spawn_and_restore(
                 ticket,
                 &snapshot_path,
                 overlay,
@@ -8235,12 +8241,11 @@ impl VmmSupervisor {
             }
             // Part of the restore: without it the copy is as good as one
             // whose hook failed.
-            let taken = tokio::runtime::Handle::current()
-                .block_on(crate::handover::take(&booted.vm.socket_path));
+            let taken = tokio::runtime::Handle::current().block_on(crate::handover::take(
+                &booted.vm.socket_path,
+                clone_id.as_deref(),
+            ));
             match taken {
-                // Another node of a fleet may answer the create, and the text
-                // is not sent between nodes.
-                Ok(_) if worker.config.database_url.is_some() => Ok((booted, None)),
                 Ok(handover) => Ok((booted, Some(handover))),
                 Err(error) => {
                     Err(worker.cleanup_boot_failure(booted.id, &booted.control, &booted.vm, error))
@@ -12409,12 +12414,24 @@ pub(crate) mod fake_vmm {
     use tarit_proto::CloneRepairPolicy;
     use tarit_vmm_client::{ApiRequest, ApiResponse};
 
-    /// The mode with file type, the owner and the contents, by path.
-    pub(crate) type GuestFiles = HashMap<String, (u32, u32, Vec<u8>)>;
+    /// What the agent of one restored guest answers.
+    #[derive(Default)]
+    pub(crate) struct FakeGuest {
+        /// What the VMM reports, as only a VMM that knows the field does.
+        pub(crate) clone_id: Option<String>,
+        /// The mode with file type, the owner and the contents, by path.
+        pub(crate) files: HashMap<String, (u32, u32, Vec<u8>)>,
+        /// The answer to this operation is an error with this text, or none.
+        pub(crate) fault: Option<(tarit_proto::agent::SessionOp, Option<String>)>,
+        /// Sessions left without an answer.
+        pub(crate) silent: Vec<std::os::unix::net::UnixStream>,
+        /// Its control socket, which is named after the VM.
+        pub(crate) socket: PathBuf,
+    }
 
     pub(crate) struct FakeVmms {
-        /// The files of each guest, in the order of the restores.
-        pub(crate) guests: Arc<Mutex<Vec<GuestFiles>>>,
+        /// Each guest, in the order of the restores.
+        pub(crate) guests: Arc<Mutex<Vec<FakeGuest>>>,
         dir: PathBuf,
         stop: Arc<AtomicBool>,
         server: Option<std::thread::JoinHandle<()>>,
@@ -12431,7 +12448,10 @@ pub(crate) mod fake_vmm {
                 msg: "guest clone repair failed with status 1 at stage userspace".into(),
                 code: None,
             },
-            Some(policy) => ApiResponse::CloneRepaired { policy },
+            Some(policy) => ApiResponse::CloneRepaired {
+                policy,
+                clone_id: None,
+            },
             None => ApiResponse::Restored,
         }
     }
@@ -12520,7 +12540,7 @@ pub(crate) mod fake_vmm {
         restore: &dyn Fn(Option<CloneRepairPolicy>) -> ApiResponse,
         restores: &Mutex<Vec<Option<CloneRepairPolicy>>>,
         guest: &mut Option<usize>,
-        guests: &Mutex<Vec<GuestFiles>>,
+        guests: &Mutex<Vec<FakeGuest>>,
     ) -> std::io::Result<()> {
         let mut length = [0_u8; 4];
         stream.read_exact(&mut length)?;
@@ -12529,9 +12549,17 @@ pub(crate) mod fake_vmm {
         let response = match serde_json::from_slice(&body)? {
             ApiRequest::Restore { repair, .. } => {
                 let mut restores = restores.lock().unwrap();
+                let mut answer = restore(repair);
+                if let Some(guest) = guests.lock().unwrap().get_mut(restores.len()) {
+                    let address = stream.local_addr()?;
+                    guest.socket = address.as_pathname().unwrap().into();
+                    if let ApiResponse::CloneRepaired { clone_id, .. } = &mut answer {
+                        clone_id.clone_from(&guest.clone_id);
+                    }
+                }
                 *guest = Some(restores.len());
                 restores.push(repair);
-                restore(repair)
+                answer
             }
             ApiRequest::AttachAgent => {
                 let mut guests = guests.lock().unwrap();
@@ -12550,43 +12578,55 @@ pub(crate) mod fake_vmm {
         stream.write_all(&response)
     }
 
-    /// One session with the agent of a guest that has `files`.
+    /// One file operation with the agent of `guest`.
     fn file_session(
         mut stream: std::os::unix::net::UnixStream,
-        files: &mut GuestFiles,
+        guest: &mut FakeGuest,
     ) -> std::io::Result<()> {
         use tarit_proto::agent::{
-            read_session_frame, write_session_frame, SessionError, SessionOp, FRAME_ERROR,
-            FRAME_OK, FRAME_OUT,
+            decode_u64, read_session_frame, write_session_frame, SessionError, SessionOp,
+            FIELD_LENGTH, FIELD_PATH, FRAME_ERROR, FRAME_OK, FRAME_OUT,
         };
-        // An operation, then its fields: a tag, a length and the value. The
-        // path is the first.
         let (_, open) = read_session_frame(&mut stream)?;
-        let length = u32::from_be_bytes(open[2..6].try_into().unwrap()) as usize;
-        let path = std::str::from_utf8(&open[6..6 + length]).unwrap();
-        let Some((mode, uid, contents)) = files.get(path).cloned() else {
+        // An operation, then its fields: a tag, a length and the value.
+        let (op, mut rest) = open.split_first().unwrap();
+        let mut fields = HashMap::new();
+        while let [tag, a, b, c, d, more @ ..] = rest {
+            let (value, after) = more.split_at(u32::from_be_bytes([*a, *b, *c, *d]) as usize);
+            fields.insert(*tag, value);
+            rest = after;
+        }
+        let path = std::str::from_utf8(fields[&FIELD_PATH]).unwrap();
+        match &guest.fault {
+            Some((failing, Some(text))) if *failing as u8 == *op => {
+                let error = SessionError::encode(5, text);
+                return write_session_frame(&mut stream, FRAME_ERROR, &error);
+            }
+            Some((failing, None)) if *failing as u8 == *op => {
+                guest.silent.push(stream);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Some((mode, uid, contents)) = guest.files.get(path).cloned() else {
             let error = SessionError::encode(2, "No such file or directory");
             return write_session_frame(&mut stream, FRAME_ERROR, &error);
         };
-        let out = match open[0] {
-            op if op == SessionOp::Stat as u8 => {
-                let kind = if mode & 0o170_000 == 0o100_000 {
-                    b'f'
-                } else {
-                    b'l'
-                };
-                let mut record = vec![kind];
-                record.extend(mode.to_be_bytes());
-                record.extend(uid.to_be_bytes());
-                record.extend([0; 4 + 8 + 8 + 2]);
-                record
-            }
-            op if op == SessionOp::ReadFile as u8 => contents,
-            op => {
-                assert_eq!(op, SessionOp::Remove as u8);
-                files.remove(path);
-                Vec::new()
-            }
+        let out = if *op == SessionOp::Stat as u8 {
+            let regular = mode & 0o170_000 == 0o100_000;
+            let mut record = vec![if regular { b'f' } else { b'l' }];
+            record.extend(mode.to_be_bytes());
+            record.extend(uid.to_be_bytes());
+            record.extend([0; 4 + 8 + 8 + 2]);
+            record
+        } else if *op == SessionOp::ReadFile as u8 {
+            let limit = decode_u64(fields[&FIELD_LENGTH]).unwrap();
+            assert_eq!(limit, 4097, "one byte more than allowed");
+            contents.into_iter().take(limit as usize).collect()
+        } else {
+            assert_eq!(*op, SessionOp::Remove as u8);
+            guest.files.remove(path);
+            Vec::new()
         };
         write_session_frame(&mut stream, FRAME_OUT, &out)?;
         write_session_frame(&mut stream, FRAME_OK, &0_u64.to_be_bytes())
@@ -15387,15 +15427,17 @@ mod tests {
             let mut cfg = spawn_config(false, Some(supervisor.config.rootfs.clone()));
             cfg.memory_mib = u64::MAX;
             let result = if restore {
-                supervisor.spawn_and_restore(
-                    ticket,
-                    "unused-snapshot",
-                    RestoreOverlay::None,
-                    &cfg,
-                    shape,
-                    None,
-                    false,
-                )
+                supervisor
+                    .spawn_and_restore(
+                        ticket,
+                        "unused-snapshot",
+                        RestoreOverlay::None,
+                        &cfg,
+                        shape,
+                        None,
+                        false,
+                    )
+                    .map(|(booted, _)| booted)
             } else {
                 supervisor.boot_vm(ticket, &cfg)
             };

@@ -11081,10 +11081,53 @@ mod tests {
         }
     }
 
+    /// Everything logged here and on the threads of its runtime.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        fn dispatch(&self) -> tracing::Dispatch {
+            let log = self.clone();
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_ansi(false)
+                    .with_writer(move || log.clone())
+                    .finish(),
+            )
+        }
+
+        fn runtime(&self) -> tokio::runtime::Runtime {
+            let subscriber = self.dispatch();
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .on_thread_start(move || {
+                    std::mem::forget(tracing::dispatcher::set_default(&subscriber));
+                })
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
     /// A node with one warm class that takes a handover, over stand-in VMMs
-    /// whose guests have `guests` as their files, one per restore.
+    /// whose guests are `guests`, one per restore.
     fn handover_state(
-        guests: Vec<crate::supervisor::fake_vmm::GuestFiles>,
+        guests: Vec<FakeGuest>,
         configure: impl FnOnce(&mut Config),
     ) -> (
         AppState,
@@ -11113,19 +11156,17 @@ mod tests {
     }
 
     const HANDOVER: &str = "/run/tarit/handover";
+    use crate::supervisor::fake_vmm::FakeGuest;
 
-    /// What the agent and the hook leave in a guest.
-    fn hook_files(clone: u8, text: &str) -> crate::supervisor::fake_vmm::GuestFiles {
-        let id = format!("{clone:032x}\n");
-        let handover = format!("{id}{text}\n").into_bytes();
-        [
-            (
-                "/run/tarit/clone-id".into(),
-                (0o100_600, 0, id.into_bytes()),
-            ),
-            (HANDOVER.into(), (0o100_600, 0, handover)),
-        ]
-        .into()
+    /// A guest whose repair had this clone id, and what its hook left.
+    fn hooked_guest(clone: u8, text: &str) -> FakeGuest {
+        let id = format!("{clone:032x}");
+        let handover = format!("{id}\n{text}\n").into_bytes();
+        FakeGuest {
+            clone_id: Some(id),
+            files: [(HANDOVER.into(), (0o100_600, 0, handover))].into(),
+            ..Default::default()
+        }
     }
 
     fn refill_once(state: &AppState) -> Result<(), OrchError> {
@@ -11140,19 +11181,8 @@ mod tests {
     /// VM, and in nothing else that taritd stores, sends or writes.
     #[test]
     fn a_handover_is_returned_once_and_appears_nowhere_else() {
-        #[derive(Clone, Default)]
-        struct Log(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Log {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let texts = ["first-secret \"quoted\"\nline two", "second-secret"];
-        let guests = vec![hook_files(1, texts[0]), hook_files(2, texts[1])];
+        let guests = vec![hooked_guest(1, texts[0]), hooked_guest(2, texts[1])];
         let (mut state, mut writes, vmms) = handover_state(guests, |_| {});
         let dir = PathBuf::from(format!("target/handover-{}", Uuid::new_v4().simple()));
         let store = Store::open(dir.join("fleet.db")).unwrap();
@@ -11165,24 +11195,8 @@ mod tests {
         let mut last_id = Uuid::nil();
 
         let log = Log::default();
-        let written = log.clone();
-        let subscriber = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::TRACE)
-                .with_ansi(false)
-                .with_writer(move || written.clone())
-                .finish(),
-        );
-        let on_threads = subscriber.clone();
-        let _logged_here = tracing::dispatcher::set_default(&subscriber);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .on_thread_start(move || {
-                std::mem::forget(tracing::dispatcher::set_default(&on_threads));
-            })
-            .enable_all()
-            .build()
-            .unwrap();
+        let _logged_here = tracing::dispatcher::set_default(&log.dispatch());
+        let runtime = log.runtime();
         runtime.block_on(async {
             let (store, metrics) = (Arc::clone(&state.store), state.metrics.clone());
             tokio::spawn(async move {
@@ -11232,9 +11246,9 @@ mod tests {
         });
         assert_eq!(vmms.restores().len(), 2);
         for guest in vmms.guests.lock().unwrap().iter() {
-            assert!(!guest.contains_key(HANDOVER), "still in the guest");
+            assert!(!guest.files.contains_key(HANDOVER), "still in the guest");
         }
-        elsewhere += &String::from_utf8_lossy(&log.0.lock().unwrap());
+        elsewhere += &log.text();
         assert!(elsewhere.contains("create: warm pool"), "no log");
         let database = elsewhere.len();
         for file in std::fs::read_dir(&dir).unwrap() {
@@ -11252,47 +11266,106 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Whatever the guest answers, the VM is destroyed, and neither the error
+    /// nor the log has a word of the guest.
     #[test]
     fn a_vm_without_a_proper_handover_never_reaches_the_pool() {
+        use tarit_proto::agent::SessionOp;
         let file = |mode: u32, uid: u32, contents: &str| {
-            let mut files = hook_files(1, "");
-            files.insert(HANDOVER.into(), (mode, uid, contents.into()));
-            files
+            let mut guest = hooked_guest(1, "");
+            guest
+                .files
+                .insert(HANDOVER.into(), (mode, uid, contents.into()));
+            guest
         };
-        let good = hook_files(1, "leaked")[HANDOVER].2.clone();
-        let good = String::from_utf8(good).unwrap();
-        let mut missing = hook_files(1, "");
-        missing.remove(HANDOVER);
-        let mut unknown = hook_files(1, "leaked");
-        unknown.remove("/run/tarit/clone-id");
-        let mut foreign = hook_files(1, "");
-        foreign.insert(HANDOVER.into(), hook_files(2, "leaked")[HANDOVER].clone());
+        let good = format!("{:032x}\nleaked\n", 1);
         let fits = 4096 - good.len();
-        for (case, files, pooled) in [
-            ("good", file(0o100_600, 0, &good), true),
-            (
-                "just fits",
-                file(0o100_400, 0, &(good.clone() + &"x".repeat(fits))),
-                true,
-            ),
+        let long = |more: usize| good.clone() + &"x".repeat(more);
+        let mut missing = hooked_guest(1, "");
+        missing.files.clear();
+        let mut old_vmm = hooked_guest(1, "leaked");
+        old_vmm.clone_id = None;
+        // Everything in the guest agrees, and all of it is the parent's.
+        let mut parents = hooked_guest(2, "leaked");
+        let id = (0o100_600, 0, format!("{:032x}\n", 2).into_bytes());
+        parents.files.insert("/run/tarit/clone-id".into(), id);
+        parents.clone_id = Some(format!("{:032x}", 1));
+        let fault = |op, answer: Option<&str>| {
+            let mut guest = hooked_guest(1, "leaked");
+            guest.fault = Some((op, answer.map(String::from)));
+            guest
+        };
+        for (case, guest, reason) in [
+            ("good", file(0o100_600, 0, &good), None),
+            ("just fits", file(0o100_400, 0, &long(fits)), None),
             (
                 "too large",
-                file(0o100_600, 0, &(good.clone() + &"x".repeat(fits + 1))),
-                false,
+                file(0o100_600, 0, &long(fits + 1)),
+                Some("is larger than"),
             ),
-            ("missing", missing, false),
-            ("no clone id", unknown, false),
-            ("another VM's", foreign, false),
-            ("no text", hook_files(1, ""), false),
-            ("others may read it", file(0o100_604, 0, &good), false),
-            ("another owner", file(0o100_600, 1000, &good), false),
-            ("a link", file(0o120_700, 0, &good), false),
+            (
+                "far too large",
+                file(0o100_600, 0, &long(100_000)),
+                Some("is larger than"),
+            ),
+            ("missing", missing, Some("is missing or")),
+            ("the VMM reports no id", old_vmm, Some("cannot be checked")),
+            (
+                "the parent's",
+                parents,
+                Some("does not begin with the clone id"),
+            ),
+            ("no text", hooked_guest(1, ""), Some("holds no text")),
+            (
+                "others may read it",
+                file(0o100_604, 0, &good),
+                Some("must be a regular"),
+            ),
+            (
+                "another owner",
+                file(0o100_600, 1000, &good),
+                Some("must be a regular"),
+            ),
+            (
+                "a link",
+                file(0o120_700, 0, &good),
+                Some("must be a regular"),
+            ),
+            (
+                "stat fails",
+                fault(SessionOp::Stat, Some("leaked")),
+                Some("is missing or"),
+            ),
+            (
+                "read fails",
+                fault(SessionOp::ReadFile, Some("leaked")),
+                Some("cannot be read"),
+            ),
+            (
+                "removal fails",
+                fault(SessionOp::Remove, Some("leaked")),
+                Some("cannot be removed"),
+            ),
+            (
+                "no answer",
+                fault(SessionOp::ReadFile, None),
+                Some("not handed over in time"),
+            ),
         ] {
-            let (state, _writes, _vmms) = handover_state(vec![files], |_| {});
+            let log = Log::default();
+            let _logged_here = tracing::dispatcher::set_default(&log.dispatch());
+            let (state, _writes, _vmms) = handover_state(vec![guest], |_| {});
             let spec =
                 VmSpawnConfig::from_warm_class(&state.config, &state.config.warm_pool.classes[0]);
-            let restored = refill_once(&state);
-            assert_eq!(restored.is_ok(), pooled, "{case}: {restored:?}");
+            let restored = log
+                .runtime()
+                .block_on(restore_warm_on_demand(&state, &spec));
+            let pooled = reason.is_none();
+            assert_eq!(
+                matches!(restored, OnDemandRestore::Restored),
+                pooled,
+                "{case}"
+            );
             assert_eq!(
                 state.supervisor.warm_count(&spec),
                 usize::from(pooled),
@@ -11303,43 +11376,79 @@ mod tests {
                 u64::from(!pooled),
                 "{case}"
             );
-            if let Err(error) = restored {
-                let error = format!("{error} {error:?}");
-                assert!(error.contains("post-fork handover"), "{case}: {error}");
-                assert!(!error.contains("leaked"), "{case}: {error}");
+            let log = log.text();
+            assert!(!log.contains("leaked"), "{case}: {log}");
+            if let Some(reason) = reason {
+                let logged = format!("post-fork handover: {HANDOVER} ");
+                assert!(
+                    log.contains(&logged) && log.contains(reason),
+                    "{case}: {log}"
+                );
             }
             state.supervisor.stop_all().unwrap();
         }
     }
 
+    /// Creates that run at the same time, one served from the pool and the
+    /// others by restores of their own.
     #[test]
-    fn a_handover_is_left_out_where_nothing_takes_it() {
-        for fleet in [false, true] {
-            let (state, mut writes, vmms) = handover_state(vec![hook_files(1, "text")], |config| {
-                if fleet {
-                    config.database_url = Some("postgres://unused".into());
-                } else {
-                    config.warm_pool.classes[0].handover = false;
+    fn simultaneous_creates_each_get_the_text_of_their_own_vm() {
+        let guests = (1..=3).map(|n| hooked_guest(n, &format!("text-{n}")));
+        let (state, mut writes, vmms) = handover_state(guests.collect(), |_| {});
+        refill_once(&state).unwrap();
+        let request: CreateVmRequest =
+            serde_json::from_value(serde_json::json!({"vcpus": 1, "memory_mib": 256})).unwrap();
+        let (store, metrics) = (Arc::clone(&state.store), state.metrics.clone());
+        let created = Log::default().runtime().block_on(async {
+            tokio::spawn(async move {
+                while let Some(write) = writes.recv().await {
+                    crate::write_store_batch(&store, &metrics, vec![write]);
                 }
             });
-            refill_once(&state).unwrap();
-            // A fleet's text is removed all the same.
-            let left = vmms.guests.lock().unwrap()[0].contains_key(HANDOVER);
-            assert_eq!(left, !fleet);
-            let request: CreateVmRequest =
-                serde_json::from_value(serde_json::json!({"vcpus": 1, "memory_mib": 256})).unwrap();
-            let (store, metrics) = (Arc::clone(&state.store), state.metrics.clone());
-            let (_, handover) = test_runtime().block_on(async {
-                tokio::spawn(async move {
-                    while let Some(write) = writes.recv().await {
-                        crate::write_store_batch(&store, &metrics, vec![write]);
-                    }
-                });
-                create_local_with_handover(&state, &request).await.unwrap()
-            });
-            assert!(handover.is_none());
-            state.supervisor.stop_all().unwrap();
+            tokio::join!(
+                create_local_with_handover(&state, &request),
+                create_local_with_handover(&state, &request),
+                create_local_with_handover(&state, &request),
+            )
+        });
+        let mut seen = std::collections::HashSet::new();
+        for created in [created.0, created.1, created.2] {
+            let (record, handover) = created.unwrap();
+            let guests = vmms.guests.lock().unwrap();
+            let own = guests
+                .iter()
+                .position(|guest| {
+                    let socket = guest.socket.to_str().unwrap();
+                    socket.contains(&record.id.to_string())
+                })
+                .unwrap();
+            let text = serde_json::to_value(handover.unwrap()).unwrap();
+            assert_eq!(text, format!("text-{}", own + 1));
+            assert!(seen.insert(own));
         }
+        state.supervisor.stop_all().unwrap();
+    }
+
+    #[test]
+    fn a_class_without_the_setting_leaves_the_file_and_the_field_out() {
+        let (state, mut writes, vmms) = handover_state(vec![hooked_guest(1, "text")], |config| {
+            config.warm_pool.classes[0].handover = false;
+        });
+        refill_once(&state).unwrap();
+        assert!(vmms.guests.lock().unwrap()[0].files.contains_key(HANDOVER));
+        let request: CreateVmRequest =
+            serde_json::from_value(serde_json::json!({"vcpus": 1, "memory_mib": 256})).unwrap();
+        let (store, metrics) = (Arc::clone(&state.store), state.metrics.clone());
+        let (_, handover) = test_runtime().block_on(async {
+            tokio::spawn(async move {
+                while let Some(write) = writes.recv().await {
+                    crate::write_store_batch(&store, &metrics, vec![write]);
+                }
+            });
+            create_local_with_handover(&state, &request).await.unwrap()
+        });
+        assert!(handover.is_none());
+        state.supervisor.stop_all().unwrap();
     }
 
     /// Only the acknowledgement that names the required policy counts.
@@ -11350,7 +11459,10 @@ mod tests {
         let answers: [fn() -> ApiResponse; 3] = [
             || ApiResponse::Restored,
             || ApiResponse::Ok,
-            || ApiResponse::CloneRepaired { policy: Identity },
+            || ApiResponse::CloneRepaired {
+                policy: Identity,
+                clone_id: Some("0".repeat(32)),
+            },
         ];
         for answer in answers {
             for on_demand in [false, true] {

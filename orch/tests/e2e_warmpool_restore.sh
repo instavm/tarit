@@ -231,8 +231,8 @@ ANSWER=$(curl -fsS --max-time 60 -H "X-API-Key: $TARIT_API_KEY" -H 'Content-Type
 VM=$(python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])' <<<"$ANSWER")
 GIVEN=$(python3 -c 'import sys,json;print(json.load(sys.stdin).get("handover"))' <<<"$ANSWER")
 "$TARIT" exec "$VM" 'echo "ID=$(cat /run/tarit/clone-id)"; test ! -e /run/tarit/handover && echo REMOVED' >/tmp/warmpool-handover.txt
-grep -qF "ID=${GIVEN#"$SECRET-"}" /tmp/warmpool-handover.txt && [ "$GIVEN" != None ] \
-  || fail "the create did not get the text of its VM"
+CLONE_ID=$(tr -d '\r' </tmp/warmpool-handover.txt | sed -n 's/^ID=\([0-9a-f]\{32\}\)$/\1/p')
+[ -n "$CLONE_ID" ] && [ "$GIVEN" = "$SECRET-$CLONE_ID" ] || fail "the create did not get the text of its VM"
 grep -q REMOVED /tmp/warmpool-handover.txt || fail "the file is still in the guest"
 curl -fsS --max-time 10 -H "X-API-Key: $TARIT_API_KEY" "$TARIT_BASE_URL/v1/vms/$VM" | grep -q handover \
   && fail "the text is returned again"

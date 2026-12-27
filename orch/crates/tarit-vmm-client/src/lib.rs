@@ -923,9 +923,11 @@ impl VmmClient {
             target_memory_mib,
             None,
         )
+        .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
+    /// Returns the clone id of this restore, if the VMM reports it.
     pub fn restore_with_repair_policy(
         &self,
         snapshot_path: &str,
@@ -936,7 +938,7 @@ impl VmmClient {
         memory_integrity: Option<MemoryIntegrity>,
         target_memory_mib: Option<u64>,
         repair: Option<CloneRepairPolicy>,
-    ) -> Result<(), VmmError> {
+    ) -> Result<Option<String>, VmmError> {
         let response = self.request_ok(&ApiRequest::Restore {
             repair,
             target_memory_mib,
@@ -961,10 +963,10 @@ impl VmmClient {
 fn verify_restore_response(
     response: ApiResponse,
     repair: Option<CloneRepairPolicy>,
-) -> Result<(), VmmError> {
+) -> Result<Option<String>, VmmError> {
     match response {
-        ApiResponse::CloneRepaired { policy } if repair == Some(policy) => Ok(()),
-        ApiResponse::Restored | ApiResponse::Ok if repair.is_none() => Ok(()),
+        ApiResponse::CloneRepaired { policy, clone_id } if repair == Some(policy) => Ok(clone_id),
+        ApiResponse::Restored | ApiResponse::Ok if repair.is_none() => Ok(None),
         _ => Err(VmmError::Api(
             "missing matching restore acknowledgement".into(),
         )),
@@ -1095,7 +1097,10 @@ mod tests {
             for reported in [Identity, RequireHook] {
                 assert_eq!(
                     verify_restore_response(
-                        ApiResponse::CloneRepaired { policy: reported },
+                        ApiResponse::CloneRepaired {
+                            policy: reported,
+                            clone_id: None,
+                        },
                         Some(policy)
                     )
                     .is_ok(),

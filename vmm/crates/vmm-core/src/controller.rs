@@ -2854,8 +2854,11 @@ impl VmmController {
             target_memory_mib,
             None,
         )
+        .map(|_| ())
     }
 
+    /// Returns the clone id the restored guest acknowledged, or `None` for a
+    /// guest that stays paused.
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
     #[allow(clippy::too_many_arguments)] // Preserve the existing restore resource-override API.
     pub fn restore_with_repair_policy(
@@ -2868,7 +2871,7 @@ impl VmmController {
         memory_integrity: Option<tarit_proto::MemoryIntegrity>,
         target_memory_mib: Option<u64>,
         repair: Option<tarit_proto::CloneRepairPolicy>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         use std::time::Instant;
 
         let _lifecycle = self.begin_empty_restore()?;
@@ -2957,11 +2960,12 @@ impl VmmController {
             running,
             runtime_dir,
         });
+        let mut clone_id = None;
         if resumed {
-            await_clone_repair_barrier(
+            clone_id = Some(await_clone_repair_barrier(
                 &staging,
                 repair == Some(tarit_proto::CloneRepairPolicy::RequireHook),
-            )?;
+            )?);
             staging.finish_irq_registration()?;
             await_memory_online(&staging)?;
         }
@@ -2976,7 +2980,7 @@ impl VmmController {
              vm built {vm_built:?}, guest repaired {:?}",
             start.elapsed()
         );
-        Ok(())
+        Ok(clone_id)
     }
 
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux", feature = "boot")))]
@@ -3009,7 +3013,7 @@ impl VmmController {
         _memory_integrity: Option<tarit_proto::MemoryIntegrity>,
         _target_memory_mib: Option<u64>,
         _repair: Option<tarit_proto::CloneRepairPolicy>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let _lifecycle = self.begin_empty_restore()?;
         Err(VmmError::Snapshot("restore needs Linux+KVM+boot".into()))
     }
@@ -3963,7 +3967,7 @@ fn clone_repair_acknowledged(stdout: &str, clone_id: &str, require_hook: bool) -
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
-fn await_clone_repair_barrier(controller: &VmmController, require_hook: bool) -> Result<()> {
+fn await_clone_repair_barrier(controller: &VmmController, require_hook: bool) -> Result<String> {
     use std::fmt::Write as _;
     use std::time::{Duration, Instant};
 
@@ -4011,7 +4015,7 @@ fn await_clone_repair_barrier(controller: &VmmController, require_hook: bool) ->
                 Some(Ok((0, stdout, _, _))) => {
                     if clone_repair_acknowledged(&stdout, &expected_clone_id, require_hook) {
                         log::info!("clone entropy repair barrier completed");
-                        return Ok(());
+                        return Ok(expected_clone_id);
                     }
                     return Err(VmmError::Device(
                         "guest agent returned an invalid clone repair acknowledgement".into(),
