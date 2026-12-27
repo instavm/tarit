@@ -11245,7 +11245,8 @@ mod tests {
 
     /// A VM's record is never stored before the create journal names that VM,
     /// and the journal never names another id: a create served by the warm
-    /// pool journals the pool's VM only, and one that got no VM nothing.
+    /// pool journals the pool's VM only, and one that got no VM nothing. The
+    /// entry stays until every setting of the create is stored.
     #[test]
     fn the_create_journal_names_the_vm_that_a_create_gets_and_no_other() {
         #[derive(Debug, PartialEq)]
@@ -11269,7 +11270,8 @@ mod tests {
                 config.vmm_bin = PathBuf::from("target/never-created/vmm");
             });
             let request: CreateVmRequest = serde_json::from_value(serde_json::json!({
-                "owner_key": "test", "labels": {"team": "blue"}
+                "owner_key": "test", "labels": {"team": "blue"},
+                "idle_timeout_secs": 120, "record": true
             }))
             .unwrap();
             let spec = VmSpawnConfig::from_defaults(&state.config, &request);
@@ -11324,13 +11326,28 @@ mod tests {
                 assert_eq!(record.startup_path, path, "{case:?}");
                 assert_eq!(journal, &[record.id], "{case:?}: {:?}", record.status);
             }
-            let journaled = statements
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|sql| sql.contains("INSERT INTO create_operations"))
-                .count();
-            assert_eq!(journaled, inserts, "{case:?}");
+            let statements = std::mem::take(&mut *statements.lock().unwrap());
+            let runs_of = |text: &str| {
+                let runs = statements.iter().enumerate();
+                runs.filter(|(_, sql)| sql.contains(text))
+                    .map(|(at, _)| at)
+                    .collect::<Vec<_>>()
+            };
+            let journaled = runs_of("INSERT INTO create_operations");
+            assert_eq!(journaled.len(), inserts, "{case:?}");
+            if created.is_ok() {
+                let [cleared] = runs_of("DELETE FROM create_operations")[..] else {
+                    panic!("{case:?}: the entry is cleared once: {statements:#?}");
+                };
+                for setting in ["vm_idle_policies", "vm_labels", "vm_recording"] {
+                    let stored = runs_of(&format!("INSERT INTO {setting}"));
+                    assert_eq!(stored.len(), 1, "{case:?}: {setting}");
+                    assert!(
+                        journaled[0] < stored[0] && stored[0] < cleared,
+                        "{case:?}: {setting} was stored without a journal entry"
+                    );
+                }
+            }
             let store = state.store.lock().unwrap();
             assert!(
                 store.list_create_operations().unwrap().is_empty(),

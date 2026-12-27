@@ -6600,6 +6600,9 @@ mod tests {
             store
                 .set_vm_labels("tenant-a", vm.id, &labels, now)
                 .unwrap();
+            store
+                .set_vm_labels("tenant-a", vm.id, &Default::default(), now)
+                .unwrap();
             store.finish_create_operations(&[vm.id]).unwrap();
             store.release_vm_quota("tenant-a", quota).unwrap();
             // More distinct statements than rusqlite keeps by default.
