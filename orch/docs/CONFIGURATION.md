@@ -178,6 +178,56 @@ egress = ["0.0.0.0/0"]
 - The class's prewarm command runs before the list is in force. After that, whatever the image starts by itself can use the list while the VM waits.
 - `GET /v1/warm-pool` shows each class's list. Classes taritd learned have none.
 
+### Required post-fork hook of a warm class
+
+A class can require that the guest's post-fork hook, `/usr/libexec/tarit/post-fork`, has succeeded in every VM the pool restores:
+
+```toml
+[[warm_pool.class]]
+vcpus = 1
+memory_mib = 256
+target = 8
+image = "node20"
+require_post_fork_hook = true
+```
+
+- A restored VM whose hook is missing, fails, or does not finish within the 30 seconds a guest has for its repair is destroyed and never handed out. This covers the refill and the restore a create starts when it finds the pool empty.
+- The setting ends at the pool. Snapshots, forks and wakes, also of VMs that came from the class, follow the node's `TARIT_REQUIRE_POST_FORK_HOOK`. Where the node requires the hook, every class does, whatever it sets.
+- In a fleet, set the class the same way on every node. A create that this node has no room for goes on only to a node with `TARIT_REQUIRE_POST_FORK_HOOK=1`, because nodes do not tell each other what their classes require. If there is none, it waits and is then refused, as when the fleet is full.
+- The hook does not run in a VM that boots cold. When no VM can be restored, a create still falls back to a cold boot, so the image must set up at boot what the hook sets up in a copy.
+- Each failure is logged and counted in `taritd_warm_pool_restore_failures_total`, by class. The metric counts every failed restore of the class, not only failed hooks; the log has the reason. taritd tries again after 1 second, then waits twice as long each time, up to a minute.
+- It needs `restore = true`, the default. With `restore = false`, taritd does not start. It also needs a VMM and a guest agent that know the required-hook mode; with older ones no VM enters the pool.
+- `GET /v1/warm-pool` shows the setting. Classes taritd learned do not have it. taritd 0.2.3 and older ignore the setting without a message.
+
+### Handover from the hook to the create
+
+With `handover = true`, only together with `require_post_fork_hook = true`, the hook of a pooled VM can give a short text to whoever gets the VM, for example a password it made for this copy. taritd returns it once, as `handover` in the answer to the `POST /v1/vms` that gets the VM, and nowhere else.
+
+The hook writes `/run/tarit/handover`: the clone id from `TARIT_CLONE_ID`, a newline, then the text.
+
+```sh
+#!/bin/sh
+set -eu
+umask 077
+password=$(head -c 24 /dev/urandom | base64)
+# ... set the password in the service ...
+printf '%s\n%s\n' "$TARIT_CLONE_ID" "$password" > /run/tarit/handover
+```
+
+- The file must be a regular file, owned by root, with no access for others, and have at most 4096 bytes of UTF-8 text, clone id included. One newline at the end is dropped. taritd removes it before the VM enters the pool.
+- A VM whose file is missing, empty, too large, readable by others or from another copy is destroyed, as if its hook had failed.
+- The clone id must be the one the VMM made for this restore, so a text that was already in the snapshot is never handed over. This needs `vmm` of the same release; with an older one, no VM of the class enters the pool.
+- taritd keeps the text only in memory while the VM waits. It does not store or log it. Error texts and logs name the step that failed, never what the guest answered.
+- **A successful create can come without `handover`.** Callers must check for the field and otherwise set up their own secret in the VM. It is missing when:
+  - the VM booted cold: the pool was empty and no VM could be restored, for example because its handover failed;
+  - the VM did not come out of such a class;
+  - the create failed while its VM was being recorded. taritd may then keep the VM and finish recording it, and lists show it, but its text is gone;
+  - the answer was lost on its way. The text is returned once and cannot be asked for again.
+- The hook also runs in later snapshots, forks and wakes. taritd does not take the file there; it stays in the guest.
+- A guest that does not answer delays the refill of the other classes by up to 10 seconds per attempt.
+- The high-level `Sandbox` classes of the SDKs do not offer the text. The generated clients have it as a field of the created VM. Their raw answer contains it too: do not log it. In Python, printing a detailed response prints the body.
+- It does not work in a fleet: with `TARIT_DATABASE_URL`, taritd does not start if a class sets `handover = true`.
+
 ## VMM jail
 
 | Variable | Type | Default | Description |
@@ -262,7 +312,7 @@ The `TARIT_CONFIG` TOML schema does not define an `[autoscale]` table. Configure
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_ENABLE_NET` | bool | `false` | Enable per-VM tap devices, `/30` addressing, and NAT. Requires host networking privileges. |
-| `TARIT_REQUIRE_POST_FORK_HOOK` | bool | `false` | Require a successful executable `/usr/libexec/tarit/post-fork` in every live restore, including forks, hibernation wakes and warm clones. Enable on every worker when guest credentials need repair. An installed hook must succeed in either mode. The hook runs before the guest has any network egress (a wake regains its saved allowlist only after repair succeeds), so it must not need the network. Managed restores require a VMM that acknowledges the requested policy. Required-hook mode also needs an updated guest agent in the saved image. |
+| `TARIT_REQUIRE_POST_FORK_HOOK` | bool | `false` | Require a successful executable `/usr/libexec/tarit/post-fork` in every live restore, including forks, hibernation wakes and warm clones. Enable on every worker when guest credentials need repair. An installed hook must succeed in either mode. The hook runs before the guest has any network egress (a wake regains its saved allowlist only after repair succeeds), so it must not need the network. Managed restores require a VMM that acknowledges the requested policy. Required-hook mode also needs an updated guest agent in the saved image. To require the hook only for warm clones, set [`require_post_fork_hook`](#required-post-fork-hook-of-a-warm-class) on their class. |
 | `TARIT_GUEST_DNS` | comma-separated IPs (at most 3) | unset | Resolvers written to networked guests' `/etc/resolv.conf` at boot and whenever a restored or forked guest's network is repaired. Requires `TARIT_ENABLE_NET=1`. Egress to them still needs an allowlist entry. An IPv4 resolver inside a range guests can never reach (the built-in ranges below or `TARIT_DENY_EGRESS_CIDRS`) is rejected at startup; that includes the Azure-provided resolver `168.63.129.16`, so use a resolver outside those ranges. |
 | `TARIT_EGRESS_DNS_REFRESH_SECS` | integer, at least 5 | `30` | How often taritd resolves the host names in egress policies of running VMs again. The same resolvers as `TARIT_GUEST_DNS` are asked, or the host's resolver when that is unset. |
 | `TARIT_EGRESS_DNS_HOLD_SECS` | integer, at least 5 | `3600` | How long an address stays allowed after a lookup of an egress host name last returned it. Must not be shorter than the refresh interval. |
@@ -391,6 +441,7 @@ restore = true                 # optional bool, default true
 image = "node20"               # optional registered image name[:tag]
 # prewarm = "node -v"          # optional; run in the golden VM before its snapshot, default the image's
 # egress = ["0.0.0.0/0"]       # optional; allowlist its waiting VMs have in force, default none
+# require_post_fork_hook = true # optional bool, default false; pool only restored VMs whose hook succeeded
 # rootfs = "/var/lib/taritd/rootfs.ext4" # optional path; do not set with image
 
 [[warm_pool.class]]

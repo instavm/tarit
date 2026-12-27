@@ -2,6 +2,7 @@ use crate::config::{Config, WarmClass};
 use crate::disk::{
     ArtifactReferences, DiskPressure, DiskPressureSnapshot, DiskReservation, GcReport, PathGrowth,
 };
+use crate::handover::Handover;
 use crate::image::FileIdentity;
 use crate::net::{NetAlloc, NetProvisioner};
 use crate::scheduler::{ReservationError, ResourceShape, Scheduler};
@@ -3774,6 +3775,8 @@ struct WarmVm {
     id: Uuid,
     vm: RunningVm,
     spec: VmSpawnConfig,
+    /// What its hook left for the create that gets it.
+    handover: Option<Handover>,
 }
 
 /// Cleanup state of a retiring warm VM whose teardown failed.
@@ -3984,7 +3987,8 @@ pub(crate) struct PublicationFailure(pub(crate) OrchError);
 /// failure: the former still owns a live VMM and its reservation.
 pub(crate) enum WarmClaimOutcome<T> {
     NoMatch,
-    Published(T),
+    /// With what the VM's hook left for this create.
+    Published(T, Option<Handover>),
     PreRuntimeFailure(OrchError),
     RetainedPublicationFailure(OrchError),
 }
@@ -4103,6 +4107,8 @@ pub struct VmmSupervisor {
     /// When the last clone of a class's golden failed to restore. The next
     /// clone that restores removes the entry.
     restore_failures: Mutex<HashMap<VmSpawnConfig, Instant>>,
+    /// How many clones of each class's golden failed to restore, for metrics.
+    restore_failure_counts: Mutex<HashMap<VmSpawnConfig, u64>>,
     /// Warm classes taritd added on its own for VM shapes that creates ask
     /// for, with when each was last asked for.
     learned: Mutex<HashMap<VmSpawnConfig, LearnedClass>>,
@@ -4351,6 +4357,7 @@ impl VmmSupervisor {
             golden_artifacts: Mutex::new(Vec::new()),
             goldens: Mutex::new(HashMap::new()),
             restore_failures: Mutex::new(HashMap::new()),
+            restore_failure_counts: Mutex::new(HashMap::new()),
             learned: Mutex::new(HashMap::new()),
             in_progress_artifacts: Arc::new(Mutex::new(HashSet::new())),
             snapshot_permits,
@@ -5147,6 +5154,7 @@ impl VmmSupervisor {
                         .find(|vm| vm.id == id && vm.vm.pid == pid)
                         .map(|entry| {
                             entry.retiring = true;
+                            entry.handover = None;
                             Location::Warm(entry.vm.clone())
                         })
                 })
@@ -6297,6 +6305,7 @@ impl VmmSupervisor {
             })?;
             let vm = warm.get_mut(index)?;
             vm.retiring = true;
+            vm.handover = None;
             Some((vm.id, vm.vm.clone()))
         });
         drop(gate);
@@ -6489,7 +6498,7 @@ impl VmmSupervisor {
             completion: BootCompletionGuard::new(&control),
             control,
         };
-        self.publish_warm(booted, spec, class.egress).await?;
+        self.publish_warm(booted, spec, class.egress, None).await?;
         Ok(id)
     }
 
@@ -6543,6 +6552,7 @@ impl VmmSupervisor {
                     None,
                 ),
                 spec,
+                handover: None,
             });
         Ok(())
     }
@@ -6863,6 +6873,7 @@ impl VmmSupervisor {
         booted: BootedVm,
         spec: VmSpawnConfig,
         egress: Vec<String>,
+        handover: Option<Handover>,
     ) -> Result<(), OrchError> {
         let BootedVm {
             id,
@@ -6929,6 +6940,7 @@ impl VmmSupervisor {
             id,
             vm,
             spec,
+            handover,
         });
         control.complete(Ok(()));
         drop(booting);
@@ -7472,6 +7484,11 @@ impl VmmSupervisor {
     /// reused across VM incarnations. Before returning a publishable VM, the
     /// restored guest address and default route are rebound to that allocation
     /// and both guest configuration and host-to-guest connectivity are checked.
+    ///
+    /// `require_hook` admits the VM only after the guest's post-fork hook
+    /// succeeded, even where the node does not require one.
+    #[allow(clippy::too_many_arguments)]
+    /// Returns the clone id the VMM gave this restore along with the VM.
     fn spawn_and_restore(
         &self,
         ticket: BootTicket,
@@ -7480,7 +7497,8 @@ impl VmmSupervisor {
         vm_config: &VmSpawnConfig,
         shape: ResourceShape,
         integrity: Option<VerifiedSnapshotIntegrity>,
-    ) -> Result<BootedVm, OrchError> {
+        require_hook: bool,
+    ) -> Result<(BootedVm, Option<String>), OrchError> {
         let id = ticket.id;
         debug_assert_eq!(ticket.shape, shape);
         debug_assert_eq!(vm_config.resource_shape(), shape);
@@ -7661,7 +7679,7 @@ impl VmmSupervisor {
         let client = VmmClient::new(&vm.socket_path).with_request_timeout(LIFECYCLE_OP_TIMEOUT);
         let restore_path = runtime.guest_snapshot.as_deref().unwrap_or(snapshot_path);
         let volume_override = runtime_volume_configs(&runtime.data_volumes);
-        if let Err(e) = client.restore_with_repair_policy(
+        let restored = client.restore_with_repair_policy(
             restore_path,
             overlay.clone(),
             Some(net_override),
@@ -7669,19 +7687,23 @@ impl VmmSupervisor {
             memory_policy,
             memory_integrity,
             vm_config.target_memory_mib,
-            Some(if self.config.require_post_fork_hook {
+            Some(if require_hook || self.config.require_post_fork_hook {
                 tarit_proto::CloneRepairPolicy::RequireHook
             } else {
                 tarit_proto::CloneRepairPolicy::Identity
             }),
-        ) {
-            return Err(self.cleanup_boot_failure(
-                id,
-                &ticket.control,
-                &vm,
-                OrchError::Vmm(format!("restore vm: {e}")),
-            ));
-        }
+        );
+        let clone_id = match restored {
+            Ok(clone_id) => clone_id,
+            Err(e) => {
+                return Err(self.cleanup_boot_failure(
+                    id,
+                    &ticket.control,
+                    &vm,
+                    OrchError::Vmm(format!("restore vm: {e}")),
+                ));
+            }
+        };
         timer.mark("restore_rpc");
         if !boot_can_publish(&ticket.control, self.is_shutting_down()) {
             return Err(self.cleanup_boot_failure(id, &ticket.control, &vm, self.shutdown_error()));
@@ -7719,7 +7741,7 @@ impl VmmSupervisor {
                 ));
             }
         }
-        Ok(booted)
+        Ok((booted, clone_id))
     }
 
     pub(crate) fn restore_vm(
@@ -7742,7 +7764,9 @@ impl VmmSupervisor {
             &vm_config,
             shape,
             Some(integrity),
+            false,
         )
+        .map(|(booted, _)| booted)
     }
 
     /// Boot one warm-pool VM of `class` and park it in the warm queue. The boot
@@ -7867,7 +7891,7 @@ impl VmmSupervisor {
             }
             return Err(error);
         }
-        let result = self.publish_warm(booted, spec, class.egress).await;
+        let result = self.publish_warm(booted, spec, class.egress, None).await;
         if task.is_cancelled() && !self.has_retained_boot(id) {
             task.mark_terminal_converged();
         }
@@ -8199,15 +8223,40 @@ impl VmmSupervisor {
         let worker = Arc::clone(&self);
         let shape = spec.resource_shape();
         let restore_spec = spec.clone();
+        let require_hook = class.require_post_fork_hook;
+        let takes_handover = class.handover;
         let booted = tokio::task::spawn_blocking(move || {
             let (snapshot_path, overlay) = bundle.into_restore_parts();
-            worker.spawn_and_restore(ticket, &snapshot_path, overlay, &restore_spec, shape, None)
+            let (booted, clone_id) = worker.spawn_and_restore(
+                ticket,
+                &snapshot_path,
+                overlay,
+                &restore_spec,
+                shape,
+                None,
+                require_hook,
+            )?;
+            if !takes_handover {
+                return Ok((booted, None));
+            }
+            // Part of the restore: without it the copy is as good as one
+            // whose hook failed.
+            let taken = tokio::runtime::Handle::current().block_on(crate::handover::take(
+                &booted.vm.socket_path,
+                clone_id.as_deref(),
+            ));
+            match taken {
+                Ok(handover) => Ok((booted, Some(handover))),
+                Err(error) => {
+                    Err(worker.cleanup_boot_failure(booted.id, &booted.control, &booted.vm, error))
+                }
+            }
         })
         .await;
-        let booted = match booted {
-            Ok(Ok(booted)) => {
+        let (booted, handover) = match booted {
+            Ok(Ok(restored)) => {
                 self.note_restore(&spec, None);
-                booted
+                restored
             }
             Ok(Err(error)) => {
                 if !task.is_cancelled() {
@@ -8242,7 +8291,9 @@ impl VmmSupervisor {
             }
             return Err(error);
         }
-        let result = self.publish_warm(booted, spec, class.egress).await;
+        let result = self
+            .publish_warm(booted, spec, class.egress, handover)
+            .await;
         if task.is_cancelled() && !self.has_retained_boot(id) {
             task.mark_terminal_converged();
         }
@@ -8323,6 +8374,7 @@ impl VmmSupervisor {
         if let Ok(mut warm) = self.warm.lock() {
             for warm_vm in warm.iter_mut().filter(|warm_vm| warm_vm.id == id) {
                 warm_vm.retiring = true;
+                warm_vm.handover = None;
             }
         }
     }
@@ -8394,7 +8446,9 @@ impl VmmSupervisor {
         self.configure_leased_cgroup(candidate_id, pid);
         #[cfg(test)]
         self.wait_after_warm_dequeue_before_running_insert();
-        let WarmVm { id, vm, .. } = taken;
+        let WarmVm {
+            id, vm, handover, ..
+        } = taken;
         self.running
             .lock()
             .map_err(|_| OrchError::Internal("supervisor lock poisoned".into()))
@@ -8412,7 +8466,7 @@ impl VmmSupervisor {
                 self.shutdown_error(),
             ));
         }
-        Ok(WarmClaimOutcome::Published(published))
+        Ok(WarmClaimOutcome::Published(published, handover))
     }
 
     /// Number of warm VMs currently parked for this exact boot configuration.
@@ -8436,8 +8490,19 @@ impl VmmSupervisor {
             Some(OrchError::HostCapacity { .. } | OrchError::Overloaded { .. }) => {}
             Some(_) => {
                 failures.insert(spec.clone(), Instant::now());
+                if let Ok(mut counts) = self.restore_failure_counts.lock() {
+                    *counts.entry(spec.clone()).or_default() += 1;
+                }
             }
         }
+    }
+
+    /// How many clones of this class's golden failed to restore.
+    pub(crate) fn restore_failure_count(&self, spec: &VmSpawnConfig) -> u64 {
+        self.restore_failure_counts
+            .lock()
+            .map(|counts| counts.get(spec).copied().unwrap_or(0))
+            .unwrap_or(0)
     }
 
     /// Whether the last clone of this class's golden failed to restore, not
@@ -8469,6 +8534,9 @@ impl VmmSupervisor {
     pub(crate) fn retain_goldens(&self, keep: impl Fn(&VmSpawnConfig) -> bool) {
         if let Ok(mut failures) = self.restore_failures.lock() {
             failures.retain(|spec, _| keep(spec));
+        }
+        if let Ok(mut counts) = self.restore_failure_counts.lock() {
+            counts.retain(|spec, _| keep(spec));
         }
         let retired = match self.goldens.lock() {
             Ok(mut goldens) => {
@@ -9601,6 +9669,7 @@ impl VmmSupervisor {
                     .find(|warm_vm| warm_vm.id == id)
                     .map(|entry| {
                         entry.retiring = true;
+                        entry.handover = None;
                         entry.vm.clone()
                     })
             };
@@ -12341,6 +12410,234 @@ fn validate_network_startup_mode(
 #[allow(dead_code)]
 fn path_exists(p: &Path) -> bool {
     p.exists()
+}
+
+/// Stand-ins for `vmm serve`.
+#[cfg(test)]
+pub(crate) mod fake_vmm {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use tarit_proto::CloneRepairPolicy;
+    use tarit_vmm_client::{ApiRequest, ApiResponse};
+
+    /// What the agent of one restored guest answers.
+    #[derive(Default)]
+    pub(crate) struct FakeGuest {
+        /// What the VMM reports, as only a VMM that knows the field does.
+        pub(crate) clone_id: Option<String>,
+        /// The mode with file type, the owner and the contents, by path.
+        pub(crate) files: HashMap<String, (u32, u32, Vec<u8>)>,
+        /// The answer to this operation is an error with this text, or none.
+        pub(crate) fault: Option<(tarit_proto::agent::SessionOp, Option<String>)>,
+        /// Sessions left without an answer.
+        pub(crate) silent: Vec<std::os::unix::net::UnixStream>,
+        /// Its control socket, which is named after the VM.
+        pub(crate) socket: PathBuf,
+    }
+
+    pub(crate) struct FakeVmms {
+        /// Each guest, in the order of the restores.
+        pub(crate) guests: Arc<Mutex<Vec<FakeGuest>>>,
+        dir: PathBuf,
+        stop: Arc<AtomicBool>,
+        server: Option<std::thread::JoinHandle<()>>,
+        restores: Arc<Mutex<Vec<Option<CloneRepairPolicy>>>>,
+    }
+
+    /// Answers a restore as a VMM does whose guest has a post-fork hook that
+    /// succeeds, or none that does.
+    pub(crate) fn guest(
+        hook_succeeds: bool,
+    ) -> impl Fn(Option<CloneRepairPolicy>) -> ApiResponse + Send + 'static {
+        move |repair| match repair {
+            Some(CloneRepairPolicy::RequireHook) if !hook_succeeds => ApiResponse::Err {
+                msg: "guest clone repair failed with status 1 at stage userspace".into(),
+                code: None,
+            },
+            Some(policy) => ApiResponse::CloneRepaired {
+                policy,
+                clone_id: None,
+            },
+            None => ApiResponse::Restored,
+        }
+    }
+
+    impl FakeVmms {
+        /// Point `config` at the stand-ins and serve their sockets. `restore`
+        /// answers a restore that asks for this repair.
+        pub(crate) fn start(
+            config: &mut Config,
+            restore: impl Fn(Option<CloneRepairPolicy>) -> ApiResponse + Send + 'static,
+        ) -> Self {
+            let dir = PathBuf::from(format!("target/fake-vmm-{}", Uuid::new_v4().simple()));
+            let sockets = dir.join("s");
+            std::fs::create_dir_all(&sockets).unwrap();
+            config.vmm_bin = std::env::current_dir().unwrap().join(&dir).join("vmm");
+            config.socket_dir = sockets.clone();
+            // The process says it runs, and the thread below then binds the
+            // socket it was given: `vmm serve --socket PATH`.
+            // A child writes the script: a descriptor open for writing here could
+            // leak into another test's fork, and the script would be "busy".
+            let written = Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .arg(&config.vmm_bin)
+                .arg("#!/bin/sh\n: > \"$3.started\"\nexec sleep 60")
+                .status()
+                .unwrap();
+            assert!(written.success());
+            let stop = Arc::new(AtomicBool::new(false));
+            let restores = Arc::new(Mutex::new(Vec::new()));
+            let (stopped, seen) = (Arc::clone(&stop), Arc::clone(&restores));
+            let guests = Arc::new(Mutex::new(Vec::new()));
+            let guest_files = Arc::clone(&guests);
+            let server = std::thread::spawn(move || {
+                let mut listeners = Vec::new();
+                while !stopped.load(Ordering::Acquire) {
+                    for entry in std::fs::read_dir(&sockets).unwrap().flatten() {
+                        let started = entry.path();
+                        if started.extension().is_some_and(|end| end == "started") {
+                            let binding = started.with_extension("new");
+                            let listener = UnixListener::bind(&binding).unwrap();
+                            listener.set_nonblocking(true).unwrap();
+                            listeners.push((listener, None));
+                            std::fs::rename(&binding, started.with_extension("")).unwrap();
+                            std::fs::remove_file(&started).unwrap();
+                        }
+                    }
+                    for (listener, guest) in &mut listeners {
+                        while let Ok((stream, _)) = listener.accept() {
+                            stream.set_nonblocking(false).unwrap();
+                            // A client that gave up is not this test's concern.
+                            let _ = answer(stream, &restore, &seen, guest, &guest_files);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            Self {
+                guests,
+                dir,
+                stop,
+                server: Some(server),
+                restores,
+            }
+        }
+
+        /// The repair each restore asked for, in order.
+        pub(crate) fn restores(&self) -> Vec<Option<CloneRepairPolicy>> {
+            self.restores.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakeVmms {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.server.take().unwrap().join();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn answer(
+        mut stream: std::os::unix::net::UnixStream,
+        restore: &dyn Fn(Option<CloneRepairPolicy>) -> ApiResponse,
+        restores: &Mutex<Vec<Option<CloneRepairPolicy>>>,
+        guest: &mut Option<usize>,
+        guests: &Mutex<Vec<FakeGuest>>,
+    ) -> std::io::Result<()> {
+        let mut length = [0_u8; 4];
+        stream.read_exact(&mut length)?;
+        let mut body = vec![0; u32::from_be_bytes(length) as usize];
+        stream.read_exact(&mut body)?;
+        let response = match serde_json::from_slice(&body)? {
+            ApiRequest::Restore { repair, .. } => {
+                let mut restores = restores.lock().unwrap();
+                let mut answer = restore(repair);
+                if let Some(guest) = guests.lock().unwrap().get_mut(restores.len()) {
+                    let address = stream.local_addr()?;
+                    guest.socket = address.as_pathname().unwrap().into();
+                    if let ApiResponse::CloneRepaired { clone_id, .. } = &mut answer {
+                        clone_id.clone_from(&guest.clone_id);
+                    }
+                }
+                *guest = Some(restores.len());
+                restores.push(repair);
+                answer
+            }
+            ApiRequest::AttachAgent => {
+                let mut guests = guests.lock().unwrap();
+                return file_session(stream, &mut guests[guest.unwrap()]);
+            }
+            ApiRequest::Exec { .. } => ApiResponse::Exec {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 0,
+            },
+            _ => ApiResponse::Ok,
+        };
+        let response = serde_json::to_vec(&response)?;
+        stream.write_all(&(response.len() as u32).to_be_bytes())?;
+        stream.write_all(&response)
+    }
+
+    /// One file operation with the agent of `guest`.
+    fn file_session(
+        mut stream: std::os::unix::net::UnixStream,
+        guest: &mut FakeGuest,
+    ) -> std::io::Result<()> {
+        use tarit_proto::agent::{
+            decode_u64, read_session_frame, write_session_frame, SessionError, SessionOp,
+            FIELD_LENGTH, FIELD_PATH, FRAME_ERROR, FRAME_OK, FRAME_OUT,
+        };
+        let (_, open) = read_session_frame(&mut stream)?;
+        // An operation, then its fields: a tag, a length and the value.
+        let (op, mut rest) = open.split_first().unwrap();
+        let mut fields = HashMap::new();
+        while let [tag, a, b, c, d, more @ ..] = rest {
+            let (value, after) = more.split_at(u32::from_be_bytes([*a, *b, *c, *d]) as usize);
+            fields.insert(*tag, value);
+            rest = after;
+        }
+        let path = std::str::from_utf8(fields[&FIELD_PATH]).unwrap();
+        match &guest.fault {
+            Some((failing, Some(text))) if *failing as u8 == *op => {
+                let error = SessionError::encode(5, text);
+                return write_session_frame(&mut stream, FRAME_ERROR, &error);
+            }
+            Some((failing, None)) if *failing as u8 == *op => {
+                guest.silent.push(stream);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Some((mode, uid, contents)) = guest.files.get(path).cloned() else {
+            let error = SessionError::encode(2, "No such file or directory");
+            return write_session_frame(&mut stream, FRAME_ERROR, &error);
+        };
+        let out = if *op == SessionOp::Stat as u8 {
+            let regular = mode & 0o170_000 == 0o100_000;
+            let mut record = vec![if regular { b'f' } else { b'l' }];
+            record.extend(mode.to_be_bytes());
+            record.extend(uid.to_be_bytes());
+            record.extend([0; 4 + 8 + 8 + 2]);
+            record
+        } else if *op == SessionOp::ReadFile as u8 {
+            let limit = decode_u64(fields[&FIELD_LENGTH]).unwrap();
+            assert_eq!(limit, 4097, "one byte more than allowed");
+            contents.into_iter().take(limit as usize).collect()
+        } else {
+            assert_eq!(*op, SessionOp::Remove as u8);
+            guest.files.remove(path);
+            Vec::new()
+        };
+        write_session_frame(&mut stream, FRAME_OUT, &out)?;
+        write_session_frame(&mut stream, FRAME_OK, &0_u64.to_be_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -15137,14 +15434,17 @@ mod tests {
             let mut cfg = spawn_config(false, Some(supervisor.config.rootfs.clone()));
             cfg.memory_mib = u64::MAX;
             let result = if restore {
-                supervisor.spawn_and_restore(
-                    ticket,
-                    "unused-snapshot",
-                    RestoreOverlay::None,
-                    &cfg,
-                    shape,
-                    None,
-                )
+                supervisor
+                    .spawn_and_restore(
+                        ticket,
+                        "unused-snapshot",
+                        RestoreOverlay::None,
+                        &cfg,
+                        shape,
+                        None,
+                        false,
+                    )
+                    .map(|(booted, _)| booted)
             } else {
                 supervisor.boot_vm(ticket, &cfg)
             };
@@ -15206,6 +15506,7 @@ mod tests {
                 &cfg,
                 shape,
                 None,
+                false,
             )
             .err()
             .unwrap();
@@ -15927,7 +16228,7 @@ mod tests {
                     Ok(id)
                 },
             ));
-            matches!(outcome, Ok(WarmClaimOutcome::Published(id)) if id == publishing)
+            matches!(outcome, Ok(WarmClaimOutcome::Published(id, _)) if id == publishing)
         });
         started_rx.recv().unwrap();
 
@@ -15983,7 +16284,7 @@ mod tests {
             .retiring = true;
         drop(fence);
         match claim.join().unwrap().unwrap() {
-            WarmClaimOutcome::Published(id) => assert_eq!(id, spare),
+            WarmClaimOutcome::Published(id, _) => assert_eq!(id, spare),
             _ => panic!("the claim must take the VM that is still parked"),
         }
         assert!(!supervisor.is_running(stopping));
@@ -16002,7 +16303,7 @@ mod tests {
             },
         ));
         match outcome.unwrap() {
-            WarmClaimOutcome::Published(id) => Some(id),
+            WarmClaimOutcome::Published(id, _) => Some(id),
             _ => None,
         }
     }
@@ -16095,6 +16396,7 @@ mod tests {
                 None,
             ),
             spec: spec.clone(),
+            handover: None,
         });
 
         let (publication_started_tx, publication_started_rx) = mpsc::channel();
@@ -16115,7 +16417,7 @@ mod tests {
                 ))
                 .unwrap()
             {
-                WarmClaimOutcome::Published(id) => id,
+                WarmClaimOutcome::Published(id, _) => id,
                 _ => panic!("warm handoff must publish"),
             }
         });
@@ -16184,7 +16486,7 @@ mod tests {
         pause.release();
         assert!(matches!(
             handoff.join().unwrap(),
-            WarmClaimOutcome::Published(published) if published == id
+            WarmClaimOutcome::Published(published, _) if published == id
         ));
         supervisor.stop_vm(id).unwrap();
         assert!(supervisor.scheduler.release(id));
@@ -16242,7 +16544,7 @@ mod tests {
         pause.release();
         assert!(matches!(
             handoff.join().unwrap(),
-            WarmClaimOutcome::Published(published) if published == id
+            WarmClaimOutcome::Published(published, _) if published == id
         ));
         supervisor.stop_vm(id).unwrap();
         assert!(supervisor.scheduler.release(id));
@@ -16277,6 +16579,7 @@ mod tests {
                 None,
             ),
             spec: spec.clone(),
+            handover: None,
         });
 
         let (registration_started_tx, registration_started_rx) = mpsc::channel();
@@ -16332,6 +16635,7 @@ mod tests {
             id,
             vm: RunningVm::new(process.pid, PathBuf::from("exact-warm.sock"), process, None),
             spec: first.clone(),
+            handover: None,
         });
 
         assert_eq!(supervisor.warm_count(&first), 1);
@@ -16373,6 +16677,7 @@ mod tests {
                     None,
                 ),
                 spec: spec.clone(),
+                handover: None,
             });
             ids.push(id);
         }
@@ -16433,6 +16738,7 @@ mod tests {
                     None,
                 ),
                 spec: spec.clone(),
+                handover: None,
             });
             warm.push(id);
         }
@@ -16493,6 +16799,7 @@ mod tests {
                 id,
                 vm: RunningVm::new(process.pid, socket.clone(), process, None),
                 spec: spec.clone(),
+                handover: None,
             });
             match mode {
                 "reclaim" => assert!(!supervisor.reclaim_idle_warm()),
@@ -16577,6 +16884,7 @@ mod tests {
                 None,
             ),
             spec,
+            handover: None,
         });
         assert!(!supervisor.reclaim_idle_warm());
         for attempt in 1..=8 {
@@ -16616,6 +16924,7 @@ mod tests {
             id: warm_id,
             vm: RunningVm::new(warm_process.pid, socket.clone(), warm_process, None),
             spec: spawn_config(false, Some(PathBuf::from("/images/a.ext4"))),
+            handover: None,
         });
         let user_id = Uuid::new_v4();
         supervisor.reserve_existing_for_test(user_id);
@@ -16830,6 +17139,137 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A supervisor over stand-in VMMs whose only warm class may require the
+    /// hook, on a node that may require it too.
+    fn hook_supervisor(
+        class_requires: bool,
+        node_requires: bool,
+        hook_succeeds: bool,
+    ) -> (Arc<VmmSupervisor>, VmSpawnConfig, super::fake_vmm::FakeVmms) {
+        let mut config = test_supervisor().config.clone();
+        config.warm_pool.enabled = true;
+        config.warm_pool.replenish_concurrency = 1;
+        let mut class = WarmClass::learned(1, 256, Some("rootfs".into()), 1, None);
+        class.require_post_fork_hook = class_requires;
+        config.warm_pool.classes = vec![class];
+        config.require_post_fork_hook = node_requires;
+        let vmms =
+            super::fake_vmm::FakeVmms::start(&mut config, super::fake_vmm::guest(hook_succeeds));
+        let spec = VmSpawnConfig::from_warm_class(&config, &config.warm_pool.classes[0]);
+        let supervisor = Arc::new(VmmSupervisor::new(config));
+        supervisor.publish_missing_golden_for_test(spec.clone());
+        (supervisor, spec, vmms)
+    }
+
+    #[test]
+    fn a_class_that_requires_the_hook_pools_a_copy_only_after_it_ran() {
+        use tarit_proto::CloneRepairPolicy::{Identity, RequireHook};
+        for (class_requires, node_requires, hook_succeeds, asked) in [
+            (false, false, false, Identity),
+            (false, true, false, RequireHook),
+            (true, false, false, RequireHook),
+            (true, false, true, RequireHook),
+            (true, true, true, RequireHook),
+        ] {
+            let case = format!("class {class_requires}, node {node_requires}, {hook_succeeds}");
+            let (supervisor, spec, vmms) =
+                hook_supervisor(class_requires, node_requires, hook_succeeds);
+            let class = supervisor.config.warm_pool.classes[0].clone();
+            let bundle = supervisor.golden(&spec).unwrap();
+            let restored = test_runtime()
+                .block_on(Arc::clone(&supervisor).spawn_warm_restore(class, bundle, false));
+            assert_eq!(vmms.restores(), [Some(asked)], "{case}");
+            let pooled = asked == Identity || hook_succeeds;
+            assert_eq!(restored.is_ok(), pooled, "{case}: {restored:?}");
+            assert_eq!(supervisor.warm_count(&spec), usize::from(pooled), "{case}");
+            assert_eq!(
+                supervisor.restore_failure_count(&spec),
+                u64::from(!pooled),
+                "{case}"
+            );
+            // The copy is gone, with the room it took.
+            if !pooled {
+                assert!(supervisor.booting.lock().unwrap().is_empty(), "{case}");
+                assert!(supervisor.running.lock().unwrap().is_empty(), "{case}");
+                assert_eq!(supervisor.scheduler.usage().vm_count, 0, "{case}");
+            }
+            supervisor.stop_all().unwrap();
+        }
+    }
+
+    /// A tenant's own snapshot, fork or wake of a VM from the class.
+    #[test]
+    fn a_class_that_requires_the_hook_leaves_other_restores_to_the_node() {
+        use tarit_proto::CloneRepairPolicy::{Identity, RequireHook};
+        for (node_requires, asked) in [(false, Identity), (true, RequireHook)] {
+            let (supervisor, spec, vmms) = hook_supervisor(true, node_requires, false);
+            let ticket = test_runtime()
+                .block_on(supervisor.begin_boot_with_registration(
+                    Uuid::new_v4(),
+                    SpawnPurpose::Live,
+                    spec.resource_shape(),
+                    || async { Ok(()) },
+                ))
+                .unwrap();
+            let shape = spec.resource_shape();
+            let restored = supervisor.restore_vm(
+                ticket,
+                "tenant.snap".into(),
+                None,
+                spec,
+                shape,
+                VerifiedSnapshotIntegrity {
+                    manifest_path: "tenant.manifest".into(),
+                    manifest_sha256: String::new(),
+                    overlay: None,
+                    chunk_size: 0,
+                    verified_disk: None,
+                },
+            );
+            assert_eq!(restored.is_ok(), !node_requires);
+            assert_eq!(vmms.restores(), [Some(asked)]);
+            if let Ok(booted) = restored {
+                let _ = supervisor.discard_booted_vm(booted);
+            }
+            supervisor.stop_all().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_class_whose_hook_always_fails_is_retried_with_backoff() {
+        let (supervisor, spec, vmms) = hook_supervisor(true, false, false);
+        let config = supervisor.config.clone();
+        let scheduler = Arc::new(Scheduler::new(config.clone()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
+        let started = Instant::now();
+        let replenisher = crate::warmpool::spawn_replenisher(
+            Arc::clone(&supervisor),
+            config,
+            scheduler,
+            shutdown_rx,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while supervisor.restore_failure_count(&spec) < 3 {
+                assert_eq!(supervisor.warm_count(&spec), 0);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refill must go on");
+        // One second after the first failure, two after the second.
+        assert!(started.elapsed() >= Duration::from_secs(3));
+        assert_eq!(vmms.restores().len(), 3);
+        shutdown_tx.send(Some("test")).unwrap();
+        replenisher.quiesce(Duration::from_millis(20)).await;
+        assert_eq!(supervisor.warm_count(&spec), 0);
+        let stopping = Arc::clone(&supervisor);
+        tokio::task::spawn_blocking(move || stopping.stop_all())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -17528,6 +17968,7 @@ mod tests {
                 None,
             ),
             spec: spec.clone(),
+            handover: None,
         });
         // The restore that published this VM has not finished its task.
         let restore = supervisor

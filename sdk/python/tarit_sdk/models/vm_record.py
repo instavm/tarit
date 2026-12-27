@@ -35,6 +35,8 @@ class VmRecord:
             startup_path (VmRecordStartupPath | Unset): Definitive lifecycle branch used to start this VM. Absent only on
                 legacy records.
             labels (VmRecordLabels | Unset): The VM's labels. Absent when it has none.
+            handover (str | Unset): Secret text the VM's post-fork hook left for this create. Only in the answer to `POST
+                /v1/vms`, once, and only for a VM from a warm-pool class with `handover = true`; absent everywhere else.
     """
 
     id: UUID
@@ -46,6 +48,8 @@ class VmRecord:
     updated_at: datetime.datetime
     startup_path: VmRecordStartupPath | Unset = UNSET
     labels: VmRecordLabels | Unset = UNSET
+    # Never in the repr: logging the record must not print the secret.
+    handover: str | Unset = _attrs_field(default=UNSET, repr=False)
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -71,6 +75,8 @@ class VmRecord:
         if not isinstance(self.labels, Unset):
             labels = self.labels.to_dict()
 
+        handover = self.handover
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -88,6 +94,8 @@ class VmRecord:
             field_dict["startup_path"] = startup_path
         if labels is not UNSET:
             field_dict["labels"] = labels
+        if handover is not UNSET:
+            field_dict["handover"] = handover
 
         return field_dict
 
@@ -124,6 +132,8 @@ class VmRecord:
         else:
             labels = VmRecordLabels.from_dict(_labels)
 
+        handover = d.pop("handover", UNSET)
+
         vm_record = cls(
             id=id,
             status=status,
@@ -134,6 +144,7 @@ class VmRecord:
             updated_at=updated_at,
             startup_path=startup_path,
             labels=labels,
+            handover=handover,
         )
 
         vm_record.additional_properties = d

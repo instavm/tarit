@@ -42,6 +42,13 @@ pub struct WarmClass {
     /// by: one that asks for anything else has it replaced before it gets the
     /// VM (`VmmSupervisor::fit_warm_egress`).
     pub egress: Vec<String>,
+    /// Pool a restored VM only after the guest's post-fork hook succeeded, even
+    /// where the node does not require one. Like `egress`, not part of what a
+    /// create is matched by.
+    pub require_post_fork_hook: bool,
+    /// Pool a restored VM only with the text its hook left for the create that
+    /// gets the VM (`crate::handover`).
+    pub handover: bool,
 }
 
 impl WarmClass {
@@ -67,6 +74,8 @@ impl WarmClass {
             image: None,
             prewarm,
             egress: Vec::new(),
+            require_post_fork_hook: false,
+            handover: false,
         }
     }
 
@@ -90,9 +99,12 @@ impl WarmClass {
                     spec.vcpus, spec.memory_mib
                 )
             })?,
+            require_post_fork_hook: spec.require_post_fork_hook,
+            handover: spec.handover,
         };
         class.validate_watermarks()?;
         class.validate_image_rootfs()?;
+        class.validate_hook()?;
         Ok(class)
     }
 
@@ -118,6 +130,26 @@ impl WarmClass {
         if self.image.is_some() && self.rootfs.is_some() {
             bail!(
                 "warm-pool class for {} vCPU/{} MiB cannot set both image and rootfs",
+                self.vcpus,
+                self.memory_mib
+            );
+        }
+        Ok(())
+    }
+
+    /// The hook runs when a VM is restored. A class that boots each VM would
+    /// promise a hook that never ran.
+    fn validate_hook(&self) -> Result<()> {
+        if self.require_post_fork_hook && !self.restore {
+            bail!(
+                "warm-pool class for {} vCPU/{} MiB cannot set require_post_fork_hook with restore = false: the hook runs only in restored VMs",
+                self.vcpus,
+                self.memory_mib
+            );
+        }
+        if self.handover && !self.require_post_fork_hook {
+            bail!(
+                "warm-pool class for {} vCPU/{} MiB cannot set handover without require_post_fork_hook = true: the hook writes the handover",
                 self.vcpus,
                 self.memory_mib
             );
@@ -704,6 +736,18 @@ struct WarmClassFile {
     prewarm: Option<String>,
     #[serde(default)]
     egress: Vec<String>,
+    #[serde(default)]
+    require_post_fork_hook: bool,
+    #[serde(default)]
+    handover: bool,
+}
+
+/// Another node may answer a create, and nodes do not send each other the text.
+fn refuse_handover_in_fleet(warm_pool: &WarmPoolConfig, fleet: bool) -> Result<()> {
+    if fleet && warm_pool.classes.iter().any(|class| class.handover) {
+        bail!("handover = true of a warm-pool class is not supported in a fleet: remove it or TARIT_DATABASE_URL");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -719,6 +763,8 @@ struct WarmClassSpec {
     image: Option<String>,
     prewarm: Option<String>,
     egress: Vec<String>,
+    require_post_fork_hook: bool,
+    handover: bool,
 }
 
 impl WarmClassSpec {
@@ -735,6 +781,8 @@ impl WarmClassSpec {
             image: None,
             prewarm: None,
             egress: Vec::new(),
+            require_post_fork_hook: false,
+            handover: false,
         }
     }
 
@@ -751,6 +799,8 @@ impl WarmClassSpec {
             image: file.image.clone(),
             prewarm: file.prewarm.clone(),
             egress: file.egress.clone(),
+            require_post_fork_hook: file.require_post_fork_hook,
+            handover: file.handover,
         }
     }
 
@@ -1332,6 +1382,7 @@ impl Config {
         if !enable_net && warm_pool.classes.iter().any(|c| !c.egress.is_empty()) {
             bail!("egress of a warm-pool class requires TARIT_ENABLE_NET=1");
         }
+        refuse_handover_in_fleet(&warm_pool, database_url.is_some())?;
 
         let admission_timeout_ms = env_positive_u64("TARIT_ADMISSION_TIMEOUT_MS", 60_000)?;
         let reap_on_shutdown = env_bool_checked(
@@ -3586,6 +3637,56 @@ mod tests {
             );
             assert!(error.contains(reason), "{error}");
             assert!(error.contains("1 vCPU/256 MiB"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_warm_class_requires_the_hook_only_when_asked_and_only_for_restored_vms() {
+        let _guard = env_lock();
+        let class_with = |settings: &str, restore_env: Option<&str>| {
+            let file: FileConfig = toml::from_str(&format!(
+                "[warm_pool]\nenabled = true\n\
+                 [[warm_pool.class]]\nvcpus = 1\nmemory_mib = 256\ntarget = 8\n{settings}\n"
+            ))
+            .unwrap();
+            if let Some(value) = restore_env {
+                std::env::set_var("TARIT_WARM_POOL_RESTORE", value);
+            }
+            let config = load_warm_pool(Some(&file));
+            std::env::remove_var("TARIT_WARM_POOL_RESTORE");
+            config.map(|config| config.classes[0].require_post_fork_hook)
+        };
+        let file: FileConfig = toml::from_str(
+            "[warm_pool]\nenabled = true\n[[warm_pool.class]]\nvcpus = 1\nmemory_mib = 256\n\
+             target = 8\nrequire_post_fork_hook = true\nhandover = true\n\
+             [[warm_pool.class]]\nvcpus = 2\nmemory_mib = 256\ntarget = 8\n",
+        )
+        .unwrap();
+        let mut config = load_warm_pool(Some(&file)).unwrap();
+        assert!(config.classes[0].handover && !config.classes[1].handover);
+        assert!(refuse_handover_in_fleet(&config, false).is_ok());
+        let error = refuse_handover_in_fleet(&config, true).unwrap_err();
+        assert!(error.to_string().contains("not supported in a fleet"));
+        config.classes[0].handover = false;
+        assert!(refuse_handover_in_fleet(&config, true).is_ok());
+        let error = class_with("handover = true", None).unwrap_err().to_string();
+        assert!(
+            error.contains("handover without require_post_fork_hook"),
+            "{error}"
+        );
+        assert!(!class_with("", None).unwrap());
+        assert!(!class_with("require_post_fork_hook = false\nrestore = false", None).unwrap());
+        assert!(class_with("require_post_fork_hook = true", None).unwrap());
+        for (settings, restore_env) in [
+            ("require_post_fork_hook = true\nrestore = false", None),
+            ("require_post_fork_hook = true", Some("0")),
+        ] {
+            let error = class_with(settings, restore_env).unwrap_err().to_string();
+            assert!(error.contains("1 vCPU/256 MiB"), "{error}");
+            assert!(
+                error.contains("require_post_fork_hook with restore = false"),
+                "{error}"
+            );
         }
     }
 

@@ -392,12 +392,27 @@ pub fn render_metrics(state: &AppState) -> String {
         "gauge",
         "Idle warm-pool VMs currently parked per class, configured or learned.",
     );
-    for (class, depth) in warm_pool_depths(state) {
+    let warm_classes = warm_pool_classes(state);
+    for (class, spawn) in &warm_classes {
         let _ = writeln!(
             out,
             "taritd_warm_pool_depth{{class=\"{}\"}} {}",
-            escape_label_value(&class),
-            depth
+            escape_label_value(class),
+            state.supervisor.warm_count(spawn)
+        );
+    }
+    metric_header(
+        &mut out,
+        "taritd_warm_pool_restore_failures_total",
+        "counter",
+        "Restores for the warm pool that failed, whose VM was destroyed, per class. Includes a guest repair that failed, such as a missing, failing or hanging post-fork hook. A full host is not counted.",
+    );
+    for (class, spawn) in &warm_classes {
+        let _ = writeln!(
+            out,
+            "taritd_warm_pool_restore_failures_total{{class=\"{}\"}} {}",
+            escape_label_value(class),
+            state.supervisor.restore_failure_count(spawn)
         );
     }
     metric_header(
@@ -704,7 +719,8 @@ fn tenant_vm_counts(state: &AppState) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
-fn warm_pool_depths(state: &AppState) -> Vec<(String, usize)> {
+/// Every warm class, configured or learned, by its metric label.
+fn warm_pool_classes(state: &AppState) -> BTreeMap<String, crate::supervisor::VmSpawnConfig> {
     let mut classes = BTreeMap::new();
     let learned = state.supervisor.learned_classes_snapshot();
     for class in state.config.warm_pool.classes.iter().chain(&learned) {
@@ -712,9 +728,6 @@ fn warm_pool_depths(state: &AppState) -> Vec<(String, usize)> {
         classes.insert(warm_pool_class_label(&spawn), spawn);
     }
     classes
-        .into_iter()
-        .map(|(label, spawn)| (label, state.supervisor.warm_count(&spawn)))
-        .collect()
 }
 
 fn warm_pool_class_label(spawn: &crate::supervisor::VmSpawnConfig) -> String {
@@ -888,6 +901,7 @@ mod tests {
             "taritd_vms",
             "taritd_tenant_vms",
             "taritd_warm_pool_depth",
+            "taritd_warm_pool_restore_failures_total",
             "taritd_warm_pool_watermark",
             "taritd_scheduler_free_vcpus",
             "taritd_scheduler_free_memory_mib",

@@ -497,6 +497,8 @@ pub(crate) fn spawn_replenisher(
                             }
                             let sup = Arc::clone(&sup);
                             let class = class.clone();
+                            let (vcpus, memory_mib) = (class.vcpus, class.memory_mib);
+                            let require_post_fork_hook = class.require_post_fork_hook;
                             let golden_bundle = golden_bundle.clone();
                             let prewarm = config.warm_pool.prewarm_clones;
                             let cancelled = Arc::clone(&worker_cancelled);
@@ -511,7 +513,12 @@ pub(crate) fn spawn_replenisher(
                                         ) {
                                             Ok(()) => true,
                                             Err(e) => {
-                                                tracing::warn!("warm restore spawn failed: {e}");
+                                                tracing::warn!(
+                                                    vcpus,
+                                                    memory_mib,
+                                                    require_post_fork_hook,
+                                                    "warm restore spawn failed: {e}"
+                                                );
                                                 false
                                             }
                                         }

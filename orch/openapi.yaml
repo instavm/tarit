@@ -341,6 +341,9 @@ components:
           additionalProperties:
             type: string
           description: The VM's labels. Absent when it has none.
+        handover:
+          type: string
+          description: Secret text the VM's post-fork hook left for this create. Only in the answer to `POST /v1/vms`, once, and only for a VM from a warm-pool class with `handover = true`; absent everywhere else.
     VmLabels:
       type: object
       additionalProperties: false
