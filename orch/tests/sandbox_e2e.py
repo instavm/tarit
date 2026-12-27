@@ -610,7 +610,7 @@ def stage_pool_egress(run: Run) -> None:
     listed = lists[0]
     target, _, port = listed[0].partition(":")
     address = target.partition("/")[0]
-    run.need(len(listed) == 1 and port == "443", "the class lists one address, on port 443", listed)
+    run.need(len(listed) == 1 and port in ("443", "443/tcp"), "the class lists one address, on TCP port 443", listed)
 
     def warm(sandbox: Sandbox) -> bool:
         return http.get(f"/v1/vms/{sandbox.id}").json().get("startup_path") == "warm"
