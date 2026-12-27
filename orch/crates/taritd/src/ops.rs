@@ -2334,15 +2334,12 @@ async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDem
     };
     let supervisor = Arc::clone(&state.supervisor);
     let require_post_fork_hook = class.require_post_fork_hook;
-    let restored = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current()
-            .block_on(supervisor.spawn_warm_restore(class, bundle, false))
-    })
-    .await;
-    match restored {
-        Ok(Ok(())) => OnDemandRestore::Restored,
-        Ok(Err(error @ OrchError::HostCapacity { .. })) => OnDemandRestore::AtCapacity(error),
-        Ok(Err(error)) => {
+    // Not from a blocking thread: the restore needs one itself, and enough
+    // creates that each held one while waiting for another would never end.
+    match supervisor.spawn_warm_restore(class, bundle, false).await {
+        Ok(()) => OnDemandRestore::Restored,
+        Err(error @ OrchError::HostCapacity { .. }) => OnDemandRestore::AtCapacity(error),
+        Err(error) => {
             tracing::warn!(
                 %error,
                 vcpus = spec.vcpus,
@@ -2350,10 +2347,6 @@ async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDem
                 require_post_fork_hook,
                 "on-demand warm restore failed"
             );
-            OnDemandRestore::Unavailable
-        }
-        Err(error) => {
-            tracing::warn!(%error, "on-demand warm restore task failed");
             OnDemandRestore::Unavailable
         }
     }
@@ -11727,6 +11720,39 @@ mod tests {
                 state.supervisor.stop_all().unwrap();
             }
         }
+    }
+
+    /// The restore works on a blocking thread. A create that waited for it on
+    /// another one would wait forever once such waits hold all of them.
+    #[test]
+    fn a_restore_for_a_create_needs_one_blocking_thread_only() {
+        let (state, _writes) = test_state_with_config(|config| {
+            config.vmm_bin = "target/never-created/vmm".into();
+            config.warm_pool.enabled = true;
+            let class = crate::config::WarmClass::learned(1, 256, Some("rootfs".into()), 1, None);
+            config.warm_pool.classes = vec![class];
+        });
+        let spec =
+            VmSpawnConfig::from_warm_class(&state.config, &state.config.warm_pool.classes[0]);
+        state
+            .supervisor
+            .publish_missing_golden_for_test(spec.clone());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let restored = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                restore_warm_on_demand(&state, &spec),
+            )
+            .await
+        });
+        runtime.shutdown_background();
+        assert!(matches!(restored, Ok(OnDemandRestore::Unavailable)));
+        assert_eq!(state.supervisor.warm_spawn_attempts_for_test(), 1);
     }
 
     #[test]

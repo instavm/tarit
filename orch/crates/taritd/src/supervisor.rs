@@ -6410,6 +6410,16 @@ impl VmmSupervisor {
         self.scheduler.release(id);
     }
 
+    /// A boot for the warm pool is cleaned up and was never published. No VM
+    /// record will ever ask when its process ended, so nothing else would
+    /// clear that boundary.
+    fn finish_unpublished_cleanup(&self, id: Uuid) {
+        self.release_reservation_after_cleanup(id);
+        if let Err(error) = self.clear_runtime_stopped(id) {
+            tracing::warn!(vm = %id, %error, "death boundary of an unpublished VM remains");
+        }
+    }
+
     pub(crate) fn release_reservation_after_terminal(&self, id: Uuid) -> Result<(), OrchError> {
         self.scheduler.release(id);
         Ok(())
@@ -6667,7 +6677,7 @@ impl VmmSupervisor {
         if cleanup_failures.is_empty() {
             self.complete_cleaned_boot_failure(id, control, &cause);
             if control.purpose == SpawnPurpose::Refill {
-                self.release_reservation_after_cleanup(id);
+                self.finish_unpublished_cleanup(id);
             }
             cause
         } else {
@@ -6756,7 +6766,7 @@ impl VmmSupervisor {
         match self.retry_owed_boot_cleanup(id, control) {
             Ok(cleaned) => {
                 if cleaned && control.purpose == SpawnPurpose::Refill {
-                    self.release_reservation_after_cleanup(id);
+                    self.finish_unpublished_cleanup(id);
                 }
                 cause
             }
@@ -6959,7 +6969,7 @@ impl VmmSupervisor {
             Ok(()) => {
                 self.complete_booting(id, &control, Ok(()));
                 if control.purpose == SpawnPurpose::Refill {
-                    self.release_reservation_after_cleanup(id);
+                    self.finish_unpublished_cleanup(id);
                 }
                 Ok(())
             }
@@ -13882,6 +13892,55 @@ mod tests {
         let restarted = VmmSupervisor::new(supervisor.config.clone());
         assert_eq!(restarted.runtime_stopped_at(id).unwrap(), Some(end));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Only once its cleanup is confirmed, and never for a VM that has a record.
+    #[test]
+    fn a_failed_boot_for_the_pool_leaves_no_death_boundary() {
+        for (purpose, cleared) in [(SpawnPurpose::Refill, true), (SpawnPurpose::Live, false)] {
+            let supervisor = test_supervisor();
+            let id = Uuid::new_v4();
+            let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
+            let socket = supervisor.socket_path_for(id);
+            let control = supervisor
+                .track_booting(id, socket.clone(), process.clone(), purpose)
+                .unwrap();
+            let vm = RunningVm::new(process.pid, socket, process, None);
+            let file = supervisor
+                .config
+                .socket_dir
+                .join("runtime-deaths")
+                .join(id.to_string());
+
+            // A directory in the place of the overlay cannot be unlinked.
+            let overlay = PathBuf::from(supervisor.overlay_path_for(id));
+            std::fs::create_dir_all(&overlay).unwrap();
+            let cause = || OrchError::Vmm("restore failed".into());
+            supervisor.cleanup_boot_failure(id, &control, &vm, cause());
+            assert!(file.exists(), "cleanup is still owed");
+
+            std::fs::remove_dir(&overlay).unwrap();
+            let boot = BootIdentity { id, control };
+            supervisor.cleanup_registered_boot_failure(&boot, cause());
+            assert!(supervisor.booting.lock().unwrap().is_empty());
+            assert_eq!(file.exists(), !cleared);
+            assert_eq!(
+                supervisor.runtime_deaths.lock().unwrap().contains_key(&id),
+                !cleared
+            );
+            supervisor.clear_runtime_stopped(id).unwrap();
+
+            // The usual case: the first cleanup succeeds.
+            let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
+            let socket = supervisor.socket_path_for(id);
+            let control = supervisor
+                .track_booting(id, socket.clone(), process.clone(), purpose)
+                .unwrap();
+            let vm = RunningVm::new(process.pid, socket, process, None);
+            supervisor.cleanup_boot_failure(id, &control, &vm, cause());
+            assert_eq!(file.exists(), !cleared);
+            supervisor.clear_runtime_stopped(id).unwrap();
+        }
     }
 
     #[test]
