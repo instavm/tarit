@@ -37,6 +37,11 @@ pub struct WarmClass {
     /// with what it read in the page cache. Without one the golden runs
     /// `true`, which warms the shell every command starts through.
     pub prewarm: Option<String>,
+    /// Egress allowlist this class's waiting VMs have in force, normalized,
+    /// addresses only. Empty is deny all. Not part of what a create is matched
+    /// by: one that asks for anything else has it replaced before it gets the
+    /// VM (`VmmSupervisor::fit_warm_egress`).
+    pub egress: Vec<String>,
 }
 
 impl WarmClass {
@@ -61,6 +66,7 @@ impl WarmClass {
             rootfs,
             image: None,
             prewarm,
+            egress: Vec::new(),
         }
     }
 
@@ -78,6 +84,12 @@ impl WarmClass {
             rootfs: spec.rootfs,
             image: spec.image,
             prewarm: spec.prewarm,
+            egress: normalize_class_egress(&spec.egress).with_context(|| {
+                format!(
+                    "egress of the warm-pool class for {} vCPU/{} MiB",
+                    spec.vcpus, spec.memory_mib
+                )
+            })?,
         };
         class.validate_watermarks()?;
         class.validate_image_rootfs()?;
@@ -142,6 +154,20 @@ impl WarmClass {
             0
         }
     }
+}
+
+/// The allowlist of a warm-pool class, validated as a create's is. Host names
+/// are refused: taritd keeps their addresses current through the policy of the
+/// tenant that owns the VM, and a waiting VM has neither.
+fn normalize_class_egress(entries: &[String]) -> Result<Vec<String>> {
+    let allowlist = crate::egress_names::normalize_declared(entries)?;
+    if let Some(name) = crate::egress_names::domain_rules(&allowlist).first() {
+        bail!(
+            "{:?} is a host name; a warm-pool class takes IPv4 addresses and CIDRs only",
+            name.name
+        );
+    }
+    Ok(allowlist)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -676,6 +702,8 @@ struct WarmClassFile {
     image: Option<String>,
     #[serde(default)]
     prewarm: Option<String>,
+    #[serde(default)]
+    egress: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -690,6 +718,7 @@ struct WarmClassSpec {
     rootfs: Option<PathBuf>,
     image: Option<String>,
     prewarm: Option<String>,
+    egress: Vec<String>,
 }
 
 impl WarmClassSpec {
@@ -705,6 +734,7 @@ impl WarmClassSpec {
             rootfs: None,
             image: None,
             prewarm: None,
+            egress: Vec::new(),
         }
     }
 
@@ -720,6 +750,7 @@ impl WarmClassSpec {
             rootfs: file.rootfs.as_ref().map(|s| expand_path(s)),
             image: file.image.clone(),
             prewarm: file.prewarm.clone(),
+            egress: file.egress.clone(),
         }
     }
 
@@ -1298,6 +1329,9 @@ impl Config {
         let disk_pressure = parse_disk_pressure_config()?;
 
         let warm_pool = load_warm_pool(file_config.as_ref())?;
+        if !enable_net && warm_pool.classes.iter().any(|c| !c.egress.is_empty()) {
+            bail!("egress of a warm-pool class requires TARIT_ENABLE_NET=1");
+        }
 
         let admission_timeout_ms = env_positive_u64("TARIT_ADMISSION_TIMEOUT_MS", 60_000)?;
         let reap_on_shutdown = env_bool_checked(
@@ -2491,6 +2525,16 @@ fn apply_warm_pool_env(draft: &mut WarmPoolDraft) {
             }
         }
     }
+    if let Ok(egress) = env::var("TARIT_WARM_POOL_EGRESS") {
+        if !egress.trim().is_empty() {
+            if let Some(first) = draft.classes.first_mut() {
+                first.egress = egress
+                    .split(',')
+                    .map(|entry| entry.trim().to_string())
+                    .collect();
+            }
+        }
+    }
     if let Ok(v) = env::var("TARIT_WARM_POOL_PREWARM_CLONES") {
         draft.prewarm_clones = v == "1" || v.eq_ignore_ascii_case("true");
     }
@@ -3509,6 +3553,58 @@ mod tests {
         assert!(with_env(Some("TRUE"), false));
         assert!(!with_env(Some("0"), true));
         assert!(!with_env(Some("yes please"), true));
+    }
+
+    #[test]
+    fn a_warm_class_takes_the_egress_list_a_create_takes_but_no_host_names() {
+        let class_with = |egress: &str| {
+            let file: FileConfig = toml::from_str(&format!(
+                "[warm_pool]\nenabled = true\n\
+                 [[warm_pool.class]]\nvcpus = 1\nmemory_mib = 256\ntarget = 8\n{egress}\n"
+            ))
+            .unwrap();
+            warm_pool_draft_from_file(Some(&file))
+                .finish()
+                .map(|config| config.classes[0].egress.clone())
+        };
+        // A file from before the setting, and an empty list, are deny all.
+        assert!(class_with("").unwrap().is_empty());
+        assert!(class_with("egress = []").unwrap().is_empty());
+        assert_eq!(class_with(r#"egress = ["0.0.0.0/0"]"#).unwrap().len(), 1);
+        let entries = ["203.0.113.9/24", "198.51.100.10:443", "203.0.113.0/24"];
+        assert_eq!(
+            class_with(&format!("egress = {entries:?}")).unwrap(),
+            crate::egress_names::normalize_declared(&entries.map(String::from)).unwrap()
+        );
+        for (egress, reason) in [
+            (r#"["203.0.113.0/33"]"#, "203.0.113.0/33"),
+            (r#"["example.com:443"]"#, "is a host name"),
+        ] {
+            let error = format!(
+                "{:#}",
+                class_with(&format!("egress = {egress}")).unwrap_err()
+            );
+            assert!(error.contains(reason), "{error}");
+            assert!(error.contains("1 vCPU/256 MiB"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_egress_variable_replaces_the_list_of_the_first_class() {
+        let _guard = env_lock();
+        let with_env = |value: &str| {
+            std::env::set_var("TARIT_WARM_POOL_EGRESS", value);
+            let mut draft = WarmPoolDraft::default();
+            draft.classes[0].egress = vec!["192.0.2.0/24".into()];
+            apply_warm_pool_env(&mut draft);
+            std::env::remove_var("TARIT_WARM_POOL_EGRESS");
+            draft.classes[0].egress.clone()
+        };
+        assert_eq!(
+            with_env("203.0.113.0/24, 198.51.100.10:443"),
+            ["203.0.113.0/24", "198.51.100.10:443"]
+        );
+        assert_eq!(with_env(" "), ["192.0.2.0/24"]);
     }
 
     #[test]

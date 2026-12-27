@@ -275,6 +275,7 @@ restore = true
 rootfs = "/var/lib/taritd/rootfs.ext4"
 # or: image = "node20"
 # prewarm = "node -e 0"
+# egress = ["0.0.0.0/0"]
 ```
 
 With `restore = true`, `taritd` cold-boots one ready golden VM for the class,
@@ -285,6 +286,12 @@ command, which can do the same for an image's runtime; a failing command fails
 the golden. Each restored clone receives its own writable CoW overlay; `restore = false` keeps the bounded cold-boot refill path. Refill starts
 only below `low_watermark`, fills back to `target`, and uses the optional
 low-weight refill cgroup when `TARIT_REFILL_CGROUP`/`refill_cgroup` is set.
+
+Waiting VMs can reach nothing. If most creates of a shape ask for the same
+`egress`, name that list in the class: its VMs then wait with the list in
+force, and those creates find their network set up. A create that asks for
+another list, or for none, has the class's list replaced before it gets the VM.
+See [Configuration](docs/CONFIGURATION.md#egress-of-a-warm-class).
 
 Configured classes are not the only ones. taritd keeps a pool for each
 registered image (the newest few at startup, and any registered later), and

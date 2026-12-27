@@ -219,6 +219,8 @@ pub(crate) enum LifecycleFault {
     ExecutionRecord,
     /// The next sync of the store's commits to disk fails.
     CommitSync,
+    /// The next policy stored with a new VM's record fails.
+    EgressPolicy,
 }
 
 #[cfg(test)]
@@ -6294,6 +6296,7 @@ async fn warm_pool_status(
                 "restore": class.restore,
                 "rootfs": class.rootfs.as_ref().map(|path| path.display().to_string()),
                 "image": class.image,
+                "egress": class.egress,
                 "kernel": spawn.kernel_path,
                 "cmdline": spawn.cmdline,
                 "read_only": spawn.read_only,

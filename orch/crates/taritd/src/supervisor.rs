@@ -3761,6 +3761,9 @@ struct BootingVm {
 /// A pre-booted VM held in the warm pool, ready to be assigned instantly.
 #[derive(Debug)]
 struct WarmVm {
+    /// The refill gave it its class's egress list. Any other waiting VM can
+    /// reach nothing, and a claim leaves its network alone.
+    given_egress: bool,
     // Retain cleanup ownership without offering this runtime to new creates.
     retiring: bool,
     retirement: WarmRetirement,
@@ -6435,6 +6438,56 @@ impl VmmSupervisor {
         self.seed_warm_process_for_test(id, spec, &mut Command::new("true"))
     }
 
+    /// Park a VM of `class` as a refill does. An idle process stands in for
+    /// its VMM; its network and its publication are the real ones.
+    #[cfg(test)]
+    pub(crate) async fn refill_for_test(
+        self: &Arc<Self>,
+        class: WarmClass,
+    ) -> Result<Uuid, OrchError> {
+        let id = Uuid::new_v4();
+        let spec = VmSpawnConfig::from_warm_class(&self.config, &class);
+        self.scheduler
+            .try_reserve(id, spec.resource_shape())
+            .unwrap();
+        let process = ManagedProcess::new(Command::new("sleep").arg("60").spawn().unwrap());
+        let socket = self.socket_path_for(id);
+        let control =
+            self.track_booting(id, socket.clone(), process.clone(), SpawnPurpose::Refill)?;
+        let net = match &self.net {
+            Some(net) => Some(net.provision(id)?),
+            None => None,
+        };
+        let booted = BootedVm {
+            id,
+            vm: RunningVm::new(process.pid, socket, process, net),
+            completion: BootCompletionGuard::new(&control),
+            control,
+        };
+        self.publish_warm(booted, spec, class.egress).await?;
+        Ok(id)
+    }
+
+    /// The network of a waiting or running VM.
+    #[cfg(test)]
+    pub(crate) fn network_for_test(&self, id: Uuid) -> Option<NetAlloc> {
+        self.net.as_ref()?.allocation_for_vm(id).unwrap()
+    }
+
+    /// Take a VM's network down, as after a failed change to it.
+    #[cfg(test)]
+    pub(crate) fn contain_for_test(&self, id: Uuid) {
+        let alloc = self.network_for_test(id).unwrap();
+        let cause = OrchError::Internal("test".into());
+        self.net.as_ref().unwrap().contain(&alloc, cause);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enforces_for_test(&self, id: Uuid, allowlist: &[String]) -> bool {
+        self.network_for_test(id)
+            .is_some_and(|alloc| self.net.as_ref().unwrap().enforces(&alloc, allowlist))
+    }
+
     #[cfg(test)]
     pub(crate) fn seed_warm_process_for_test(
         &self,
@@ -6454,6 +6507,7 @@ impl VmmSupervisor {
             .lock()
             .map_err(|_| OrchError::Internal("warm lock poisoned".into()))?
             .push_back(WarmVm {
+                given_egress: false,
                 retiring: false,
                 retirement: WarmRetirement::default(),
                 id,
@@ -6778,10 +6832,12 @@ impl VmmSupervisor {
         }
     }
 
+    /// Park a VM that is ready. `egress` is its class's list.
     async fn publish_warm(
         self: &Arc<Self>,
         booted: BootedVm,
         spec: VmSpawnConfig,
+        egress: Vec<String>,
     ) -> Result<(), OrchError> {
         let BootedVm {
             id,
@@ -6789,6 +6845,21 @@ impl VmmSupervisor {
             control,
             completion: _completion,
         } = booted;
+        // The network opens last. A golden, and a clone until its repair, hook
+        // and prewarm are done, can reach nothing.
+        let given_egress = !egress.is_empty() && vm.net.is_some();
+        if let (true, Some(alloc)) = (given_egress, vm.net.clone()) {
+            let worker = Arc::clone(self);
+            let set = tokio::task::spawn_blocking(move || match &worker.net {
+                Some(net) => net.apply_egress(&alloc, &egress, &egress, false).map(drop),
+                None => Ok(()),
+            })
+            .await
+            .unwrap_or_else(|error| Err(OrchError::Internal(format!("warm egress: {error}"))));
+            if let Err(error) = set {
+                return Err(self.cleanup_boot_failure(id, &control, &vm, error));
+            }
+        }
         let gate = self.share_vm_lifecycle(id).await;
         let mut warm = match self.warm.lock() {
             Ok(warm) => warm,
@@ -6827,6 +6898,7 @@ impl VmmSupervisor {
         }
         booting.remove(&id);
         warm.push_back(WarmVm {
+            given_egress,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -7770,7 +7842,7 @@ impl VmmSupervisor {
             }
             return Err(error);
         }
-        let result = self.publish_warm(booted, spec).await;
+        let result = self.publish_warm(booted, spec, class.egress).await;
         if task.is_cancelled() && !self.has_retained_boot(id) {
             task.mark_terminal_converged();
         }
@@ -8137,7 +8209,7 @@ impl VmmSupervisor {
             }
             return Err(error);
         }
-        let result = self.publish_warm(booted, spec).await;
+        let result = self.publish_warm(booted, spec, class.egress).await;
         if task.is_cancelled() && !self.has_retained_boot(id) {
             task.mark_terminal_converged();
         }
@@ -8175,6 +8247,44 @@ impl VmmSupervisor {
             claims: &self.warm_claims,
             id: warm_vm.id,
         }))
+    }
+
+    /// Before a claimed warm VM becomes anyone's, make what it can reach what
+    /// its create may: its class may have let it reach more. Returns whether
+    /// `wanted` (addresses) is in force. If not, the VM can reach nothing, and
+    /// the create's policy is set once the VM runs, as without a class list.
+    ///
+    /// A VM that no class gave a list is left as it is. For the others the
+    /// network layer decides, by what it has installed, not by what the pool
+    /// meant to install. If the rules cannot be replaced, that layer has cut
+    /// the VM off, and the VM is retired instead of handed over.
+    pub(crate) fn fit_warm_egress(&self, id: Uuid, wanted: &[String]) -> Result<bool, OrchError> {
+        let warm = || {
+            self.warm
+                .lock()
+                .map_err(|_| OrchError::Internal("warm lock poisoned".into()))
+        };
+        let alloc = match warm()?.iter().find(|warm_vm| warm_vm.id == id) {
+            Some(warm_vm) if warm_vm.given_egress => warm_vm.vm.net.clone(),
+            _ => return Ok(false),
+        };
+        let (Some(net), Some(alloc)) = (&self.net, alloc) else {
+            return Ok(false);
+        };
+        if net.enforces(&alloc, wanted) {
+            return Ok(true);
+        }
+        if net.enforces(&alloc, &[]) {
+            return Ok(false);
+        }
+        if let Err(error) = net.apply_egress(&alloc, wanted, wanted, false) {
+            // The exit scan tears it down and gives its capacity back.
+            for warm_vm in warm()?.iter_mut().filter(|warm_vm| warm_vm.id == id) {
+                warm_vm.retiring = true;
+            }
+            return Err(error);
+        }
+        Ok(net.enforces(&alloc, wanted))
     }
 
     /// Claim and publish a matching warm VM under the same lifecycle gate as a
@@ -15903,6 +16013,7 @@ mod tests {
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.complete_booting(id, &ticket.control, Ok(()));
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -16084,6 +16195,7 @@ mod tests {
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.complete_booting(id, &ticket.control, Ok(()));
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -16143,6 +16255,7 @@ mod tests {
         let second = spawn_config(false, Some(PathBuf::from("/images/b.ext4")));
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -16178,6 +16291,7 @@ mod tests {
                 .unwrap();
             let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
             supervisor.warm.lock().unwrap().push_back(WarmVm {
+                given_egress: false,
                 retiring: false,
                 retirement: WarmRetirement::default(),
                 id,
@@ -16237,6 +16351,7 @@ mod tests {
             }
             let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
             supervisor.warm.lock().unwrap().push_back(WarmVm {
+                given_egress: false,
                 retiring: false,
                 retirement: WarmRetirement::default(),
                 id,
@@ -16301,6 +16416,7 @@ mod tests {
                 process.kill_wait().unwrap();
             }
             supervisor.warm.lock().unwrap().push_back(WarmVm {
+                given_egress: false,
                 retiring: false,
                 retirement: WarmRetirement::default(),
                 id,
@@ -16377,6 +16493,7 @@ mod tests {
         let not_a_pidfd: OwnedFd = File::open("/dev/null").unwrap().into();
         let process = ManagedProcess::adopted(u32::MAX - 7, not_a_pidfd);
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -16422,6 +16539,7 @@ mod tests {
         std::fs::create_dir_all(&socket).unwrap();
         let warm_process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: true,
             retirement: WarmRetirement::default(),
             id: warm_id,
@@ -17218,6 +17336,7 @@ mod tests {
         let id = Uuid::new_v4();
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,

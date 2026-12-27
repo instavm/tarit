@@ -10,6 +10,16 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- A warm-pool class can name the egress allowlist its waiting VMs have in force:
+  `egress = ["0.0.0.0/0"]` in `[[warm_pool.class]]`, or `TARIT_WARM_POOL_EGRESS`
+  for the first class. A create that asks for the same list then gets a VM whose
+  network is already set up, instead of waiting for a firewall change. Any other
+  create still gets exactly the egress it asks for, and none if it asks for none:
+  taritd replaces the class's list before it hands the VM over. IPv4 addresses
+  and CIDRs only. Without the setting nothing changes.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2

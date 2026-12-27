@@ -572,14 +572,37 @@ async fn register_claimed_creating_record(
     )
 }
 
+/// `egress` is the list the create asked for, if the VM has it in force.
 async fn register_warm_creating_record(
     state: &AppState,
     record: VmRecord,
+    egress: Option<&[String]>,
 ) -> Result<(), OrchError> {
     let id = record.id;
+    let owner = record.owner_key.clone();
     // A refused claim wrote nothing, so there is nothing to roll back.
     claim_new_vm_id(state, &record)?;
-    let Err(error) = register_claimed_creating_record(state, record).await else {
+    let registered = async {
+        register_claimed_creating_record(state, record).await?;
+        // Written before the VM is published, so a VM that anyone can use
+        // never reaches more than its policy says. A taritd killed before this
+        // left the VM without a policy, which its next start enforces as deny
+        // all, and in the create journal, by which it then removes the VM.
+        if let (Some(allowlist), Some(owner)) = (egress, owner) {
+            #[cfg(test)]
+            if take_lifecycle_fault(state, LifecycleFault::EgressPolicy) {
+                return Err(OrchError::Internal("injected policy write failure".into()));
+            }
+            state
+                .store
+                .lock()
+                .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
+                .update_egress_policy(&owner, id, 1, allowlist, false, Timestamp::now())
+                .map_err(crate::api::store_err)?;
+        }
+        Ok(())
+    };
+    let Err(error) = registered.await else {
         return Ok(());
     };
 
@@ -1880,7 +1903,7 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
     if let Some(policy) = &egress {
         crate::egress_names::normalize_declared(&policy.allowlist)?;
     }
-    let settings = CreateSettings {
+    let mut settings = CreateSettings {
         egress,
         idle_timeout_secs,
         secrets,
@@ -1917,7 +1940,12 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             }
         }
         let record = match create_local_owned(&worker_state, &req, id, durable, &task).await {
-            Ok(record) => record,
+            Ok((record, egress_is_set)) => {
+                if egress_is_set {
+                    settings.egress = None;
+                }
+                record
+            }
             Err(error) => {
                 crate::egress_exits::abandon_create(&worker_state, id);
                 if durable && !crate::egress_exits::is_live_here(&worker_state, id) {
@@ -2264,13 +2292,27 @@ async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDem
     }
 }
 
+/// The list a create asks for, if a warm VM can have it in force when it is
+/// handed over: addresses only. Host names are resolved, and `allow_existing`
+/// is set, once the VM runs, as is anything an admin-owned VM is refused.
+fn egress_at_handover(req: &CreateVmRequest) -> Result<Option<Vec<String>>, OrchError> {
+    let Some(policy) = req.egress.as_ref().filter(|policy| !policy.allow_existing) else {
+        return Ok(None);
+    };
+    let allowlist = crate::egress_names::normalize_declared(&policy.allowlist)?;
+    let addresses_only = crate::egress_names::domain_rules(&allowlist).is_empty();
+    Ok((addresses_only && req.owner_key.is_some()).then_some(allowlist))
+}
+
+/// Returns the VM, and whether the egress policy the create asks for is set
+/// already.
 async fn create_local_owned(
     state: &AppState,
     req: &CreateVmRequest,
     id: Uuid,
     durable_setup: bool,
     task: &OwnedTaskControl,
-) -> Result<VmRecord, OrchError> {
+) -> Result<(VmRecord, bool), OrchError> {
     let now = Timestamp::now();
     tarit_proto::MemoryConfig {
         size_mib: req.memory_mib,
@@ -2282,6 +2324,7 @@ async fn create_local_owned(
 
     if let Some(warm_cfg) = warm_pool_spawn_config(state, req).await? {
         learn_warm_class(state, &warm_cfg);
+        let egress = egress_at_handover(req)?;
         // A create that finds the pool empty restores a clone of the class's
         // golden into it and claims again, so a burst larger than the pool
         // is served at restore speed. A concurrent create may claim that
@@ -2299,6 +2342,9 @@ async fn create_local_owned(
             let registration_owner = req.owner_key.clone();
             let registration_api_key = req.api_key_id.clone();
             let registration_lifecycle_id = Arc::clone(&lifecycle_id);
+            let registration_egress = egress.clone();
+            let egress_is_set = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let registration_egress_is_set = Arc::clone(&egress_is_set);
             let taken = state
                 .supervisor
                 .take_warm_with_publication(
@@ -2319,13 +2365,30 @@ async fn create_local_owned(
                             *registration_lifecycle_id.lock().map_err(|_| {
                                 OrchError::Internal("warm lifecycle id lock poisoned".into())
                             })? = warm_id;
+                            // First, while the VM is still the pool's.
+                            let supervisor = Arc::clone(&registration_state.supervisor);
+                            let wanted = registration_egress.clone().unwrap_or_default();
+                            let in_force = tokio::task::spawn_blocking(move || {
+                                supervisor.fit_warm_egress(warm_id, &wanted)
+                            })
+                            .await
+                            .map_err(|error| {
+                                OrchError::Internal(format!("warm egress task: {error}"))
+                            })??;
+                            let egress = registration_egress.filter(|_| in_force);
                             if durable_setup {
                                 // Journal the selected id before its Creating
                                 // row or fleet ownership becomes visible.
                                 begin_create_operation(&registration_state, warm_id)?;
                             }
-                            let result =
-                                register_warm_creating_record(&registration_state, record).await;
+                            let result = register_warm_creating_record(
+                                &registration_state,
+                                record,
+                                egress.as_deref(),
+                            )
+                            .await;
+                            registration_egress_is_set
+                                .store(egress.is_some(), std::sync::atomic::Ordering::Release);
                             if durable_setup
                                 && result.is_err()
                                 && !crate::egress_exits::is_live_here(&registration_state, warm_id)
@@ -2370,7 +2433,8 @@ async fn create_local_owned(
                     mark_running(state, record.clone())?;
                     let id = record.id;
                     tracing::info!(id = %id, host = %state.config.host_id, "create: warm pool");
-                    return Ok(record);
+                    let egress_is_set = egress_is_set.load(std::sync::atomic::Ordering::Acquire);
+                    return Ok((record, egress_is_set));
                 }
                 WarmClaimOutcome::NoMatch => {
                     if restores < ON_DEMAND_WARM_RESTORES && !task.is_cancelled() {
@@ -2566,7 +2630,7 @@ async fn create_local_owned(
     }
     mark_running(state, record.clone())?;
     tracing::info!(id = %id, host = %state.config.host_id, "create: cold start");
-    Ok(record)
+    Ok((record, false))
 }
 
 pub(crate) async fn bind_requested_vm_volumes(
@@ -12895,6 +12959,335 @@ mod tests {
             deleted
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The pool class of the tests below: 1 vCPU/256 MiB, with this egress.
+    fn class_with_egress(egress: &[&str]) -> crate::config::WarmClass {
+        crate::config::WarmClass {
+            egress: crate::egress_names::normalize_declared(&strings(egress)).unwrap(),
+            ..crate::config::WarmClass::learned(1, 256, None, 1, None)
+        }
+    }
+
+    fn strings(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| entry.to_string()).collect()
+    }
+
+    fn create_with_egress(egress: serde_json::Value) -> CreateVmRequest {
+        let mut request = serde_json::json!({
+            "owner_key": "test", "memory_mib": 256, "vcpus": 1
+        });
+        if !egress.is_null() {
+            request["egress"] = egress;
+        }
+        serde_json::from_value(request).unwrap()
+    }
+
+    /// A node on the fake network host, whose durable writes are stored.
+    fn networked_state(
+        host: &crate::net::fake_host::FakeHost,
+        class: &crate::config::WarmClass,
+        runtime: &tokio::runtime::Runtime,
+    ) -> AppState {
+        let (state, mut writes) = test_state_with_config(|config| {
+            config.enable_net = true;
+            config.net_state_path = host.state_path();
+            config.max_vms = 16;
+            config.max_vcpus = 16;
+            config.max_memory_mib = 16 * 256;
+            config.warm_pool.enabled = true;
+            config.warm_pool.classes = vec![class.clone()];
+        });
+        let store = Arc::clone(&state.store);
+        runtime.spawn(async move {
+            while let Some(write) = writes.recv().await {
+                if let StoreWrite::VmDurable(record, completion) = write {
+                    let stored = store.lock().unwrap().insert_vm(&record);
+                    let _ = completion.send(stored.map_err(crate::api::store_err));
+                }
+            }
+        });
+        state
+    }
+
+    /// Everything an API caller sees of a VM's policy, without what differs
+    /// between any two VMs.
+    fn policy_of(state: &AppState, id: Uuid) -> (u64, Vec<String>, bool) {
+        let policy = get_egress_policy_local(state, id, "test").unwrap();
+        (policy.revision, policy.allowlist, policy.allow_existing)
+    }
+
+    #[test]
+    fn a_create_finds_the_egress_of_its_warm_class_in_force() {
+        create_finds_the_egress_of_its_class(&["0.0.0.0/0"], &["0.0.0.0/0"]);
+        create_finds_the_egress_of_its_class(
+            &["203.0.113.0/24", "198.51.100.10:443"],
+            &["198.51.100.10:443", "203.0.113.0/24", "198.51.100.10:443"],
+        );
+    }
+
+    fn create_finds_the_egress_of_its_class(class: &[&str], create: &[&str]) {
+        let host = crate::net::fake_host::FakeHost::new();
+        let runtime = test_runtime();
+        let class = class_with_egress(class);
+        let state = networked_state(&host, &class, &runtime);
+        runtime.block_on(async {
+            let create = create_with_egress(serde_json::json!({ "allowlist": create }));
+
+            // The same create without a class list, as the reference.
+            let plain = class_with_egress(&[]);
+            let reference = state.supervisor.refill_for_test(plain).await.unwrap();
+            host.clear_log();
+            assert_eq!(create_local(&state, &create).await.unwrap().id, reference);
+            assert!(host.count("nft -f") > 0);
+
+            let waiting = state.supervisor.refill_for_test(class).await.unwrap();
+            host.clear_log();
+            let record = create_local(&state, &create).await.unwrap();
+            assert_eq!(record.id, waiting);
+            assert_eq!(record.startup_path, Some(VmStartupPath::Warm));
+            for command in ["nft", "ip", "conntrack"] {
+                assert_eq!(host.count(command), 0, "the create ran {command}");
+            }
+
+            // To the API and on the host it is the same VM.
+            assert_eq!(policy_of(&state, waiting), policy_of(&state, reference));
+            assert_eq!(policy_of(&state, waiting).0, 2);
+            let applied = |id| {
+                let policy = state.supervisor.applied_egress(id);
+                assert!(policy.is_some());
+                policy
+            };
+            assert_eq!(applied(waiting), applied(reference));
+            assert_eq!(host.rules_of(waiting).len(), host.rules_of(reference).len());
+
+            // It is the tenant's to change, from the revision it reads.
+            let changed =
+                put_egress_policy_local(&state, waiting, "test", 2, strings(&["192.0.2.7"]), false)
+                    .await
+                    .unwrap();
+            assert_eq!(changed.revision, 3);
+            assert!(state
+                .supervisor
+                .enforces_for_test(waiting, &changed.allowlist));
+        });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    #[test]
+    fn a_warm_vm_is_cut_back_to_its_create_before_it_is_handed_over() {
+        let class_list = ["203.0.113.0/24"];
+        let normalized = |entries: &[String]| crate::egress_names::normalize_declared(entries);
+        let other = normalized(&strings(&["198.51.100.10:443"])).unwrap();
+        for (egress, at_handover, revision) in [
+            (serde_json::Value::Null, vec![], 1),
+            (serde_json::json!({ "allowlist": [] }), vec![], 2),
+            (
+                serde_json::json!({ "allowlist": ["198.51.100.10:443"] }),
+                other.clone(),
+                2,
+            ),
+            // These are set once the VM runs, as without a class list.
+            (
+                serde_json::json!({ "allowlist": ["203.0.113.0/24"], "allow_existing": true }),
+                vec![],
+                2,
+            ),
+            (
+                serde_json::json!({ "allowlist": ["no-such-host.invalid:443"] }),
+                vec![],
+                2,
+            ),
+        ] {
+            let host = crate::net::fake_host::FakeHost::new();
+            let runtime = test_runtime();
+            let class = class_with_egress(&class_list);
+            let state = networked_state(&host, &class, &runtime);
+            runtime.block_on(async {
+                let id = state
+                    .supervisor
+                    .refill_for_test(class.clone())
+                    .await
+                    .unwrap();
+                assert!(state.supervisor.enforces_for_test(id, &class.egress));
+
+                let create = create_with_egress(egress.clone());
+                let publication = pause_lifecycle(&state, LifecyclePause::Fleet);
+                let request = tokio::spawn({
+                    let state = state.clone();
+                    let create = create.clone();
+                    async move { create_local(&state, &create).await }
+                });
+                publication.entered.notified().await;
+                assert!(
+                    state.supervisor.enforces_for_test(id, &at_handover),
+                    "{egress}"
+                );
+                assert!(!host.rules_of(id).concat().contains("203.0.113.0"));
+                publication.release.notify_one();
+
+                assert_eq!(request.await.unwrap().unwrap().id, id);
+                let requested = create.egress.unwrap_or(EgressUpdateRequest {
+                    allowlist: Vec::new(),
+                    allow_existing: false,
+                });
+                assert_eq!(
+                    policy_of(&state, id),
+                    (
+                        revision,
+                        normalized(&requested.allowlist).unwrap(),
+                        requested.allow_existing
+                    ),
+                    "{egress}"
+                );
+            });
+            state.supervisor.stop_all().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_claim_leaves_the_network_of_a_class_without_egress_alone() {
+        let host = crate::net::fake_host::FakeHost::new();
+        let runtime = test_runtime();
+        let class = class_with_egress(&[]);
+        let state = networked_state(&host, &class, &runtime);
+        runtime.block_on(async {
+            for contained in [false, true] {
+                let id = state
+                    .supervisor
+                    .refill_for_test(class.clone())
+                    .await
+                    .unwrap();
+                if contained {
+                    state.supervisor.contain_for_test(id);
+                }
+                // Nothing on the host can be changed, and nothing has to be.
+                host.fail("nft");
+                host.clear_log();
+                let create = create_with_egress(serde_json::Value::Null);
+                assert_eq!(create_local(&state, &create).await.unwrap().id, id);
+                for command in ["nft", "ip", "conntrack"] {
+                    assert_eq!(host.count(command), 0, "the create ran {command}");
+                }
+                host.heal();
+                assert_eq!(policy_of(&state, id), (1, Vec::new(), false));
+            }
+        });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    #[test]
+    fn a_warm_vm_whose_egress_cannot_be_replaced_is_never_handed_over() {
+        let host = crate::net::fake_host::FakeHost::new();
+        let runtime = test_runtime();
+        let class = class_with_egress(&["203.0.113.0/24"]);
+        let state = networked_state(&host, &class, &runtime);
+        runtime.block_on(async {
+            // One that cannot be given its class's list is not parked.
+            host.fail("203.0.113.0");
+            state
+                .supervisor
+                .refill_for_test(class.clone())
+                .await
+                .unwrap_err();
+            let shape = VmSpawnConfig::from_warm_class(&state.config, &class);
+            assert_eq!(state.supervisor.warm_count(&shape), 0);
+            assert_eq!(state.scheduler.local_capacity(1, 1).sandbox_count, 0);
+            host.heal();
+
+            let id = state.supervisor.refill_for_test(class).await.unwrap();
+            let tap = state.supervisor.network_for_test(id).unwrap().tap;
+            assert_eq!(host.tap(&tap).as_deref(), Some("up"));
+            host.fail("nft");
+            let create = create_with_egress(serde_json::Value::Null);
+            create_local(&state, &create).await.unwrap_err();
+            assert_ne!(host.tap(&tap).as_deref(), Some("up"));
+            assert!(!state.supervisor.is_running(id));
+            assert_eq!(state.supervisor.warm_count(&shape), 0);
+            assert!(state.store.lock().unwrap().list_vms().unwrap().is_empty());
+
+            host.heal();
+            let supervisor = Arc::clone(&state.supervisor);
+            tokio::task::spawn_blocking(move || supervisor.scan_for_exited_processes())
+                .await
+                .unwrap();
+            assert!(host.rules_of(id).is_empty());
+            assert_eq!(state.scheduler.local_capacity(1, 1).sandbox_count, 0);
+        });
+    }
+
+    #[test]
+    fn a_failed_registration_leaves_no_record_and_keeps_the_warm_vm() {
+        let host = crate::net::fake_host::FakeHost::new();
+        let runtime = test_runtime();
+        let class = class_with_egress(&["203.0.113.0/24"]);
+        let state = networked_state(&host, &class, &runtime);
+        runtime.block_on(async {
+            let id = state.supervisor.refill_for_test(class).await.unwrap();
+            let create = create_with_egress(serde_json::json!({ "allowlist": ["203.0.113.0/24"] }));
+            for fault in [LifecycleFault::FleetClaim, LifecycleFault::EgressPolicy] {
+                inject_lifecycle_fault(&state, fault);
+                create_local(&state, &create).await.unwrap_err();
+                assert!(!take_lifecycle_fault(&state, fault), "{fault:?}");
+                let store = state.store.lock().unwrap();
+                assert!(store.list_vms().unwrap().is_empty(), "{fault:?}");
+                assert!(store.read_egress_policy("test", id).unwrap().is_none());
+                assert!(store.list_create_operations().unwrap().is_empty());
+            }
+
+            // The VM is still the pool's, and serves the next create.
+            assert_eq!(create_local(&state, &create).await.unwrap().id, id);
+            assert_eq!(policy_of(&state, id).0, 2);
+        });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    #[test]
+    fn a_restart_keeps_a_handed_over_network_and_closes_one_without_a_policy() {
+        let host = crate::net::fake_host::FakeHost::new();
+        let runtime = test_runtime();
+        let class = class_with_egress(&["203.0.113.0/24"]);
+        let state = networked_state(&host, &class, &runtime);
+        runtime.block_on(async {
+            let create = create_with_egress(serde_json::json!({ "allowlist": ["203.0.113.0/24"] }));
+            let mut taps = Vec::new();
+            let mut ids = Vec::new();
+            for _ in 0..3 {
+                let id = state
+                    .supervisor
+                    .refill_for_test(class.clone())
+                    .await
+                    .unwrap();
+                if ids.is_empty() {
+                    assert_eq!(create_local(&state, &create).await.unwrap().id, id);
+                }
+                taps.push(state.supervisor.network_for_test(id).unwrap().tap);
+                ids.push(id);
+            }
+            let [handed_over, claimed, waiting] = ids[..] else {
+                unreachable!()
+            };
+            // The second was claimed when taritd was killed, before its
+            // policy was stored. The third never had a record.
+            let mut vms = state.store.lock().unwrap().list_vms().unwrap();
+            let mut creating = vms[0].clone();
+            creating.id = claimed;
+            state.store.lock().unwrap().insert_vm(&creating).unwrap();
+            vms.push(creating);
+            let live = [handed_over, claimed];
+            let committed = crate::committed_egress(&state.store.lock().unwrap(), &vms, &live);
+
+            host.clear_log();
+            let recovered = host.restart_with(&live, &committed).unwrap();
+            let allocation = |id| recovered.allocation_for_vm(id).unwrap();
+            assert!(recovered.enforces(&allocation(handed_over).unwrap(), &class.egress));
+            assert_eq!(host.count(&format!("ip link set {}", taps[0])), 0);
+            assert!(recovered.enforces(&allocation(claimed).unwrap(), &[]));
+            assert!(!host.rules_of(claimed).concat().contains("203.0.113.0"));
+            assert!(allocation(waiting).is_none());
+            assert!(host.rules_of(waiting).is_empty());
+        });
+        state.supervisor.stop_all().unwrap();
     }
 
     fn test_runtime() -> tokio::runtime::Runtime {
