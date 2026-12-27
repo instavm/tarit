@@ -19,6 +19,11 @@ versions may contain breaking changes.
   135 to 155 MB in that test, 71 MB before it. `_RJEM_MALLOC_CONF` changes the
   allocator's settings (`orch/docs/CONFIGURATION.md`). Builds for glibc do not
   change.
+- A create with settings (labels, egress, secrets and so on) that is served from
+  the warm pool writes two commits fewer to the node's database. taritd recorded
+  the create under an id that only a cold boot uses, and then removed that record
+  again. The record under the VM's own id stays, so a VM whose create was
+  interrupted is still removed at the next start.
 
 ## [0.2.3] - 2026-12-26
 
