@@ -10,6 +10,16 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Changed
+
+- The released `taritd` (static musl binary) uses jemalloc for its Rust code
+  instead of musl's allocator, which has one lock for the whole process. With 100
+  creates at once from a full warm pool on 32 CPUs, the median create took 60 to
+  68 ms instead of 92 to 96 ms. taritd uses more memory after such a burst: about
+  135 to 155 MB in that test, 71 MB before it. `_RJEM_MALLOC_CONF` changes the
+  allocator's settings (`orch/docs/CONFIGURATION.md`). Builds for glibc do not
+  change.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2
