@@ -19,7 +19,8 @@ Error responses from public handlers use:
 
 Some errors add a machine-readable `code` next to `error`. Clients should
 ignore codes they do not recognise; a body without `code` is the plain error
-above. The only code so far is `busy`:
+above. The codes so far are `busy`, described below, and `no_warm_vm`, for a
+create with [`warm_only`](#warm-vms-only):
 
 ```json
 { "error": "conflict: VM <id> is busy with another operation", "code": "busy" }
@@ -317,6 +318,7 @@ Defaults from `tarit-types` and `Config`:
 | `env` | none. Environment variables for every command and shell in the VM; see [Environment](#environment-v1vmsidenv). |
 | `labels` | none. Labels to find the VM by; see [Labels](#labels-v1vmsidlabels). |
 | `record` | `false`. Record the VM's commands, shells and file operations; see [Recordings](#recordings-v1vmsidrecordings). |
+| `warm_only` | `false`. Take a VM that waits in this node's warm pool, or refuse at once; see [Warm VMs only](#warm-vms-only). |
 | `egress` | unset. With `TARIT_ENABLE_NET=1` a VM can reach nothing until it has an egress policy; set one here (same form as `PATCH /v1/egress/vm/{id}`) to create the VM with it. An invalid policy is rejected with `400` before anything is created, and if it cannot be applied the new VM is removed and the create fails. |
 
 A fork inherits its source's egress policy. Networked guests get the resolvers
@@ -334,8 +336,45 @@ Status codes:
 | `401` | Missing or wrong `X-API-Key`. |
 | `403` | Tenant VM quota reached. |
 | `409` | Requested VM id already exists or another genuine state conflict occurred. |
-| `429` | Cluster stayed at capacity until `TARIT_ADMISSION_TIMEOUT_MS`; includes `Retry-After` in seconds. |
+| `429` | Cluster stayed at capacity until `TARIT_ADMISSION_TIMEOUT_MS`, or no VM in the warm pool fits a create with `warm_only` (code `no_warm_vm`); includes `Retry-After` in seconds. |
 | `500` | VMM, peer, fleet, or internal failure. |
+
+#### Warm VMs only
+
+With `"warm_only": true` a create takes a VM that waits in the warm pool, or is
+refused at once. Use it to ask the next of several nodes instead of waiting for
+a cold start. The refusal is `429` with `Retry-After` and its own code:
+
+```json
+{ "error": "no warm VM: every warm VM of this shape is taken or still being prepared", "code": "no_warm_vm" }
+```
+
+- The answer is the same whatever the reason, and `error` names it: the node
+  keeps no pool or none of this shape, its VMs are taken, still being prepared
+  or fail to start, the node is cordoned, or the request has `id`, `volumes` or
+  `egress_exit`, which a warm VM cannot be given. Egress, labels, environment,
+  secrets, recording and an idle timeout are set as the VM is handed over and
+  rule none out. Match on `code`, not on the text.
+- Nothing is created: no VM, event or audit record, and
+  `taritd_vm_create_errors_total` does not count it. No VM is booted or restored
+  for the request, and a shape the node does not know is not learned from it.
+  For a class already learned it counts as use. The pool refills as it always
+  does.
+- A refusal is not remembered. The same request may succeed later.
+- `no_warm_vm` is only given when no VM was recorded or started. Any other
+  failure keeps the error it has without the field, which can be another `429`.
+- A request that is wrong for another reason too, such as an unknown image or a
+  tenant at its quota, can get that error or `no_warm_vm`. Which of them comes
+  first is not promised.
+- A refused request can briefly hold a place in the tenant's quota.
+- A refusal can show whether the node keeps a shape.
+- In a fleet, `warm_only` asks the node that receives the request and no other.
+  It is never forwarded to a peer. To try the others, send it to each.
+- Releases without this field: 0.2.0 to 0.2.2 refuse the request with `422`
+  and a plain-text body that names the unknown field `warm_only`. 0.1 releases
+  ignore it and may boot a VM. A VM that came from the pool has
+  `"startup_path": "warm"` in the answer. Any other value, or none, means that
+  the field was ignored.
 
 ### `GET /v1/vms`
 

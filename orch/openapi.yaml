@@ -464,6 +464,16 @@ components:
           type: boolean
           default: false
           description: Record the VM's commands, shells and file operations, as with `PUT /v1/vms/{id}/recording`.
+        # No default here: generators send a field that has one in every request, and
+        # releases that do not know this field refuse such a request.
+        warm_only:
+          type: boolean
+          description: |
+            Off when absent.
+            Take a VM that waits in the warm pool of the node that receives this request, or refuse at
+            once with `429` and code `no_warm_vm`, creating nothing. The request is not forwarded to
+            another node. A request with `id`, `volumes` or `egress_exit` is always refused, as a warm VM
+            cannot be given them.
     VmEgressExit:
       type: object
       additionalProperties: false
@@ -1376,7 +1386,7 @@ components:
           type: string
         code:
           type: string
-          description: Machine-readable reason, present only for documented cases. `busy` means another operation held the VM's operation gate past the short control wait; the VM is unchanged and the request can be retried after that operation finishes. Ignore unknown values.
+          description: Machine-readable reason, present only for documented cases. `busy` means another operation held the VM's operation gate past the short control wait; the VM is unchanged and the request can be retried after that operation finishes. `no_warm_vm` means no VM in the warm pool fits a create with `warm_only` now; nothing was created and the request can be retried, here or on another node. Ignore unknown values.
 paths:
   /openapi.yaml:
     get:
@@ -1668,7 +1678,7 @@ paths:
         "422":
           description: The image is legacy, mutable, corrupt, or was admitted under a different provenance policy
         "429":
-          description: Capacity exhausted or admission timed out
+          description: Capacity exhausted or admission timed out, or no VM in the warm pool fits a create with `warm_only` (code `no_warm_vm`)
           headers:
             Retry-After:
               description: Seconds the client should wait before retrying admission

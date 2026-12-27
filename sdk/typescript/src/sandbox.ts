@@ -64,6 +64,8 @@ export interface CreateSandboxOptions extends SandboxConnectionOptions {
   labels?: Record<string, string>;
   /** Record its commands, shells and file operations; see `recordings()`. */
   record?: boolean;
+  /** Take a VM waiting in the node's warm pool, or reject with status 429 at once, having created nothing. */
+  warmOnly?: boolean;
   id?: string;
   volumes?: readonly VolumeMount[];
   /** Further create fields sent as given. */
@@ -768,6 +770,7 @@ export class Sandbox {
     if (options.env !== undefined) body.env = { ...options.env };
     if (options.labels !== undefined) body.labels = { ...options.labels };
     if (options.record) body.record = true;
+    if (options.warmOnly) body.warm_only = true;
     if (options.volumes !== undefined) {
       body.volumes = options.volumes.map(({ volumeId, mode, mountPath, format }) => ({
         volume_id: volumeId, mode, mount_path: mountPath, format,

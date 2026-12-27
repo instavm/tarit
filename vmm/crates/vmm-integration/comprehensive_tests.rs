@@ -10,7 +10,9 @@ use vmm_core::controller::VmmController;
 use vmm_core::live_snapshot::LiveSnapshotConfig;
 
 mod test_support;
-use test_support::{agent_vm_config, assert_guest_exec, guest_stdout, private_overlay_path};
+use test_support::{
+    agent_vm_config, assert_guest_exec, guest_stdout, private_overlay_path, snapshot_with_own_disk,
+};
 
 /// Guest-RAM-only directory used by the live-snapshot consistency harness.
 /// The harness mounts its own tmpfs there so the payload is guaranteed to live
@@ -256,7 +258,7 @@ fn live_snapshot_consistency_harness() {
     let _ = controller
         .live_snapshot(LiveSnapshotConfig::default())
         .expect("live snapshot between full and diff");
-    let diff_snap = controller.snapshot(true).expect("diff snapshot");
+    let diff_snap = snapshot_with_own_disk(&controller, true);
     retain_snapshot(&controller, &diff_snap);
 
     let diff_controller = VmmController::new();
@@ -804,9 +806,12 @@ fn perf_gates_comprehensive() {
         flushed_eprintln!("iter {i}: snapshot done — {snap_ms}ms ({snap_path})");
 
         // One controller owns one VM: restore into a second, empty controller.
-        // The source stays up until after the measurement (stopping it would
+        // The source stays until after the measurement (stopping it would
         // delete the disk overlay the restore seeds from), and its teardown
-        // is not part of the restore measurement.
+        // is not part of the restore measurement. It is paused, as nothing may
+        // write to that overlay while it is copied. A snapshot with its own
+        // disk would be measured with the time of that capture.
+        controller.pause().expect("pause the source");
         let restored = VmmController::new();
         let t2 = Instant::now();
         restored
@@ -993,7 +998,7 @@ fn snapshot_tampering_rejected() {
         "bash -c 'echo tamper-source-ok'",
         "tamper-source-ok",
     );
-    let snap_path = controller.snapshot(false).expect("snapshot");
+    let snap_path = snapshot_with_own_disk(&controller, false);
     retain_snapshot(&controller, &snap_path);
 
     // Read the snapshot, flip a byte in the magic, write it back.
@@ -1004,7 +1009,7 @@ fn snapshot_tampering_rejected() {
 
     // Restore into an empty controller so the refusal can only come from the
     // tampered file, not from the source still occupying the VM slot. The
-    // source keeps running: stopping it would delete the disk overlay the
+    // source keeps running: stopping it would delete the captured disk the
     // control restore below seeds its private upper from.
     let restored = VmmController::new();
     let error = restored

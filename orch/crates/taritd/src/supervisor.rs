@@ -6071,6 +6071,12 @@ impl VmmSupervisor {
     }
 
     #[cfg(test)]
+    pub(crate) fn owned_task_is_cancelled_for_test(&self, id: Uuid) -> bool {
+        let tasks = self.owned_tasks.lock().unwrap();
+        tasks.get(&id).is_some_and(|task| task.is_cancelled())
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_owned_task(&self, id: Uuid) -> bool {
         self.owned_tasks
             .lock()

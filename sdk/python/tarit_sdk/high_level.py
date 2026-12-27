@@ -46,11 +46,13 @@ class TaritApiError(Exception):
 
     # Not a frozen dataclass: contextlib and unittest assign `__traceback__` on the exceptions
     # that pass through them, and a frozen instance turns that into FrozenInstanceError.
-    def __init__(self, operation: str, status_code: int, message: str) -> None:
+    def __init__(self, operation: str, status_code: int, message: str, *, code: str | None = None) -> None:
         super().__init__(operation, status_code, message)
         self.operation = operation
         self.status_code = status_code
         self.message = message
+        self.code = code
+        """The server's machine-readable reason, such as ``no_warm_vm``. ``None`` if it gave none."""
 
     def __str__(self) -> str:
         return f"{self.operation} failed with HTTP {self.status_code}: {self.message}"
@@ -112,6 +114,15 @@ def _error_message(content: bytes) -> str:
     return json.dumps(body, separators=(",", ":"))[:1024]
 
 
+def _error_code(content: bytes) -> str | None:
+    try:
+        body: object = json.loads(content)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    code = body.get("code") if isinstance(body, dict) else None
+    return code if isinstance(code, str) else None
+
+
 def _parsed(response: Response[object], expected: type[T], operation: str) -> T:
     if isinstance(response.parsed, expected):
         return response.parsed
@@ -119,6 +130,7 @@ def _parsed(response: Response[object], expected: type[T], operation: str) -> T:
         operation=operation,
         status_code=int(response.status_code),
         message=_error_message(response.content),
+        code=_error_code(response.content),
     )
 
 
@@ -190,6 +202,7 @@ def _pty_session_from_response(response: httpx.Response) -> CreatePtySessionResp
             operation="create PTY session",
             status_code=response.status_code,
             message=_error_message(response.content),
+            code=_error_code(response.content),
         )
     try:
         return CreatePtySessionResponse201.from_dict(response.json())
@@ -409,7 +422,12 @@ class TaritClient:
                             body.extend(chunk[: 1024 - len(body)])
                             if len(body) == 1024:
                                 break
-                        raise TaritApiError("delete PTY session", response.status_code, _error_message(bytes(body)))
+                        raise TaritApiError(
+                            "delete PTY session",
+                            response.status_code,
+                            _error_message(bytes(body)),
+                            code=_error_code(bytes(body)),
+                        )
                 result.set_result(None)
             except BaseException as error:  # noqa: BLE001 - forward the worker failure to the caller
                 result.set_exception(error)
@@ -648,6 +666,7 @@ class AsyncTaritClient:
                 operation="delete PTY session",
                 status_code=int(response.status_code),
                 message=_error_message(response.content),
+                code=_error_code(response.content),
             )
 
     async def open_pty(

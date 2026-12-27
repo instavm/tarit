@@ -79,6 +79,18 @@ pub fn agent_vm_config(memory_mib: u64) -> VmConfig {
     }
 }
 
+/// Snapshot a running guest together with its disk, as taritd does, and return
+/// the snapshot's path. A restore then starts from the disk of that moment.
+/// `VmmController::snapshot` leaves the disk out: a restore copies the one the
+/// guest still writes to, and is refused if that grows during the copy. The
+/// captured disk is removed when `controller` stops.
+pub fn snapshot_with_own_disk(controller: &VmmController, diff: bool) -> String {
+    let (path, _disks) = controller
+        .snapshot_with_disks(diff, true)
+        .expect("snapshot with its disk");
+    path
+}
+
 /// Run a command in the guest and return its stdout, retrying while the guest
 /// agent is still coming up. Panics if the command itself fails, so a silent
 /// "wrote nothing" can never be mistaken for a successful payload write.

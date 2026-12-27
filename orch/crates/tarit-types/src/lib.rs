@@ -955,6 +955,10 @@ pub struct CreateVmRequest {
     /// `PUT /v1/vms/{id}/recording`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub record: bool,
+    /// Take a VM that waits in the warm pool of the node that gets this
+    /// request, or refuse at once with [`ERROR_CODE_NO_WARM_VM`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warm_only: bool,
 }
 
 /// `GET` and `PUT /v1/vms/{id}/egress-exit`.
@@ -1473,6 +1477,9 @@ impl Default for HealthResponse {
 /// `ErrorBody::code` of a 409 for a VM whose operation gate another operation
 /// still holds. The caller may retry once that operation finishes.
 pub const ERROR_CODE_BUSY: &str = "busy";
+/// `ErrorBody::code` of the 429 for a create with `warm_only` that no VM in
+/// the warm pool can serve now. Nothing was created.
+pub const ERROR_CODE_NO_WARM_VM: &str = "no_warm_vm";
 const VM_BUSY_SUFFIX: &str = " is busy with another operation";
 
 /// JSON error envelope returned by the HTTP API.
@@ -1480,7 +1487,7 @@ const VM_BUSY_SUFFIX: &str = " is busy with another operation";
 pub struct ErrorBody {
     pub error: String,
     /// Machine-readable reason, present only for the documented cases
-    /// (currently [`ERROR_CODE_BUSY`]).
+    /// (currently [`ERROR_CODE_BUSY`] and [`ERROR_CODE_NO_WARM_VM`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }
@@ -1522,6 +1529,12 @@ pub enum OrchError {
         retry_after_secs: u64,
     },
 
+    /// Why the warm pool cannot serve a create with `warm_only`. Return it
+    /// only where nothing of that create was recorded or started yet: it
+    /// tells the caller that no VM of theirs exists or existed.
+    #[error("no warm VM: {0}")]
+    NoWarmVm(String),
+
     #[error("vmm error: {0}")]
     ReflinkRequired(String),
 
@@ -1551,7 +1564,7 @@ impl OrchError {
             | Self::SnapshotReferenced(_)
             | Self::ShareCollision(_)
             | Self::ShareTargetChanged => 409,
-            Self::Overloaded { .. } | Self::HostCapacity { .. } => 429,
+            Self::Overloaded { .. } | Self::HostCapacity { .. } | Self::NoWarmVm(_) => 429,
             Self::Unauthorized => 401,
             Self::Forbidden(_) => 403,
             Self::Unavailable(_) => 503,
@@ -1567,6 +1580,7 @@ impl OrchError {
             | Self::HostCapacity {
                 retry_after_secs, ..
             } => Some(*retry_after_secs),
+            Self::NoWarmVm(_) => Some(1),
             _ => None,
         }
     }
@@ -1581,6 +1595,7 @@ impl OrchError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Self::Conflict(message) if message.ends_with(VM_BUSY_SUFFIX) => Some(ERROR_CODE_BUSY),
+            Self::NoWarmVm(_) => Some(ERROR_CODE_NO_WARM_VM),
             _ => None,
         }
     }
@@ -1634,6 +1649,29 @@ mod tests {
         let parsed: ErrorBody =
             serde_json::from_value(serde_json::json!({ "error": "x" })).unwrap();
         assert_eq!(parsed.code, None);
+    }
+
+    /// Releases since v0.2.0 refuse a field they do not know, so a node sends
+    /// it to a peer only when it is set.
+    #[test]
+    fn warm_only_is_sent_only_when_set_and_its_refusal_is_distinct() {
+        let mut create: CreateVmRequest = serde_json::from_str("{}").unwrap();
+        assert!(!create.warm_only);
+        let sent = |create: &CreateVmRequest| serde_json::to_value(create).unwrap();
+        assert_eq!(sent(&create).get("warm_only"), None);
+        create.warm_only = true;
+        assert_eq!(sent(&create)["warm_only"], true);
+
+        let refused = OrchError::NoWarmVm("why".into());
+        assert_eq!(refused.to_string(), "no warm VM: why");
+        assert_eq!(refused.http_status(), 429);
+        assert_eq!(refused.retry_after_secs(), Some(1));
+        assert_eq!(refused.code(), Some(ERROR_CODE_NO_WARM_VM));
+        let full = OrchError::Overloaded {
+            message: "why".into(),
+            retry_after_secs: 1,
+        };
+        assert_eq!(full.code(), None);
     }
 
     #[test]

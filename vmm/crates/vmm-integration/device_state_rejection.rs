@@ -9,7 +9,7 @@ use std::path::Path;
 use vmm_core::controller::{StateBlob, VmmController};
 
 mod test_support;
-use test_support::{agent_vm_config, guest_stdout, private_overlay_path};
+use test_support::{agent_vm_config, guest_stdout, private_overlay_path, snapshot_with_own_disk};
 
 const HEADER_LEN: usize = 32;
 
@@ -28,7 +28,7 @@ fn checksum_valid_malformed_block_state_fails_before_publication() {
         .create_live(agent_vm_config(256))
         .expect("boot source");
     assert_eq!(guest_stdout(&source, "printf source-ready"), "source-ready");
-    let snapshot = source.snapshot(false).expect("snapshot source");
+    let snapshot = snapshot_with_own_disk(&source, false);
     retain_snapshot(&source, &snapshot);
 
     let mut bytes = fs::read(&snapshot).expect("read snapshot");
