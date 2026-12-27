@@ -56,6 +56,9 @@ pub enum FleetError {
     NotFound,
     #[error("conflict: {0}")]
     Conflict(String),
+    /// An artifact cannot be deleted while something holds a reference on it.
+    #[error("conflict: artifact has {0} references")]
+    ArtifactReferenced(u64),
     #[error("conflict: {0}")]
     ShareCollision(String),
     #[error("conflict: share target VM changed or is not running")]
@@ -2347,10 +2350,7 @@ impl PostgresFleet {
             .ok_or(FleetError::NotFound)?;
         let artifact = row_to_artifact(&row)?;
         if artifact.reference_count != 0 {
-            return Err(FleetError::Conflict(format!(
-                "artifact has {} references",
-                artifact.reference_count
-            )));
+            return Err(FleetError::ArtifactReferenced(artifact.reference_count));
         }
         tx.execute(
             "DELETE FROM fleet_artifacts
@@ -6885,7 +6885,7 @@ mod tests {
                 fleet
                     .delete_artifact_if_unreferenced(&owner, first.artifact_id)
                     .await,
-                Err(FleetError::Conflict(_))
+                Err(FleetError::ArtifactReferenced(_))
             ) {
                 return Err(FleetError::Config(
                     "branch head artifact was deleted while referenced".into(),

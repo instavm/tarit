@@ -217,10 +217,16 @@ pub(crate) enum LifecycleFault {
     CacheCommit,
     /// The next execution record write fails as in a fleet store outage.
     ExecutionRecord,
+    /// The next removal of a create's journal entry fails.
+    JournalClear,
     /// The next sync of the store's commits to disk fails.
     CommitSync,
     /// The next policy stored with a new VM's record fails.
     EgressPolicy,
+    /// The next on-demand warm restore puts a VM into the pool.
+    OnDemandRestored,
+    /// The next on-demand warm restore finds the host full.
+    OnDemandAtCapacity,
 }
 
 #[cfg(test)]
@@ -652,6 +658,7 @@ impl ShareApiError {
                 Self::NotFound
             }
             error @ (OrchError::Conflict(_)
+            | OrchError::SnapshotReferenced(_)
             | OrchError::ShareCollision(_)
             | OrchError::ShareTargetChanged) => {
                 tracing::debug!(%error, "share request conflicted");
@@ -3186,20 +3193,39 @@ async fn metrics_handler(
         .into_response())
 }
 
+/// The answer to a create, and to nothing else: `handover` is a secret that is
+/// returned once, so it must not become part of the record.
+#[derive(Serialize)]
+struct CreatedVm {
+    #[serde(flatten)]
+    vm: PublicVmRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handover: Option<crate::handover::Handover>,
+}
+
+impl From<VmRecord> for CreatedVm {
+    fn from(record: VmRecord) -> Self {
+        Self {
+            vm: record.into(),
+            handover: None,
+        }
+    }
+}
+
 async fn create_vm(
     State(state): State<AppState>,
     Extension(identity): Extension<ApiIdentity>,
     Json(req): Json<CreateVmRequest>,
-) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
+) -> Result<(StatusCode, Json<CreatedVm>), ApiError> {
     let result = create_vm_impl(&state, &identity, req).await;
     match &result {
-        Ok((_, Json(rec))) => {
+        Ok((_, Json(created))) => {
             state.metrics.inc_vm_create_total();
             audit::record(
                 &state,
                 &identity,
                 audit_action::CREATE,
-                Some(rec.id),
+                Some(created.vm.id),
                 audit_outcome::OK,
                 None,
             );
@@ -3225,7 +3251,7 @@ async fn create_vm_impl(
     state: &AppState,
     identity: &ApiIdentity,
     mut req: CreateVmRequest,
-) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
+) -> Result<(StatusCode, Json<CreatedVm>), ApiError> {
     ensure_create_admission_open(state)?;
     req.owner_key = Some(identity.tenant.clone());
     req.api_key_id = Some(identity.api_key_id.clone());
@@ -3525,7 +3551,7 @@ async fn create_vm_after_quota(
     state: &AppState,
     identity: &ApiIdentity,
     req: CreateVmRequest,
-) -> Result<(StatusCode, Json<PublicVmRecord>), ApiError> {
+) -> Result<(StatusCode, Json<CreatedVm>), ApiError> {
     let exact_volume_host = requested_volume_host(state, identity, &req).await?;
     // Secrets are kept per node: another node's secret of the same name can
     // be a different credential. A create that binds secrets runs here, on
@@ -3560,7 +3586,7 @@ async fn create_vm_after_quota(
             })
             .await
             .map_err(|error| OrchError::Internal(format!("volume placement join: {error}")))??;
-            return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))));
+            return Ok((StatusCode::CREATED, Json(record.into())));
         }
     }
     // Cluster admission: place locally (warm/cold) if this node has room; else
@@ -3571,12 +3597,16 @@ async fn create_vm_after_quota(
     let deadline = Instant::now() + Duration::from_millis(state.config.admission_timeout_ms);
     let mut capacity_wait = None;
     loop {
-        let (last_overloaded, host_capacity) = match ops::create_local(state, &req).await {
-            Ok(record) => return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record)))),
-            Err(OrchError::Overloaded { message, .. }) => (message, false),
-            Err(OrchError::HostCapacity { message, .. }) => (message, true),
-            Err(e) => return Err(e.into()),
-        };
+        let (last_overloaded, host_capacity) =
+            match ops::create_local_with_handover(state, &req).await {
+                Ok((record, handover)) => {
+                    let vm = record.into();
+                    return Ok((StatusCode::CREATED, Json(CreatedVm { vm, handover })));
+                }
+                Err(OrchError::Overloaded { message, .. }) => (message, false),
+                Err(OrchError::HostCapacity { message, .. }) => (message, true),
+                Err(e) => return Err(e.into()),
+            };
 
         if exact_volume_host.is_some() {
             return Err(OrchError::Overloaded {
@@ -3593,7 +3623,7 @@ async fn create_vm_after_quota(
         // a create waits for room here instead.
         if state.fleet.is_some() && !pinned_by_secrets && !pinned_by_exit {
             if let Some(record) = place_on_peer(state, &req, identity).await? {
-                return Ok((StatusCode::CREATED, Json(PublicVmRecord::from(record))));
+                return Ok((StatusCode::CREATED, Json(record.into())));
             }
         }
 
@@ -3714,15 +3744,20 @@ async fn place_on_peer(
     identity: &ApiIdentity,
 ) -> Result<Option<VmRecord>, ApiError> {
     let candidates = cluster::place_candidates(state, req.vcpus, req.memory_mib).await;
+    // A peer serves the create from its own warm classes, which may hand out a
+    // clone restored without the hook that this node or its class requires.
+    let requires_hook = !candidates.is_empty()
+        && (state.config.require_post_fork_hook || ops::warm_class_requires_hook(state, req).await);
     for rpc in candidates {
         // v0.2.0 refuses a boot disk (a `/` mount) with 400; skip the RPC.
         if crate::volume_mounts::has_root(&req.volumes) && !rpc.serves_sandbox_routes {
             continue;
         }
-        // An old peer may hand out a warm clone restored without the hook.
-        if let Err(error) = cluster::ensure_peer_repair_policy(state, &rpc).await {
-            tracing::debug!(peer = %rpc, "create: skipping peer: {error}");
-            continue;
+        if requires_hook {
+            if let Err(error) = cluster::ensure_peer_requires_hook(state, &rpc).await {
+                tracing::debug!(peer = %rpc, "create: skipping peer: {error}");
+                continue;
+            }
         }
         let peer = Arc::clone(&state.peer);
         let req = req.clone();
@@ -6297,6 +6332,8 @@ async fn warm_pool_status(
                 "rootfs": class.rootfs.as_ref().map(|path| path.display().to_string()),
                 "image": class.image,
                 "egress": class.egress,
+                "require_post_fork_hook": class.require_post_fork_hook,
+                "handover": class.handover,
                 "kernel": spawn.kernel_path,
                 "cmdline": spawn.cmdline,
                 "read_only": spawn.read_only,
@@ -7985,6 +8022,29 @@ pub(crate) mod tests {
                 *calls.lock().unwrap(),
                 vec!["POST /internal/v1/vms".to_string()]
             );
+            // A create of a class that requires the hook goes only to a peer
+            // where every restore does, although this node does not ask that
+            // of its other restores. Any other create still goes to both.
+            front.config.warm_pool.enabled = true;
+            let mut class = crate::config::WarmClass::learned(1, 256, None, 1, None);
+            class.require_post_fork_hook = true;
+            front.config.warm_pool.classes = vec![class];
+            let mut other = plain.clone();
+            other.memory_mib = 512;
+            for advertises in [false, true] {
+                fleet
+                    .upsert_host_with_repair_policy(&host, advertises)
+                    .await
+                    .unwrap();
+                for (create, placed) in [(&plain, advertises), (&other, true)] {
+                    calls.lock().unwrap().clear();
+                    let record = place_on_peer(&front, create, &identity)
+                        .await
+                        .unwrap_or_else(|e| panic!("{}", e.0));
+                    assert_eq!(record.is_some(), placed, "advertises {advertises}");
+                    assert_eq!(calls.lock().unwrap().len(), usize::from(placed));
+                }
+            }
             host.healthy = false;
             fleet.upsert_host(&host).await.unwrap();
             server.abort();

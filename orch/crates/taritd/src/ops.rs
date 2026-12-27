@@ -25,6 +25,7 @@ use crate::api::{
 #[cfg(test)]
 use crate::api::{LifecycleFault, LifecyclePause, LifecyclePauseControl};
 use crate::cluster;
+use crate::handover::Handover;
 use crate::image;
 use crate::net::CommittedEgress;
 use crate::supervisor::{
@@ -1169,6 +1170,11 @@ async fn retire_snapshot_local(
                 .await
             {
                 Ok(_) | Err(tarit_fleet::FleetError::NotFound) => {}
+                Err(tarit_fleet::FleetError::ArtifactReferenced(count)) => {
+                    return Err(OrchError::SnapshotReferenced(format!(
+                        "snapshot {snapshot_id} is still referenced: artifact has {count} references"
+                    )));
+                }
                 Err(tarit_fleet::FleetError::Conflict(message)) => {
                     return Err(OrchError::Conflict(format!(
                         "snapshot {snapshot_id} is still referenced: {message}"
@@ -1858,6 +1864,16 @@ where
 pub(crate) const NODE_CORDONED: &str = "this node is cordoned; new VMs are placed on other nodes";
 
 pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmRecord, OrchError> {
+    let (record, _) = create_local_with_handover(state, req).await?;
+    Ok(record)
+}
+
+/// [`create_local`], with what the hook of the VM left for its create, if the
+/// VM comes from a warm class with `handover`.
+pub(crate) async fn create_local_with_handover(
+    state: &AppState,
+    req: &CreateVmRequest,
+) -> Result<(VmRecord, Option<Handover>), OrchError> {
     // Reported as capacity, so a local create spills to peers and a peer that
     // raced the cordon tries its next candidate.
     if state.supervisor.is_cordoned() {
@@ -1930,37 +1946,33 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
         .await
         .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
         // A crash between boot and the end of setup leaves a VM without what
-        // was asked for. The record of the create, written before boot,
-        // names it, and startup removes it.
+        // was asked for. The record of the create names it, and startup
+        // removes it. It is written before the VM's own record, under the id
+        // the VM gets: a warm VM has its own, `id` is that of a cold boot.
         let durable = settings.any();
-        if durable {
-            if let Err(error) = begin_create_operation(&worker_state, id) {
-                crate::egress_exits::abandon_create(&worker_state, id);
-                return Err(error);
-            }
-        }
-        let record = match create_local_owned(&worker_state, &req, id, durable, &task).await {
-            Ok((record, egress_is_set)) => {
+        let journaled_cold = std::sync::atomic::AtomicBool::new(false);
+        let created =
+            create_local_owned(&worker_state, &req, id, durable, &journaled_cold, &task).await;
+        let (record, handover) = match created {
+            Ok((record, egress_is_set, handover)) => {
                 if egress_is_set {
                     settings.egress = None;
                 }
-                record
+                (record, handover)
             }
             Err(error) => {
                 crate::egress_exits::abandon_create(&worker_state, id);
-                if durable && !crate::egress_exits::is_live_here(&worker_state, id) {
+                if journaled_cold.load(std::sync::atomic::Ordering::Acquire)
+                    && !crate::egress_exits::is_live_here(&worker_state, id)
+                {
                     log_clear_pending_setup(&worker_state, id);
                 }
                 return Err(error);
             }
         };
-        // The warm claim registered its real id before becoming visible.
-        if durable && record.id != id {
-            log_clear_pending_setup(&worker_state, id);
-        }
         create_published_failpoint(record.id).await;
         let result = match apply_create_settings(&worker_state, &record, settings, &task).await {
-            Ok(()) => Ok(record.clone()),
+            Ok(()) => Ok((record.clone(), handover)),
             Err(error) => {
                 tracing::warn!(vm = %record.id, %error,
                     "removing a new VM whose requested settings could not be applied");
@@ -2000,6 +2012,10 @@ pub(crate) fn journal_pending_setups(state: &AppState, ids: &[Uuid]) -> Result<(
 }
 
 pub(crate) fn clear_pending_setups(state: &AppState, ids: &[Uuid]) -> Result<(), OrchError> {
+    #[cfg(test)]
+    if take_lifecycle_fault(state, LifecycleFault::JournalClear) {
+        return Err(OrchError::Internal("injected journal write failure".into()));
+    }
     state
         .store
         .lock()
@@ -2047,6 +2063,12 @@ pub(crate) async fn remove_interrupted_setups(state: &AppState) -> Result<(), Or
     for (id, owner) in captures {
         match discard_snapshot_local(state, &owner, id).await {
             Ok(()) | Err(OrchError::NotFound(_)) => {}
+            // A failed child holds its reference until it is deleted. Keep
+            // the capture and its entry for a later start.
+            Err(OrchError::SnapshotReferenced(reason)) => {
+                tracing::warn!(snapshot = %id, %reason, "kept an interrupted fork's snapshot");
+                continue;
+            }
             Err(error) => return Err(error),
         }
         state
@@ -2213,6 +2235,22 @@ async fn warm_pool_spawn_config(
     )
 }
 
+/// Whether the warm class here that serves `req` requires the post-fork hook.
+pub(crate) async fn warm_class_requires_hook(state: &AppState, req: &CreateVmRequest) -> bool {
+    let classes = &state.config.warm_pool.classes;
+    if !classes.iter().any(|class| class.require_post_fork_hook) {
+        return false;
+    }
+    match warm_pool_spawn_config(state, req).await {
+        Ok(Some(spec)) => classes.iter().any(|class| {
+            class.require_post_fork_hook
+                && VmSpawnConfig::from_warm_class(&state.config, class) == spec
+        }),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 /// Keep warm VMs for the shape of a pool-eligible create that no configured
 /// class covers, or note fresh demand for one already learned.
 fn learn_warm_class(state: &AppState, spec: &VmSpawnConfig) {
@@ -2256,6 +2294,22 @@ enum OnDemandRestore {
 /// Restore one clone of the golden snapshot of the restore warm class whose
 /// VMs `spec` describes into the pool.
 async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDemandRestore {
+    #[cfg(test)]
+    {
+        if take_lifecycle_fault(state, LifecycleFault::OnDemandRestored) {
+            let seeded = state
+                .supervisor
+                .seed_warm_for_test(Uuid::new_v4(), spec.clone());
+            seeded.unwrap();
+            return OnDemandRestore::Restored;
+        }
+        if take_lifecycle_fault(state, LifecycleFault::OnDemandAtCapacity) {
+            return OnDemandRestore::AtCapacity(OrchError::Overloaded {
+                message: "injected: the host is full".into(),
+                retry_after_secs: 1,
+            });
+        }
+    }
     let Some(class) = state
         .config
         .warm_pool
@@ -2279,20 +2333,20 @@ async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDem
         return OnDemandRestore::Unavailable;
     };
     let supervisor = Arc::clone(&state.supervisor);
-    let restored = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current()
-            .block_on(supervisor.spawn_warm_restore(class, bundle, false))
-    })
-    .await;
-    match restored {
-        Ok(Ok(())) => OnDemandRestore::Restored,
-        Ok(Err(error @ OrchError::HostCapacity { .. })) => OnDemandRestore::AtCapacity(error),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "on-demand warm restore failed");
-            OnDemandRestore::Unavailable
-        }
+    let require_post_fork_hook = class.require_post_fork_hook;
+    // Not from a blocking thread: the restore needs one itself, and enough
+    // creates that each held one while waiting for another would never end.
+    match supervisor.spawn_warm_restore(class, bundle, false).await {
+        Ok(()) => OnDemandRestore::Restored,
+        Err(error @ OrchError::HostCapacity { .. }) => OnDemandRestore::AtCapacity(error),
         Err(error) => {
-            tracing::warn!(%error, "on-demand warm restore task failed");
+            tracing::warn!(
+                %error,
+                vcpus = spec.vcpus,
+                memory_mib = spec.memory_mib,
+                require_post_fork_hook,
+                "on-demand warm restore failed"
+            );
             OnDemandRestore::Unavailable
         }
     }
@@ -2310,15 +2364,17 @@ fn egress_at_handover(req: &CreateVmRequest) -> Result<Option<Vec<String>>, Orch
     Ok((addresses_only && req.owner_key.is_some()).then_some(allowlist))
 }
 
-/// Returns the VM, and whether the egress policy the create asks for is set
-/// already.
+/// Returns the VM, whether the egress policy the create asks for is set
+/// already, and what the VM's hook left for the create. `journaled_cold` tells
+/// that `id` is in the create journal, which only a cold boot puts there.
 async fn create_local_owned(
     state: &AppState,
     req: &CreateVmRequest,
     id: Uuid,
     durable_setup: bool,
+    journaled_cold: &std::sync::atomic::AtomicBool,
     task: &OwnedTaskControl,
-) -> Result<(VmRecord, bool), OrchError> {
+) -> Result<(VmRecord, bool, Option<Handover>), OrchError> {
     let now = Timestamp::now();
     tarit_proto::MemoryConfig {
         size_mib: req.memory_mib,
@@ -2399,7 +2455,16 @@ async fn create_local_owned(
                                 && result.is_err()
                                 && !crate::egress_exits::is_live_here(&registration_state, warm_id)
                             {
-                                log_clear_pending_setup(&registration_state, warm_id);
+                                if let Err(error) =
+                                    clear_pending_setups(&registration_state, &[warm_id])
+                                {
+                                    // Given to a later create, the VM would
+                                    // be removed by the next start for this
+                                    // entry.
+                                    tracing::warn!(vm = %warm_id, %error,
+                                        "could not clear a pending VM setup; retiring its warm VM");
+                                    registration_state.supervisor.retire_warm(warm_id);
+                                }
                             }
                             result
                         }
@@ -2425,7 +2490,7 @@ async fn create_local_owned(
                 .await;
             timer.mark("claim");
             match taken? {
-                WarmClaimOutcome::Published(record) => {
+                WarmClaimOutcome::Published(record, handover) => {
                     timer.log("create", record.id);
                     if task.is_cancelled() {
                         return finish_cancelled_lifecycle(
@@ -2440,7 +2505,7 @@ async fn create_local_owned(
                     let id = record.id;
                     tracing::info!(id = %id, host = %state.config.host_id, "create: warm pool");
                     let egress_is_set = egress_is_set.load(std::sync::atomic::Ordering::Acquire);
-                    return Ok((record, egress_is_set));
+                    return Ok((record, egress_is_set, handover));
                 }
                 WarmClaimOutcome::NoMatch => {
                     if restores < ON_DEMAND_WARM_RESTORES && !task.is_cancelled() {
@@ -2499,6 +2564,10 @@ async fn create_local_owned(
         now,
     );
     initial_record.startup_path = Some(VmStartupPath::Cold);
+    if durable_setup {
+        begin_create_operation(state, id)?;
+        journaled_cold.store(true, std::sync::atomic::Ordering::Release);
+    }
     let creating_state = state.clone();
     let registration_record = initial_record.clone();
     let ticket =
@@ -2646,7 +2715,7 @@ async fn create_local_owned(
     }
     mark_running(state, record.clone())?;
     tracing::info!(id = %id, host = %state.config.host_id, "create: cold start");
-    Ok((record, false))
+    Ok((record, false, None))
 }
 
 pub(crate) async fn bind_requested_vm_volumes(
@@ -9115,6 +9184,189 @@ mod tests {
         assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
     }
 
+    /// A daemon killed during a fork leaves a failed child that still holds
+    /// its reference on the fork's snapshot. The next start succeeds, and one
+    /// after the child's DELETE removes the snapshot.
+    #[test]
+    fn a_start_keeps_an_interrupted_forks_snapshot_while_a_child_holds_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let socket_dir =
+            std::env::temp_dir().join(format!("tarit-interrupted-fork-{}", Uuid::new_v4()));
+        let (mut state, writes) = test_state_with_config(|config| {
+            config.host_id = format!("interrupted-fork-host-{}", Uuid::new_v4());
+            config.socket_dir = socket_dir.clone();
+        });
+        drop(writes);
+        let snapshots = socket_dir.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = format!("tenant-{}", Uuid::new_v4());
+        let now = Timestamp::now();
+        let snapshot_id = Uuid::new_v4();
+        // As startup leaves a child it found Creating.
+        let child = VmRecord {
+            id: Uuid::new_v4(),
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            status: VmStatus::Error,
+            revision: 3,
+            startup_path: Some(VmStartupPath::SnapshotRestore),
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: "kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: true,
+            cmdline: "console=ttyS0".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let snapshot = tarit_store::SnapshotRecord {
+            snapshot_id,
+            path: snapshots
+                .join(format!("bundle-{snapshot_id}.ram"))
+                .display()
+                .to_string(),
+            overlay_path: None,
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            vm_id: Uuid::new_v4(),
+            ephemeral_owner_vm_id: None,
+            memory_mib: Some(256),
+            vcpus: Some(1),
+            kernel_path: Some("kernel".into()),
+            rootfs_path: None,
+            rootfs_read_only: Some(true),
+            cmdline: Some("console=ttyS0".into()),
+            content_digest: Some("sha256:fork".into()),
+            size_bytes: Some(3),
+            allocated_bytes: None,
+            created_at: now,
+        };
+        let artifact = ArtifactRecord {
+            artifact_id: snapshot_id,
+            owner_key: owner.clone(),
+            host_id: state.config.host_id.clone(),
+            storage_locator: snapshot.path.clone(),
+            kind: ArtifactKind::VmSnapshot,
+            status: ArtifactStatus::Available,
+            content_digest: "sha256:fork".into(),
+            size_bytes: 3,
+            immutable_image_digest: "sha256:image".into(),
+            agent_digest: "sha256:agent".into(),
+            boot_manifest_digest: "sha256:boot".into(),
+            parent_artifact_id: None,
+            source_vm_id: Some(snapshot.vm_id),
+            creation_revision: 1,
+            integrity_manifest_digest: "sha256:fork".into(),
+            chunk_size_bytes: 4096,
+            chunk_count: 1,
+            replication_state: ArtifactReplicationState::Ready,
+            reference_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        std::fs::write(&snapshot.path, b"ram").unwrap();
+        std::fs::set_permissions(&snapshot.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .begin_batch_fork(&[child.id], now, snapshot_id, &owner)
+                .unwrap();
+            store.insert_snapshot(&snapshot).unwrap();
+            store.insert_artifact(&artifact).unwrap();
+            store.insert_vm(&child).unwrap();
+        }
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(child.id, child.clone());
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            state.fleet = Some(Arc::clone(&fleet));
+            fleet.upsert_snapshot(&snapshot).await.unwrap();
+            fleet.insert_artifact(&artifact).await.unwrap();
+            fleet
+                .acquire_vm_artifact_ref(&child, snapshot_id)
+                .await
+                .unwrap();
+            fleet.upsert_vm(&child).await.unwrap();
+            let captures = || state.store.lock().unwrap().list_batch_fork_captures();
+
+            remove_interrupted_setups(&state)
+                .await
+                .unwrap_or_else(|error| panic!("the start fails: {error}"));
+            assert_eq!(captures().unwrap(), [(snapshot_id, owner.clone())]);
+            assert!(Path::new(&snapshot.path).exists());
+            let kept = fleet.get_artifact(&owner, snapshot_id).await.unwrap();
+            assert_eq!(kept.reference_count, 1);
+
+            // Other conflicts still stop the start: a count that lost the
+            // child's reference, which PostgreSQL refuses to delete...
+            let (sql, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            let count = "UPDATE fleet_artifacts SET reference_count = $2 WHERE artifact_id = $1";
+            sql.execute(count, &[&snapshot_id, &0_i64]).await.unwrap();
+            let stopped = remove_interrupted_setups(&state).await;
+            assert!(
+                matches!(stopped, Err(OrchError::Conflict(_))),
+                "{stopped:?}"
+            );
+            sql.execute(count, &[&snapshot_id, &1_i64]).await.unwrap();
+
+            stop_local(&state, child.id).await.unwrap();
+
+            // ...and a local record that names another file.
+            let replace_local = |artifact: &ArtifactRecord| {
+                let store = state.store.lock().unwrap();
+                store
+                    .delete_artifact_if_unreferenced(&owner, snapshot_id)
+                    .unwrap();
+                store.insert_artifact(artifact).unwrap();
+            };
+            replace_local(&ArtifactRecord {
+                storage_locator: format!("{}.other", snapshot.path),
+                ..artifact.clone()
+            });
+            let stopped = remove_interrupted_setups(&state).await;
+            assert!(
+                matches!(stopped, Err(OrchError::Conflict(_))),
+                "{stopped:?}"
+            );
+            assert_eq!(captures().unwrap(), [(snapshot_id, owner.clone())]);
+            replace_local(&artifact);
+
+            remove_interrupted_setups(&state).await.unwrap();
+            assert!(captures().unwrap().is_empty());
+            assert!(!Path::new(&snapshot.path).exists());
+            assert!(matches!(
+                fleet.get_artifact(&owner, snapshot_id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+        });
+        let _ = std::fs::remove_dir_all(socket_dir);
+    }
+
     #[test]
     fn a_failed_fork_child_retires_its_artifact_backed_fork_snapshot() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -10983,6 +11235,526 @@ mod tests {
         drop(state);
     }
 
+    /// The copy an empty pool restores for a create follows the class.
+    #[test]
+    fn an_empty_pool_restores_with_the_hook_its_class_requires() {
+        use tarit_proto::CloneRepairPolicy::{Identity, RequireHook};
+        for (class_requires, hook_succeeds, asked) in [
+            (false, false, Identity),
+            (true, false, RequireHook),
+            (true, true, RequireHook),
+        ] {
+            let mut vmms = None;
+            let (state, _writes) = test_state_with_config(|config| {
+                config.warm_pool.enabled = true;
+                let mut class =
+                    crate::config::WarmClass::learned(1, 256, Some("rootfs".into()), 1, None);
+                class.require_post_fork_hook = class_requires;
+                config.warm_pool.classes = vec![class];
+                vmms = Some(crate::supervisor::fake_vmm::FakeVmms::start(
+                    config,
+                    crate::supervisor::fake_vmm::guest(hook_succeeds),
+                ));
+            });
+            let vmms = vmms.unwrap();
+            let spec =
+                VmSpawnConfig::from_warm_class(&state.config, &state.config.warm_pool.classes[0]);
+            state
+                .supervisor
+                .publish_missing_golden_for_test(spec.clone());
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let pooled = !class_requires || hook_succeeds;
+            // After a failure the next create does not wait for another one.
+            for _ in 0..2 {
+                assert_eq!(
+                    matches!(
+                        runtime.block_on(restore_warm_on_demand(&state, &spec)),
+                        OnDemandRestore::Restored
+                    ),
+                    pooled
+                );
+            }
+            let restores = if pooled { 2 } else { 1 };
+            assert_eq!(vmms.restores(), vec![Some(asked); restores]);
+            assert_eq!(
+                state.supervisor.warm_count(&spec),
+                if pooled { 2 } else { 0 }
+            );
+            let label = "taritd_warm_pool_restore_failures_total{class=\"1vcpu_256mib_";
+            let metrics = crate::metrics::render_metrics(&state);
+            let failures = metrics
+                .lines()
+                .find(|line| line.starts_with(label))
+                .expect("a class has the metric before its first failure");
+            assert!(
+                failures.ends_with(if pooled { " 0" } else { " 1" }),
+                "{failures}"
+            );
+            state.supervisor.stop_all().unwrap();
+        }
+    }
+
+    /// Everything logged here and on the threads of its runtime.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        fn dispatch(&self) -> tracing::Dispatch {
+            let log = self.clone();
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_ansi(false)
+                    .with_writer(move || log.clone())
+                    .finish(),
+            )
+        }
+
+        fn runtime(&self) -> tokio::runtime::Runtime {
+            let subscriber = self.dispatch();
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .on_thread_start(move || {
+                    std::mem::forget(tracing::dispatcher::set_default(&subscriber));
+                })
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// A node with one warm class that takes a handover, over stand-in VMMs
+    /// whose guests are `guests`, one per restore.
+    fn handover_state(
+        guests: Vec<FakeGuest>,
+        configure: impl FnOnce(&mut Config),
+    ) -> (
+        AppState,
+        tokio::sync::mpsc::Receiver<StoreWrite>,
+        crate::supervisor::fake_vmm::FakeVmms,
+    ) {
+        use crate::supervisor::fake_vmm;
+        let mut vmms = None;
+        let (state, writes) = test_state_with_config(|config| {
+            config.warm_pool.enabled = true;
+            let mut class =
+                crate::config::WarmClass::learned(1, 256, Some("rootfs".into()), 1, None);
+            class.require_post_fork_hook = true;
+            class.handover = true;
+            config.warm_pool.classes = vec![class];
+            configure(config);
+            vmms = Some(fake_vmm::FakeVmms::start(config, fake_vmm::guest(true)));
+        });
+        let vmms = vmms.unwrap();
+        *vmms.guests.lock().unwrap() = guests;
+        let class = &state.config.warm_pool.classes[0];
+        state
+            .supervisor
+            .publish_missing_golden_for_test(VmSpawnConfig::from_warm_class(&state.config, class));
+        (state, writes, vmms)
+    }
+
+    const HANDOVER: &str = "/run/tarit/handover";
+    use crate::supervisor::fake_vmm::FakeGuest;
+
+    /// A guest whose repair had this clone id, and what its hook left.
+    fn hooked_guest(clone: u8, text: &str) -> FakeGuest {
+        let id = format!("{clone:032x}");
+        let handover = format!("{id}\n{text}\n").into_bytes();
+        FakeGuest {
+            clone_id: Some(id),
+            files: [(HANDOVER.into(), (0o100_600, 0, handover))].into(),
+            ..Default::default()
+        }
+    }
+
+    fn refill_once(state: &AppState) -> Result<(), OrchError> {
+        let class = state.config.warm_pool.classes[0].clone();
+        let spec = VmSpawnConfig::from_warm_class(&state.config, &class);
+        let bundle = state.supervisor.golden(&spec).unwrap();
+        let supervisor = Arc::clone(&state.supervisor);
+        test_runtime().block_on(supervisor.spawn_warm_restore(class, bundle, false))
+    }
+
+    /// The text is a secret: it is in the answer to the create that gets the
+    /// VM, and in nothing else that taritd stores, sends or writes.
+    #[test]
+    fn a_handover_is_returned_once_and_appears_nowhere_else() {
+        let texts = ["first-secret \"quoted\"\nline two", "second-secret"];
+        let guests = vec![hooked_guest(1, texts[0]), hooked_guest(2, texts[1])];
+        let (mut state, mut writes, vmms) = handover_state(guests, |_| {});
+        let dir = PathBuf::from(format!("target/handover-{}", Uuid::new_v4().simple()));
+        let store = Store::open(dir.join("fleet.db")).unwrap();
+        state.store = Arc::new(Mutex::new(store));
+        state.audit_outbox = Arc::new(crate::audit::LocalAuditOutbox::new(Arc::clone(
+            &state.store,
+        )));
+        refill_once(&state).unwrap();
+        let mut elsewhere = format!("{:?}", state.config);
+        let mut last_id = Uuid::nil();
+
+        let log = Log::default();
+        let _logged_here = tracing::dispatcher::set_default(&log.dispatch());
+        let runtime = log.runtime();
+        runtime.block_on(async {
+            let (store, metrics) = (Arc::clone(&state.store), state.metrics.clone());
+            tokio::spawn(async move {
+                while let Some(write) = writes.recv().await {
+                    crate::write_store_batch(&store, &metrics, vec![write]);
+                }
+            });
+            let app = crate::api::router(state.clone());
+            let send = |method: &'static str, path: String| {
+                let app = app.clone();
+                async move {
+                    let body = serde_json::json!({"vcpus": 1, "memory_mib": 256});
+                    let answer =
+                        crate::api::tests::request_json(app, method, &path, "test-key", body).await;
+                    let ok = answer.status().is_success();
+                    let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+                        .await
+                        .unwrap();
+                    let body = String::from_utf8(body.to_vec()).unwrap();
+                    assert!(ok, "{method} {path}: {body}");
+                    body
+                }
+            };
+            // The first VM waits in the pool, the second is restored for its
+            // create.
+            for text in texts {
+                let answer = send("POST", "/v1/vms".into()).await;
+                let mut answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                assert_eq!(answer["startup_path"], "warm");
+                let handover = answer.as_object_mut().unwrap().remove("handover");
+                assert_eq!(handover.unwrap(), text);
+                elsewhere += &answer.to_string();
+                let id: Uuid = answer["id"].as_str().unwrap().parse().unwrap();
+                last_id = id;
+                elsewhere += &send("GET", format!("/v1/vms/{id}")).await;
+                // What a peer is sent.
+                let record = get_local(&state, id).unwrap();
+                elsewhere += &serde_json::to_string(&record).unwrap();
+                elsewhere += &format!("{record:?}");
+            }
+            for path in ["vms", "events", "audit", "usage", "warm-pool", "cluster"] {
+                elsewhere += &send("GET", format!("/v1/{path}")).await;
+            }
+            elsewhere += &send("GET", "/metrics".into()).await;
+            // The requests above are in the log and the database.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        assert_eq!(vmms.restores().len(), 2);
+        for guest in vmms.guests.lock().unwrap().iter() {
+            assert!(!guest.files.contains_key(HANDOVER), "still in the guest");
+        }
+        elsewhere += &log.text();
+        assert!(elsewhere.contains("create: warm pool"), "no log");
+        let database = elsewhere.len();
+        for file in std::fs::read_dir(&dir).unwrap() {
+            let contents = std::fs::read(file.unwrap().path()).unwrap();
+            elsewhere += &String::from_utf8_lossy(&contents);
+        }
+        assert!(
+            elsewhere[database..].contains(&last_id.to_string()),
+            "no database"
+        );
+        for word in ["first-secret", "line two", "second-secret"] {
+            assert!(!elsewhere.contains(word), "{word}");
+        }
+        state.supervisor.stop_all().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whatever the guest answers, the VM is destroyed, and neither the error
+    /// nor the log has a word of the guest.
+    #[test]
+    fn a_vm_without_a_proper_handover_never_reaches_the_pool() {
+        use tarit_proto::agent::SessionOp;
+        let file = |mode: u32, uid: u32, contents: &str| {
+            let mut guest = hooked_guest(1, "");
+            guest
+                .files
+                .insert(HANDOVER.into(), (mode, uid, contents.into()));
+            guest
+        };
+        let good = format!("{:032x}\nleaked\n", 1);
+        let fits = 4096 - good.len();
+        let long = |more: usize| good.clone() + &"x".repeat(more);
+        let mut missing = hooked_guest(1, "");
+        missing.files.clear();
+        let mut old_vmm = hooked_guest(1, "leaked");
+        old_vmm.clone_id = None;
+        // Everything in the guest agrees, and all of it is the parent's.
+        let mut parents = hooked_guest(2, "leaked");
+        let id = (0o100_600, 0, format!("{:032x}\n", 2).into_bytes());
+        parents.files.insert("/run/tarit/clone-id".into(), id);
+        parents.clone_id = Some(format!("{:032x}", 1));
+        let fault = |op, answer: Option<&str>| {
+            let mut guest = hooked_guest(1, "leaked");
+            guest.fault = Some((op, answer.map(String::from)));
+            guest
+        };
+        for (case, guest, reason) in [
+            ("good", file(0o100_600, 0, &good), None),
+            ("just fits", file(0o100_400, 0, &long(fits)), None),
+            (
+                "too large",
+                file(0o100_600, 0, &long(fits + 1)),
+                Some("is larger than"),
+            ),
+            (
+                "far too large",
+                file(0o100_600, 0, &long(100_000)),
+                Some("is larger than"),
+            ),
+            ("missing", missing, Some("is missing or")),
+            ("the VMM reports no id", old_vmm, Some("cannot be checked")),
+            (
+                "the parent's",
+                parents,
+                Some("does not begin with the clone id"),
+            ),
+            ("no text", hooked_guest(1, ""), Some("holds no text")),
+            (
+                "others may read it",
+                file(0o100_604, 0, &good),
+                Some("must be a regular"),
+            ),
+            (
+                "another owner",
+                file(0o100_600, 1000, &good),
+                Some("must be a regular"),
+            ),
+            (
+                "a link",
+                file(0o120_700, 0, &good),
+                Some("must be a regular"),
+            ),
+            (
+                "stat fails",
+                fault(SessionOp::Stat, Some("leaked")),
+                Some("is missing or"),
+            ),
+            (
+                "read fails",
+                fault(SessionOp::ReadFile, Some("leaked")),
+                Some("cannot be read"),
+            ),
+            (
+                "removal fails",
+                fault(SessionOp::Remove, Some("leaked")),
+                Some("cannot be removed"),
+            ),
+            (
+                "no answer",
+                fault(SessionOp::ReadFile, None),
+                Some("not handed over in time"),
+            ),
+        ] {
+            let log = Log::default();
+            let _logged_here = tracing::dispatcher::set_default(&log.dispatch());
+            let (state, _writes, _vmms) = handover_state(vec![guest], |_| {});
+            let spec =
+                VmSpawnConfig::from_warm_class(&state.config, &state.config.warm_pool.classes[0]);
+            let restored = log
+                .runtime()
+                .block_on(restore_warm_on_demand(&state, &spec));
+            let pooled = reason.is_none();
+            assert_eq!(
+                matches!(restored, OnDemandRestore::Restored),
+                pooled,
+                "{case}"
+            );
+            assert_eq!(
+                state.supervisor.warm_count(&spec),
+                usize::from(pooled),
+                "{case}"
+            );
+            assert_eq!(
+                state.supervisor.restore_failure_count(&spec),
+                u64::from(!pooled),
+                "{case}"
+            );
+            let log = log.text();
+            assert!(!log.contains("leaked"), "{case}: {log}");
+            if let Some(reason) = reason {
+                let logged = format!("post-fork handover: {HANDOVER} ");
+                assert!(
+                    log.contains(&logged) && log.contains(reason),
+                    "{case}: {log}"
+                );
+            }
+            state.supervisor.stop_all().unwrap();
+        }
+    }
+
+    /// Creates that run at the same time, one served from the pool and the
+    /// others by restores of their own.
+    #[test]
+    fn simultaneous_creates_each_get_the_text_of_their_own_vm() {
+        let guests = (1..=3).map(|n| hooked_guest(n, &format!("text-{n}")));
+        let (state, mut writes, vmms) = handover_state(guests.collect(), |_| {});
+        refill_once(&state).unwrap();
+        let request: CreateVmRequest =
+            serde_json::from_value(serde_json::json!({"vcpus": 1, "memory_mib": 256})).unwrap();
+        let (store, metrics) = (Arc::clone(&state.store), state.metrics.clone());
+        let created = Log::default().runtime().block_on(async {
+            tokio::spawn(async move {
+                while let Some(write) = writes.recv().await {
+                    crate::write_store_batch(&store, &metrics, vec![write]);
+                }
+            });
+            tokio::join!(
+                create_local_with_handover(&state, &request),
+                create_local_with_handover(&state, &request),
+                create_local_with_handover(&state, &request),
+            )
+        });
+        let mut seen = std::collections::HashSet::new();
+        for created in [created.0, created.1, created.2] {
+            let (record, handover) = created.unwrap();
+            let guests = vmms.guests.lock().unwrap();
+            let own = guests
+                .iter()
+                .position(|guest| {
+                    let socket = guest.socket.to_str().unwrap();
+                    socket.contains(&record.id.to_string())
+                })
+                .unwrap();
+            let text = serde_json::to_value(handover.unwrap()).unwrap();
+            assert_eq!(text, format!("text-{}", own + 1));
+            assert!(seen.insert(own));
+        }
+        state.supervisor.stop_all().unwrap();
+    }
+
+    #[test]
+    fn a_class_without_the_setting_leaves_the_file_and_the_field_out() {
+        let (state, mut writes, vmms) = handover_state(vec![hooked_guest(1, "text")], |config| {
+            config.warm_pool.classes[0].handover = false;
+        });
+        refill_once(&state).unwrap();
+        assert!(vmms.guests.lock().unwrap()[0].files.contains_key(HANDOVER));
+        let request: CreateVmRequest =
+            serde_json::from_value(serde_json::json!({"vcpus": 1, "memory_mib": 256})).unwrap();
+        let (store, metrics) = (Arc::clone(&state.store), state.metrics.clone());
+        let (_, handover) = test_runtime().block_on(async {
+            tokio::spawn(async move {
+                while let Some(write) = writes.recv().await {
+                    crate::write_store_batch(&store, &metrics, vec![write]);
+                }
+            });
+            create_local_with_handover(&state, &request).await.unwrap()
+        });
+        assert!(handover.is_none());
+        state.supervisor.stop_all().unwrap();
+    }
+
+    /// Only the acknowledgement that names the required policy counts.
+    #[test]
+    fn a_restore_without_the_right_acknowledgement_never_reaches_the_pool() {
+        use tarit_proto::CloneRepairPolicy::Identity;
+        use tarit_vmm_client::ApiResponse;
+        let answers: [fn() -> ApiResponse; 3] = [
+            || ApiResponse::Restored,
+            || ApiResponse::Ok,
+            || ApiResponse::CloneRepaired {
+                policy: Identity,
+                clone_id: Some("0".repeat(32)),
+            },
+        ];
+        for answer in answers {
+            for on_demand in [false, true] {
+                let mut vmms = None;
+                let (state, _writes) = test_state_with_config(|config| {
+                    config.warm_pool.enabled = true;
+                    let mut class =
+                        crate::config::WarmClass::learned(1, 256, Some("rootfs".into()), 1, None);
+                    class.require_post_fork_hook = true;
+                    config.warm_pool.classes = vec![class];
+                    vmms = Some(crate::supervisor::fake_vmm::FakeVmms::start(
+                        config,
+                        move |_| answer(),
+                    ));
+                });
+                let class = state.config.warm_pool.classes[0].clone();
+                let spec = VmSpawnConfig::from_warm_class(&state.config, &class);
+                state
+                    .supervisor
+                    .publish_missing_golden_for_test(spec.clone());
+                let runtime = test_runtime();
+                if on_demand {
+                    assert!(matches!(
+                        runtime.block_on(restore_warm_on_demand(&state, &spec)),
+                        OnDemandRestore::Unavailable
+                    ));
+                } else {
+                    let bundle = state.supervisor.golden(&spec).unwrap();
+                    let supervisor = Arc::clone(&state.supervisor);
+                    let error = runtime
+                        .block_on(supervisor.spawn_warm_restore(class, bundle, false))
+                        .unwrap_err();
+                    assert!(error.to_string().contains("acknowledgement"), "{error}");
+                }
+                assert_eq!(vmms.as_ref().unwrap().restores().len(), 1);
+                assert_eq!(state.supervisor.warm_count(&spec), 0);
+                assert_eq!(state.supervisor.restore_failure_count(&spec), 1);
+                state.supervisor.stop_all().unwrap();
+            }
+        }
+    }
+
+    /// The restore works on a blocking thread. A create that waited for it on
+    /// another one would wait forever once such waits hold all of them.
+    #[test]
+    fn a_restore_for_a_create_needs_one_blocking_thread_only() {
+        let (state, _writes) = test_state_with_config(|config| {
+            config.vmm_bin = "target/never-created/vmm".into();
+            config.warm_pool.enabled = true;
+            let class = crate::config::WarmClass::learned(1, 256, Some("rootfs".into()), 1, None);
+            config.warm_pool.classes = vec![class];
+        });
+        let spec =
+            VmSpawnConfig::from_warm_class(&state.config, &state.config.warm_pool.classes[0]);
+        state
+            .supervisor
+            .publish_missing_golden_for_test(spec.clone());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let restored = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                restore_warm_on_demand(&state, &spec),
+            )
+            .await
+        });
+        runtime.shutdown_background();
+        assert!(matches!(restored, Ok(OnDemandRestore::Unavailable)));
+        assert_eq!(state.supervisor.warm_spawn_attempts_for_test(), 1);
+    }
+
     #[test]
     fn concurrent_warm_claims_publish_together_and_take_different_vms() {
         let (state, _writes) = test_state_with_durable_writer();
@@ -11043,7 +11815,7 @@ mod tests {
         let ids: std::collections::HashSet<Uuid> = claimed
             .into_iter()
             .map(|outcome| match outcome.unwrap() {
-                WarmClaimOutcome::Published(id) => id,
+                WarmClaimOutcome::Published(id, _) => id,
                 _ => panic!("every claim takes a warm VM"),
             })
             .collect();
@@ -11222,6 +11994,121 @@ mod tests {
                     stop_local(&state, id).await.unwrap();
                 }
             });
+        }
+    }
+
+    /// A VM's record is never stored before the create journal names that VM,
+    /// and the journal never names another id: a create served by the warm
+    /// pool journals the pool's VM only, and one that got no VM nothing. The
+    /// entry stays until every setting of the create is stored.
+    #[test]
+    fn the_create_journal_names_the_vm_that_a_create_gets_and_no_other() {
+        #[derive(Debug, PartialEq)]
+        enum Case {
+            Hit,
+            RestoreRetry,
+            AtCapacity,
+            Miss,
+            NoPool,
+        }
+        for (case, inserts, path) in [
+            (Case::Hit, 1, Some(VmStartupPath::Warm)),
+            (Case::RestoreRetry, 1, Some(VmStartupPath::Warm)),
+            (Case::AtCapacity, 0, None),
+            (Case::Miss, 1, Some(VmStartupPath::Cold)),
+            (Case::NoPool, 1, Some(VmStartupPath::Cold)),
+        ] {
+            let (state, mut writes) = test_state_with_config(|config| {
+                config.warm_pool.enabled = case != Case::NoPool;
+                // A cold boot fails at once, after the VM is registered.
+                config.vmm_bin = PathBuf::from("target/never-created/vmm");
+            });
+            let request: CreateVmRequest = serde_json::from_value(serde_json::json!({
+                "owner_key": "test", "labels": {"team": "blue"},
+                "idle_timeout_secs": 120, "record": true
+            }))
+            .unwrap();
+            let spec = VmSpawnConfig::from_defaults(&state.config, &request);
+            match case {
+                Case::Hit => state
+                    .supervisor
+                    .seed_warm_for_test(Uuid::new_v4(), spec)
+                    .unwrap(),
+                Case::RestoreRetry => {
+                    inject_lifecycle_fault(&state, LifecycleFault::OnDemandRestored)
+                }
+                Case::AtCapacity => {
+                    inject_lifecycle_fault(&state, LifecycleFault::OnDemandAtCapacity)
+                }
+                Case::Miss | Case::NoPool => {}
+            }
+            let statements = Arc::new(Mutex::new(Vec::new()));
+            state
+                .store
+                .lock()
+                .unwrap()
+                .trace_statements(Some(Arc::clone(&statements)))
+                .unwrap();
+
+            let runtime = test_runtime();
+            // Each record on its way to the store, with the journal then.
+            let stored = Arc::new(Mutex::new(Vec::new()));
+            let (store, seen) = (Arc::clone(&state.store), Arc::clone(&stored));
+            runtime.spawn(async move {
+                while let Some(write) = writes.recv().await {
+                    if let StoreWrite::VmDurable(record, completion) = write {
+                        let store = store.lock().unwrap();
+                        let journal = store.list_create_operations().unwrap();
+                        let result = store.insert_vm(&record).map_err(crate::api::store_err);
+                        seen.lock().unwrap().push((record, journal));
+                        let _ = completion.send(result);
+                    }
+                }
+            });
+            let created = runtime.block_on(create_local(&state, &request));
+
+            // A cold create ends in an error: there is no VMM to boot.
+            assert_eq!(
+                created.is_ok(),
+                path == Some(VmStartupPath::Warm),
+                "{case:?}: {created:?}"
+            );
+            let stored = std::mem::take(&mut *stored.lock().unwrap());
+            assert_eq!(stored.is_empty(), path.is_none(), "{case:?}");
+            for (record, journal) in &stored {
+                assert_eq!(record.id, stored[0].0.id, "{case:?}");
+                assert_eq!(record.startup_path, path, "{case:?}");
+                assert_eq!(journal, &[record.id], "{case:?}: {:?}", record.status);
+            }
+            let statements = std::mem::take(&mut *statements.lock().unwrap());
+            let runs_of = |text: &str| {
+                let runs = statements.iter().enumerate();
+                runs.filter(|(_, sql)| sql.contains(text))
+                    .map(|(at, _)| at)
+                    .collect::<Vec<_>>()
+            };
+            let journaled = runs_of("INSERT INTO create_operations");
+            assert_eq!(journaled.len(), inserts, "{case:?}");
+            if created.is_ok() {
+                let [cleared] = runs_of("DELETE FROM create_operations")[..] else {
+                    panic!("{case:?}: the entry is cleared once: {statements:#?}");
+                };
+                for setting in ["vm_idle_policies", "vm_labels", "vm_recording"] {
+                    let stored = runs_of(&format!("INSERT INTO {setting}"));
+                    assert_eq!(stored.len(), 1, "{case:?}: {setting}");
+                    assert!(
+                        journaled[0] < stored[0] && stored[0] < cleared,
+                        "{case:?}: {setting} was stored without a journal entry"
+                    );
+                }
+            }
+            let store = state.store.lock().unwrap();
+            assert!(
+                store.list_create_operations().unwrap().is_empty(),
+                "{case:?}"
+            );
+            drop(store);
+            state.supervisor.stop_all().unwrap();
         }
     }
 
@@ -13356,6 +14243,80 @@ mod tests {
             assert_eq!(create_local(&state, &create).await.unwrap().id, id);
             assert_eq!(policy_of(&state, id).0, 2);
         });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    /// A pooled VM whose journal entry could not be removed must not serve a
+    /// later create: the next start removes the VM of every entry it finds.
+    #[test]
+    fn a_warm_vm_with_a_stale_journal_entry_serves_no_later_create() {
+        let host = crate::net::fake_host::FakeHost::new();
+        let runtime = test_runtime();
+        let class = class_with_egress(&[]);
+        let state = networked_state(&host, &class, &runtime);
+        let stale = runtime.block_on(async {
+            let stale = state
+                .supervisor
+                .refill_for_test(class.clone())
+                .await
+                .unwrap();
+            // Only a create with settings journals its VM.
+            let plain = create_with_egress(serde_json::Value::Null);
+            let labelled = CreateVmRequest {
+                labels: [("a".to_string(), "b".to_string())].into(),
+                ..plain.clone()
+            };
+            inject_lifecycle_fault(&state, LifecycleFault::FleetClaim);
+            inject_lifecycle_fault(&state, LifecycleFault::JournalClear);
+            create_local(&state, &labelled).await.unwrap_err();
+            assert!(state.lifecycle_faults.lock().unwrap().is_empty());
+            let journal = || state.store.lock().unwrap().list_create_operations();
+            assert_eq!(journal().unwrap(), [stale]);
+
+            let fresh = state.supervisor.refill_for_test(class).await.unwrap();
+            let served = create_local(&state, &plain).await.unwrap().id;
+            assert_eq!(served, fresh, "the create was given the stale entry's VM");
+
+            // Nor may a caller choose the id while the entry is there.
+            let reserve = || {
+                let expiry = Timestamp::now() + time::SignedDuration::minutes(1);
+                let store = state.store.lock().unwrap();
+                store.reserve_vm_quota("test", stale, usize::MAX, expiry)
+            };
+            let refused = tarit_store::VmQuotaReservationOutcome::IdConflict;
+            assert_eq!(reserve().unwrap(), refused);
+            let now = Timestamp::now();
+            let fork = tarit_types::ForkOperationRecord {
+                child_vm_id: stale,
+                source_vm_id: served,
+                owner_key: "test".into(),
+                source_host_id: state.config.host_id.clone(),
+                target_host_id: state.config.host_id.clone(),
+                target_boot_session_id: None,
+                status: tarit_types::ForkOperationStatus::Preparing,
+                child_created_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let forked = state
+                .store
+                .lock()
+                .unwrap()
+                .claim_fork_operation(&fork, usize::MAX, now);
+            assert!(matches!(forked, Err(tarit_store::StoreError::Conflict(_))));
+
+            // The next start removes the entry and no VM.
+            remove_interrupted_setups(&state).await.unwrap();
+            assert!(journal().unwrap().is_empty());
+            assert_ne!(reserve().unwrap(), refused);
+            assert_eq!(vm_get(&state, served).unwrap().status, VmStatus::Running);
+            stale
+        });
+        state.supervisor.scan_for_exited_processes();
+        assert!(
+            state.supervisor.network_for_test(stale).is_none(),
+            "the exit scan left the retired VM"
+        );
         state.supervisor.stop_all().unwrap();
     }
 

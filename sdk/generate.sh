@@ -34,7 +34,7 @@ git -C "$ROOT" apply "$ROOT/sdk/python-snapshot-compat.patch"
 # The generator reads every 200 as JSON. A streamed exec answers with
 # text/event-stream, which the spec types as a string.
 git -C "$ROOT" apply "$ROOT/sdk/python-exec-stream.patch"
-# A request carrying a secret's value must not print it in its repr.
+# A request or an answer carrying a secret must not print it in its repr.
 git -C "$ROOT" apply "$ROOT/sdk/python-secret-repr.patch"
 # A recording is several JSON documents for a command or a PTY session, and
 # the generator reads any body with a JSON media type as one.

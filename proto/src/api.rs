@@ -355,6 +355,10 @@ pub enum ApiResponse {
     },
     CloneRepaired {
         policy: CloneRepairPolicy,
+        /// The clone id the VMM made for this restore and the guest
+        /// acknowledged. Absent from older VMMs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clone_id: Option<String>,
     },
     GuestNetworkRepaired,
     Exec {

@@ -9,10 +9,12 @@
 # This file uses the cargo-deny v2 config schema.
 
 [graph]
-# Hosts Tarit builds for: x86_64 Linux (the only platform that runs microVMs)
+# Hosts Tarit builds for: x86_64 Linux (the only platform that runs microVMs;
+# release binaries are musl, which has dependencies of its own)
 # and macOS as a development host for building and cross-checking.
 targets = [
     "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
 ]
