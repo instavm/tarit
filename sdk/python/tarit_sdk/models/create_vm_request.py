@@ -52,6 +52,12 @@ class CreateVmRequest:
             labels (CreateVmRequestLabels | Unset): Labels to find the VM by, as with `PUT /v1/vms/{id}/labels`.
             record (bool | Unset): Record the VM's commands, shells and file operations, as with `PUT
                 /v1/vms/{id}/recording`. Default: False.
+            warm_only (bool | Unset): Take a VM that waits in the warm pool of the node that receives this request, or
+                refuse at
+                once with `429` and code `no_warm_vm`, creating nothing. The request is not forwarded to
+                another node. A request with `id`, `volumes` or `egress_exit` is always refused, as a warm VM
+                cannot be given them.
+                 Default: False.
     """
 
     id: UUID | Unset = UNSET
@@ -70,6 +76,7 @@ class CreateVmRequest:
     env: CreateVmRequestEnv | Unset = UNSET
     labels: CreateVmRequestLabels | Unset = UNSET
     record: bool | Unset = False
+    warm_only: bool | Unset = False
 
     def to_dict(self) -> dict[str, Any]:
         id: str | Unset = UNSET
@@ -119,6 +126,8 @@ class CreateVmRequest:
 
         record = self.record
 
+        warm_only = self.warm_only
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -154,6 +163,8 @@ class CreateVmRequest:
             field_dict["labels"] = labels
         if record is not UNSET:
             field_dict["record"] = record
+        if warm_only is not UNSET:
+            field_dict["warm_only"] = warm_only
 
         return field_dict
 
@@ -224,6 +235,8 @@ class CreateVmRequest:
 
         record = d.pop("record", UNSET)
 
+        warm_only = d.pop("warm_only", UNSET)
+
         create_vm_request = cls(
             id=id,
             boot_memory_mib=boot_memory_mib,
@@ -241,6 +254,7 @@ class CreateVmRequest:
             env=env,
             labels=labels,
             record=record,
+            warm_only=warm_only,
         )
 
         return create_vm_request

@@ -821,6 +821,7 @@ impl From<OrchError> for GatewayError {
             | OrchError::Vmm(_)
             | OrchError::Overloaded { .. }
             | OrchError::HostCapacity { .. }
+            | OrchError::NoWarmVm(_)
             | OrchError::ReflinkRequired(_) => Self::Unavailable,
         }
     }

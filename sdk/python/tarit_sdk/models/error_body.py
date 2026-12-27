@@ -18,7 +18,8 @@ class ErrorBody:
         error (str):
         code (str | Unset): Machine-readable reason, present only for documented cases. `busy` means another operation
             held the VM's operation gate past the short control wait; the VM is unchanged and the request can be retried
-            after that operation finishes. Ignore unknown values.
+            after that operation finishes. `no_warm_vm` means no VM in the warm pool fits a create with `warm_only` now;
+            nothing was created and the request can be retried, here or on another node. Ignore unknown values.
     """
 
     error: str

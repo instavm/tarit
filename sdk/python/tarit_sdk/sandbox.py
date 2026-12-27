@@ -383,6 +383,7 @@ def _create_body(
     env: Mapping[str, str] | None,
     labels: Mapping[str, str] | None,
     record: bool,
+    warm_only: bool,
     vm_id: UUID | str | None,
     volumes: Sequence[VolumeMount] | None,
     options: Mapping[str, Any] | None,
@@ -408,6 +409,8 @@ def _create_body(
         body["labels"] = dict(labels)
     if record:
         body["record"] = True
+    if warm_only:
+        body["warm_only"] = True
     if volumes is not None:
         body["volumes"] = [{**item, "volume_id": str(item["volume_id"])} for item in volumes]
     if vm_id is not None:
@@ -1030,6 +1033,7 @@ class Sandbox:
         env: Mapping[str, str] | None = None,
         labels: Mapping[str, str] | None = None,
         record: bool = False,
+        warm_only: bool = False,
         volumes: Sequence[VolumeMount] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
@@ -1048,6 +1052,8 @@ class Sandbox:
         ``egress_exit`` is the node's named exit its traffic leaves from. ``env`` is given to
         every command and shell in it. ``labels`` let :meth:`find` find it again.
         ``record`` records its commands, shells and file operations; see :meth:`recordings`.
+        ``warm_only`` takes a VM waiting in the node's warm pool or raises :class:`TaritApiError`
+        with status 429 at once, having created nothing.
         """
         opened, owned = cls._open(client, base_url, api_key)
         try:
@@ -1062,6 +1068,7 @@ class Sandbox:
                 env=env,
                 labels=labels,
                 record=record,
+                warm_only=warm_only,
                 vm_id=id,
                 volumes=volumes,
                 options=options,
@@ -1830,6 +1837,7 @@ class AsyncSandbox:
         env: Mapping[str, str] | None = None,
         labels: Mapping[str, str] | None = None,
         record: bool = False,
+        warm_only: bool = False,
         volumes: Sequence[VolumeMount] | None = None,
         id: UUID | str | None = None,
         options: Mapping[str, Any] | None = None,
@@ -1850,6 +1858,7 @@ class AsyncSandbox:
                 env=env,
                 labels=labels,
                 record=record,
+                warm_only=warm_only,
                 vm_id=id,
                 volumes=volumes,
                 options=options,

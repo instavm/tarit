@@ -695,6 +695,14 @@ test("labels find sandboxes and delete can keep a checkpoint", async () => {
   assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ labels: { user: "u-1" } }]);
 });
 
+test("a refused warm-only create rejects at once", async () => {
+  const fake = server({
+    "POST /v1/vms": () => json(429, { error: "no warm VM: this node keeps no warm pool", code: "no_warm_vm" }),
+  });
+  await assert.rejects(Sandbox.create({ ...fake.options, warmOnly: true }), /no warm VM/);
+  assert.deepEqual(fake.bodies("POST", "/v1/vms"), [{ warm_only: true }]);
+});
+
 test("recording is asked for at create and recordings are read", async () => {
   const id = "44444444-4444-4444-8444-444444444444";
   const fake = server({

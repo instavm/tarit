@@ -1894,6 +1894,14 @@ export interface components {
              * @default false
              */
             record: boolean;
+            /**
+             * @description Take a VM that waits in the warm pool of the node that receives this request, or refuse at
+             *     once with `429` and code `no_warm_vm`, creating nothing. The request is not forwarded to
+             *     another node. A request with `id`, `volumes` or `egress_exit` is always refused, as a warm VM
+             *     cannot be given them.
+             * @default false
+             */
+            warm_only: boolean;
         };
         VmEgressExit: {
             /** @description A name from `GET /v1/egress-exits`, or `null` for the node's default address. */
@@ -2504,7 +2512,7 @@ export interface components {
         };
         ErrorBody: {
             error: string;
-            /** @description Machine-readable reason, present only for documented cases. `busy` means another operation held the VM's operation gate past the short control wait; the VM is unchanged and the request can be retried after that operation finishes. Ignore unknown values. */
+            /** @description Machine-readable reason, present only for documented cases. `busy` means another operation held the VM's operation gate past the short control wait; the VM is unchanged and the request can be retried after that operation finishes. `no_warm_vm` means no VM in the warm pool fits a create with `warm_only` now; nothing was created and the request can be retried, here or on another node. Ignore unknown values. */
             code?: string;
         };
     };
@@ -3019,7 +3027,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Capacity exhausted or admission timed out */
+            /** @description Capacity exhausted or admission timed out, or no VM in the warm pool fits a create with `warm_only` (code `no_warm_vm`) */
             429: {
                 headers: {
                     /** @description Seconds the client should wait before retrying admission */

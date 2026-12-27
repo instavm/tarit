@@ -10,6 +10,16 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `warm_only` on `POST /v1/vms`: take a VM that waits in the node's warm pool,
+  or get `429` with the code `no_warm_vm` at once, with nothing created or
+  booted. A client of several nodes can then ask the next one instead of waiting
+  for a cold start. The refusal names its reason, and the same request may
+  succeed later. In a fleet it asks only the node that receives it. Off by
+  default. Releases since 0.2.0 without the field refuse it with `422`; 0.1
+  releases ignore it. The SDKs take it as `warm_only` and `warmOnly`.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2

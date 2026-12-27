@@ -2195,21 +2195,55 @@ pub(crate) fn set_idle_timeout_local(
     Ok(())
 }
 
+/// Why no VM of the warm pool can serve `req`, whichever VMs wait in it.
+pub(crate) fn never_from_warm_pool(
+    state: &AppState,
+    req: &CreateVmRequest,
+) -> Option<&'static str> {
+    if !state.config.warm_pool.enabled {
+        Some("this node keeps no warm pool")
+    } else if req.id.is_some() {
+        Some("a warm VM has its id already; leave out `id`")
+    } else if !req.volumes.is_empty() {
+        Some("a warm VM cannot be given volumes")
+    } else if req.egress_exit.is_some() {
+        Some("a warm VM has its network already; leave out `egress_exit`")
+    } else {
+        None
+    }
+}
+
+/// Why a create that the pool could serve finds no VM for `spec` in it.
+fn no_warm_vm(state: &AppState, spec: &VmSpawnConfig) -> OrchError {
+    let classes = &state.config.warm_pool.classes;
+    let kept = classes
+        .iter()
+        .any(|class| VmSpawnConfig::from_warm_class(&state.config, class) == *spec)
+        || state.supervisor.learned_warm_class(spec).is_some();
+    OrchError::NoWarmVm(
+        if !kept {
+            "this node keeps no warm VMs of this shape"
+        } else if state.supervisor.restores_failing(spec) {
+            "the last warm VM of this shape failed to start"
+        } else {
+            "every warm VM of this shape is taken or still being prepared"
+        }
+        .into(),
+    )
+}
+
 /// The spawn configuration a warm VM must have to serve `req`, or `None` when
 /// the pool can't serve it. A request naming a registered image is matched by
 /// the rootfs that image resolves to, after the same admission check a cold
 /// start makes, so a pool class built from the image serves it. A request
 /// that fails to resolve skips the pool; the cold path resolves it again and
-/// rejects the create with the error.
+/// rejects the create with the error. With `warm_only` there is no cold path,
+/// and the error is returned here.
 async fn warm_pool_spawn_config(
     state: &AppState,
     req: &CreateVmRequest,
 ) -> Result<Option<VmSpawnConfig>, OrchError> {
-    if !state.config.warm_pool.enabled
-        || req.id.is_some()
-        || !req.volumes.is_empty()
-        || req.egress_exit.is_some()
-    {
+    if never_from_warm_pool(state, req).is_some() {
         return Ok(None);
     }
     if req.image.is_none() {
@@ -2227,12 +2261,13 @@ async fn warm_pool_spawn_config(
         });
         return Ok(configured.then_some(spec));
     }
-    Ok(
-        image::resolve_request_image(&state.store, req, &state.config.image_admission_policy)
-            .await
-            .ok()
-            .map(|resolved| VmSpawnConfig::from_defaults(&state.config, &resolved)),
-    )
+    match image::resolve_request_image(&state.store, req, &state.config.image_admission_policy)
+        .await
+    {
+        Ok(resolved) => Ok(Some(VmSpawnConfig::from_defaults(&state.config, &resolved))),
+        Err(error) if req.warm_only => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Whether the warm class here that serves `req` requires the post-fork hook.
@@ -2385,7 +2420,12 @@ async fn create_local_owned(
     let unverified_cfg = VmSpawnConfig::from_defaults(&state.config, req);
 
     if let Some(warm_cfg) = warm_pool_spawn_config(state, req).await? {
-        learn_warm_class(state, &warm_cfg);
+        if req.warm_only {
+            // Keeps a learned class, but never starts one: that boots VMs.
+            state.supervisor.note_learned_demand(&warm_cfg);
+        } else {
+            learn_warm_class(state, &warm_cfg);
+        }
         let egress = egress_at_handover(req)?;
         // A create that finds the pool empty restores a clone of the class's
         // golden into it and claims again, so a burst larger than the pool
@@ -2507,6 +2547,9 @@ async fn create_local_owned(
                     let egress_is_set = egress_is_set.load(std::sync::atomic::Ordering::Acquire);
                     return Ok((record, egress_is_set, handover));
                 }
+                WarmClaimOutcome::NoMatch if req.warm_only => {
+                    return Err(no_warm_vm(state, &warm_cfg));
+                }
                 WarmClaimOutcome::NoMatch => {
                     if restores < ON_DEMAND_WARM_RESTORES && !task.is_cancelled() {
                         let restored = restore_warm_on_demand(state, &warm_cfg).await;
@@ -2553,6 +2596,13 @@ async fn create_local_owned(
                 }
             }
         }
+    }
+
+    if req.warm_only {
+        return Err(match never_from_warm_pool(state, req) {
+            Some(reason) => OrchError::NoWarmVm(reason.into()),
+            None => no_warm_vm(state, &unverified_cfg),
+        });
     }
 
     let mut initial_record = creating_record(
@@ -10753,6 +10803,7 @@ mod tests {
             env: Default::default(),
             labels: Default::default(),
             record: false,
+            warm_only: false,
         };
 
         let by_image = runtime
@@ -12137,6 +12188,7 @@ mod tests {
                 env: Default::default(),
                 labels: Default::default(),
                 record: false,
+                warm_only: false,
             },
         );
         let id = Uuid::new_v4();
@@ -12178,6 +12230,7 @@ mod tests {
                         env: Default::default(),
                         labels: Default::default(),
                         record: false,
+                        warm_only: false,
                     },
                 )
                 .await
@@ -14318,6 +14371,310 @@ mod tests {
             "the exit scan left the retired VM"
         );
         state.supervisor.stop_all().unwrap();
+    }
+
+    /// A create sent to the API: its status, `Retry-After` and body.
+    async fn post_create(
+        state: &AppState,
+        body: serde_json::Value,
+    ) -> (u16, Option<String>, serde_json::Value) {
+        let app = crate::api::router(state.clone());
+        let answer = crate::api::tests::request_json(app, "POST", "/v1/vms", "test-key", body);
+        let answer = answer.await;
+        let status = answer.status().as_u16();
+        let retry = answer.headers().get("retry-after");
+        let retry = retry.map(|value| value.to_str().unwrap().to_string());
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = || serde_json::Value::from(String::from_utf8_lossy(&body).into_owned());
+        let body = serde_json::from_slice(&body).unwrap_or_else(|_| text());
+        (status, retry, body)
+    }
+
+    /// A node with a pool of one class (1 vCPU, 256 MiB), whose writes,
+    /// audit records included, are stored. An on-demand restore would succeed
+    /// and a cold boot would fail.
+    fn warm_only_node(
+        runtime: &tokio::runtime::Runtime,
+        configure: impl FnOnce(&mut Config),
+    ) -> AppState {
+        let (state, mut writes) = test_state_with_config(|config| {
+            config.vmm_bin = PathBuf::from("target/never-created/vmm");
+            (config.max_vms, config.max_vcpus) = (32, 32);
+            config.max_memory_mib = 32 * 256;
+            config.warm_pool.enabled = true;
+            config.warm_pool.classes = vec![class_with_egress(&[])];
+            config.admission_timeout_ms = 30_000;
+            configure(config);
+        });
+        let (store, metrics) = (Arc::clone(&state.store), state.metrics.clone());
+        runtime.spawn(async move {
+            while let Some(write) = writes.recv().await {
+                crate::write_store_batch(&store, &metrics, vec![write]);
+            }
+        });
+        inject_lifecycle_fault(&state, LifecycleFault::OnDemandRestored);
+        state
+    }
+
+    /// What a node holds after `created` creates were served and any number
+    /// refused: that many VMs, and no trace of the others.
+    async fn assert_only_created(state: &AppState, created: usize, parked: usize, what: &str) {
+        // Audit records are written behind the answers: wait for those of the
+        // served creates, then a little for any that should not come.
+        let audited = || {
+            let store = state.store.lock().unwrap();
+            store.list_unsent_audit(100).unwrap().len()
+        };
+        for _ in 0..500 {
+            if audited() >= created {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let metrics = crate::api::tests::request_json(
+            crate::api::router(state.clone()),
+            "GET",
+            "/metrics",
+            "test-key",
+            serde_json::json!({}),
+        );
+        let metrics = axum::body::to_bytes(metrics.await.into_body(), 1 << 22).await;
+        let metrics = String::from_utf8(metrics.unwrap().to_vec()).unwrap();
+        for line in [
+            format!("taritd_vm_create_total {created}"),
+            "taritd_vm_create_errors_total 0".into(),
+        ] {
+            assert!(metrics.lines().any(|had| had == line), "{what}: {line}");
+        }
+        assert_eq!(state.supervisor.warm_spawn_attempts_for_test(), 0, "{what}");
+        assert!(
+            take_lifecycle_fault(state, LifecycleFault::OnDemandRestored),
+            "{what}: a create restored a VM into the pool"
+        );
+        inject_lifecycle_fault(state, LifecycleFault::OnDemandRestored);
+        assert!(
+            state
+                .supervisor
+                .learned_warm_classes(Duration::MAX)
+                .is_empty(),
+            "{what}: learned a class"
+        );
+        assert_eq!(
+            state.scheduler.local_capacity(1, 1).sandbox_count,
+            created + parked,
+            "{what}: slots"
+        );
+        let store = state.store.lock().unwrap();
+        let vms = store.list_vms().unwrap();
+        assert_eq!(vms.len(), created, "{what}");
+        assert!(vms.iter().all(|vm| vm.status == VmStatus::Running));
+        assert!(store.list_create_operations().unwrap().is_empty(), "{what}");
+        let audit = store.list_unsent_audit(100).unwrap();
+        assert_eq!(audit.len(), created, "{what}: {audit:?}");
+        assert!(audit.iter().all(|record| record.outcome == "ok"));
+        let events = store.list_vm_events(None, None, 0, 1000).unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| vms.iter().any(|vm| vm.id == event.vm_id)),
+            "{what}: {events:?}"
+        );
+        // No quota is held beyond the VMs.
+        let expiry = Timestamp::now() + time::SignedDuration::milliseconds(1);
+        let free = store.reserve_vm_quota("test", Uuid::new_v4(), created + 1, expiry);
+        assert_eq!(
+            free.unwrap(),
+            tarit_store::VmQuotaReservationOutcome::Reserved,
+            "{what}"
+        );
+    }
+
+    #[test]
+    fn a_warm_only_create_that_the_pool_cannot_serve_is_refused_and_leaves_nothing() {
+        let id = Uuid::new_v4();
+        let volumes = serde_json::json!([{"volume_id": Uuid::new_v4(), "mode": "read_write"}]);
+        for (reason, extra) in [
+            ("keeps no warm pool", serde_json::json!({})),
+            ("leave out `id`", serde_json::json!({ "id": id })),
+            ("volumes", serde_json::json!({ "volumes": volumes })),
+            (
+                "leave out `egress_exit`",
+                serde_json::json!({"egress_exit": "other"}),
+            ),
+            (
+                "keeps no warm VMs of this shape",
+                serde_json::json!({"vcpus": 2}),
+            ),
+            (
+                "keeps no warm VMs of this shape",
+                serde_json::json!({"rootfs_path": "elsewhere"}),
+            ),
+            (
+                "taken or still being prepared",
+                serde_json::json!({"labels": {"a": "b"}}),
+            ),
+            ("failed to start", serde_json::json!({})),
+            ("cordoned", serde_json::json!({})),
+        ] {
+            let runtime = test_runtime();
+            let state = warm_only_node(&runtime, |config| {
+                config.warm_pool.enabled = !reason.contains("no warm pool");
+            });
+            // A VM of another shape waits throughout, and stays.
+            let mut other = class_with_egress(&[]);
+            other.memory_mib = 512;
+            let other_spec = VmSpawnConfig::from_warm_class(&state.config, &other);
+            runtime
+                .block_on(state.supervisor.refill_for_test(other))
+                .unwrap();
+            if reason.contains("failed") {
+                let spec = VmSpawnConfig::from_warm_class(&state.config, &class_with_egress(&[]));
+                state.supervisor.publish_missing_golden_for_test(spec);
+                refill_once(&state).unwrap_err();
+            }
+            state.supervisor.set_cordoned(reason.contains("cordoned"));
+            let mut body = extra;
+            body["warm_only"] = true.into();
+            let attempts = state.supervisor.warm_spawn_attempts_for_test();
+            runtime.block_on(async {
+                for _ in 0..2 {
+                    let asked = std::time::Instant::now();
+                    let (status, retry, answer) = post_create(&state, body.clone()).await;
+                    let error = answer["error"].as_str().unwrap_or_default();
+                    assert_eq!(status, 429, "{answer}");
+                    assert_eq!(answer["code"], "no_warm_vm", "{answer}");
+                    assert!(error.starts_with("no warm VM: "), "{answer}");
+                    assert!(error.contains(reason), "{answer}");
+                    assert_eq!(retry.as_deref(), Some("1"));
+                    let admission = Duration::from_millis(state.config.admission_timeout_ms);
+                    assert!(asked.elapsed() < admission, "{reason}: waited");
+                }
+                assert_eq!(state.supervisor.warm_count(&other_spec), 1, "{reason}");
+                assert_eq!(state.supervisor.warm_spawn_attempts_for_test(), attempts);
+                if attempts == 0 {
+                    assert_only_created(&state, 0, 1, reason).await;
+                }
+                // The id is free for a create without the field.
+                let expiry = Timestamp::now() + time::SignedDuration::minutes(1);
+                let store = state.store.lock().unwrap();
+                assert_eq!(
+                    store.reserve_vm_quota("test", id, 9, expiry).unwrap(),
+                    tarit_store::VmQuotaReservationOutcome::Reserved
+                );
+            });
+            state.supervisor.stop_all().unwrap();
+        }
+    }
+
+    #[test]
+    fn many_warm_only_creates_at_once_get_the_waiting_vms_and_nothing_else() {
+        const WAITING: usize = 4;
+        const CREATES: usize = 16;
+        let runtime = Log::default().runtime();
+        let state = warm_only_node(&runtime, |_| {});
+        runtime.block_on(async {
+            let class = || class_with_egress(&[]);
+            let mut pool = std::collections::HashSet::new();
+            for _ in 0..WAITING {
+                pool.insert(state.supervisor.refill_for_test(class()).await.unwrap());
+            }
+            let start = Arc::new(tokio::sync::Barrier::new(CREATES));
+            let creates: Vec<_> = (0..CREATES)
+                .map(|n| {
+                    let (state, start) = (state.clone(), Arc::clone(&start));
+                    tokio::spawn(async move {
+                        // Every other create has settings, which are journaled.
+                        let labels = match n % 2 {
+                            0 => serde_json::json!({}),
+                            _ => serde_json::json!({ "n": n.to_string() }),
+                        };
+                        start.wait().await;
+                        let body = serde_json::json!({"warm_only": true, "labels": labels});
+                        (body.clone(), post_create(&state, body).await)
+                    })
+                })
+                .collect();
+            let (mut served, mut refused) = (std::collections::HashSet::new(), Vec::new());
+            for create in creates {
+                let (body, (status, _, answer)) = create.await.unwrap();
+                if status == 201 {
+                    assert_eq!(answer["startup_path"], "warm");
+                    let id: Uuid = answer["id"].as_str().unwrap().parse().unwrap();
+                    assert!(served.insert(id), "{id} was given to two creates");
+                } else {
+                    assert_eq!((status, &answer["code"]), (429, &"no_warm_vm".into()));
+                    refused.push(body);
+                }
+            }
+            assert_eq!(served, pool);
+            assert_eq!(refused.len(), CREATES - WAITING);
+            assert_only_created(&state, WAITING, 0, "many").await;
+
+            // A refusal is no final answer: the same request again, once a
+            // VM waits, gets it.
+            let id = state.supervisor.refill_for_test(class()).await.unwrap();
+            let (status, _, answer) = post_create(&state, refused.remove(0)).await;
+            assert_eq!((status, &answer["id"]), (201, &id.to_string().into()));
+            assert_only_created(&state, WAITING + 1, 0, "repeated").await;
+        });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    /// Labels, environment, egress and recording are set on a pool VM as it
+    /// is handed over, so none of them rules one out.
+    #[test]
+    fn a_warm_only_create_with_settings_is_served_with_them() {
+        let host = crate::net::fake_host::FakeHost::new();
+        let runtime = test_runtime();
+        let class = class_with_egress(&[]);
+        let state = networked_state(&host, &class, &runtime);
+        runtime.block_on(async {
+            let id = state.supervisor.refill_for_test(class).await.unwrap();
+            let body = serde_json::json!({
+                "warm_only": true, "labels": {"a": "b"}, "env": {"A": "B"}, "record": true,
+                "idle_timeout_secs": 60, "egress": {"allowlist": ["203.0.113.0/24"]},
+            });
+            let (status, _, answer) = post_create(&state, body.clone()).await;
+            assert_eq!((status, &answer["id"]), (201, &id.to_string().into()));
+            assert_eq!(policy_of(&state, id).1, strings(&["203.0.113.0/24"]));
+            let (status, _, answer) = post_create(&state, body).await;
+            assert_eq!((status, &answer["code"]), (429, &"no_warm_vm".into()));
+        });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    /// A request that is wrong on every try is not answered with "not now".
+    #[test]
+    fn a_warm_only_create_that_is_wrong_gets_the_error_of_any_create() {
+        let runtime = test_runtime();
+        let state = warm_only_node(&runtime, |_| {});
+        runtime.block_on(async {
+            for wrong in [
+                serde_json::json!({"image": "unknown:1"}),
+                serde_json::json!({"labels": {"": ""}}),
+                serde_json::json!({"idle_timeout_secs": 1}),
+                // What a release that does not know a field answers.
+                serde_json::json!({"warm_only_": true}),
+            ] {
+                let mut warm_only = wrong.clone();
+                warm_only["warm_only"] = true.into();
+                let vms = || state.store.lock().unwrap().list_vms().unwrap().len();
+                let before = vms();
+                let refused = post_create(&state, warm_only).await;
+                assert_eq!(vms(), before);
+                assert!((400..429).contains(&refused.0), "{refused:?}");
+                if wrong.get("warm_only_").is_some() {
+                    let text = refused.2.as_str().unwrap();
+                    assert_eq!(refused.0, 422);
+                    assert!(text.contains("unknown field `warm_only_`"), "{text}");
+                    continue;
+                }
+                assert_eq!(post_create(&state, wrong).await, refused);
+            }
+        });
     }
 
     #[test]

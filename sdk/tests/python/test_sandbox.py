@@ -918,8 +918,24 @@ class SandboxRecordingTests(unittest.TestCase):
         self.assertEqual(listing.url.params.get("kind"), "exec")
         self.assertEqual(server.bodies("PUT", f"{VM}/recording"), [{"enabled": False, "pty_input": False}])
 
+    def test_a_refused_warm_only_create_raises_at_once(self) -> None:
+        refusal = {"error": "no warm VM: this node keeps no warm pool", "code": "no_warm_vm"}
+        server = Server({"POST /v1/vms": json_response(429, refusal)})
+        with server.client() as client, self.assertRaises(TaritApiError) as raised:
+            Sandbox.create(warm_only=True, client=client)
+        self.assertEqual(raised.exception.status_code, 429)
+        self.assertIn("no warm VM", str(raised.exception))
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"warm_only": True}])
+
 
 class AsyncSandboxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_refused_warm_only_create_raises_at_once(self) -> None:
+        server = Server({"POST /v1/vms": json_response(429, {"error": "no warm VM", "code": "no_warm_vm"})})
+        async with server.async_client() as client:
+            with self.assertRaises(TaritApiError):
+                await AsyncSandbox.create(warm_only=True, client=client)
+        self.assertEqual(server.bodies("POST", "/v1/vms"), [{"warm_only": True}])
+
     async def test_async_secrets_match_the_sync_ones(self) -> None:
         server = Server(
             {

@@ -677,6 +677,7 @@ impl ShareApiError {
             | OrchError::Vmm(_)
             | OrchError::Overloaded { .. }
             | OrchError::HostCapacity { .. }
+            | OrchError::NoWarmVm(_)
             | OrchError::ReflinkRequired(_)) => {
                 tracing::warn!(error = %error, "share service unavailable");
                 Self::ServiceUnavailable
@@ -3230,6 +3231,10 @@ async fn create_vm(
                 None,
             );
         }
+        // An answer, not a VM that failed: nothing was started.
+        Err(ApiError(OrchError::NoWarmVm(reason))) => {
+            tracing::debug!(%reason, "create: no warm VM");
+        }
         Err(e) => {
             state.metrics.inc_vm_create_errors_total();
             audit::record(
@@ -3298,6 +3303,10 @@ async fn create_vm_impl(
     crate::vm_env::validate(&req.env)?;
     crate::labels::validate(&req.labels)?;
     crate::volume_mounts::validate(&req.volumes)?;
+    // Before anything is reserved, and before volumes place the create.
+    if let Some(reason) = ops::never_from_warm_pool(state, &req).filter(|_| req.warm_only) {
+        return Err(OrchError::NoWarmVm(reason.into()).into());
+    }
     let reserved = reserve_vm_quota(state, identity, id).await?;
     let result = create_vm_after_quota(state, identity, req).await;
     if reserved {
@@ -3607,6 +3616,11 @@ async fn create_vm_after_quota(
                 Err(OrchError::HostCapacity { message, .. }) => (message, true),
                 Err(e) => return Err(e.into()),
             };
+
+        // Asked of this node's pool alone: no peer, no waiting for room.
+        if req.warm_only {
+            return Err(OrchError::NoWarmVm(last_overloaded).into());
+        }
 
         if exact_volume_host.is_some() {
             return Err(OrchError::Overloaded {
@@ -8045,6 +8059,22 @@ pub(crate) mod tests {
                     assert_eq!(calls.lock().unwrap().len(), usize::from(placed));
                 }
             }
+            // This node takes no VMs now. With `warm_only` it says so itself.
+            front.supervisor.set_cordoned(true);
+            for warm_only in [true, false] {
+                calls.lock().unwrap().clear();
+                let mut create = plain.clone();
+                create.warm_only = warm_only;
+                let answer = create_vm_after_quota(&front, &identity, create).await;
+                assert_eq!(calls.lock().unwrap().len(), usize::from(!warm_only));
+                match answer {
+                    Ok((status, _)) => assert_eq!(status, StatusCode::CREATED),
+                    Err(ApiError(error)) => {
+                        assert!(warm_only, "{error}");
+                        assert_eq!(error.code(), Some("no_warm_vm"));
+                    }
+                }
+            }
             host.healthy = false;
             fleet.upsert_host(&host).await.unwrap();
             server.abort();
@@ -9395,6 +9425,27 @@ pub(crate) mod tests {
 
         assert_eq!(created["id"], warm_id.to_string());
         assert_eq!(created["startup_path"], "warm");
+    }
+
+    #[test]
+    fn a_warm_only_create_of_a_tenant_at_its_quota_is_told_so() {
+        let mut state = test_state();
+        state.config.warm_pool.enabled = true;
+        insert_vm(&state, Uuid::new_v4(), "tenant-a", VmStatus::Running);
+        test_runtime().block_on(async {
+            for (body, status) in [
+                (serde_json::json!({"warm_only": true}), 403),
+                // No pool VM could serve this one, quota or not.
+                (
+                    serde_json::json!({"warm_only": true, "id": Uuid::new_v4()}),
+                    429,
+                ),
+            ] {
+                let app = router(state.clone());
+                let answer = request_json(app, "POST", "/v1/vms", "tenant-a-key", body).await;
+                assert_eq!(answer.status().as_u16(), status);
+            }
+        });
     }
 
     #[test]
@@ -12296,6 +12347,7 @@ pub(crate) mod tests {
             env: Default::default(),
             labels: Default::default(),
             record: false,
+            warm_only: false,
         };
         assert!(matches!(
             enforce_create_path_policy(&alice, &req),
@@ -13023,6 +13075,7 @@ pub(crate) mod tests {
             env: Default::default(),
             labels: Default::default(),
             record: false,
+            warm_only: false,
         };
         assert!(matches!(
             enforce_create_path_policy(&user, &req),
