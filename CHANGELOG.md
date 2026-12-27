@@ -17,8 +17,6 @@ versions may contain breaking changes.
   the create under an id that only a cold boot uses, and then removed that record
   again. The record under the VM's own id stays, so a VM whose create was
   interrupted is still removed at the next start.
-- taritd keeps the SQL statements of a create prepared instead of parsing them
-  again for each create.
 
 ## [0.2.3] - 2026-12-26
 
