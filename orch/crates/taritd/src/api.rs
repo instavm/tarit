@@ -11043,7 +11043,7 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let state = if fleet {
+        let mut state = if fleet {
             match fleet_test_state(&runtime) {
                 Some(state) => state,
                 None => return (Vec::new(), Vec::new()),
@@ -11051,6 +11051,10 @@ pub(crate) mod tests {
         } else {
             test_state()
         };
+        // A request past its deadline is answered 504 while its copy goes on,
+        // so its source is rightly still taken when the answer is there. A
+        // machine that stalls for the usual 5 s must not look like that.
+        state.config.api_request_timeout_ms = 120_000;
         let app = router(state.clone());
         let post = |app: Router, id: Uuid, source: Option<Uuid>| async move {
             let body = match source {
