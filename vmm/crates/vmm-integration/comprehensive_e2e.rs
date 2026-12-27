@@ -83,7 +83,9 @@ fn comprehensive_all_features_and_edge_cases() {
 
     // === 2. Snapshot ===
     eprintln!("=== 2. Snapshot ===");
-    let snap_result = controller.snapshot(false);
+    let snap_result = controller
+        .snapshot_with_disks(false, true)
+        .map(|(path, _disks)| path);
     check!("snapshot created", snap_result.is_ok());
     let snap_path = snap_result.unwrap_or_default();
     if !snap_path.is_empty() {
@@ -95,8 +97,9 @@ fn comprehensive_all_features_and_edge_cases() {
     // === 3. Restore ===
     // One controller owns one VM: a restore into the running controller is
     // refused, so restore into a second, empty controller. The source keeps
-    // running until then: stopping it would delete the disk overlay the
-    // restore seeds its private upper from.
+    // running until then: stopping it would delete the captured disk the
+    // restore seeds its private upper from. It is not the disk the source
+    // still writes to: a copy of that is refused if it grows meanwhile.
     eprintln!("=== 3. Restore ===");
     let occupied = controller.restore(&snap_path, None);
     check!(

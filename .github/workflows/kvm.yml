@@ -155,6 +155,16 @@ jobs:
         run: |
           sudo -E env "PATH=$PATH" bash orch/tests/e2e_jail_pool.sh
 
+      - name: Enforce live snapshots of VMs that keep writing
+        env:
+          TARIT_KERNEL: /tmp/vmlinux.microvm
+          TARIT_ROOTFS: /tmp/vsock-rootfs.ext4
+          TARIT_VMM_BIN: ${{ github.workspace }}/vmm/target/release/vmm
+          TARITD_BIN: ${{ github.workspace }}/orch/target/release/taritd
+          TARIT_TEST_SOCKET_ROOT: /mnt/reflink
+        run: |
+          sudo -E env "PATH=$PATH" bash orch/tests/e2e_live_snapshot.sh
+
       - name: Run KVM integration suite
         working-directory: vmm
         env:

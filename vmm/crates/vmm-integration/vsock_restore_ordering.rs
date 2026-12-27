@@ -9,7 +9,7 @@ use std::time::Duration;
 use vmm_core::controller::{StateBlob, VmmController};
 
 mod test_support;
-use test_support::{agent_vm_config, guest_stdout, private_overlay_path};
+use test_support::{agent_vm_config, guest_stdout, private_overlay_path, snapshot_with_own_disk};
 
 const FULL_HEADER_LEN: usize = 32;
 
@@ -53,9 +53,7 @@ fn restored_vsock_resets_before_clone_repair_and_payload() {
         exec_source.exec("printf vsock-before; sleep 2; printf -- '-after'", 10_000)
     });
     std::thread::sleep(Duration::from_millis(200));
-    let snapshot = source
-        .snapshot(false)
-        .expect("snapshot with active vsock stream");
+    let snapshot = snapshot_with_own_disk(&source, false);
     retain_snapshot(&source, &snapshot);
     assert_eq!(
         captured_vsock_connections(&snapshot),
