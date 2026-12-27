@@ -163,6 +163,26 @@ egress = ["0.0.0.0/0"]
 - The class's prewarm command runs before the list is in force. After that, whatever the image starts by itself can use the list while the VM waits.
 - `GET /v1/warm-pool` shows each class's list. Classes taritd learned have none.
 
+### Required post-fork hook of a warm class
+
+A class can require that the guest's post-fork hook, `/usr/libexec/tarit/post-fork`, has succeeded in every VM the pool restores:
+
+```toml
+[[warm_pool.class]]
+vcpus = 1
+memory_mib = 256
+target = 8
+image = "node20"
+require_post_fork_hook = true
+```
+
+- A restored VM whose hook is missing, fails, or does not finish within the 30 seconds a guest has for its repair is destroyed and never handed out. This covers the refill and the restore a create starts when it finds the pool empty.
+- The setting ends at the pool. Snapshots, forks and wakes, also of VMs that came from the class, follow the node's `TARIT_REQUIRE_POST_FORK_HOOK`. Where the node requires the hook, every class does, whatever it sets.
+- The hook does not run in a VM that boots cold. When no VM can be restored, a create still falls back to a cold boot, so the image must set up at boot what the hook sets up in a copy.
+- Each failure is logged and counted in `taritd_warm_pool_restore_failures_total`, by class. The metric counts every failed restore of the class, not only failed hooks; the log has the reason. taritd tries again after 1 second, then waits twice as long each time, up to a minute.
+- It needs `restore = true`, the default. With `restore = false`, taritd does not start. It also needs a VMM and a guest agent that know the required-hook mode; with older ones no VM enters the pool.
+- `GET /v1/warm-pool` shows the setting. Classes taritd learned do not have it. taritd 0.2.3 and older ignore the setting without a message.
+
 ## VMM jail
 
 | Variable | Type | Default | Description |
@@ -247,7 +267,7 @@ The `TARIT_CONFIG` TOML schema does not define an `[autoscale]` table. Configure
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `TARIT_ENABLE_NET` | bool | `false` | Enable per-VM tap devices, `/30` addressing, and NAT. Requires host networking privileges. |
-| `TARIT_REQUIRE_POST_FORK_HOOK` | bool | `false` | Require a successful executable `/usr/libexec/tarit/post-fork` in every live restore, including forks, hibernation wakes and warm clones. Enable on every worker when guest credentials need repair. An installed hook must succeed in either mode. The hook runs before the guest has any network egress (a wake regains its saved allowlist only after repair succeeds), so it must not need the network. Managed restores require a VMM that acknowledges the requested policy. Required-hook mode also needs an updated guest agent in the saved image. |
+| `TARIT_REQUIRE_POST_FORK_HOOK` | bool | `false` | Require a successful executable `/usr/libexec/tarit/post-fork` in every live restore, including forks, hibernation wakes and warm clones. Enable on every worker when guest credentials need repair. An installed hook must succeed in either mode. The hook runs before the guest has any network egress (a wake regains its saved allowlist only after repair succeeds), so it must not need the network. Managed restores require a VMM that acknowledges the requested policy. Required-hook mode also needs an updated guest agent in the saved image. To require the hook only for warm clones, set [`require_post_fork_hook`](#required-post-fork-hook-of-a-warm-class) on their class. |
 | `TARIT_GUEST_DNS` | comma-separated IPs (at most 3) | unset | Resolvers written to networked guests' `/etc/resolv.conf` at boot and whenever a restored or forked guest's network is repaired. Requires `TARIT_ENABLE_NET=1`. Egress to them still needs an allowlist entry. An IPv4 resolver inside a range guests can never reach (the built-in ranges below or `TARIT_DENY_EGRESS_CIDRS`) is rejected at startup; that includes the Azure-provided resolver `168.63.129.16`, so use a resolver outside those ranges. |
 | `TARIT_EGRESS_DNS_REFRESH_SECS` | integer, at least 5 | `30` | How often taritd resolves the host names in egress policies of running VMs again. The same resolvers as `TARIT_GUEST_DNS` are asked, or the host's resolver when that is unset. |
 | `TARIT_EGRESS_DNS_HOLD_SECS` | integer, at least 5 | `3600` | How long an address stays allowed after a lookup of an egress host name last returned it. Must not be shorter than the refresh interval. |
@@ -376,6 +396,7 @@ restore = true                 # optional bool, default true
 image = "node20"               # optional registered image name[:tag]
 # prewarm = "node -v"          # optional; run in the golden VM before its snapshot, default the image's
 # egress = ["0.0.0.0/0"]       # optional; allowlist its waiting VMs have in force, default none
+# require_post_fork_hook = true # optional bool, default false; pool only restored VMs whose hook succeeded
 # rootfs = "/var/lib/taritd/rootfs.ext4" # optional path; do not set with image
 
 [[warm_pool.class]]

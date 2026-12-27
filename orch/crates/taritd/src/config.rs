@@ -42,6 +42,10 @@ pub struct WarmClass {
     /// by: one that asks for anything else has it replaced before it gets the
     /// VM (`VmmSupervisor::fit_warm_egress`).
     pub egress: Vec<String>,
+    /// Pool a restored VM only after the guest's post-fork hook succeeded, even
+    /// where the node does not require one. Like `egress`, not part of what a
+    /// create is matched by.
+    pub require_post_fork_hook: bool,
 }
 
 impl WarmClass {
@@ -67,6 +71,7 @@ impl WarmClass {
             image: None,
             prewarm,
             egress: Vec::new(),
+            require_post_fork_hook: false,
         }
     }
 
@@ -90,9 +95,11 @@ impl WarmClass {
                     spec.vcpus, spec.memory_mib
                 )
             })?,
+            require_post_fork_hook: spec.require_post_fork_hook,
         };
         class.validate_watermarks()?;
         class.validate_image_rootfs()?;
+        class.validate_hook()?;
         Ok(class)
     }
 
@@ -118,6 +125,19 @@ impl WarmClass {
         if self.image.is_some() && self.rootfs.is_some() {
             bail!(
                 "warm-pool class for {} vCPU/{} MiB cannot set both image and rootfs",
+                self.vcpus,
+                self.memory_mib
+            );
+        }
+        Ok(())
+    }
+
+    /// The hook runs when a VM is restored. A class that boots each VM would
+    /// promise a hook that never ran.
+    fn validate_hook(&self) -> Result<()> {
+        if self.require_post_fork_hook && !self.restore {
+            bail!(
+                "warm-pool class for {} vCPU/{} MiB cannot set require_post_fork_hook with restore = false: the hook runs only in restored VMs",
                 self.vcpus,
                 self.memory_mib
             );
@@ -704,6 +724,8 @@ struct WarmClassFile {
     prewarm: Option<String>,
     #[serde(default)]
     egress: Vec<String>,
+    #[serde(default)]
+    require_post_fork_hook: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -719,6 +741,7 @@ struct WarmClassSpec {
     image: Option<String>,
     prewarm: Option<String>,
     egress: Vec<String>,
+    require_post_fork_hook: bool,
 }
 
 impl WarmClassSpec {
@@ -735,6 +758,7 @@ impl WarmClassSpec {
             image: None,
             prewarm: None,
             egress: Vec::new(),
+            require_post_fork_hook: false,
         }
     }
 
@@ -751,6 +775,7 @@ impl WarmClassSpec {
             image: file.image.clone(),
             prewarm: file.prewarm.clone(),
             egress: file.egress.clone(),
+            require_post_fork_hook: file.require_post_fork_hook,
         }
     }
 
@@ -3586,6 +3611,38 @@ mod tests {
             );
             assert!(error.contains(reason), "{error}");
             assert!(error.contains("1 vCPU/256 MiB"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_warm_class_requires_the_hook_only_when_asked_and_only_for_restored_vms() {
+        let _guard = env_lock();
+        let class_with = |settings: &str, restore_env: Option<&str>| {
+            let file: FileConfig = toml::from_str(&format!(
+                "[warm_pool]\nenabled = true\n\
+                 [[warm_pool.class]]\nvcpus = 1\nmemory_mib = 256\ntarget = 8\n{settings}\n"
+            ))
+            .unwrap();
+            if let Some(value) = restore_env {
+                std::env::set_var("TARIT_WARM_POOL_RESTORE", value);
+            }
+            let config = load_warm_pool(Some(&file));
+            std::env::remove_var("TARIT_WARM_POOL_RESTORE");
+            config.map(|config| config.classes[0].require_post_fork_hook)
+        };
+        assert!(!class_with("", None).unwrap());
+        assert!(!class_with("require_post_fork_hook = false\nrestore = false", None).unwrap());
+        assert!(class_with("require_post_fork_hook = true", None).unwrap());
+        for (settings, restore_env) in [
+            ("require_post_fork_hook = true\nrestore = false", None),
+            ("require_post_fork_hook = true", Some("0")),
+        ] {
+            let error = class_with(settings, restore_env).unwrap_err().to_string();
+            assert!(error.contains("1 vCPU/256 MiB"), "{error}");
+            assert!(
+                error.contains("require_post_fork_hook with restore = false"),
+                "{error}"
+            );
         }
     }
 

@@ -10,6 +10,19 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- A warm-pool class can require the guest's post-fork hook:
+  `require_post_fork_hook = true` in `[[warm_pool.class]]`. A VM restored for the
+  class enters the pool only after `/usr/libexec/tarit/post-fork` succeeded in
+  it; one whose hook is missing, fails or hangs is destroyed and never handed
+  out. `TARIT_REQUIRE_POST_FORK_HOOK` does the same for every restore on a node,
+  including snapshots, forks and wakes, and those keep following it. taritd does
+  not start if the class also has `restore = false`. Without the setting nothing
+  changes. taritd 0.2.3 and older ignore it, so upgrade before relying on it.
+- The metric `taritd_warm_pool_restore_failures_total` counts, by class, the
+  restores for the warm pool that failed.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2

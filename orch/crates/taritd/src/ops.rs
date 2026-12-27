@@ -2279,6 +2279,7 @@ async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDem
         return OnDemandRestore::Unavailable;
     };
     let supervisor = Arc::clone(&state.supervisor);
+    let require_post_fork_hook = class.require_post_fork_hook;
     let restored = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current()
             .block_on(supervisor.spawn_warm_restore(class, bundle, false))
@@ -2288,7 +2289,13 @@ async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDem
         Ok(Ok(())) => OnDemandRestore::Restored,
         Ok(Err(error @ OrchError::HostCapacity { .. })) => OnDemandRestore::AtCapacity(error),
         Ok(Err(error)) => {
-            tracing::warn!(%error, "on-demand warm restore failed");
+            tracing::warn!(
+                %error,
+                vcpus = spec.vcpus,
+                memory_mib = spec.memory_mib,
+                require_post_fork_hook,
+                "on-demand warm restore failed"
+            );
             OnDemandRestore::Unavailable
         }
         Err(error) => {
@@ -10981,6 +10988,69 @@ mod tests {
         }
         drop(runtime);
         drop(state);
+    }
+
+    /// The copy an empty pool restores for a create follows the class.
+    #[test]
+    fn an_empty_pool_restores_with_the_hook_its_class_requires() {
+        use tarit_proto::CloneRepairPolicy::{Identity, RequireHook};
+        for (class_requires, hook_succeeds, asked) in [
+            (false, false, Identity),
+            (true, false, RequireHook),
+            (true, true, RequireHook),
+        ] {
+            let mut vmms = None;
+            let (state, _writes) = test_state_with_config(|config| {
+                config.warm_pool.enabled = true;
+                let mut class =
+                    crate::config::WarmClass::learned(1, 256, Some("rootfs".into()), 1, None);
+                class.require_post_fork_hook = class_requires;
+                config.warm_pool.classes = vec![class];
+                vmms = Some(crate::supervisor::fake_vmm::FakeVmms::start(
+                    config,
+                    hook_succeeds,
+                ));
+            });
+            let vmms = vmms.unwrap();
+            let spec =
+                VmSpawnConfig::from_warm_class(&state.config, &state.config.warm_pool.classes[0]);
+            state
+                .supervisor
+                .publish_missing_golden_for_test(spec.clone());
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let pooled = !class_requires || hook_succeeds;
+            // After a failure the next create does not wait for another one.
+            for _ in 0..2 {
+                assert_eq!(
+                    matches!(
+                        runtime.block_on(restore_warm_on_demand(&state, &spec)),
+                        OnDemandRestore::Restored
+                    ),
+                    pooled
+                );
+            }
+            let restores = if pooled { 2 } else { 1 };
+            assert_eq!(vmms.restores(), vec![Some(asked); restores]);
+            assert_eq!(
+                state.supervisor.warm_count(&spec),
+                if pooled { 2 } else { 0 }
+            );
+            let label = "taritd_warm_pool_restore_failures_total{class=\"1vcpu_256mib_";
+            let metrics = crate::metrics::render_metrics(&state);
+            let failures = metrics
+                .lines()
+                .find(|line| line.starts_with(label))
+                .expect("a class has the metric before its first failure");
+            assert!(
+                failures.ends_with(if pooled { " 0" } else { " 1" }),
+                "{failures}"
+            );
+            state.supervisor.stop_all().unwrap();
+        }
     }
 
     #[test]

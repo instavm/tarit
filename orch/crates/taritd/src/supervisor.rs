@@ -4103,6 +4103,8 @@ pub struct VmmSupervisor {
     /// When the last clone of a class's golden failed to restore. The next
     /// clone that restores removes the entry.
     restore_failures: Mutex<HashMap<VmSpawnConfig, Instant>>,
+    /// How many clones of each class's golden failed to restore, for metrics.
+    restore_failure_counts: Mutex<HashMap<VmSpawnConfig, u64>>,
     /// Warm classes taritd added on its own for VM shapes that creates ask
     /// for, with when each was last asked for.
     learned: Mutex<HashMap<VmSpawnConfig, LearnedClass>>,
@@ -4351,6 +4353,7 @@ impl VmmSupervisor {
             golden_artifacts: Mutex::new(Vec::new()),
             goldens: Mutex::new(HashMap::new()),
             restore_failures: Mutex::new(HashMap::new()),
+            restore_failure_counts: Mutex::new(HashMap::new()),
             learned: Mutex::new(HashMap::new()),
             in_progress_artifacts: Arc::new(Mutex::new(HashSet::new())),
             snapshot_permits,
@@ -7472,6 +7475,10 @@ impl VmmSupervisor {
     /// reused across VM incarnations. Before returning a publishable VM, the
     /// restored guest address and default route are rebound to that allocation
     /// and both guest configuration and host-to-guest connectivity are checked.
+    ///
+    /// `require_hook` admits the VM only after the guest's post-fork hook
+    /// succeeded, even where the node does not require one.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_and_restore(
         &self,
         ticket: BootTicket,
@@ -7480,6 +7487,7 @@ impl VmmSupervisor {
         vm_config: &VmSpawnConfig,
         shape: ResourceShape,
         integrity: Option<VerifiedSnapshotIntegrity>,
+        require_hook: bool,
     ) -> Result<BootedVm, OrchError> {
         let id = ticket.id;
         debug_assert_eq!(ticket.shape, shape);
@@ -7669,7 +7677,7 @@ impl VmmSupervisor {
             memory_policy,
             memory_integrity,
             vm_config.target_memory_mib,
-            Some(if self.config.require_post_fork_hook {
+            Some(if require_hook || self.config.require_post_fork_hook {
                 tarit_proto::CloneRepairPolicy::RequireHook
             } else {
                 tarit_proto::CloneRepairPolicy::Identity
@@ -7742,6 +7750,7 @@ impl VmmSupervisor {
             &vm_config,
             shape,
             Some(integrity),
+            false,
         )
     }
 
@@ -8199,9 +8208,18 @@ impl VmmSupervisor {
         let worker = Arc::clone(&self);
         let shape = spec.resource_shape();
         let restore_spec = spec.clone();
+        let require_hook = class.require_post_fork_hook;
         let booted = tokio::task::spawn_blocking(move || {
             let (snapshot_path, overlay) = bundle.into_restore_parts();
-            worker.spawn_and_restore(ticket, &snapshot_path, overlay, &restore_spec, shape, None)
+            worker.spawn_and_restore(
+                ticket,
+                &snapshot_path,
+                overlay,
+                &restore_spec,
+                shape,
+                None,
+                require_hook,
+            )
         })
         .await;
         let booted = match booted {
@@ -8429,8 +8447,19 @@ impl VmmSupervisor {
             Some(OrchError::HostCapacity { .. } | OrchError::Overloaded { .. }) => {}
             Some(_) => {
                 failures.insert(spec.clone(), Instant::now());
+                if let Ok(mut counts) = self.restore_failure_counts.lock() {
+                    *counts.entry(spec.clone()).or_default() += 1;
+                }
             }
         }
+    }
+
+    /// How many clones of this class's golden failed to restore.
+    pub(crate) fn restore_failure_count(&self, spec: &VmSpawnConfig) -> u64 {
+        self.restore_failure_counts
+            .lock()
+            .map(|counts| counts.get(spec).copied().unwrap_or(0))
+            .unwrap_or(0)
     }
 
     /// Whether the last clone of this class's golden failed to restore, not
@@ -8462,6 +8491,9 @@ impl VmmSupervisor {
     pub(crate) fn retain_goldens(&self, keep: impl Fn(&VmSpawnConfig) -> bool) {
         if let Ok(mut failures) = self.restore_failures.lock() {
             failures.retain(|spec, _| keep(spec));
+        }
+        if let Ok(mut counts) = self.restore_failure_counts.lock() {
+            counts.retain(|spec, _| keep(spec));
         }
         let retired = match self.goldens.lock() {
             Ok(mut goldens) => {
@@ -12336,6 +12368,130 @@ fn path_exists(p: &Path) -> bool {
     p.exists()
 }
 
+/// Stand-ins for `vmm serve` that answer a restore as a VMM does whose guest
+/// has a post-fork hook that succeeds, or none that does.
+#[cfg(test)]
+pub(crate) mod fake_vmm {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use tarit_proto::CloneRepairPolicy;
+    use tarit_vmm_client::{ApiRequest, ApiResponse};
+
+    pub(crate) struct FakeVmms {
+        dir: PathBuf,
+        stop: Arc<AtomicBool>,
+        server: Option<std::thread::JoinHandle<()>>,
+        restores: Arc<Mutex<Vec<Option<CloneRepairPolicy>>>>,
+    }
+
+    impl FakeVmms {
+        /// Point `config` at the stand-ins and serve their sockets.
+        pub(crate) fn start(config: &mut Config, hook_succeeds: bool) -> Self {
+            let dir = PathBuf::from(format!("target/fake-vmm-{}", Uuid::new_v4().simple()));
+            let sockets = dir.join("s");
+            std::fs::create_dir_all(&sockets).unwrap();
+            config.vmm_bin = std::env::current_dir().unwrap().join(&dir).join("vmm");
+            config.socket_dir = sockets.clone();
+            // The process says it runs, and the thread below then binds the
+            // socket it was given: `vmm serve --socket PATH`.
+            // A child writes the script: a descriptor open for writing here could
+            // leak into another test's fork, and the script would be "busy".
+            let written = Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .arg(&config.vmm_bin)
+                .arg("#!/bin/sh\n: > \"$3.started\"\nexec sleep 60")
+                .status()
+                .unwrap();
+            assert!(written.success());
+            let stop = Arc::new(AtomicBool::new(false));
+            let restores = Arc::new(Mutex::new(Vec::new()));
+            let (stopped, seen) = (Arc::clone(&stop), Arc::clone(&restores));
+            let server = std::thread::spawn(move || {
+                let mut listeners = Vec::new();
+                while !stopped.load(Ordering::Acquire) {
+                    for entry in std::fs::read_dir(&sockets).unwrap().flatten() {
+                        let started = entry.path();
+                        if started.extension().is_some_and(|end| end == "started") {
+                            let binding = started.with_extension("new");
+                            let listener = UnixListener::bind(&binding).unwrap();
+                            listener.set_nonblocking(true).unwrap();
+                            listeners.push(listener);
+                            std::fs::rename(&binding, started.with_extension("")).unwrap();
+                            std::fs::remove_file(&started).unwrap();
+                        }
+                    }
+                    for listener in &listeners {
+                        while let Ok((stream, _)) = listener.accept() {
+                            stream.set_nonblocking(false).unwrap();
+                            // A client that gave up is not this test's concern.
+                            let _ = answer(stream, hook_succeeds, &seen);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            Self {
+                dir,
+                stop,
+                server: Some(server),
+                restores,
+            }
+        }
+
+        /// The repair each restore asked for, in order.
+        pub(crate) fn restores(&self) -> Vec<Option<CloneRepairPolicy>> {
+            self.restores.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakeVmms {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.server.take().unwrap().join();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn answer(
+        mut stream: std::os::unix::net::UnixStream,
+        hook_succeeds: bool,
+        restores: &Mutex<Vec<Option<CloneRepairPolicy>>>,
+    ) -> std::io::Result<()> {
+        let mut length = [0_u8; 4];
+        stream.read_exact(&mut length)?;
+        let mut body = vec![0; u32::from_be_bytes(length) as usize];
+        stream.read_exact(&mut body)?;
+        let response = match serde_json::from_slice(&body)? {
+            ApiRequest::Restore { repair, .. } => {
+                restores.lock().unwrap().push(repair);
+                match repair {
+                    Some(CloneRepairPolicy::RequireHook) if !hook_succeeds => ApiResponse::Err {
+                        msg: "guest clone repair failed with status 1 at stage userspace".into(),
+                        code: None,
+                    },
+                    Some(policy) => ApiResponse::CloneRepaired { policy },
+                    None => ApiResponse::Restored,
+                }
+            }
+            ApiRequest::Exec { .. } => ApiResponse::Exec {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 0,
+            },
+            _ => ApiResponse::Ok,
+        };
+        let response = serde_json::to_vec(&response)?;
+        stream.write_all(&(response.len() as u32).to_be_bytes())?;
+        stream.write_all(&response)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15137,6 +15293,7 @@ mod tests {
                     &cfg,
                     shape,
                     None,
+                    false,
                 )
             } else {
                 supervisor.boot_vm(ticket, &cfg)
@@ -15199,6 +15356,7 @@ mod tests {
                 &cfg,
                 shape,
                 None,
+                false,
             )
             .err()
             .unwrap();
@@ -16823,6 +16981,136 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A supervisor over stand-in VMMs whose only warm class may require the
+    /// hook, on a node that may require it too.
+    fn hook_supervisor(
+        class_requires: bool,
+        node_requires: bool,
+        hook_succeeds: bool,
+    ) -> (Arc<VmmSupervisor>, VmSpawnConfig, super::fake_vmm::FakeVmms) {
+        let mut config = test_supervisor().config.clone();
+        config.warm_pool.enabled = true;
+        config.warm_pool.replenish_concurrency = 1;
+        let mut class = WarmClass::learned(1, 256, Some("rootfs".into()), 1, None);
+        class.require_post_fork_hook = class_requires;
+        config.warm_pool.classes = vec![class];
+        config.require_post_fork_hook = node_requires;
+        let vmms = super::fake_vmm::FakeVmms::start(&mut config, hook_succeeds);
+        let spec = VmSpawnConfig::from_warm_class(&config, &config.warm_pool.classes[0]);
+        let supervisor = Arc::new(VmmSupervisor::new(config));
+        supervisor.publish_missing_golden_for_test(spec.clone());
+        (supervisor, spec, vmms)
+    }
+
+    #[test]
+    fn a_class_that_requires_the_hook_pools_a_copy_only_after_it_ran() {
+        use tarit_proto::CloneRepairPolicy::{Identity, RequireHook};
+        for (class_requires, node_requires, hook_succeeds, asked) in [
+            (false, false, false, Identity),
+            (false, true, false, RequireHook),
+            (true, false, false, RequireHook),
+            (true, false, true, RequireHook),
+            (true, true, true, RequireHook),
+        ] {
+            let case = format!("class {class_requires}, node {node_requires}, {hook_succeeds}");
+            let (supervisor, spec, vmms) =
+                hook_supervisor(class_requires, node_requires, hook_succeeds);
+            let class = supervisor.config.warm_pool.classes[0].clone();
+            let bundle = supervisor.golden(&spec).unwrap();
+            let restored = test_runtime()
+                .block_on(Arc::clone(&supervisor).spawn_warm_restore(class, bundle, false));
+            assert_eq!(vmms.restores(), [Some(asked)], "{case}");
+            let pooled = asked == Identity || hook_succeeds;
+            assert_eq!(restored.is_ok(), pooled, "{case}: {restored:?}");
+            assert_eq!(supervisor.warm_count(&spec), usize::from(pooled), "{case}");
+            assert_eq!(
+                supervisor.restore_failure_count(&spec),
+                u64::from(!pooled),
+                "{case}"
+            );
+            // The copy is gone, with the room it took.
+            if !pooled {
+                assert!(supervisor.booting.lock().unwrap().is_empty(), "{case}");
+                assert!(supervisor.running.lock().unwrap().is_empty(), "{case}");
+                assert_eq!(supervisor.scheduler.usage().vm_count, 0, "{case}");
+            }
+            supervisor.stop_all().unwrap();
+        }
+    }
+
+    /// A tenant's own snapshot, fork or wake of a VM from the class.
+    #[test]
+    fn a_class_that_requires_the_hook_leaves_other_restores_to_the_node() {
+        use tarit_proto::CloneRepairPolicy::{Identity, RequireHook};
+        for (node_requires, asked) in [(false, Identity), (true, RequireHook)] {
+            let (supervisor, spec, vmms) = hook_supervisor(true, node_requires, false);
+            let ticket = test_runtime()
+                .block_on(supervisor.begin_boot_with_registration(
+                    Uuid::new_v4(),
+                    SpawnPurpose::Live,
+                    spec.resource_shape(),
+                    || async { Ok(()) },
+                ))
+                .unwrap();
+            let shape = spec.resource_shape();
+            let restored = supervisor.restore_vm(
+                ticket,
+                "tenant.snap".into(),
+                None,
+                spec,
+                shape,
+                VerifiedSnapshotIntegrity {
+                    manifest_path: "tenant.manifest".into(),
+                    manifest_sha256: String::new(),
+                    overlay: None,
+                    chunk_size: 0,
+                    verified_disk: None,
+                },
+            );
+            assert_eq!(restored.is_ok(), !node_requires);
+            assert_eq!(vmms.restores(), [Some(asked)]);
+            if let Ok(booted) = restored {
+                let _ = supervisor.discard_booted_vm(booted);
+            }
+            supervisor.stop_all().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_class_whose_hook_always_fails_is_retried_with_backoff() {
+        let (supervisor, spec, vmms) = hook_supervisor(true, false, false);
+        let config = supervisor.config.clone();
+        let scheduler = Arc::new(Scheduler::new(config.clone()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
+        let started = Instant::now();
+        let replenisher = crate::warmpool::spawn_replenisher(
+            Arc::clone(&supervisor),
+            config,
+            scheduler,
+            shutdown_rx,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while supervisor.restore_failure_count(&spec) < 3 {
+                assert_eq!(supervisor.warm_count(&spec), 0);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refill must go on");
+        // One second after the first failure, two after the second.
+        assert!(started.elapsed() >= Duration::from_secs(3));
+        assert_eq!(vmms.restores().len(), 3);
+        shutdown_tx.send(Some("test")).unwrap();
+        replenisher.quiesce(Duration::from_millis(20)).await;
+        assert_eq!(supervisor.warm_count(&spec), 0);
+        let stopping = Arc::clone(&supervisor);
+        tokio::task::spawn_blocking(move || stopping.stop_all())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

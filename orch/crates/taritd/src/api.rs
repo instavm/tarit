@@ -6297,6 +6297,7 @@ async fn warm_pool_status(
                 "rootfs": class.rootfs.as_ref().map(|path| path.display().to_string()),
                 "image": class.image,
                 "egress": class.egress,
+                "require_post_fork_hook": class.require_post_fork_hook,
                 "kernel": spawn.kernel_path,
                 "cmdline": spawn.cmdline,
                 "read_only": spawn.read_only,

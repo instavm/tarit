@@ -105,5 +105,79 @@ echo "=== base image unchanged (read-only shared base) ==="
 BASE_MD5=$(md5sum "$ROOTFS" | awk '{print $1}')
 echo "  base md5=$BASE_MD5"
 
+# A class with require_post_fork_hook pools a clone only after the guest's hook
+# succeeded. The prewarm command puts the hook into the golden, so each clone
+# starts with it. The golden itself is not restored and never runs it.
+metric() {
+  "$TARIT" metrics 2>/dev/null | awk -v prefix="$1{class=\"$LABEL_PREFIX" \
+    'index($1, prefix) == 1 { print $2; exit }'
+}
+start_with_hook() { # $1: line of the hook script; empty for no hook
+  kill "$SP" 2>/dev/null; wait "$SP" 2>/dev/null
+  local prewarm=true
+  [ -z "$1" ] || prewarm="d=/usr/libexec/tarit; mkdir -p \$d && printf '#!/bin/sh\\n%s\\n' '$1' > \$d/post-fork && chmod 0755 \$d/post-fork"
+  cat > "$CONFIG" <<TOML
+[warm_pool]
+enabled = true
+
+[[warm_pool.class]]
+vcpus = 1
+memory_mib = 512
+target = 1
+rootfs = "$ROOTFS"
+require_post_fork_hook = true
+prewarm = '''
+$prewarm
+'''
+TOML
+  "$TARIT" serve >>"$LOG" 2>&1 &
+  SP=$!
+}
+create_field() { # $1: JSON field; reads the create response
+  python3 -c 'import sys,json;print(json.load(sys.stdin).get(sys.argv[1],""))' "$1"
+}
+for hook in "" "exit 1" "sleep 600"; do
+  echo ""
+  echo "=== class requires the hook; hook: '${hook:-missing}' ==="
+  start_with_hook "$hook"
+  failures=0
+  for _ in $(seq 1 45); do
+    failures=$(metric taritd_warm_pool_restore_failures_total)
+    [ "${failures:-0}" -ge 1 ] && break
+    sleep 2
+  done
+  depth=$(metric taritd_warm_pool_depth)
+  VM=$("$TARIT" --json vm create --vcpus 1 --memory-mib 512)
+  path=$(echo "$VM" | create_field startup_path)
+  echo "  restore failures=${failures:-none} depth=${depth:-none} create=${path:-failed}"
+  [ "${failures:-0}" -ge 1 ] || { echo "FAIL: no failed restore was counted"; PASS=0; }
+  [ "${depth:-none}" = 0 ] || { echo "FAIL: a clone without its hook is in the pool"; PASS=0; }
+  [ "$path" = cold ] || { echo "FAIL: the create was not booted cold"; PASS=0; }
+  "$TARIT" vm delete "$(echo "$VM" | create_field id)" >/dev/null 2>&1 || true
+done
+
+echo ""
+echo "=== class requires the hook; the hook succeeds ==="
+start_with_hook ": > /run/pool-hook-ran"
+for _ in $(seq 1 45); do
+  [ "$(metric taritd_warm_pool_depth)" = 1 ] && break
+  sleep 2
+done
+VM=$("$TARIT" --json vm create --vcpus 1 --memory-mib 512)
+HOOKED=$(echo "$VM" | create_field id)
+path=$(echo "$VM" | create_field startup_path)
+[ "$path" = warm ] || { echo "FAIL: the create was not served from the pool: ${path:-failed}"; PASS=0; }
+"$TARIT" exec "$HOOKED" "test -e /run/pool-hook-ran && echo HOOK_RAN" | grep -q HOOK_RAN \
+  || { echo "FAIL: the hook did not run in the pooled VM"; PASS=0; }
+# The class says nothing about what its VMs become: without a hook, and on a
+# node that requires none, this one still sleeps and wakes.
+"$TARIT" exec "$HOOKED" "rm -f /usr/libexec/tarit/post-fork" >/dev/null
+curl -fsS --max-time 120 -H "X-API-Key: $TARIT_API_KEY" -H 'Content-Type: application/json' -d '{}' \
+  "$TARIT_BASE_URL/v1/vms/$HOOKED/hibernate" | grep -q '"status":"hibernated"' \
+  || { echo "FAIL: hibernate without a hook"; PASS=0; }
+"$TARIT" exec "$HOOKED" "echo AWAKE" | grep -q AWAKE \
+  || { echo "FAIL: wake without a hook"; PASS=0; }
+"$TARIT" vm delete "$HOOKED" >/dev/null 2>&1 || true
+
 echo ""
 if [ "$PASS" = 1 ]; then echo "RESULT: WARMPOOL_RESTORE_PASS"; exit 0; else echo "RESULT: WARMPOOL_RESTORE_FAIL"; exit 1; fi
