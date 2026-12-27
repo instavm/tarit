@@ -20,6 +20,14 @@ versions may contain breaking changes.
   taritd replaces the class's list before it hands the VM over. IPv4 addresses
   and CIDRs only. Without the setting nothing changes.
 
+### Fixed
+
+- While the clones of a warm class's golden snapshot fail to restore, for example
+  because its post-fork hook fails, creates that find the pool empty no longer
+  restore one each before they boot cold. Every such create waited for the same
+  failure first, up to 30 seconds with a hook that hangs. Creates now boot cold
+  at once until a clone restores again, which the refill keeps trying.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2

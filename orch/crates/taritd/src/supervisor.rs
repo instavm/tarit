@@ -52,6 +52,10 @@ const WARM_CLEANUP_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const WARM_CLEANUP_RETRY_MAX: Duration = Duration::from_secs(300);
 /// VMs torn down at a time when taritd stops.
 const SHUTDOWN_TEARDOWNS: usize = 16;
+/// How long creates stop cloning a golden on demand after a clone failed to
+/// restore. Longer than the refill's longest wait between two attempts plus the
+/// time a guest gets for its repair, so creates leave the retry to the refill.
+const RESTORE_FAILURE_PAUSE: Duration = Duration::from_secs(120);
 /// Upper bound for VMM ops that copy guest RAM (suspend, snapshot) or fault it
 /// back in (a suspend right after resume). These are silent on the socket for
 /// the whole copy, so they get a generous request deadline instead of the
@@ -4096,6 +4100,9 @@ pub struct VmmSupervisor {
     /// spawn configuration. Its files live until the class is retired or
     /// taritd shuts down.
     goldens: Mutex<HashMap<VmSpawnConfig, OperatorGolden>>,
+    /// When the last clone of a class's golden failed to restore. The next
+    /// clone that restores removes the entry.
+    restore_failures: Mutex<HashMap<VmSpawnConfig, Instant>>,
     /// Warm classes taritd added on its own for VM shapes that creates ask
     /// for, with when each was last asked for.
     learned: Mutex<HashMap<VmSpawnConfig, LearnedClass>>,
@@ -4343,6 +4350,7 @@ impl VmmSupervisor {
             scheduler,
             golden_artifacts: Mutex::new(Vec::new()),
             goldens: Mutex::new(HashMap::new()),
+            restore_failures: Mutex::new(HashMap::new()),
             learned: Mutex::new(HashMap::new()),
             in_progress_artifacts: Arc::new(Mutex::new(HashSet::new())),
             snapshot_permits,
@@ -6430,6 +6438,23 @@ impl VmmSupervisor {
     }
 
     #[cfg(test)]
+    pub(crate) fn warm_spawn_attempts_for_test(&self) -> usize {
+        self.warm_spawn_attempts.load(Ordering::Relaxed)
+    }
+
+    /// A golden whose files do not exist: no clone of it restores.
+    #[cfg(test)]
+    pub(crate) fn publish_missing_golden_for_test(&self, spec: VmSpawnConfig) {
+        self.publish_golden(
+            spec,
+            OperatorGolden {
+                snapshot_path: "target/never-created/golden.snap".into(),
+                overlay_path: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn seed_warm_for_test(
         &self,
         id: Uuid,
@@ -8135,6 +8160,8 @@ impl VmmSupervisor {
         bundle: OperatorGolden,
         prewarm: bool,
     ) -> Result<(), OrchError> {
+        #[cfg(test)]
+        self.warm_spawn_attempts.fetch_add(1, Ordering::Relaxed);
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
         self.run_owned_task(id, SpawnPurpose::Refill, move |task| async move {
@@ -8178,8 +8205,14 @@ impl VmmSupervisor {
         })
         .await;
         let booted = match booted {
-            Ok(Ok(booted)) => booted,
+            Ok(Ok(booted)) => {
+                self.note_restore(&spec, None);
+                booted
+            }
             Ok(Err(error)) => {
+                if !task.is_cancelled() {
+                    self.note_restore(&spec, Some(&error));
+                }
                 if task.is_cancelled() && !self.has_retained_boot(id) {
                     task.mark_terminal_converged();
                 }
@@ -8383,8 +8416,36 @@ impl VmmSupervisor {
             .unwrap_or(0)
     }
 
+    /// Record whether a clone of a class's golden restored. A full host or a
+    /// taritd that is shutting down says nothing about the golden.
+    fn note_restore(&self, spec: &VmSpawnConfig, error: Option<&OrchError>) {
+        let Ok(mut failures) = self.restore_failures.lock() else {
+            return;
+        };
+        match error {
+            None => {
+                failures.remove(spec);
+            }
+            Some(OrchError::HostCapacity { .. } | OrchError::Overloaded { .. }) => {}
+            Some(_) => {
+                failures.insert(spec.clone(), Instant::now());
+            }
+        }
+    }
+
+    /// Whether the last clone of this class's golden failed to restore, not
+    /// longer ago than [`RESTORE_FAILURE_PAUSE`].
+    pub(crate) fn restores_failing(&self, spec: &VmSpawnConfig) -> bool {
+        self.restore_failures.lock().is_ok_and(|failures| {
+            failures
+                .get(spec)
+                .is_some_and(|failed| failed.elapsed() < RESTORE_FAILURE_PAUSE)
+        })
+    }
+
     /// Make a warm class's golden snapshot available for on-demand restores.
     pub(crate) fn publish_golden(&self, spec: VmSpawnConfig, bundle: OperatorGolden) {
+        self.note_restore(&spec, None);
         if let Ok(mut goldens) = self.goldens.lock() {
             goldens.insert(spec, bundle);
         }
@@ -8399,6 +8460,9 @@ impl VmmSupervisor {
     /// files. Clones already restored from one keep their own open mappings
     /// and disk copies, so removing the files does not disturb them.
     pub(crate) fn retain_goldens(&self, keep: impl Fn(&VmSpawnConfig) -> bool) {
+        if let Ok(mut failures) = self.restore_failures.lock() {
+            failures.retain(|spec, _| keep(spec));
+        }
         let retired = match self.goldens.lock() {
             Ok(mut goldens) => {
                 let retired = goldens
@@ -16649,6 +16713,116 @@ mod tests {
         .unwrap();
         assert_eq!(supervisor.warm_spawn_attempts.load(Ordering::Relaxed), 4);
         assert!(supervisor.warm.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_restore_is_remembered_until_a_clone_restores() {
+        let supervisor = test_supervisor();
+        let spec = spawn_config(false, Some(PathBuf::from("/images/a")));
+        let other = spawn_config(false, Some(PathBuf::from("/images/b")));
+        let failed = OrchError::Vmm("guest repair failed".into());
+
+        // Neither a full host nor a shutdown is held against the golden.
+        for error in [
+            OrchError::HostCapacity {
+                message: "full".into(),
+                retry_after_secs: 1,
+            },
+            OrchError::Overloaded {
+                message: "taritd is shutting down".into(),
+                retry_after_secs: 1,
+            },
+        ] {
+            supervisor.note_restore(&spec, Some(&error));
+            assert!(!supervisor.restores_failing(&spec));
+        }
+
+        supervisor.note_restore(&spec, Some(&failed));
+        assert!(supervisor.restores_failing(&spec));
+        assert!(!supervisor.restores_failing(&other));
+        // A full host does not end it either; a clone that restores does.
+        supervisor.note_restore(
+            &spec,
+            Some(&OrchError::HostCapacity {
+                message: "full".into(),
+                retry_after_secs: 1,
+            }),
+        );
+        assert!(supervisor.restores_failing(&spec));
+        supervisor.note_restore(&spec, None);
+        assert!(!supervisor.restores_failing(&spec));
+
+        // So does a new golden, and the end of the class.
+        supervisor.note_restore(&spec, Some(&failed));
+        supervisor.publish_missing_golden_for_test(spec.clone());
+        assert!(!supervisor.restores_failing(&spec));
+        supervisor.note_restore(&spec, Some(&failed));
+        supervisor.note_restore(&other, Some(&failed));
+        supervisor.retain_goldens(|kept| *kept == other);
+        assert!(!supervisor.restores_failing(&spec));
+        assert!(supervisor.restores_failing(&other));
+
+        // Without any refill to try again, creates do after a while.
+        if let Some(long_ago) = Instant::now().checked_sub(RESTORE_FAILURE_PAUSE) {
+            supervisor
+                .restore_failures
+                .lock()
+                .unwrap()
+                .insert(other.clone(), long_ago);
+            assert!(!supervisor.restores_failing(&other));
+        }
+    }
+
+    /// Creates stop cloning a golden whose clones fail, and rely on the refill
+    /// to find out when it works again. So the refill must not stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refill_keeps_trying_a_golden_that_fails_to_restore() {
+        let template = test_supervisor();
+        let mut config = template.config.clone();
+        config.vmm_bin = "target/never-created/vmm".into();
+        config.warm_pool.enabled = true;
+        config.warm_pool.replenish_concurrency = 1;
+        config.warm_pool.classes = vec![WarmClass::learned(1, 256, Some("rootfs".into()), 1, None)];
+        let spec = VmSpawnConfig::from_warm_class(&config, &config.warm_pool.classes[0]);
+        let supervisor = Arc::new(VmmSupervisor::new(config.clone()));
+        let scheduler = Arc::new(Scheduler::new(config.clone()));
+        supervisor.publish_missing_golden_for_test(spec.clone());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
+        let replenisher = crate::warmpool::spawn_replenisher(
+            Arc::clone(&supervisor),
+            config,
+            scheduler,
+            shutdown_rx,
+        )
+        .unwrap();
+        let tries = |wanted: usize| {
+            let supervisor = Arc::clone(&supervisor);
+            async move {
+                while supervisor.warm_spawn_attempts_for_test() < wanted {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), tries(1))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !supervisor.restores_failing(&spec) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a failed refill must be remembered");
+        tokio::time::timeout(Duration::from_secs(20), tries(3))
+            .await
+            .expect("the refill must go on");
+        shutdown_tx.send(Some("test")).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            replenisher.quiesce(Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
     }
 
     #[test]
