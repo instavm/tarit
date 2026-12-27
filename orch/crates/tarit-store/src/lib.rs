@@ -246,6 +246,8 @@ const UNBOUND_HIBERNATION_SNAPSHOTS_QUERY: &str = "SELECT path, overlay_path, ho
 /// Pages in the write-ahead log worth a background checkpoint: SQLite's own
 /// default for checkpointing inline.
 const CHECKPOINT_PAGES: i64 = 1000;
+/// How many prepared statements a store keeps for reuse.
+const STATEMENT_CACHE_CAPACITY: usize = 64;
 /// Pages in the log at which a commit checkpoints it after all (64 MiB).
 const CHECKPOINT_BACKSTOP_PAGES: i64 = 16_384;
 
@@ -344,6 +346,9 @@ impl Store {
             std::fs::create_dir_all(parent).ok();
         }
         let conn = Connection::open(path)?;
+        // More than the statements a create repeats, so that they stay
+        // prepared (rusqlite keeps 16 by default).
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         // WAL + NORMAL sync turns each write from an fsync-per-statement (rollback
         // journal, ~5-70ms) into an appended WAL frame (~100us), and busy_timeout
         // lets a blocked reader/writer wait instead of erroring. This is what lets
@@ -1193,15 +1198,14 @@ impl Store {
 
     pub fn get_vm(&self, id: Uuid) -> Result<VmRecord, StoreError> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT id, host_id, owner_key, api_key_id, status, revision, startup_path,
                         memory_mib, vcpus, kernel_path, rootfs_path, rootfs_read_only, cmdline,
                         runtime_overlay_path, runtime_jail_path, runtime_artifact_paths,
                         socket_path, pid, created_at, updated_at
                  FROM vms WHERE id = ?1",
-                params![id.to_string()],
-                row_to_vm,
-            )
+            )?
+            .query_row(params![id.to_string()], row_to_vm)
             .optional()?
             .ok_or(StoreError::NotFound)
     }
@@ -2459,10 +2463,12 @@ impl Store {
         }
         let tx = self.conn.unchecked_transaction()?;
         let current = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT vm_id, owner_key, revision, allowlist_json, allow_existing,
                         created_at, updated_at
                  FROM vm_egress_policies WHERE vm_id = ?1 AND owner_key = ?2",
+            )?
+            .query_row(
                 params![vm_id.to_string(), owner_key],
                 row_to_egress_policy_or_deny_all,
             )
@@ -2491,8 +2497,9 @@ impl Store {
         let created_at = current.as_ref().map_or(now, |policy| policy.created_at);
         let allowlist_json = serde_json::to_string(allowlist)
             .map_err(|error| StoreError::Conflict(format!("encode egress policy: {error}")))?;
-        let changed = tx.execute(
-            "INSERT INTO vm_egress_policies (
+        let changed = tx
+            .prepare_cached(
+                "INSERT INTO vm_egress_policies (
                vm_id, owner_key, revision, allowlist_json, allow_existing, created_at, updated_at
              ) VALUES (?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(vm_id) DO UPDATE SET
@@ -2502,7 +2509,8 @@ impl Store {
                updated_at = excluded.updated_at
              WHERE vm_egress_policies.owner_key = excluded.owner_key
                AND vm_egress_policies.revision = ?8",
-            params![
+            )?
+            .execute(params![
                 vm_id.to_string(),
                 owner_key,
                 u64_to_sql_i64(revision)?,
@@ -2511,18 +2519,17 @@ impl Store {
                 created_at.to_rfc3339(),
                 now.to_rfc3339(),
                 u64_to_sql_i64(expected_revision)?,
-            ],
-        )?;
+            ])?;
         if changed != 1 {
             return Err(StoreError::NotFound);
         }
-        let policy = tx.query_row(
-            "SELECT vm_id, owner_key, revision, allowlist_json, allow_existing,
+        let policy = tx
+            .prepare_cached(
+                "SELECT vm_id, owner_key, revision, allowlist_json, allow_existing,
                     created_at, updated_at
              FROM vm_egress_policies WHERE vm_id = ?1 AND owner_key = ?2",
-            params![vm_id.to_string(), owner_key],
-            row_to_egress_policy,
-        )?;
+            )?
+            .query_row(params![vm_id.to_string(), owner_key], row_to_egress_policy)?;
         tx.commit()?;
         Ok(policy)
     }
@@ -2983,58 +2990,53 @@ impl Store {
     ) -> Result<VmQuotaReservationOutcome, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         let now = Timestamp::now().to_rfc3339();
-        tx.execute(
-            "DELETE FROM vm_quota_reservations WHERE expires_at <= ?1",
-            params![now],
-        )?;
+        tx.prepare_cached("DELETE FROM vm_quota_reservations WHERE expires_at <= ?1")?
+            .execute(params![now])?;
         let existing_owner = tx
-            .query_row(
-                "SELECT owner_key FROM vm_quota_reservations WHERE id = ?1",
-                params![id.to_string()],
-                |row| row.get::<_, String>(0),
-            )
+            .prepare_cached("SELECT owner_key FROM vm_quota_reservations WHERE id = ?1")?
+            .query_row(params![id.to_string()], |row| row.get::<_, String>(0))
             .optional()?;
         if let Some(existing_owner) = existing_owner {
             tx.commit()?;
             let _ = existing_owner;
             return Ok(VmQuotaReservationOutcome::IdConflict);
         }
-        let already_exists: bool = tx.query_row(
-            "SELECT EXISTS(
+        let already_exists: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS(
                SELECT 1 FROM vms WHERE id = ?1
                UNION ALL
                SELECT 1 FROM vm_fork_operations WHERE child_vm_id = ?1
              )",
-            params![id.to_string()],
-            |row| row.get(0),
-        )?;
+            )?
+            .query_row(params![id.to_string()], |row| row.get(0))?;
         if already_exists {
             tx.commit()?;
             return Ok(VmQuotaReservationOutcome::IdConflict);
         }
         // An unlimited tenant needs only the id fence below, not a count.
         if max_vms != usize::MAX {
-            let active: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM (
+            let active: i64 = tx
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM (
                    SELECT id FROM vms
                     WHERE owner_key = ?1 AND status IN ('creating','running','paused','suspended')
                    UNION
                    SELECT id FROM vm_quota_reservations
                     WHERE owner_key = ?1 AND expires_at > ?2
                  )",
-                params![owner_key, now],
-                |row| row.get(0),
-            )?;
+                )?
+                .query_row(params![owner_key, now], |row| row.get(0))?;
             if active >= i64::try_from(max_vms).unwrap_or(i64::MAX) {
                 tx.commit()?;
                 return Ok(VmQuotaReservationOutcome::QuotaExceeded);
             }
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO vm_quota_reservations (id, owner_key, expires_at)
              VALUES (?1,?2,?3)",
-            params![id.to_string(), owner_key, expires_at.to_rfc3339()],
-        )?;
+        )?
+        .execute(params![id.to_string(), owner_key, expires_at.to_rfc3339()])?;
         tx.commit()?;
         Ok(VmQuotaReservationOutcome::Reserved)
     }
@@ -3240,10 +3242,9 @@ impl Store {
     }
 
     pub fn release_vm_quota(&self, owner_key: &str, id: Uuid) -> Result<(), StoreError> {
-        self.conn.execute(
-            "DELETE FROM vm_quota_reservations WHERE id = ?1 AND owner_key = ?2",
-            params![id.to_string(), owner_key],
-        )?;
+        self.conn
+            .prepare_cached("DELETE FROM vm_quota_reservations WHERE id = ?1 AND owner_key = ?2")?
+            .execute(params![id.to_string(), owner_key])?;
         Ok(())
     }
 
@@ -3384,11 +3385,11 @@ impl Store {
         }
         let started_at = now.to_rfc3339();
         for id in vm_ids {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO create_operations (vm_id, started_at) VALUES (?1, ?2)
                  ON CONFLICT (vm_id) DO UPDATE SET started_at = excluded.started_at",
-                params![id.to_string(), started_at],
-            )?;
+            )?
+            .execute(params![id.to_string(), started_at])?;
         }
         tx.commit()?;
         Ok(())
@@ -3413,10 +3414,8 @@ impl Store {
             )?;
         }
         for id in vm_ids {
-            tx.execute(
-                "DELETE FROM create_operations WHERE vm_id = ?1",
-                params![id.to_string()],
-            )?;
+            tx.prepare_cached("DELETE FROM create_operations WHERE vm_id = ?1")?
+                .execute(params![id.to_string()])?;
         }
         tx.commit()?;
         Ok(())
@@ -3721,11 +3720,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         let owner: Option<String> = self
             .conn
-            .query_row(
-                "SELECT owner_key FROM vm_labels WHERE vm_id = ?1",
-                params![vm_id.to_string()],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT owner_key FROM vm_labels WHERE vm_id = ?1")?
+            .query_row(params![vm_id.to_string()], |row| row.get(0))
             .optional()?;
         if owner.is_some_and(|owner| owner != owner_key) {
             return Err(StoreError::Conflict(
@@ -3733,19 +3729,16 @@ impl Store {
             ));
         }
         if labels.is_empty() {
-            self.conn.execute(
-                "DELETE FROM vm_labels WHERE vm_id = ?1 AND owner_key = ?2",
-                params![vm_id.to_string(), owner_key],
-            )?;
+            self.conn
+                .prepare_cached("DELETE FROM vm_labels WHERE vm_id = ?1 AND owner_key = ?2")?
+                .execute(params![vm_id.to_string(), owner_key])?;
             return Ok(());
         }
         let json = serde_json::to_string(labels)
             .map_err(|error| StoreError::Conflict(format!("encode VM labels: {error}")))?;
-        self.conn.execute(
-            "INSERT INTO vm_labels (vm_id, owner_key, labels_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+        self.conn.prepare_cached("INSERT INTO vm_labels (vm_id, owner_key, labels_json, updated_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (vm_id) DO UPDATE SET labels_json = excluded.labels_json,
-                                               updated_at = excluded.updated_at",
-            params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
+                                               updated_at = excluded.updated_at")?.execute(params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
         )?;
         Ok(())
     }
@@ -6579,6 +6572,55 @@ mod tests {
                 .unwrap(),
             VmQuotaReservationOutcome::Reserved
         );
+    }
+
+    /// The statements of a create stay prepared from one create to the next,
+    /// also when other cached statements run in between.
+    #[cfg(feature = "statement-trace")]
+    #[test]
+    fn a_create_prepares_its_statements_once() {
+        const ROUNDS: i32 = 5;
+        let mut store = Store::open(":memory:").unwrap();
+        let traced = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        store.trace_statements(Some(traced.clone())).unwrap();
+        let labels = [("team".to_owned(), "blue".to_owned())].into();
+        for _ in 0..ROUNDS {
+            let now = Timestamp::now();
+            let (vm, quota) = (test_vm(Uuid::new_v4(), "tenant-a"), Uuid::new_v4());
+            let expiry = now + time::SignedDuration::minutes(5);
+            store
+                .reserve_vm_quota("tenant-a", quota, 100, expiry)
+                .unwrap();
+            store.begin_create_operations(&[vm.id], now).unwrap();
+            assert!(matches!(store.get_vm(vm.id), Err(StoreError::NotFound)));
+            store.insert_vm(&vm).unwrap();
+            store
+                .update_egress_policy("tenant-a", vm.id, 1, &["192.0.2.1".into()], false, now)
+                .unwrap();
+            store
+                .set_vm_labels("tenant-a", vm.id, &labels, now)
+                .unwrap();
+            store.finish_create_operations(&[vm.id]).unwrap();
+            store.release_vm_quota("tenant-a", quota).unwrap();
+            // More distinct statements than rusqlite keeps by default.
+            for n in 0..20 {
+                let sql = format!("SELECT {n}");
+                let mut other = store.conn.prepare_cached(&sql).unwrap();
+                other.query_row([], |_| Ok(())).unwrap();
+            }
+        }
+        store.trace_statements(None).unwrap();
+        let mut statements = std::mem::take(&mut *traced.lock().unwrap());
+        statements.retain(|sql| !["BEGIN", "COMMIT"].iter().any(|word| sql.starts_with(word)));
+        statements.sort();
+        statements.dedup();
+        assert!(statements.len() > 30, "{statements:?}");
+        for sql in statements {
+            // A statement that was prepared again has not run yet.
+            let statement = store.conn.prepare_cached(&sql).unwrap();
+            let runs = statement.get_status(rusqlite::StatementStatus::Run);
+            assert!(runs >= ROUNDS, "ran {runs} times: {sql}");
+        }
     }
 
     #[test]

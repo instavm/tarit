@@ -1930,16 +1930,14 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
         .await
         .map_err(|error| OrchError::Internal(format!("join: {error}")))??;
         // A crash between boot and the end of setup leaves a VM without what
-        // was asked for. The record of the create, written before boot,
-        // names it, and startup removes it.
+        // was asked for. The record of the create names it, and startup
+        // removes it. It is written before the VM's own record, under the id
+        // the VM gets: a warm VM has its own, `id` is that of a cold boot.
         let durable = settings.any();
-        if durable {
-            if let Err(error) = begin_create_operation(&worker_state, id) {
-                crate::egress_exits::abandon_create(&worker_state, id);
-                return Err(error);
-            }
-        }
-        let record = match create_local_owned(&worker_state, &req, id, durable, &task).await {
+        let journaled_cold = std::sync::atomic::AtomicBool::new(false);
+        let created =
+            create_local_owned(&worker_state, &req, id, durable, &journaled_cold, &task).await;
+        let record = match created {
             Ok((record, egress_is_set)) => {
                 if egress_is_set {
                     settings.egress = None;
@@ -1948,16 +1946,14 @@ pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmR
             }
             Err(error) => {
                 crate::egress_exits::abandon_create(&worker_state, id);
-                if durable && !crate::egress_exits::is_live_here(&worker_state, id) {
+                if journaled_cold.load(std::sync::atomic::Ordering::Acquire)
+                    && !crate::egress_exits::is_live_here(&worker_state, id)
+                {
                     log_clear_pending_setup(&worker_state, id);
                 }
                 return Err(error);
             }
         };
-        // The warm claim registered its real id before becoming visible.
-        if durable && record.id != id {
-            log_clear_pending_setup(&worker_state, id);
-        }
         create_published_failpoint(record.id).await;
         let result = match apply_create_settings(&worker_state, &record, settings, &task).await {
             Ok(()) => Ok(record.clone()),
@@ -2256,6 +2252,22 @@ enum OnDemandRestore {
 /// Restore one clone of the golden snapshot of the restore warm class whose
 /// VMs `spec` describes into the pool.
 async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDemandRestore {
+    #[cfg(test)]
+    {
+        if take_lifecycle_fault(state, LifecycleFault::OnDemandRestored) {
+            let seeded = state
+                .supervisor
+                .seed_warm_for_test(Uuid::new_v4(), spec.clone());
+            seeded.unwrap();
+            return OnDemandRestore::Restored;
+        }
+        if take_lifecycle_fault(state, LifecycleFault::OnDemandAtCapacity) {
+            return OnDemandRestore::AtCapacity(OrchError::Overloaded {
+                message: "injected: the host is full".into(),
+                retry_after_secs: 1,
+            });
+        }
+    }
     let Some(class) = state
         .config
         .warm_pool
@@ -2311,12 +2323,14 @@ fn egress_at_handover(req: &CreateVmRequest) -> Result<Option<Vec<String>>, Orch
 }
 
 /// Returns the VM, and whether the egress policy the create asks for is set
-/// already.
+/// already. `journaled_cold` tells that `id` is in the create journal, which
+/// only a cold boot puts there.
 async fn create_local_owned(
     state: &AppState,
     req: &CreateVmRequest,
     id: Uuid,
     durable_setup: bool,
+    journaled_cold: &std::sync::atomic::AtomicBool,
     task: &OwnedTaskControl,
 ) -> Result<(VmRecord, bool), OrchError> {
     let now = Timestamp::now();
@@ -2499,6 +2513,10 @@ async fn create_local_owned(
         now,
     );
     initial_record.startup_path = Some(VmStartupPath::Cold);
+    if durable_setup {
+        begin_create_operation(state, id)?;
+        journaled_cold.store(true, std::sync::atomic::Ordering::Release);
+    }
     let creating_state = state.clone();
     let registration_record = initial_record.clone();
     let ticket =
@@ -11222,6 +11240,104 @@ mod tests {
                     stop_local(&state, id).await.unwrap();
                 }
             });
+        }
+    }
+
+    /// A VM's record is never stored before the create journal names that VM,
+    /// and the journal never names another id: a create served by the warm
+    /// pool journals the pool's VM only, and one that got no VM nothing.
+    #[test]
+    fn the_create_journal_names_the_vm_that_a_create_gets_and_no_other() {
+        #[derive(Debug, PartialEq)]
+        enum Case {
+            Hit,
+            RestoreRetry,
+            AtCapacity,
+            Miss,
+            NoPool,
+        }
+        for (case, inserts, path) in [
+            (Case::Hit, 1, Some(VmStartupPath::Warm)),
+            (Case::RestoreRetry, 1, Some(VmStartupPath::Warm)),
+            (Case::AtCapacity, 0, None),
+            (Case::Miss, 1, Some(VmStartupPath::Cold)),
+            (Case::NoPool, 1, Some(VmStartupPath::Cold)),
+        ] {
+            let (state, mut writes) = test_state_with_config(|config| {
+                config.warm_pool.enabled = case != Case::NoPool;
+                // A cold boot fails at once, after the VM is registered.
+                config.vmm_bin = PathBuf::from("target/never-created/vmm");
+            });
+            let request: CreateVmRequest = serde_json::from_value(serde_json::json!({
+                "owner_key": "test", "labels": {"team": "blue"}
+            }))
+            .unwrap();
+            let spec = VmSpawnConfig::from_defaults(&state.config, &request);
+            match case {
+                Case::Hit => state
+                    .supervisor
+                    .seed_warm_for_test(Uuid::new_v4(), spec)
+                    .unwrap(),
+                Case::RestoreRetry => {
+                    inject_lifecycle_fault(&state, LifecycleFault::OnDemandRestored)
+                }
+                Case::AtCapacity => {
+                    inject_lifecycle_fault(&state, LifecycleFault::OnDemandAtCapacity)
+                }
+                Case::Miss | Case::NoPool => {}
+            }
+            let statements = Arc::new(Mutex::new(Vec::new()));
+            state
+                .store
+                .lock()
+                .unwrap()
+                .trace_statements(Some(Arc::clone(&statements)))
+                .unwrap();
+
+            let runtime = test_runtime();
+            // Each record on its way to the store, with the journal then.
+            let stored = Arc::new(Mutex::new(Vec::new()));
+            let (store, seen) = (Arc::clone(&state.store), Arc::clone(&stored));
+            runtime.spawn(async move {
+                while let Some(write) = writes.recv().await {
+                    if let StoreWrite::VmDurable(record, completion) = write {
+                        let store = store.lock().unwrap();
+                        let journal = store.list_create_operations().unwrap();
+                        let result = store.insert_vm(&record).map_err(crate::api::store_err);
+                        seen.lock().unwrap().push((record, journal));
+                        let _ = completion.send(result);
+                    }
+                }
+            });
+            let created = runtime.block_on(create_local(&state, &request));
+
+            // A cold create ends in an error: there is no VMM to boot.
+            assert_eq!(
+                created.is_ok(),
+                path == Some(VmStartupPath::Warm),
+                "{case:?}: {created:?}"
+            );
+            let stored = std::mem::take(&mut *stored.lock().unwrap());
+            assert_eq!(stored.is_empty(), path.is_none(), "{case:?}");
+            for (record, journal) in &stored {
+                assert_eq!(record.id, stored[0].0.id, "{case:?}");
+                assert_eq!(record.startup_path, path, "{case:?}");
+                assert_eq!(journal, &[record.id], "{case:?}: {:?}", record.status);
+            }
+            let journaled = statements
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| sql.contains("INSERT INTO create_operations"))
+                .count();
+            assert_eq!(journaled, inserts, "{case:?}");
+            let store = state.store.lock().unwrap();
+            assert!(
+                store.list_create_operations().unwrap().is_empty(),
+                "{case:?}"
+            );
+            drop(store);
+            state.supervisor.stop_all().unwrap();
         }
     }
 

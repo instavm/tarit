@@ -221,6 +221,10 @@ pub(crate) enum LifecycleFault {
     CommitSync,
     /// The next policy stored with a new VM's record fails.
     EgressPolicy,
+    /// The next on-demand warm restore puts a VM into the pool.
+    OnDemandRestored,
+    /// The next on-demand warm restore finds the host full.
+    OnDemandAtCapacity,
 }
 
 #[cfg(test)]
