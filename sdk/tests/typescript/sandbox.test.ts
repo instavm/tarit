@@ -450,6 +450,7 @@ test("checkpoint, list and rollback", async () => {
             parent_snapshot_id: older,
             name: "clean",
             size_bytes: 4096,
+            allocated_bytes: 512,
           },
           { snapshot_id: older, source_vm_id: vmId, created_at: now },
         ],
@@ -470,7 +471,9 @@ test("checkpoint, list and rollback", async () => {
       [older, false, undefined],
     ],
   );
-  assert.equal((await sandbox.head())?.sizeBytes, 4096);
+  const head = await sandbox.head();
+  assert.deepEqual([head?.sizeBytes, head?.allocatedBytes], [4096, 512]);
+  assert.equal("allocatedBytes" in (await sandbox.checkpoints())[1]!, false);
   assert.equal((await sandbox.rollback(taken)).status, "running");
   await sandbox.rollback(older);
   assert.deepEqual(bodies("POST", `${vmPath}/snapshot`), [{ name: "clean" }, {}]);

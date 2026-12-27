@@ -15,9 +15,9 @@ versions may contain breaking changes.
 ### Upgrading from 0.2.2
 
 - Replace `taritd`, `vmm` and `vmm-agent` on each node and restart `taritd`. A
-  rolling upgrade works. The agent protocol, the snapshot format and the
-  database schema are unchanged, and running VMs keep their networks, except on
-  nodes with a per-VM bandwidth limit.
+  rolling upgrade works. The agent protocol and the snapshot format are
+  unchanged; the database gets one new column, which 0.2.2 ignores. Running VMs
+  keep their networks, except on nodes with a per-VM bandwidth limit.
 - Images hold their own copy of the agent: import an image again to give it the
   new one, which the read-only root fix below needs.
 - Install the new `taritd.service` too, and run `systemctl daemon-reload` before
@@ -37,6 +37,11 @@ versions may contain breaking changes.
   also runs a class's prewarm command in every pooled VM, not only in the golden
   VM they are restored from. The first command in a sandbox is then faster; each
   pooled VM keeps the memory the command touched. Off by default. (#293)
+- The snapshot lists (`GET /v1/snapshots`, `GET /v1/vms/{id}/snapshots`) and
+  both SDKs report `allocated_bytes`: the space a snapshot's files take on disk.
+  `size_bytes` stays the length of those files, which for a sparse disk can be
+  many times more. The space is measured once, when the snapshot is complete.
+  The field is absent for snapshots taken before the upgrade. (#308)
 
 ### Fixed
 
@@ -166,6 +171,11 @@ versions may contain breaking changes.
   network thread was woken for the dead TAP over and over; it now stops watching
   it and keeps serving the VM, which has no network until it is resumed from
   hibernation, as before. (#292)
+- A VM could be reported ready up to a second after its agent was up. `taritd`
+  asks one readiness question per second, and one that reached the guest before
+  its agent had the serial port open was lost. The VMM now asks again when the
+  agent says on that port that it is ready. This affects cold boots whose init
+  takes a while. The fix is in `vmm`; guests need no new agent. (#307)
 
 ### Changed
 

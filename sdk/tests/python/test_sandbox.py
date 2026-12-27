@@ -576,6 +576,7 @@ class SandboxCheckpointTests(unittest.TestCase):
                     "parent_snapshot_id": str(OLDER),
                     "name": "clean",
                     "size_bytes": 4096,
+                    "allocated_bytes": 512,
                 },
                 {"snapshot_id": str(OLDER), "source_vm_id": str(VM_ID), "created_at": NOW},
             ],
@@ -608,7 +609,8 @@ class SandboxCheckpointTests(unittest.TestCase):
             )
             head = sandbox.head()
             assert head is not None
-            self.assertEqual((head.id, head.size_bytes), (SNAPSHOT, 4096))
+            self.assertEqual((head.id, head.size_bytes, head.allocated_bytes), (SNAPSHOT, 4096, 512))
+            self.assertIsNone(items[1].allocated_bytes)
             self.assertEqual(sandbox.rollback(taken).status, "running")
             sandbox.rollback(str(OLDER))
         self.assertEqual(server.bodies("POST", f"{VM}/snapshot"), [{"name": "clean"}, {}])

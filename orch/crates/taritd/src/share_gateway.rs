@@ -2517,6 +2517,7 @@ mod tests {
                         crate::image::sha256_regular_file(&manifest_path).unwrap(),
                     ),
                     size_bytes: Some((header.len() + memory.len()) as u64),
+                    allocated_bytes: None,
                     created_at: now,
                 })
                 .unwrap();

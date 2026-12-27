@@ -417,6 +417,8 @@ mod tests {
                 cmdline: None,
                 content_digest: None,
                 size_bytes: Some(4096),
+                // The oldest one was taken before this was measured.
+                allocated_bytes: (age_secs < 30).then_some(512),
                 created_at: Timestamp::now() - time::SignedDuration::seconds(age_secs),
             })
             .unwrap();
@@ -485,6 +487,10 @@ mod tests {
             assert_eq!(own["snapshots"][0]["parent_snapshot_id"], clean.to_string());
             assert_eq!(own["snapshots"][1]["name"], "clean");
             assert!(own["snapshots"][1].get("parent_snapshot_id").is_none());
+            assert_eq!(own["snapshots"][0]["size_bytes"], 4096);
+            assert_eq!(own["snapshots"][0]["allocated_bytes"], 512);
+            assert_eq!(own["snapshots"][1]["size_bytes"], 4096);
+            assert!(own["snapshots"][1].get("allocated_bytes").is_none());
 
             // The fork sees its own snapshot and the one it came from, but
             // not the snapshot its source took afterwards.

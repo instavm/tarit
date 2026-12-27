@@ -8,6 +8,7 @@
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 
+use crate::controller::AGENT_READY_LINE;
 use crate::gc::OwnedScratchFile;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -22,7 +23,6 @@ use std::time::{Duration, Instant};
 use vmm_devices::virtio::vsock_io_loop::{pump_diag_counters, PERF_DIAG_TARGET};
 use vmm_sys_util::eventfd::EventFd;
 
-const READY_LINE: &str = "VMM_AGENT_READY";
 const CHUNKED_CAPABILITY_LINE: &str = "VMM_VSOCK_EXEC_PROTO=2";
 const ACCEPT_POLL_TIMEOUT: i32 = 250;
 const CONNECT_READY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -638,7 +638,7 @@ fn prepare_connection(
     let _ = stream.set_read_timeout(Some(CONNECT_READY_TIMEOUT));
     let ready = read_text_line(&mut stream, CONNECT_READY_TIMEOUT)?
         .ok_or_else(|| std::io::Error::new(ErrorKind::TimedOut, "guest agent ready timeout"))?;
-    if ready != READY_LINE {
+    if ready != AGENT_READY_LINE {
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
             format!("unexpected vsock exec banner: {ready:?}"),
@@ -736,7 +736,7 @@ fn run_exec_marker_v1(
                 line.pop();
             }
             let text = String::from_utf8_lossy(&line);
-            if text == READY_LINE || text == CHUNKED_CAPABILITY_LINE {
+            if text == AGENT_READY_LINE || text == CHUNKED_CAPABILITY_LINE {
                 continue;
             }
             if text == "VMM_EXEC_START" {

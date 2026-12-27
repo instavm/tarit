@@ -199,6 +199,8 @@ class Checkpoint:
     size_bytes: int | None = None
     is_head: bool = False
     """The sandbox currently descends from this checkpoint."""
+    allocated_bytes: int | None = None
+    """Space its files take on disk; ``size_bytes`` is their length. ``None``: not known."""
 
 
 @dataclass(frozen=True)
@@ -573,6 +575,7 @@ def _checkpoint(body: Mapping[str, Any], head: UUID | None = None) -> Checkpoint
         created_at=_time(body.get("created_at")),
         size_bytes=body.get("size_bytes"),
         is_head=snapshot_id == head,
+        allocated_bytes=body.get("allocated_bytes"),
     )
 
 

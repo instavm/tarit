@@ -2831,6 +2831,7 @@ mod tests {
                 cmdline: None,
                 content_digest: None,
                 size_bytes: None,
+                allocated_bytes: None,
                 created_at: now,
             })
             .unwrap();

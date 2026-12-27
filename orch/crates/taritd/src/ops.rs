@@ -5085,6 +5085,7 @@ async fn snapshot_local_locked(
         cmdline: Some(vm.cmdline.clone()),
         content_digest: Some(integrity.content_digest.clone()),
         size_bytes: Some(integrity.size_bytes),
+        allocated_bytes: integrity.allocated_bytes,
         created_at: Timestamp::now(),
     };
     let artifact = artifact_identity.zip(record.owner_key.clone()).map(
@@ -5843,6 +5844,7 @@ pub async fn localize_branch_artifact(
         cmdline: Some(descriptor.cmdline.clone()),
         content_digest: Some(descriptor.content_digest.clone()),
         size_bytes: Some(descriptor.size_bytes),
+        allocated_bytes: None,
         created_at: Timestamp::now(),
     };
     if let Err(error) =
@@ -5876,6 +5878,12 @@ pub async fn localize_branch_artifact(
         overlay_path: descriptor
             .has_overlay
             .then(|| final_overlay.display().to_string()),
+        // Of this copy: the files of another node may be laid out differently.
+        allocated_bytes: crate::supervisor::allocated_bytes(
+            std::iter::once(&final_ram)
+                .chain(descriptor.has_overlay.then_some(&final_overlay))
+                .map(std::fs::metadata),
+        ),
         ..staging_snapshot
     };
     let local_artifact = ArtifactRecord {
@@ -7045,6 +7053,7 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: Some("sha256:manifest".into()),
             size_bytes: Some(8192),
+            allocated_bytes: None,
             created_at: now,
         };
         state
@@ -9097,6 +9106,7 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: Some("sha256:fork".into()),
             size_bytes: Some(3),
+            allocated_bytes: None,
             created_at: now,
         };
         let artifact = ArtifactRecord {
@@ -11988,6 +11998,7 @@ mod tests {
             cmdline: None,
             content_digest: None,
             size_bytes: Some(4096),
+            allocated_bytes: None,
             created_at: now,
         };
         let wake = snapshot("/private/wake.ram", None);
@@ -12338,6 +12349,7 @@ mod tests {
                     cmdline: Some(record.cmdline.clone()),
                     content_digest: Some(image::sha256_regular_file(&manifest_path).unwrap()),
                     size_bytes: Some((header.len() + memory.len()) as u64),
+                    allocated_bytes: None,
                     created_at: now,
                 })
                 .unwrap();
@@ -12770,6 +12782,7 @@ mod tests {
             cmdline: Some("console=ttyS0".into()),
             content_digest: Some(image::sha256_regular_file(&manifest_path).unwrap()),
             size_bytes: Some((header.len() + memory.len()) as u64),
+            allocated_bytes: None,
             created_at: now,
         };
         state

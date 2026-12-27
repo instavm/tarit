@@ -19,13 +19,18 @@ class Snapshot:
         snapshot_id (UUID):
         source_vm_id (UUID):
         created_at (datetime.datetime):
-        size_bytes (int | Unset):
+        size_bytes (int | Unset): The length of the snapshot's files. They can be sparse and then take less space than
+            this; see `allocated_bytes`.
         memory_mib (int | Unset):
         vcpus (int | Unset):
         parent_snapshot_id (UUID | Unset): The snapshot the source VM descended from when this one was taken (the one it
             was last restored from, rolled back to, or snapshotted at). When that snapshot has been deleted this is its
             nearest surviving ancestor. Absent for the first snapshot of a VM that was not restored from one.
         name (str | Unset): The label given when the snapshot was taken.
+        allocated_bytes (int | Unset): The space the snapshot's files take on disk, measured once when the snapshot was
+            complete. Blocks shared with other files, such as reflinked copies on XFS or btrfs, count in full for each file,
+            so the sum over several snapshots can be more than the disk space they use together. Absent for snapshots taken
+            before this field existed, and when the file system does not report it.
     """
 
     snapshot_id: UUID
@@ -36,6 +41,7 @@ class Snapshot:
     vcpus: int | Unset = UNSET
     parent_snapshot_id: UUID | Unset = UNSET
     name: str | Unset = UNSET
+    allocated_bytes: int | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         snapshot_id = str(self.snapshot_id)
@@ -56,6 +62,8 @@ class Snapshot:
 
         name = self.name
 
+        allocated_bytes = self.allocated_bytes
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -75,6 +83,8 @@ class Snapshot:
             field_dict["parent_snapshot_id"] = parent_snapshot_id
         if name is not UNSET:
             field_dict["name"] = name
+        if allocated_bytes is not UNSET:
+            field_dict["allocated_bytes"] = allocated_bytes
 
         return field_dict
 
@@ -102,6 +112,8 @@ class Snapshot:
 
         name = d.pop("name", UNSET)
 
+        allocated_bytes = d.pop("allocated_bytes", UNSET)
+
         snapshot = cls(
             snapshot_id=snapshot_id,
             source_vm_id=source_vm_id,
@@ -111,6 +123,7 @@ class Snapshot:
             vcpus=vcpus,
             parent_snapshot_id=parent_snapshot_id,
             name=name,
+            allocated_bytes=allocated_bytes,
         )
 
         return snapshot
