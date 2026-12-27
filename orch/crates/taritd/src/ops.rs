@@ -2241,6 +2241,12 @@ async fn restore_warm_on_demand(state: &AppState, spec: &VmSpawnConfig) -> OnDem
     else {
         return OnDemandRestore::Unavailable;
     };
+    // The last clone failed. This one would most likely fail the same way, and
+    // the create would wait for that before its cold boot. The refill keeps
+    // trying, and its first clone that restores ends this.
+    if state.supervisor.restores_failing(spec) {
+        return OnDemandRestore::Unavailable;
+    }
     let Some(bundle) = state.supervisor.golden(spec) else {
         return OnDemandRestore::Unavailable;
     };
@@ -10861,6 +10867,46 @@ mod tests {
 
         let stored = state.store.lock().unwrap().get_vm(id).unwrap();
         assert_eq!(stored.revision, record.revision);
+    }
+
+    /// A create that finds the pool empty waits for one failing clone at most.
+    /// While clones of the golden are known to fail, it boots cold at once.
+    #[test]
+    fn an_empty_pool_does_not_restore_a_golden_whose_clones_fail() {
+        let (state, _writes) = test_state_with_config(|config| {
+            config.vmm_bin = "target/never-created/vmm".into();
+            config.warm_pool.enabled = true;
+            config.warm_pool.classes = vec![crate::config::WarmClass::learned(
+                1,
+                256,
+                Some("rootfs".into()),
+                1,
+                None,
+            )];
+        });
+        let spec =
+            VmSpawnConfig::from_warm_class(&state.config, &state.config.warm_pool.classes[0]);
+        state
+            .supervisor
+            .publish_missing_golden_for_test(spec.clone());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        for (create, attempts) in [(1, 1), (2, 1), (3, 1)] {
+            assert!(matches!(
+                runtime.block_on(restore_warm_on_demand(&state, &spec)),
+                OnDemandRestore::Unavailable
+            ));
+            assert_eq!(
+                state.supervisor.warm_spawn_attempts_for_test(),
+                attempts,
+                "clones tried after create {create}"
+            );
+        }
+        drop(runtime);
+        drop(state);
     }
 
     #[test]
