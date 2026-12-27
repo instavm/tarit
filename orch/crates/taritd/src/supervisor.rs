@@ -8311,13 +8311,20 @@ impl VmmSupervisor {
             return Ok(false);
         }
         if let Err(error) = net.apply_egress(&alloc, wanted, wanted, false) {
-            // The exit scan tears it down and gives its capacity back.
-            for warm_vm in warm()?.iter_mut().filter(|warm_vm| warm_vm.id == id) {
-                warm_vm.retiring = true;
-            }
+            self.retire_warm(id);
             return Err(error);
         }
         Ok(net.enforces(&alloc, wanted))
+    }
+
+    /// Never hand out this pooled VM. The exit scan tears it down and gives
+    /// its capacity back.
+    pub(crate) fn retire_warm(&self, id: Uuid) {
+        if let Ok(mut warm) = self.warm.lock() {
+            for warm_vm in warm.iter_mut().filter(|warm_vm| warm_vm.id == id) {
+                warm_vm.retiring = true;
+            }
+        }
     }
 
     /// Claim and publish a matching warm VM under the same lifecycle gate as a

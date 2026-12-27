@@ -10,6 +10,16 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- With PostgreSQL, a node killed while it forked a VM into several children could
+  fail every later start with `clean up interrupted VM setup before serving
+  requests ... is still referenced`. It now starts, keeps the fork's snapshot
+  while a failed child still holds it, and removes it at a later start.
+- A pooled VM whose failed create could not be cleared from the create journal
+  is torn down. A later create could be given it, and the next start of `taritd`
+  then stopped that VM.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2

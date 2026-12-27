@@ -217,6 +217,8 @@ pub(crate) enum LifecycleFault {
     CacheCommit,
     /// The next execution record write fails as in a fleet store outage.
     ExecutionRecord,
+    /// The next removal of a create's journal entry fails.
+    JournalClear,
     /// The next sync of the store's commits to disk fails.
     CommitSync,
     /// The next policy stored with a new VM's record fails.

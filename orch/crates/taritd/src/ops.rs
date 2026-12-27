@@ -2000,6 +2000,10 @@ pub(crate) fn journal_pending_setups(state: &AppState, ids: &[Uuid]) -> Result<(
 }
 
 pub(crate) fn clear_pending_setups(state: &AppState, ids: &[Uuid]) -> Result<(), OrchError> {
+    #[cfg(test)]
+    if take_lifecycle_fault(state, LifecycleFault::JournalClear) {
+        return Err(OrchError::Internal("injected journal write failure".into()));
+    }
     state
         .store
         .lock()
@@ -2047,6 +2051,12 @@ pub(crate) async fn remove_interrupted_setups(state: &AppState) -> Result<(), Or
     for (id, owner) in captures {
         match discard_snapshot_local(state, &owner, id).await {
             Ok(()) | Err(OrchError::NotFound(_)) => {}
+            // A failed child holds its reference until it is deleted. Keep
+            // the capture and its entry for a later start.
+            Err(OrchError::Conflict(reason)) => {
+                tracing::warn!(snapshot = %id, %reason, "kept an interrupted fork's snapshot");
+                continue;
+            }
             Err(error) => return Err(error),
         }
         state
@@ -2399,7 +2409,16 @@ async fn create_local_owned(
                                 && result.is_err()
                                 && !crate::egress_exits::is_live_here(&registration_state, warm_id)
                             {
-                                log_clear_pending_setup(&registration_state, warm_id);
+                                if let Err(error) =
+                                    clear_pending_setups(&registration_state, &[warm_id])
+                                {
+                                    // Given to a later create, the VM would
+                                    // be removed by the next start for this
+                                    // entry.
+                                    tracing::warn!(vm = %warm_id, %error,
+                                        "could not clear a pending VM setup; retiring its warm VM");
+                                    registration_state.supervisor.retire_warm(warm_id);
+                                }
                             }
                             result
                         }
@@ -9115,6 +9134,153 @@ mod tests {
         assert_eq!(vm_get(&state, id).unwrap().status, VmStatus::Stopped);
     }
 
+    /// A daemon killed during a fork leaves a failed child that still holds
+    /// its reference on the fork's snapshot. The next start succeeds, and one
+    /// after the child's DELETE removes the snapshot.
+    #[test]
+    fn a_start_keeps_an_interrupted_forks_snapshot_while_a_child_holds_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else {
+            return;
+        };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let socket_dir =
+            std::env::temp_dir().join(format!("tarit-interrupted-fork-{}", Uuid::new_v4()));
+        let (mut state, writes) = test_state_with_config(|config| {
+            config.host_id = format!("interrupted-fork-host-{}", Uuid::new_v4());
+            config.socket_dir = socket_dir.clone();
+        });
+        drop(writes);
+        let snapshots = socket_dir.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = format!("tenant-{}", Uuid::new_v4());
+        let now = Timestamp::now();
+        let snapshot_id = Uuid::new_v4();
+        // As startup leaves a child it found Creating.
+        let child = VmRecord {
+            id: Uuid::new_v4(),
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            status: VmStatus::Error,
+            revision: 3,
+            startup_path: Some(VmStartupPath::SnapshotRestore),
+            memory_mib: 256,
+            vcpus: 1,
+            kernel_path: "kernel".into(),
+            rootfs_path: None,
+            rootfs_read_only: true,
+            cmdline: "console=ttyS0".into(),
+            runtime_layout: None,
+            socket_path: None,
+            pid: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let snapshot = tarit_store::SnapshotRecord {
+            snapshot_id,
+            path: snapshots
+                .join(format!("bundle-{snapshot_id}.ram"))
+                .display()
+                .to_string(),
+            overlay_path: None,
+            host_id: state.config.host_id.clone(),
+            owner_key: Some(owner.clone()),
+            api_key_id: None,
+            vm_id: Uuid::new_v4(),
+            ephemeral_owner_vm_id: None,
+            memory_mib: Some(256),
+            vcpus: Some(1),
+            kernel_path: Some("kernel".into()),
+            rootfs_path: None,
+            rootfs_read_only: Some(true),
+            cmdline: Some("console=ttyS0".into()),
+            content_digest: Some("sha256:fork".into()),
+            size_bytes: Some(3),
+            allocated_bytes: None,
+            created_at: now,
+        };
+        let artifact = ArtifactRecord {
+            artifact_id: snapshot_id,
+            owner_key: owner.clone(),
+            host_id: state.config.host_id.clone(),
+            storage_locator: snapshot.path.clone(),
+            kind: ArtifactKind::VmSnapshot,
+            status: ArtifactStatus::Available,
+            content_digest: "sha256:fork".into(),
+            size_bytes: 3,
+            immutable_image_digest: "sha256:image".into(),
+            agent_digest: "sha256:agent".into(),
+            boot_manifest_digest: "sha256:boot".into(),
+            parent_artifact_id: None,
+            source_vm_id: Some(snapshot.vm_id),
+            creation_revision: 1,
+            integrity_manifest_digest: "sha256:fork".into(),
+            chunk_size_bytes: 4096,
+            chunk_count: 1,
+            replication_state: ArtifactReplicationState::Ready,
+            reference_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        std::fs::write(&snapshot.path, b"ram").unwrap();
+        std::fs::set_permissions(&snapshot.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .begin_batch_fork(&[child.id], now, snapshot_id, &owner)
+                .unwrap();
+            store.insert_snapshot(&snapshot).unwrap();
+            store.insert_artifact(&artifact).unwrap();
+            store.insert_vm(&child).unwrap();
+        }
+        state
+            .vm_cache
+            .write()
+            .unwrap()
+            .insert(child.id, child.clone());
+        test_runtime().block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            state.fleet = Some(Arc::clone(&fleet));
+            fleet.upsert_snapshot(&snapshot).await.unwrap();
+            fleet.insert_artifact(&artifact).await.unwrap();
+            fleet
+                .acquire_vm_artifact_ref(&child, snapshot_id)
+                .await
+                .unwrap();
+            fleet.upsert_vm(&child).await.unwrap();
+            let captures = || state.store.lock().unwrap().list_batch_fork_captures();
+
+            remove_interrupted_setups(&state)
+                .await
+                .unwrap_or_else(|error| panic!("the start fails: {error}"));
+            assert_eq!(captures().unwrap(), [(snapshot_id, owner.clone())]);
+            assert!(Path::new(&snapshot.path).exists());
+            let kept = fleet.get_artifact(&owner, snapshot_id).await.unwrap();
+            assert_eq!(kept.reference_count, 1);
+
+            stop_local(&state, child.id).await.unwrap();
+            remove_interrupted_setups(&state).await.unwrap();
+            assert!(captures().unwrap().is_empty());
+            assert!(!Path::new(&snapshot.path).exists());
+            assert!(matches!(
+                fleet.get_artifact(&owner, snapshot_id).await,
+                Err(tarit_fleet::FleetError::NotFound)
+            ));
+        });
+        let _ = std::fs::remove_dir_all(socket_dir);
+    }
+
     #[test]
     fn a_failed_fork_child_retires_its_artifact_backed_fork_snapshot() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -13356,6 +13522,51 @@ mod tests {
             assert_eq!(create_local(&state, &create).await.unwrap().id, id);
             assert_eq!(policy_of(&state, id).0, 2);
         });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    /// A pooled VM whose journal entry could not be removed must not serve a
+    /// later create: the next start removes the VM of every entry it finds.
+    #[test]
+    fn a_warm_vm_with_a_stale_journal_entry_serves_no_later_create() {
+        let host = crate::net::fake_host::FakeHost::new();
+        let runtime = test_runtime();
+        let class = class_with_egress(&[]);
+        let state = networked_state(&host, &class, &runtime);
+        let stale = runtime.block_on(async {
+            let stale = state
+                .supervisor
+                .refill_for_test(class.clone())
+                .await
+                .unwrap();
+            // Only a create with settings journals its VM.
+            let plain = create_with_egress(serde_json::Value::Null);
+            let labelled = CreateVmRequest {
+                labels: [("a".to_string(), "b".to_string())].into(),
+                ..plain.clone()
+            };
+            inject_lifecycle_fault(&state, LifecycleFault::FleetClaim);
+            inject_lifecycle_fault(&state, LifecycleFault::JournalClear);
+            create_local(&state, &labelled).await.unwrap_err();
+            assert!(state.lifecycle_faults.lock().unwrap().is_empty());
+            let journal = || state.store.lock().unwrap().list_create_operations();
+            assert_eq!(journal().unwrap(), [stale]);
+
+            let fresh = state.supervisor.refill_for_test(class).await.unwrap();
+            let served = create_local(&state, &plain).await.unwrap().id;
+            assert_eq!(served, fresh, "the create was given the stale entry's VM");
+
+            // The next start removes the entry and no VM.
+            remove_interrupted_setups(&state).await.unwrap();
+            assert!(journal().unwrap().is_empty());
+            assert_eq!(vm_get(&state, served).unwrap().status, VmStatus::Running);
+            stale
+        });
+        state.supervisor.scan_for_exited_processes();
+        assert!(
+            state.supervisor.network_for_test(stale).is_none(),
+            "the exit scan left the retired VM"
+        );
         state.supervisor.stop_all().unwrap();
     }
 
