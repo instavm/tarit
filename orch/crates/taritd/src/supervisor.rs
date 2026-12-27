@@ -52,6 +52,10 @@ const WARM_CLEANUP_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const WARM_CLEANUP_RETRY_MAX: Duration = Duration::from_secs(300);
 /// VMs torn down at a time when taritd stops.
 const SHUTDOWN_TEARDOWNS: usize = 16;
+/// How long creates stop cloning a golden on demand after a clone failed to
+/// restore. Longer than the refill's longest wait between two attempts plus the
+/// time a guest gets for its repair, so creates leave the retry to the refill.
+const RESTORE_FAILURE_PAUSE: Duration = Duration::from_secs(120);
 /// Upper bound for VMM ops that copy guest RAM (suspend, snapshot) or fault it
 /// back in (a suspend right after resume). These are silent on the socket for
 /// the whole copy, so they get a generous request deadline instead of the
@@ -3761,6 +3765,9 @@ struct BootingVm {
 /// A pre-booted VM held in the warm pool, ready to be assigned instantly.
 #[derive(Debug)]
 struct WarmVm {
+    /// The refill gave it its class's egress list. Any other waiting VM can
+    /// reach nothing, and a claim leaves its network alone.
+    given_egress: bool,
     // Retain cleanup ownership without offering this runtime to new creates.
     retiring: bool,
     retirement: WarmRetirement,
@@ -4093,6 +4100,9 @@ pub struct VmmSupervisor {
     /// spawn configuration. Its files live until the class is retired or
     /// taritd shuts down.
     goldens: Mutex<HashMap<VmSpawnConfig, OperatorGolden>>,
+    /// When the last clone of a class's golden failed to restore. The next
+    /// clone that restores removes the entry.
+    restore_failures: Mutex<HashMap<VmSpawnConfig, Instant>>,
     /// Warm classes taritd added on its own for VM shapes that creates ask
     /// for, with when each was last asked for.
     learned: Mutex<HashMap<VmSpawnConfig, LearnedClass>>,
@@ -4340,6 +4350,7 @@ impl VmmSupervisor {
             scheduler,
             golden_artifacts: Mutex::new(Vec::new()),
             goldens: Mutex::new(HashMap::new()),
+            restore_failures: Mutex::new(HashMap::new()),
             learned: Mutex::new(HashMap::new()),
             in_progress_artifacts: Arc::new(Mutex::new(HashSet::new())),
             snapshot_permits,
@@ -6427,12 +6438,79 @@ impl VmmSupervisor {
     }
 
     #[cfg(test)]
+    pub(crate) fn warm_spawn_attempts_for_test(&self) -> usize {
+        self.warm_spawn_attempts.load(Ordering::Relaxed)
+    }
+
+    /// A golden whose files do not exist: no clone of it restores.
+    #[cfg(test)]
+    pub(crate) fn publish_missing_golden_for_test(&self, spec: VmSpawnConfig) {
+        self.publish_golden(
+            spec,
+            OperatorGolden {
+                snapshot_path: "target/never-created/golden.snap".into(),
+                overlay_path: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn seed_warm_for_test(
         &self,
         id: Uuid,
         spec: VmSpawnConfig,
     ) -> Result<(), OrchError> {
         self.seed_warm_process_for_test(id, spec, &mut Command::new("true"))
+    }
+
+    /// Park a VM of `class` as a refill does. An idle process stands in for
+    /// its VMM; its network and its publication are the real ones.
+    #[cfg(test)]
+    pub(crate) async fn refill_for_test(
+        self: &Arc<Self>,
+        class: WarmClass,
+    ) -> Result<Uuid, OrchError> {
+        let id = Uuid::new_v4();
+        let spec = VmSpawnConfig::from_warm_class(&self.config, &class);
+        self.scheduler
+            .try_reserve(id, spec.resource_shape())
+            .unwrap();
+        let process = ManagedProcess::new(Command::new("sleep").arg("60").spawn().unwrap());
+        let socket = self.socket_path_for(id);
+        let control =
+            self.track_booting(id, socket.clone(), process.clone(), SpawnPurpose::Refill)?;
+        let net = match &self.net {
+            Some(net) => Some(net.provision(id)?),
+            None => None,
+        };
+        let booted = BootedVm {
+            id,
+            vm: RunningVm::new(process.pid, socket, process, net),
+            completion: BootCompletionGuard::new(&control),
+            control,
+        };
+        self.publish_warm(booted, spec, class.egress).await?;
+        Ok(id)
+    }
+
+    /// The network of a waiting or running VM.
+    #[cfg(test)]
+    pub(crate) fn network_for_test(&self, id: Uuid) -> Option<NetAlloc> {
+        self.net.as_ref()?.allocation_for_vm(id).unwrap()
+    }
+
+    /// Take a VM's network down, as after a failed change to it.
+    #[cfg(test)]
+    pub(crate) fn contain_for_test(&self, id: Uuid) {
+        let alloc = self.network_for_test(id).unwrap();
+        let cause = OrchError::Internal("test".into());
+        self.net.as_ref().unwrap().contain(&alloc, cause);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enforces_for_test(&self, id: Uuid, allowlist: &[String]) -> bool {
+        self.network_for_test(id)
+            .is_some_and(|alloc| self.net.as_ref().unwrap().enforces(&alloc, allowlist))
     }
 
     #[cfg(test)]
@@ -6454,6 +6532,7 @@ impl VmmSupervisor {
             .lock()
             .map_err(|_| OrchError::Internal("warm lock poisoned".into()))?
             .push_back(WarmVm {
+                given_egress: false,
                 retiring: false,
                 retirement: WarmRetirement::default(),
                 id,
@@ -6778,10 +6857,12 @@ impl VmmSupervisor {
         }
     }
 
+    /// Park a VM that is ready. `egress` is its class's list.
     async fn publish_warm(
         self: &Arc<Self>,
         booted: BootedVm,
         spec: VmSpawnConfig,
+        egress: Vec<String>,
     ) -> Result<(), OrchError> {
         let BootedVm {
             id,
@@ -6789,6 +6870,21 @@ impl VmmSupervisor {
             control,
             completion: _completion,
         } = booted;
+        // The network opens last. A golden, and a clone until its repair, hook
+        // and prewarm are done, can reach nothing.
+        let given_egress = !egress.is_empty() && vm.net.is_some();
+        if let (true, Some(alloc)) = (given_egress, vm.net.clone()) {
+            let worker = Arc::clone(self);
+            let set = tokio::task::spawn_blocking(move || match &worker.net {
+                Some(net) => net.apply_egress(&alloc, &egress, &egress, false).map(drop),
+                None => Ok(()),
+            })
+            .await
+            .unwrap_or_else(|error| Err(OrchError::Internal(format!("warm egress: {error}"))));
+            if let Err(error) = set {
+                return Err(self.cleanup_boot_failure(id, &control, &vm, error));
+            }
+        }
         let gate = self.share_vm_lifecycle(id).await;
         let mut warm = match self.warm.lock() {
             Ok(warm) => warm,
@@ -6827,6 +6923,7 @@ impl VmmSupervisor {
         }
         booting.remove(&id);
         warm.push_back(WarmVm {
+            given_egress,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -7770,7 +7867,7 @@ impl VmmSupervisor {
             }
             return Err(error);
         }
-        let result = self.publish_warm(booted, spec).await;
+        let result = self.publish_warm(booted, spec, class.egress).await;
         if task.is_cancelled() && !self.has_retained_boot(id) {
             task.mark_terminal_converged();
         }
@@ -8063,6 +8160,8 @@ impl VmmSupervisor {
         bundle: OperatorGolden,
         prewarm: bool,
     ) -> Result<(), OrchError> {
+        #[cfg(test)]
+        self.warm_spawn_attempts.fetch_add(1, Ordering::Relaxed);
         let id = Uuid::new_v4();
         let worker = Arc::clone(&self);
         self.run_owned_task(id, SpawnPurpose::Refill, move |task| async move {
@@ -8106,8 +8205,14 @@ impl VmmSupervisor {
         })
         .await;
         let booted = match booted {
-            Ok(Ok(booted)) => booted,
+            Ok(Ok(booted)) => {
+                self.note_restore(&spec, None);
+                booted
+            }
             Ok(Err(error)) => {
+                if !task.is_cancelled() {
+                    self.note_restore(&spec, Some(&error));
+                }
                 if task.is_cancelled() && !self.has_retained_boot(id) {
                     task.mark_terminal_converged();
                 }
@@ -8137,7 +8242,7 @@ impl VmmSupervisor {
             }
             return Err(error);
         }
-        let result = self.publish_warm(booted, spec).await;
+        let result = self.publish_warm(booted, spec, class.egress).await;
         if task.is_cancelled() && !self.has_retained_boot(id) {
             task.mark_terminal_converged();
         }
@@ -8175,6 +8280,44 @@ impl VmmSupervisor {
             claims: &self.warm_claims,
             id: warm_vm.id,
         }))
+    }
+
+    /// Before a claimed warm VM becomes anyone's, make what it can reach what
+    /// its create may: its class may have let it reach more. Returns whether
+    /// `wanted` (addresses) is in force. If not, the VM can reach nothing, and
+    /// the create's policy is set once the VM runs, as without a class list.
+    ///
+    /// A VM that no class gave a list is left as it is. For the others the
+    /// network layer decides, by what it has installed, not by what the pool
+    /// meant to install. If the rules cannot be replaced, that layer has cut
+    /// the VM off, and the VM is retired instead of handed over.
+    pub(crate) fn fit_warm_egress(&self, id: Uuid, wanted: &[String]) -> Result<bool, OrchError> {
+        let warm = || {
+            self.warm
+                .lock()
+                .map_err(|_| OrchError::Internal("warm lock poisoned".into()))
+        };
+        let alloc = match warm()?.iter().find(|warm_vm| warm_vm.id == id) {
+            Some(warm_vm) if warm_vm.given_egress => warm_vm.vm.net.clone(),
+            _ => return Ok(false),
+        };
+        let (Some(net), Some(alloc)) = (&self.net, alloc) else {
+            return Ok(false);
+        };
+        if net.enforces(&alloc, wanted) {
+            return Ok(true);
+        }
+        if net.enforces(&alloc, &[]) {
+            return Ok(false);
+        }
+        if let Err(error) = net.apply_egress(&alloc, wanted, wanted, false) {
+            // The exit scan tears it down and gives its capacity back.
+            for warm_vm in warm()?.iter_mut().filter(|warm_vm| warm_vm.id == id) {
+                warm_vm.retiring = true;
+            }
+            return Err(error);
+        }
+        Ok(net.enforces(&alloc, wanted))
     }
 
     /// Claim and publish a matching warm VM under the same lifecycle gate as a
@@ -8273,8 +8416,36 @@ impl VmmSupervisor {
             .unwrap_or(0)
     }
 
+    /// Record whether a clone of a class's golden restored. A full host or a
+    /// taritd that is shutting down says nothing about the golden.
+    fn note_restore(&self, spec: &VmSpawnConfig, error: Option<&OrchError>) {
+        let Ok(mut failures) = self.restore_failures.lock() else {
+            return;
+        };
+        match error {
+            None => {
+                failures.remove(spec);
+            }
+            Some(OrchError::HostCapacity { .. } | OrchError::Overloaded { .. }) => {}
+            Some(_) => {
+                failures.insert(spec.clone(), Instant::now());
+            }
+        }
+    }
+
+    /// Whether the last clone of this class's golden failed to restore, not
+    /// longer ago than [`RESTORE_FAILURE_PAUSE`].
+    pub(crate) fn restores_failing(&self, spec: &VmSpawnConfig) -> bool {
+        self.restore_failures.lock().is_ok_and(|failures| {
+            failures
+                .get(spec)
+                .is_some_and(|failed| failed.elapsed() < RESTORE_FAILURE_PAUSE)
+        })
+    }
+
     /// Make a warm class's golden snapshot available for on-demand restores.
     pub(crate) fn publish_golden(&self, spec: VmSpawnConfig, bundle: OperatorGolden) {
+        self.note_restore(&spec, None);
         if let Ok(mut goldens) = self.goldens.lock() {
             goldens.insert(spec, bundle);
         }
@@ -8289,6 +8460,9 @@ impl VmmSupervisor {
     /// files. Clones already restored from one keep their own open mappings
     /// and disk copies, so removing the files does not disturb them.
     pub(crate) fn retain_goldens(&self, keep: impl Fn(&VmSpawnConfig) -> bool) {
+        if let Ok(mut failures) = self.restore_failures.lock() {
+            failures.retain(|spec, _| keep(spec));
+        }
         let retired = match self.goldens.lock() {
             Ok(mut goldens) => {
                 let retired = goldens
@@ -15903,6 +16077,7 @@ mod tests {
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.complete_booting(id, &ticket.control, Ok(()));
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -16084,6 +16259,7 @@ mod tests {
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.complete_booting(id, &ticket.control, Ok(()));
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -16143,6 +16319,7 @@ mod tests {
         let second = spawn_config(false, Some(PathBuf::from("/images/b.ext4")));
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -16178,6 +16355,7 @@ mod tests {
                 .unwrap();
             let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
             supervisor.warm.lock().unwrap().push_back(WarmVm {
+                given_egress: false,
                 retiring: false,
                 retirement: WarmRetirement::default(),
                 id,
@@ -16237,6 +16415,7 @@ mod tests {
             }
             let process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
             supervisor.warm.lock().unwrap().push_back(WarmVm {
+                given_egress: false,
                 retiring: false,
                 retirement: WarmRetirement::default(),
                 id,
@@ -16301,6 +16480,7 @@ mod tests {
                 process.kill_wait().unwrap();
             }
             supervisor.warm.lock().unwrap().push_back(WarmVm {
+                given_egress: false,
                 retiring: false,
                 retirement: WarmRetirement::default(),
                 id,
@@ -16377,6 +16557,7 @@ mod tests {
         let not_a_pidfd: OwnedFd = File::open("/dev/null").unwrap().into();
         let process = ManagedProcess::adopted(u32::MAX - 7, not_a_pidfd);
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,
@@ -16422,6 +16603,7 @@ mod tests {
         std::fs::create_dir_all(&socket).unwrap();
         let warm_process = ManagedProcess::new(Command::new("sleep").arg("30").spawn().unwrap());
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: true,
             retirement: WarmRetirement::default(),
             id: warm_id,
@@ -16531,6 +16713,116 @@ mod tests {
         .unwrap();
         assert_eq!(supervisor.warm_spawn_attempts.load(Ordering::Relaxed), 4);
         assert!(supervisor.warm.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_restore_is_remembered_until_a_clone_restores() {
+        let supervisor = test_supervisor();
+        let spec = spawn_config(false, Some(PathBuf::from("/images/a")));
+        let other = spawn_config(false, Some(PathBuf::from("/images/b")));
+        let failed = OrchError::Vmm("guest repair failed".into());
+
+        // Neither a full host nor a shutdown is held against the golden.
+        for error in [
+            OrchError::HostCapacity {
+                message: "full".into(),
+                retry_after_secs: 1,
+            },
+            OrchError::Overloaded {
+                message: "taritd is shutting down".into(),
+                retry_after_secs: 1,
+            },
+        ] {
+            supervisor.note_restore(&spec, Some(&error));
+            assert!(!supervisor.restores_failing(&spec));
+        }
+
+        supervisor.note_restore(&spec, Some(&failed));
+        assert!(supervisor.restores_failing(&spec));
+        assert!(!supervisor.restores_failing(&other));
+        // A full host does not end it either; a clone that restores does.
+        supervisor.note_restore(
+            &spec,
+            Some(&OrchError::HostCapacity {
+                message: "full".into(),
+                retry_after_secs: 1,
+            }),
+        );
+        assert!(supervisor.restores_failing(&spec));
+        supervisor.note_restore(&spec, None);
+        assert!(!supervisor.restores_failing(&spec));
+
+        // So does a new golden, and the end of the class.
+        supervisor.note_restore(&spec, Some(&failed));
+        supervisor.publish_missing_golden_for_test(spec.clone());
+        assert!(!supervisor.restores_failing(&spec));
+        supervisor.note_restore(&spec, Some(&failed));
+        supervisor.note_restore(&other, Some(&failed));
+        supervisor.retain_goldens(|kept| *kept == other);
+        assert!(!supervisor.restores_failing(&spec));
+        assert!(supervisor.restores_failing(&other));
+
+        // Without any refill to try again, creates do after a while.
+        if let Some(long_ago) = Instant::now().checked_sub(RESTORE_FAILURE_PAUSE) {
+            supervisor
+                .restore_failures
+                .lock()
+                .unwrap()
+                .insert(other.clone(), long_ago);
+            assert!(!supervisor.restores_failing(&other));
+        }
+    }
+
+    /// Creates stop cloning a golden whose clones fail, and rely on the refill
+    /// to find out when it works again. So the refill must not stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refill_keeps_trying_a_golden_that_fails_to_restore() {
+        let template = test_supervisor();
+        let mut config = template.config.clone();
+        config.vmm_bin = "target/never-created/vmm".into();
+        config.warm_pool.enabled = true;
+        config.warm_pool.replenish_concurrency = 1;
+        config.warm_pool.classes = vec![WarmClass::learned(1, 256, Some("rootfs".into()), 1, None)];
+        let spec = VmSpawnConfig::from_warm_class(&config, &config.warm_pool.classes[0]);
+        let supervisor = Arc::new(VmmSupervisor::new(config.clone()));
+        let scheduler = Arc::new(Scheduler::new(config.clone()));
+        supervisor.publish_missing_golden_for_test(spec.clone());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
+        let replenisher = crate::warmpool::spawn_replenisher(
+            Arc::clone(&supervisor),
+            config,
+            scheduler,
+            shutdown_rx,
+        )
+        .unwrap();
+        let tries = |wanted: usize| {
+            let supervisor = Arc::clone(&supervisor);
+            async move {
+                while supervisor.warm_spawn_attempts_for_test() < wanted {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), tries(1))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !supervisor.restores_failing(&spec) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a failed refill must be remembered");
+        tokio::time::timeout(Duration::from_secs(20), tries(3))
+            .await
+            .expect("the refill must go on");
+        shutdown_tx.send(Some("test")).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            replenisher.quiesce(Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -17218,6 +17510,7 @@ mod tests {
         let id = Uuid::new_v4();
         let process = ManagedProcess::new(Command::new("true").spawn().unwrap());
         supervisor.warm.lock().unwrap().push_back(WarmVm {
+            given_egress: false,
             retiring: false,
             retirement: WarmRetirement::default(),
             id,

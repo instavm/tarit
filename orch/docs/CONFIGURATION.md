@@ -129,6 +129,7 @@ Set `TARIT_SHARED_BLOCK_PROVIDER=nfs_v4_1_block` with
 | `TARIT_WARM_POOL_IMAGE` | string | unset | Override the first warm-pool class image reference when non-empty after trimming. |
 | `TARIT_WARM_POOL_PREWARM` | string | unset | Command to run on the first class’s golden VM before capture. |
 | `TARIT_WARM_POOL_PREWARM_CLONES` | bool | `false` | Also run a class’s prewarm command in every VM restored for the pool, before it is handed out. The first command in a sandbox then skips the page faults the golden’s run does not remove. Costs one run of the command and the memory it touches per pooled VM, and the command must be safe to run twice. VMs a create restores for itself skip it. For this variable, only `1` or `true` enables it. |
+| `TARIT_WARM_POOL_EGRESS` | comma-separated list | unset | Egress allowlist the first class’s waiting VMs have in force. See [Egress of a warm class](#egress-of-a-warm-class). |
 | `TARIT_WARM_POOL_RESTORE` | bool | `true` | Restore-from-golden replenishment for the first class. For this variable, only `1` or `true` enables it; any other value refills by cold boot. |
 | `TARIT_WARM_POOL_LOW_WATERMARK` | usize | derived from target | Override the first class low watermark. Refill starts when depth is below this value. |
 | `TARIT_WARM_POOL_HIGH_WATERMARK` | usize | derived from target | Override the first class high watermark. Refill does not intentionally grow past this ceiling. |
@@ -142,6 +143,25 @@ Set `TARIT_SHARED_BLOCK_PROVIDER=nfs_v4_1_block` with
 Learned classes: when the pool is on, taritd also keeps warm VMs for shapes no configured class covers. At startup the newest registered images (up to `TARIT_WARM_POOL_LEARN_CLASSES`) each get a class at the default 1 vCPU / 256 MiB shape, and so does each image registered while taritd runs. A create for any other shape a restore class can reproduce exactly (an image or rootfs, vCPUs and memory, with no custom kernel, command line, volumes, or egress) is served cold and teaches taritd that shape; later creates for it are served from its pool. Past the limit, the class asked for least recently is dropped. The TOML keys are `learn_classes`, `learn_target`, and `learn_idle_secs` under `[warm_pool]`.
 
 The default warm class is `vcpus = 1`, `memory_mib = 256`, `target = 8`, and `restore = true`. Watermarks derive from the target as follows: if target is `0`, all three watermarks are `0`; otherwise `buffer = max(target / 4, 1)`, `low_watermark = max(target - buffer, 1)`, `hard_floor = low_watermark.saturating_sub(buffer)`, and `high_watermark = target + buffer`. For the default target `8`, this gives hard floor `4`, low watermark `6`, and high watermark `10`.
+
+### Egress of a warm class
+
+Setting a VM's egress policy changes the host's firewall, which takes most of the time of a create that is served from the pool. A class can name the allowlist its VMs wait with, so that this is done while the pool is refilled:
+
+```toml
+[[warm_pool.class]]
+vcpus = 1
+memory_mib = 256
+target = 8
+egress = ["0.0.0.0/0"]
+```
+
+- The entries have the form of a create's `egress.allowlist`, but only IPv4 addresses and CIDRs, with or without a port. A host name or an invalid entry stops taritd at startup, and so does a list without `TARIT_ENABLE_NET=1`.
+- A create whose `egress` has the same entries, in any order and without `allow_existing`, gets a VM with its policy in force. Its policy reads the same as if the create had set it.
+- The list is not a default for creates. One without `egress` can still reach nothing, and one with another list gets that list. taritd replaces the class's list before it hands the VM over, so such a create takes as long as one that sets a policy. Leave `egress` out if most creates of the shape name no egress.
+- A caller that sets the policy after the create (`PATCH /v1/egress/vm/{id}`) gains nothing: send it in the create.
+- The class's prewarm command runs before the list is in force. After that, whatever the image starts by itself can use the list while the VM waits.
+- `GET /v1/warm-pool` shows each class's list. Classes taritd learned have none.
 
 ## VMM jail
 
@@ -355,6 +375,7 @@ high_watermark = 10            # optional usize, derived when omitted
 restore = true                 # optional bool, default true
 image = "node20"               # optional registered image name[:tag]
 # prewarm = "node -v"          # optional; run in the golden VM before its snapshot, default the image's
+# egress = ["0.0.0.0/0"]       # optional; allowlist its waiting VMs have in force, default none
 # rootfs = "/var/lib/taritd/rootfs.ext4" # optional path; do not set with image
 
 [[warm_pool.class]]
@@ -371,7 +392,7 @@ TOML and environment variables interact as follows:
 - `[api_keys]`, `TARIT_API_KEYS`, and `TARIT_API_KEY` all add entries to the same registry. Duplicate plaintext keys are rejected.
 - For warm pool settings, environment variables override the file after it is read.
 - Class-specific warm-pool environment overrides apply only to the first class. Use TOML for multiple classes.
-- `TARIT_WARM_POOL_TARGET`, `TARIT_WARM_POOL_HARD_FLOOR`, `TARIT_WARM_POOL_LOW_WATERMARK`, `TARIT_WARM_POOL_HIGH_WATERMARK`, `TARIT_WARM_POOL_RESTORE`, `TARIT_WARM_POOL_ROOTFS`, and `TARIT_WARM_POOL_IMAGE` target the first class only.
+- `TARIT_WARM_POOL_TARGET`, `TARIT_WARM_POOL_HARD_FLOOR`, `TARIT_WARM_POOL_LOW_WATERMARK`, `TARIT_WARM_POOL_HIGH_WATERMARK`, `TARIT_WARM_POOL_RESTORE`, `TARIT_WARM_POOL_ROOTFS`, `TARIT_WARM_POOL_IMAGE`, and `TARIT_WARM_POOL_EGRESS` target the first class only.
 - If `[warm_pool]` omits `class`, the built-in default class remains.
 - A warm-pool class may set `image` or `rootfs`, not both. A class with `image` and no `prewarm` uses the image's prewarm command as it was when taritd started.
 

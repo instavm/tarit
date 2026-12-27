@@ -9,6 +9,11 @@ A create can lease a ready VM. If the pool is empty, an eligible create can
 restore from the class’s golden snapshot on demand. A shape without a usable
 golden can still require a cold boot.
 
+After a clone fails to restore, creates boot cold instead of restoring on demand
+until a clone restores again, for at most two minutes after the last failure. The
+refill keeps trying in the meantime, with a wait that grows to one minute. A full
+host does not count as a failure.
+
 ## Refill controls
 
 - Set `restore = false` on a class to refill by cold boot. Both modes use

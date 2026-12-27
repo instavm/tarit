@@ -42,6 +42,13 @@ versions may contain breaking changes.
   `size_bytes` stays the length of those files, which for a sparse disk can be
   many times more. The space is measured once, when the snapshot is complete.
   The field is absent for snapshots taken before the upgrade. (#308)
+- A warm-pool class can name the egress allowlist its waiting VMs have in force:
+  `egress = ["0.0.0.0/0"]` in `[[warm_pool.class]]`, or `TARIT_WARM_POOL_EGRESS`
+  for the first class. A create that asks for the same list then gets a VM whose
+  network is already set up, instead of waiting for a firewall change. Any other
+  create still gets exactly the egress it asks for, and none if it asks for none:
+  taritd replaces the class's list before it hands the VM over. IPv4 addresses
+  and CIDRs only. Without the setting nothing changes.
 
 ### Fixed
 
@@ -176,6 +183,15 @@ versions may contain breaking changes.
   its agent had the serial port open was lost. The VMM now asks again when the
   agent says on that port that it is ready. This affects cold boots whose init
   takes a while. The fix is in `vmm`; guests need no new agent. (#307)
+- While the clones of a warm class's golden snapshot fail to restore, for example
+  because its post-fork hook fails, creates that find the pool empty no longer
+  restore one each before they boot cold. Every such create waited for the same
+  failure first, up to 30 seconds with a hook that hangs. Creates now boot cold
+  at once until a clone restores again, which the refill keeps trying.
+- A create with labels or other settings that failed because its running VM could
+  not be recorded, for example on a full disk, left that VM behind: once the
+  record could be written, it ran without its labels and settings and counted
+  against the quota until taritd was restarted. It is now removed.
 
 ### Changed
 

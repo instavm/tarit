@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 mod batch;
 #[cfg(test)]
-mod fake_host;
+pub(crate) mod fake_host;
 mod verify;
 use batch::{NetworkTransactions, RuleChange, RuleListing};
 
@@ -1052,6 +1052,27 @@ impl NetProvisioner {
         self.egress_policy_for(alloc)
             .ok()
             .map(|policy| policy.allowlist)
+    }
+
+    /// Whether a VM can reach exactly these addresses now, as if
+    /// [`Self::apply_egress`] had just set them: recorded, installed and
+    /// checked, and the TAP not taken down. Anything unclear is a no.
+    pub(crate) fn enforces(&self, alloc: &NetAlloc, allowlist: &[String]) -> bool {
+        if self.require_active_allocation(alloc).is_err()
+            || self.is_quarantined(alloc).unwrap_or(true)
+        {
+            return false;
+        }
+        let policy = EgressPolicy {
+            allowlist: allowlist.to_vec(),
+            declared: Some(allowlist.to_vec()),
+            ..EgressPolicy::default()
+        };
+        self.inner.lock().is_ok_and(|inner| {
+            inner.egress_by_vm.get(&alloc.vm_id) == Some(&Some(policy))
+                && !inner.installed.contains_key(&alloc.vm_id)
+                && !inner.taken_down.contains_key(&alloc.vm_id)
+        })
     }
 
     fn persist_egress_policy(

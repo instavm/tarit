@@ -282,7 +282,7 @@ Operational behavior:
   stop/delete/stop-all retries convergence before teardown. Terminal records
   retain fleet ownership and capacity until SQLite, fleet clear, cache commit,
   and reservation release each acknowledge.
-- Warm handout is possible only when the create request exactly matches a warm class shape and boot config.
+- Warm handout is possible only when the create request exactly matches a warm class shape and boot config. Egress is not part of the match: a VM whose class has another [egress list](CONFIGURATION.md#egress-of-a-warm-class) than the create asks for has it replaced first.
 - If the pool drains, creates cold boot instead of failing.
 - Replenishment limits concurrent warm spawns by `replenish_concurrency`; it
   sleeps for 150 ms after an at-capacity attempt, rather than spinning while

@@ -600,6 +600,55 @@ def stage_egress(run: Run) -> None:
     )
 
 
+def stage_pool_egress(run: Run) -> None:
+    """A warm class whose waiting VMs have an egress list in force."""
+    http = run.client.raw.get_httpx_client()
+    lists = [entry["egress"] for entry in http.get("/v1/warm-pool").json()["classes"] if entry.get("egress")]
+    if not lists:
+        run.note("no warm class has an egress list: skipped")
+        return
+    listed = lists[0]
+    target, _, port = listed[0].partition(":")
+    address = target.partition("/")[0]
+    run.need(len(listed) == 1 and port in ("443", "443/tcp"), "the class lists one address, on TCP port 443", listed)
+
+    def warm(sandbox: Sandbox) -> bool:
+        return http.get(f"/v1/vms/{sandbox.id}").json().get("startup_path") == "warm"
+
+    same = run.sandbox(egress=listed)
+    connect = tcp_probe(same)
+    if connect is None:
+        run.note("the guest has neither bash+timeout nor nc: skipped")
+        return
+    run.check(warm(same), "a create with the class's list is served from the pool")
+    run.check(same.egress().allowlist == listed, "its policy is the list", same.egress().allowlist)
+    run.check(connect(address, 443), "and in force")
+    run.check(not connect(address, 80), "and nothing else is reachable")
+
+    none = run.sandbox()
+    run.check(warm(none), "a create without a policy is served from the pool")
+    run.check(not none.egress().allowlist, "it has no policy", none.egress().allowlist)
+    probe = tcp_probe(none)
+    run.check(probe is not None and not probe(address, 443), "and reaches nothing, whatever its class lists")
+
+    other = run.sandbox(egress=[f"{address}:80"])
+    run.check(warm(other), "a create with another list is served from the pool")
+    probe = tcp_probe(other)
+    run.check(probe is not None and probe(address, 80), "it reaches what it asked for")
+    run.check(probe is not None and not probe(address, 443), "and not what its class lists")
+
+    same.hibernate()
+    run.check(connect(address, 443), "the list is back in force after a wake")
+    point = run.remember(same.checkpoint())
+    same.rollback(point)
+    run.check(connect(address, 443), "and after a rollback")
+    child = same.fork()
+    run.adopt(child)
+    run.check(child.egress().allowlist == listed, "a fork inherits it", child.egress().allowlist)
+    probe = tcp_probe(child)
+    run.check(probe is not None and probe(address, 443), "and has it in force")
+
+
 REDACTED = "[redacted by tarit]"
 
 
@@ -1789,6 +1838,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     "volumes": stage_volumes,
     "egress": stage_egress,
     "secrets": stage_secrets,
+    "pool-egress": stage_pool_egress,
     "exits": stage_exits,
     "rotation": stage_rotation,
     "tenants": stage_tenants,
@@ -1797,7 +1847,7 @@ STAGES: dict[str, Callable[[Run], None]] = {
     # Last: it checks what the stages before it have used.
     "surface": stage_surface,
 }
-NET_STAGES = ("egress", "secrets", "exits", "rotation", "tenants", "races")
+NET_STAGES = ("egress", "pool-egress", "secrets", "exits", "rotation", "tenants", "races")
 
 
 def cleanup(run: Run) -> None:

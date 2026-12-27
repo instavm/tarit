@@ -6,14 +6,14 @@ use std::sync::MutexGuard;
 
 const TOOLS: [&str; 5] = ["ip", "nft", "sysctl", "tc", "conntrack"];
 
-struct FakeHost {
+pub(crate) struct FakeHost {
     root: PathBuf,
     old_path: Option<std::ffi::OsString>,
     _environment: MutexGuard<'static, ()>,
 }
 
 impl FakeHost {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use std::os::unix::fs::PermissionsExt;
         let environment = RECOVERY_TEST_LOCK
             .lock()
@@ -57,7 +57,7 @@ impl FakeHost {
         }
     }
 
-    fn state_path(&self) -> PathBuf {
+    pub(crate) fn state_path(&self) -> PathBuf {
         self.root.join("state/net.json")
     }
 
@@ -84,7 +84,7 @@ impl FakeHost {
         self.restart_with(live, &saved_as_committed(&self.state_path()))
     }
 
-    fn restart_with(
+    pub(crate) fn restart_with(
         &self,
         live: &[Uuid],
         committed_egress: &HashMap<Uuid, CommittedEgress>,
@@ -105,11 +105,11 @@ impl FakeHost {
         std::fs::read_to_string(self.root.join("log")).unwrap_or_default()
     }
 
-    fn clear_log(&self) {
+    pub(crate) fn clear_log(&self) {
         let _ = std::fs::remove_file(self.root.join("log"));
     }
 
-    fn count(&self, command: &str) -> usize {
+    pub(crate) fn count(&self, command: &str) -> usize {
         self.log()
             .lines()
             .filter(|line| line.starts_with(command))
@@ -121,7 +121,7 @@ impl FakeHost {
     }
 
     /// Commands and transactions that contain `pattern` fail from now on.
-    fn fail(&self, pattern: &str) {
+    pub(crate) fn fail(&self, pattern: &str) {
         std::fs::write(self.root.join("fail"), format!("{pattern}\n")).unwrap();
     }
 
@@ -151,7 +151,7 @@ impl FakeHost {
         std::fs::write(self.root.join("unlisted"), tap).unwrap();
     }
 
-    fn heal(&self) {
+    pub(crate) fn heal(&self) {
         let _ = std::fs::remove_file(self.root.join("fail"));
     }
 
@@ -196,7 +196,7 @@ impl FakeHost {
     }
 
     /// `up`, `down`, or `None` if there is no such TAP.
-    fn tap(&self, tap: &str) -> Option<String> {
+    pub(crate) fn tap(&self, tap: &str) -> Option<String> {
         std::fs::read_to_string(self.root.join("taps").join(tap))
             .ok()
             .map(|state| state.trim().to_owned())
@@ -218,7 +218,7 @@ impl FakeHost {
         std::fs::read_to_string(self.root.join("rules")).unwrap()
     }
 
-    fn rules_of(&self, vm_id: Uuid) -> Vec<String> {
+    pub(crate) fn rules_of(&self, vm_id: Uuid) -> Vec<String> {
         std::fs::read_to_string(self.root.join("rules"))
             .unwrap()
             .lines()
@@ -782,6 +782,50 @@ fn an_egress_update_that_succeeds_brings_a_contained_vm_back() {
         .apply_egress(&alloc, &allowlist, &allowlist, true)
         .unwrap();
     assert_eq!(host.tap("insta0").as_deref(), Some("down"));
+}
+
+#[test]
+fn a_policy_is_in_force_only_with_its_rules_installed_and_its_tap_up() {
+    let host = FakeHost::new();
+    let provisioner = host.provisioner(SlotAllocator::empty());
+    let alloc = provisioner.provision(Uuid::new_v4()).unwrap();
+    let list = [
+        "198.51.100.10/32:443".to_owned(),
+        "203.0.113.0/24".to_owned(),
+    ];
+    let apply = |allow_existing| provisioner.apply_egress(&alloc, &list, &list, allow_existing);
+    assert!(provisioner.enforces(&alloc, &[]));
+    assert!(!provisioner.enforces(&alloc, &list));
+    apply(false).unwrap();
+    assert!(provisioner.enforces(&alloc, &list));
+    assert!(!provisioner.enforces(&alloc, &list[..1]));
+    assert!(!provisioner.enforces(&alloc, &[]));
+    apply(true).unwrap();
+    assert!(!provisioner.enforces(&alloc, &list));
+    apply(false).unwrap();
+
+    // A failed change leaves the list on record and the network cut off.
+    host.fail("nft");
+    provisioner
+        .apply_egress(&alloc, &[], &[], false)
+        .unwrap_err();
+    assert_eq!(
+        provisioner.applied_egress(&alloc).as_deref(),
+        Some(&list[..])
+    );
+    assert!(!provisioner.enforces(&alloc, &list));
+    assert!(!provisioner.enforces(&alloc, &[]));
+    host.heal();
+    apply(false).unwrap();
+    assert!(provisioner.enforces(&alloc, &list));
+
+    // The rules are right, but the TAP stays down.
+    provisioner.contain(&alloc, OrchError::Internal("exit".into()));
+    apply(false).unwrap();
+    assert!(!provisioner.enforces(&alloc, &list));
+
+    provisioner.teardown(&alloc).unwrap();
+    assert!(!provisioner.enforces(&alloc, &list));
 }
 
 #[test]

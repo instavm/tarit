@@ -28,7 +28,9 @@
 #                                exits stage then checks on the wire that direct
 #                                and credentialed calls leave from it.
 #   TARIT_TEST_WARM_POOL=1       serve creates from a warm pool, as a production
-#                                node does. The default boots every VM.
+#                                node does. The default boots every VM. With
+#                                networking on, the waiting VMs may reach
+#                                1.1.1.1:443, for the pool-egress stage.
 #   TARIT_TEST_OCI_IMAGE=REF     build this OCI image (alpine:3.20, say) before
 #                                serving; the surface stage then also checks
 #                                sandboxes and branches made from an image. Needs
@@ -179,6 +181,7 @@ SERVER_ENV+=(
 )
 [ -z "$UPLINK" ] || SERVER_ENV+=("TARIT_UPLINK=$UPLINK")
 if [ "$ENABLE_NET" = 1 ]; then
+  [ "$WARM_POOL" = 0 ] || SERVER_ENV+=("TARIT_WARM_POOL_EGRESS=1.1.1.1:443")
   # A throwaway vault key for the secrets stage, readable by root only.
   (umask 077 && head -c 32 /dev/urandom >"$DIR/secrets.key")
   SERVER_ENV+=("TARIT_SECRETS_KEY_FILE=$DIR/secrets.key")
