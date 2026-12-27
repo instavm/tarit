@@ -47,6 +47,62 @@ fn privileged_agent_probe_reply(line: &[u8], token: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// First line the guest agent writes on each of its channels. On the serial
+/// port it comes once the agent has the port open and is about to read from it.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+pub(crate) const AGENT_READY_LINE: &str = "VMM_AGENT_READY";
+
+/// Wait until `deadline` for the answer to the readiness question `token`,
+/// which the caller has just sent. `Ok(false)` means there was none.
+///
+/// Whatever reaches a booting guest before its agent has the serial port open
+/// is lost: the console takes it. The caller would then sit out the whole
+/// timeout although the guest is up. So `ask_again` is called when the agent's
+/// ready line shows that it reads the port now, at most once for each wait: a
+/// guest may print that line as often as it likes.
+///
+/// Both questions carry the same token. The agent answers in order, so an
+/// answer left over comes before that of anything sent later, where no other
+/// token matches it.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_os = "linux", feature = "boot")
+))]
+fn await_probe_reply(
+    token: &str,
+    deadline: std::time::Instant,
+    mut read_output: impl FnMut() -> Vec<u8>,
+    mut ask_again: impl FnMut(),
+) -> Result<bool> {
+    let mut asked_again = false;
+    let mut acc = Vec::new();
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        acc.extend_from_slice(&read_output());
+        while let Some(pos) = acc.iter().position(|&byte| byte == b'\n') {
+            let mut line: Vec<u8> = acc.drain(..=pos).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if privileged_agent_probe_reply(&line, token)? {
+                return Ok(true);
+            }
+            if !asked_again && line == AGENT_READY_LINE.as_bytes() {
+                asked_again = true;
+                ask_again();
+            }
+        }
+        if acc.len() > 4096 {
+            acc.drain(..acc.len() - 4096);
+        }
+    }
+    Ok(false)
+}
+
 /// State backing a VM whose vCPU is actively executing in a background thread.
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "boot"))]
 pub struct RunningVm {
@@ -3548,28 +3604,22 @@ impl VmmController {
                         "readiness probe: guest serial input stalled".into(),
                     ));
                 }
-                let mut acc = Vec::new();
-                while start.elapsed() < timeout {
-                    std::thread::sleep(Duration::from_millis(2));
-                    acc.extend_from_slice(&serial.drain_output());
-                    while let Some(pos) = acc.iter().position(|&byte| byte == b'\n') {
-                        let mut line: Vec<u8> = acc.drain(..=pos).collect();
-                        line.pop();
-                        if line.last() == Some(&b'\r') {
-                            line.pop();
-                        }
-                        if privileged_agent_probe_reply(&line, &token)? {
-                            return Ok((
-                                0,
-                                String::new(),
-                                String::new(),
-                                start.elapsed().as_millis() as u64,
-                            ));
-                        }
-                    }
-                    if acc.len() > 4096 {
-                        acc.drain(..acc.len() - 4096);
-                    }
+                let answered = await_probe_reply(
+                    &token,
+                    start + timeout,
+                    || serial.drain_output(),
+                    // Never waits: input that is still full holds an earlier question.
+                    || {
+                        serial.send_within(probe.as_bytes(), Instant::now());
+                    },
+                )?;
+                if answered {
+                    return Ok((
+                        0,
+                        String::new(),
+                        String::new(),
+                        start.elapsed().as_millis() as u64,
+                    ));
                 }
                 return Err(VmmError::Kvm(format!(
                     "readiness probe timed out after {timeout:?}"
@@ -11023,6 +11073,112 @@ mod tests {
         ] {
             assert!(!privileged_agent_probe_reply(reply, token).unwrap());
         }
+    }
+
+    /// A guest as the readiness wait sees it, about 2 ms per read of its output.
+    /// Its agent has the serial port open from read `opens_at` on; a question
+    /// asked before that is lost.
+    struct ProbedGuest {
+        reads: std::cell::Cell<usize>,
+        opens_at: usize,
+        asked_at: std::cell::RefCell<Vec<usize>>,
+        output: std::cell::RefCell<Vec<u8>>,
+    }
+
+    impl ProbedGuest {
+        fn new(opens_at: usize) -> Self {
+            Self {
+                reads: 0.into(),
+                opens_at,
+                asked_at: Vec::new().into(),
+                output: Vec::new().into(),
+            }
+        }
+
+        fn print(&self, text: &str) {
+            self.output.borrow_mut().extend_from_slice(text.as_bytes());
+        }
+
+        fn ask(&self, token: &str) {
+            self.asked_at.borrow_mut().push(self.reads.get());
+            if self.reads.get() >= self.opens_at {
+                self.print(&format!(
+                    "VMM_PROBE_OK:{token}:TRANSPORT=2\nVMM_PROBE_OK:{token}\n"
+                ));
+            }
+        }
+
+        fn read_output(&self) -> Vec<u8> {
+            self.reads.set(self.reads.get() + 1);
+            if self.reads.get() == self.opens_at {
+                self.print("VMM_AGENT_READY\n");
+            }
+            self.output.take()
+        }
+
+        /// Ask once and wait, as `exec` does for the empty command.
+        fn probe(&self, token: &str, timeout_ms: u64) -> Result<bool> {
+            self.ask(token);
+            await_probe_reply(
+                token,
+                std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms),
+                || self.read_output(),
+                || self.ask(token),
+            )
+        }
+    }
+
+    #[test]
+    fn a_readiness_question_lost_during_boot_is_asked_again() {
+        let guest = ProbedGuest::new(5);
+        assert!(guest.probe("0123456789abcdef", 10_000).unwrap());
+        assert_eq!(*guest.asked_at.borrow(), [0, 5]);
+
+        // The agent is up already, as after a resume.
+        let guest = ProbedGuest::new(0);
+        assert!(guest.probe("0123456789abcdef", 10_000).unwrap());
+        assert_eq!(*guest.asked_at.borrow(), [0]);
+    }
+
+    /// The agent's vsock and serial workers are separate processes. When the
+    /// first has dialed in, the second may still need 20 ms to open the port:
+    /// only the ready line on the port itself says that a question is read.
+    #[test]
+    fn a_readiness_question_is_not_repeated_before_the_serial_port_is_open() {
+        let guest = ProbedGuest::new(10);
+        assert!(guest.probe("0123456789abcdef", 10_000).unwrap());
+        assert_eq!(*guest.asked_at.borrow(), [0, 10]);
+    }
+
+    #[test]
+    fn a_guest_that_prints_the_ready_line_is_asked_at_most_once_more() {
+        let guest = ProbedGuest::new(usize::MAX);
+        guest.print(&"VMM_AGENT_READY\r\n".repeat(50));
+        assert!(!guest.probe("0123456789abcdef", 100).unwrap());
+        assert_eq!(guest.asked_at.borrow().len(), 2);
+
+        // Without the line there is one question, and no answer is made up.
+        let guest = ProbedGuest::new(usize::MAX);
+        guest.print("login: VMM_AGENT_READY?\n");
+        assert!(!guest.probe("0123456789abcdef", 100).unwrap());
+        assert_eq!(*guest.asked_at.borrow(), [0]);
+    }
+
+    #[test]
+    fn a_late_second_answer_does_not_answer_the_next_readiness_question() {
+        let (earlier, later) = ("0123456789abcdef", "0123456789abcdf0");
+        let guest = ProbedGuest::new(0);
+        guest.ask(earlier);
+        guest.ask(earlier);
+        // Both answers arrive only now, and the guest reads nothing any more.
+        let late = ProbedGuest::new(usize::MAX);
+        late.output.replace(guest.output.take());
+        assert!(!late.probe(later, 100).unwrap());
+        assert!(late.output.borrow().is_empty());
+
+        // The right answer behind them still counts.
+        guest.ask(earlier);
+        assert!(guest.probe(later, 10_000).unwrap());
     }
 
     #[test]

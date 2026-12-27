@@ -166,6 +166,11 @@ versions may contain breaking changes.
   network thread was woken for the dead TAP over and over; it now stops watching
   it and keeps serving the VM, which has no network until it is resumed from
   hibernation, as before. (#292)
+- A VM could be reported ready up to a second after its agent was up. `taritd`
+  asks one readiness question per second, and one that reached the guest before
+  its agent had the serial port open was lost. The VMM now asks again when the
+  agent says on that port that it is ready. This affects cold boots whose init
+  takes a while. The fix is in `vmm`; guests need no new agent. (#307)
 
 ### Changed
 
