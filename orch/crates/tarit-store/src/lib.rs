@@ -3714,43 +3714,48 @@ impl Store {
         rows.collect::<Result<_, _>>().map_err(StoreError::from)
     }
 
-    /// Replace a VM's labels. An empty map removes them.
+    /// Replace a VM's labels, and return the ones it has now, as read back. An
+    /// empty map removes them.
     pub fn set_vm_labels(
         &self,
         owner_key: &str,
         vm_id: Uuid,
         labels: &std::collections::BTreeMap<String, String>,
         now: Timestamp,
-    ) -> Result<(), StoreError> {
-        let owner: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT owner_key FROM vm_labels WHERE vm_id = ?1",
-                params![vm_id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if owner.is_some_and(|owner| owner != owner_key) {
-            return Err(StoreError::Conflict(
-                "VM labels belong to another tenant".into(),
-            ));
-        }
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        // Neither write touches another tenant's labels; the read tells.
         if labels.is_empty() {
             self.conn.execute(
                 "DELETE FROM vm_labels WHERE vm_id = ?1 AND owner_key = ?2",
                 params![vm_id.to_string(), owner_key],
             )?;
-            return Ok(());
+        } else {
+            let json = serde_json::to_string(labels)
+                .map_err(|error| StoreError::Conflict(format!("encode VM labels: {error}")))?;
+            self.conn.execute(
+                "INSERT INTO vm_labels (vm_id, owner_key, labels_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (vm_id) DO UPDATE SET labels_json = excluded.labels_json,
+                                                   updated_at = excluded.updated_at
+                 WHERE vm_labels.owner_key = excluded.owner_key",
+                params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
+            )?;
         }
-        let json = serde_json::to_string(labels)
-            .map_err(|error| StoreError::Conflict(format!("encode VM labels: {error}")))?;
-        self.conn.execute(
-            "INSERT INTO vm_labels (vm_id, owner_key, labels_json, updated_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (vm_id) DO UPDATE SET labels_json = excluded.labels_json,
-                                               updated_at = excluded.updated_at",
-            params![vm_id.to_string(), owner_key, json, now.to_rfc3339()],
-        )?;
-        Ok(())
+        let stored: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT owner_key, labels_json FROM vm_labels WHERE vm_id = ?1",
+                params![vm_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match stored {
+            Some((owner, _)) if owner != owner_key => Err(StoreError::Conflict(
+                "VM labels belong to another tenant".into(),
+            )),
+            Some((_, json)) => serde_json::from_str(&json)
+                .map_err(|error| StoreError::Conflict(format!("decode VM labels: {error}"))),
+            None => Ok(Default::default()),
+        }
     }
 
     /// A VM's recording setting: `None` when off, else whether PTY input
@@ -6866,9 +6871,8 @@ mod tests {
         let other = test_vm(Uuid::new_v4(), "tenant-b");
         store.insert_vm(&other).unwrap();
         let labels = std::collections::BTreeMap::from([("team".to_owned(), "a".to_owned())]);
-        store
-            .set_vm_labels("tenant-a", vm.id, &labels, Timestamp::now())
-            .unwrap();
+        let stored = store.set_vm_labels("tenant-a", vm.id, &labels, Timestamp::now());
+        assert_eq!(stored.unwrap(), labels);
         store
             .set_vm_labels("tenant-b", other.id, &labels, Timestamp::now())
             .unwrap();
@@ -6876,15 +6880,36 @@ mod tests {
         assert!(store.get_vm_labels("tenant-b", vm.id).unwrap().is_empty());
         assert_eq!(store.list_vm_labels(Some("tenant-a")).unwrap().len(), 1);
         assert_eq!(store.list_vm_labels(None).unwrap().len(), 2);
-        assert!(matches!(
-            store.set_vm_labels("tenant-b", vm.id, &labels, Timestamp::now()),
-            Err(StoreError::Conflict(_))
-        ));
+        let none = std::collections::BTreeMap::new();
+        for theirs in [[("team".into(), "b".into())].into(), none.clone()] {
+            assert!(matches!(
+                store.set_vm_labels("tenant-b", vm.id, &theirs, Timestamp::now()),
+                Err(StoreError::Conflict(_))
+            ));
+        }
+        assert_eq!(store.get_vm_labels("tenant-a", vm.id).unwrap(), labels);
         // A stopped VM keeps its labels, so its record still says what it was.
         vm.status = VmStatus::Stopped;
         vm.revision += 1;
         store.update_vm(&vm).unwrap();
         assert_eq!(store.get_vm_labels("tenant-a", vm.id).unwrap(), labels);
+        // What comes back is what the row holds, not what was passed in.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER changed AFTER UPDATE ON vm_labels
+                 WHEN NEW.labels_json <> '{\"kept\":\"1\"}' BEGIN
+                   UPDATE vm_labels SET labels_json = '{\"kept\":\"1\"}' WHERE vm_id = NEW.vm_id;
+                 END;",
+            )
+            .unwrap();
+        let stored = store.set_vm_labels("tenant-a", vm.id, &labels, Timestamp::now());
+        assert_eq!(stored.unwrap(), [("kept".into(), "1".into())].into());
+        let stored = store.set_vm_labels("tenant-a", vm.id, &none, Timestamp::now());
+        assert!(stored.unwrap().is_empty());
+        store
+            .set_vm_labels("tenant-a", vm.id, &labels, Timestamp::now())
+            .unwrap();
         store.delete_vm(vm.id).unwrap();
         assert!(store.get_vm_labels("tenant-a", vm.id).unwrap().is_empty());
     }

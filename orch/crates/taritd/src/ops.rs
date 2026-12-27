@@ -27,6 +27,7 @@ use crate::api::{LifecycleFault, LifecyclePause, LifecyclePauseControl};
 use crate::cluster;
 use crate::handover::Handover;
 use crate::image;
+use crate::labels::{LabelledVm, Labels};
 use crate::net::CommittedEgress;
 use crate::supervisor::{
     OwnedTaskControl, PublicationFailure, ShutdownSummary, SpawnPurpose, VmDataVolumeConfig,
@@ -1856,24 +1857,29 @@ where
         .await
 }
 
+pub(crate) const NODE_CORDONED: &str = "this node is cordoned; new VMs are placed on other nodes";
+
+#[cfg(test)]
+pub(crate) async fn create_local(
+    state: &AppState,
+    req: &CreateVmRequest,
+) -> Result<VmRecord, OrchError> {
+    let (vm, _) = create_local_with_handover(state, req).await?;
+    Ok(vm.record)
+}
+
 /// Create a VM on THIS node exactly once: a warm-pool hand-out if available,
 /// else reserve a concurrency slot and cold-boot. Returns `Conflict` when the
 /// local host is at capacity — the caller (public create) orchestrates cluster
 /// spill; the internal create just reports back so the placer tries another
 /// peer. Writes the local store and the fleet ownership map on success.
-pub(crate) const NODE_CORDONED: &str = "this node is cordoned; new VMs are placed on other nodes";
-
-pub async fn create_local(state: &AppState, req: &CreateVmRequest) -> Result<VmRecord, OrchError> {
-    let (record, _) = create_local_with_handover(state, req).await?;
-    Ok(record)
-}
-
-/// [`create_local`], with what the hook of the VM left for its create, if the
-/// VM comes from a warm class with `handover`.
+///
+/// Returns the VM with its labels, and what its hook left for its create, if
+/// the VM comes from a warm class with `handover`.
 pub(crate) async fn create_local_with_handover(
     state: &AppState,
     req: &CreateVmRequest,
-) -> Result<(VmRecord, Option<Handover>), OrchError> {
+) -> Result<(LabelledVm, Option<Handover>), OrchError> {
     // Reported as capacity, so a local create spills to peers and a peer that
     // raced the cordon tries its next candidate.
     if state.supervisor.is_cordoned() {
@@ -1972,7 +1978,10 @@ pub(crate) async fn create_local_with_handover(
         };
         create_published_failpoint(record.id).await;
         let result = match apply_create_settings(&worker_state, &record, settings, &task).await {
-            Ok(()) => Ok((record.clone(), handover)),
+            Ok(labels) => {
+                let record = record.clone();
+                Ok((LabelledVm { record, labels }, handover))
+            }
             Err(error) => {
                 tracing::warn!(vm = %record.id, %error,
                     "removing a new VM whose requested settings could not be applied");
@@ -2112,12 +2121,14 @@ struct CreateSettings {
 /// arrived here or was placed here by a peer. A failure, or a delete or
 /// shutdown that cancels the worker, returns the error and the caller
 /// removes the VM: all or nothing, like a create-time egress policy.
+/// Returns the labels stored for the VM.
 async fn apply_create_settings(
     state: &AppState,
     record: &VmRecord,
     settings: CreateSettings,
     task: &OwnedTaskControl,
-) -> Result<(), OrchError> {
+) -> Result<Labels, OrchError> {
+    let mut labels = Labels::new();
     let still_wanted = || {
         if task.is_cancelled() {
             Err(lifecycle_cancelled_error(state, record.id))
@@ -2136,7 +2147,8 @@ async fn apply_create_settings(
                 "an admin-owned VM has no tenant secrets".into(),
             ));
         }
-        return crate::volume_mounts::mount_all(state, record, &settings.volumes).await;
+        crate::volume_mounts::mount_all(state, record, &settings.volumes).await?;
+        return Ok(labels);
     };
     if let Some(secs) = settings.idle_timeout_secs {
         set_idle_timeout_local(state, record.id, owner, Some(secs))?;
@@ -2153,14 +2165,15 @@ async fn apply_create_settings(
         crate::vm_env::set(state, record, &settings.env).await?;
     }
     if !settings.labels.is_empty() {
-        crate::labels::set(state, record.id, owner, &settings.labels).await?;
+        labels = crate::labels::set(state, record.id, owner, &settings.labels).await?;
     }
     if settings.recorded {
         crate::recordings::set_policy(state, record.id, owner, Some(false))?;
     }
     still_wanted()?;
     crate::volume_mounts::mount_all(state, record, &settings.volumes).await?;
-    still_wanted()
+    still_wanted()?;
+    Ok(labels)
 }
 
 /// The VM's idle timeout in seconds, if it has one.
@@ -11689,7 +11702,7 @@ mod tests {
         });
         let mut seen = std::collections::HashSet::new();
         for created in [created.0, created.1, created.2] {
-            let (record, handover) = created.unwrap();
+            let (LabelledVm { record, .. }, handover) = created.unwrap();
             let guests = vmms.guests.lock().unwrap();
             let own = guests
                 .iter()
@@ -14700,6 +14713,262 @@ mod tests {
             assert_eq!(policy_of(&state, id).1, strings(&["203.0.113.0/24"]));
             let (status, _, answer) = post_create(&state, body).await;
             assert_eq!((status, &answer["code"]), (429, &"no_warm_vm".into()));
+        });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    /// Every way to create a VM on this node, for its own callers and for a
+    /// peer's: the answer has the labels stored for that VM, and reading them
+    /// back costs no statement. Without labels the answer is as it was.
+    #[test]
+    fn a_create_answers_with_the_labels_stored_for_its_vm() {
+        use crate::supervisor::fake_vmm;
+        let runtime = test_runtime();
+        let mut vmms = None;
+        let state = warm_only_node(&runtime, |config| {
+            vmms = Some(fake_vmm::FakeVmms::start(config, fake_vmm::guest(true)));
+        });
+        // The one the node starts with; the loop below sets its own.
+        assert!(take_lifecycle_fault(
+            &state,
+            LifecycleFault::OnDemandRestored
+        ));
+        let class = VmSpawnConfig::from_warm_class(&state.config, &class_with_egress(&[]));
+        let statements = Arc::new(Mutex::new(Vec::new()));
+        let trace = Some(Arc::clone(&statements));
+        state.store.lock().unwrap().trace_statements(trace).unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let here = crate::cluster::PeerTarget {
+                host_id: state.config.host_id.clone(),
+                boot_session_id: state.config.host_session_id,
+                rpc_addr: format!("http://{}", listener.local_addr().unwrap()),
+                serves_sandbox_routes: true,
+            };
+            let app = crate::internal::internal_router(state.clone());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let identity = state.config.api_keys.resolve("test-key").unwrap();
+            for (n, (body, way)) in [
+                (serde_json::json!({}), "waiting"),
+                (serde_json::json!({"warm_only": true}), "waiting"),
+                (serde_json::json!({}), "restored"),
+                (serde_json::json!({"memory_mib": 128}), "cold"),
+                (serde_json::json!({"id": "named"}), "cold"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (from_peer, labelled) in
+                    [(false, true), (false, false), (true, true), (true, false)]
+                {
+                    let what =
+                        format!("{way} {body}, from a peer: {from_peer}, labels: {labelled}");
+                    let mut body = body.clone();
+                    if body.get("id").is_some() {
+                        body["id"] = Uuid::new_v4().to_string().into();
+                    }
+                    match way {
+                        "waiting" => state
+                            .supervisor
+                            .seed_warm_for_test(Uuid::new_v4(), class.clone())
+                            .unwrap(),
+                        "restored" => {
+                            inject_lifecycle_fault(&state, LifecycleFault::OnDemandRestored)
+                        }
+                        _ => {}
+                    }
+                    let chosen = body.get("id").cloned();
+                    let labels = match labelled {
+                        true => serde_json::json!({"request": format!("r-{n}-{from_peer}")}),
+                        false => serde_json::json!({}),
+                    };
+                    body["labels"] = labels.clone();
+                    statements.lock().unwrap().clear();
+                    let answer = if from_peer {
+                        let (state, here) = (state.clone(), here.clone());
+                        let (identity, request) = (identity.clone(), serde_json::from_value(body));
+                        let answer = tokio::task::spawn_blocking(move || {
+                            state
+                                .peer
+                                .create_remote(&here, &request.unwrap(), &identity)
+                        });
+                        let vm = answer.await.unwrap().unwrap();
+                        serde_json::to_value(vm).unwrap()
+                    } else {
+                        let (status, _, answer) = post_create(&state, body).await;
+                        assert_eq!(status, 201, "{what}: {answer}");
+                        answer
+                    };
+                    let ran = std::mem::take(&mut *statements.lock().unwrap());
+                    let ran = ran.iter().filter(|sql| sql.contains("vm_labels")).count();
+                    assert_eq!(
+                        ran,
+                        if labelled { 2 } else { 0 },
+                        "{what}: one write, one read"
+                    );
+                    let path = if way == "cold" { "cold" } else { "warm" };
+                    assert_eq!(answer["startup_path"], path, "{what}");
+                    assert_eq!(answer.get("labels"), labelled.then_some(&labels), "{what}");
+                    assert!(chosen.is_none_or(|id| id == answer["id"]), "{what}");
+                    let vm = answer["id"].as_str().unwrap().parse().unwrap();
+                    let path = format!("/v1/vms/{vm}");
+                    let read = crate::api::tests::request_json(
+                        crate::api::router(state.clone()),
+                        "GET",
+                        &path,
+                        "test-key",
+                        serde_json::json!({}),
+                    );
+                    let read = axum::body::to_bytes(read.await.into_body(), 1 << 20).await;
+                    let read: serde_json::Value = serde_json::from_slice(&read.unwrap()).unwrap();
+                    assert_eq!(read.get("labels"), answer.get("labels"), "{what}");
+                    if !from_peer {
+                        // The rest is as it was. A create may answer before
+                        // the last revision of its record.
+                        let mut read = read;
+                        read["revision"] = answer["revision"].clone();
+                        assert_eq!(answer, read, "{what}");
+                    }
+                    stop_local(&state, vm).await.unwrap();
+                }
+            }
+        });
+        state.supervisor.stop_all().unwrap();
+    }
+
+    /// In a fleet the answer has the labels of the fleet's row, which every
+    /// node reads, or those the peer that runs the VM answered with: never the
+    /// request's own. A peer of an earlier release sends none, so there are
+    /// none.
+    #[test]
+    fn a_create_in_a_fleet_answers_with_stored_labels_from_every_exit() {
+        use tarit_types::{VolumeCapabilities, VolumeRecord, VolumeStatus, VolumeStorageClass};
+        let url = std::env::var("TARIT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        assert!(
+            url.is_some() || std::env::var("TARIT_REQUIRE_TEST_DATABASE").as_deref() != Ok("1"),
+            "TARIT_TEST_DATABASE_URL is required for PostgreSQL regressions"
+        );
+        let Some(url) = url else { return };
+        let _guard = crate::api::tests::API_POSTGRES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let runtime = test_runtime();
+        let run = Uuid::new_v4().simple().to_string();
+        let mut state = warm_only_node(&runtime, |config| {
+            config.host_id = format!("labels-front-{run}");
+        });
+        let class = VmSpawnConfig::from_warm_class(&state.config, &class_with_egress(&[]));
+        // The peer answers with this VM; the labels are what it has stored.
+        let theirs = Arc::new(Mutex::new(serde_json::Value::Null));
+        let answers = Arc::clone(&theirs);
+        let peer = axum::Router::new().fallback(move || {
+            let answer = answers.lock().unwrap().clone();
+            async move { (axum::http::StatusCode::CREATED, axum::Json(answer)) }
+        });
+        runtime.block_on(async {
+            let fleet = Arc::new(tarit_fleet::PostgresFleet::connect(&url).await.unwrap());
+            state.fleet = Some(Arc::clone(&fleet));
+            let (sql, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            // Makes the stored labels of this test differ from the sent ones.
+            sql.batch_execute(&format!(
+                "CREATE FUNCTION labels_{run}() RETURNS trigger LANGUAGE plpgsql AS
+                   $$ BEGIN NEW.labels_json := '{{\"stored\":\"here\"}}'; RETURN NEW; END $$;
+                 CREATE TRIGGER labels_{run} BEFORE INSERT ON fleet_vm_labels FOR EACH ROW
+                   WHEN (NEW.labels_json LIKE '%{run}%') EXECUTE FUNCTION labels_{run}();"
+            ))
+            .await
+            .unwrap();
+            let id = Uuid::new_v4();
+            state
+                .supervisor
+                .seed_warm_for_test(id, class.clone())
+                .unwrap();
+            let body = serde_json::json!({"labels": {"request": run}});
+            let (status, _, answer) = post_create(&state, body.clone()).await;
+            sql.batch_execute(&format!("DROP FUNCTION labels_{run} CASCADE"))
+                .await
+                .unwrap();
+            assert_eq!((status, &answer["id"]), (201, &id.to_string().into()));
+            assert_eq!(answer["labels"], serde_json::json!({"stored": "here"}));
+            let vm = get_local(&state, id).unwrap();
+            let read = crate::labels::of_vm(&state, &vm).await.unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), answer["labels"]);
+
+            // Now the peer: for its room, and for a disk that only it has.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut host = tarit_fleet::host_record_from_capacity(
+                &format!("labels-peer-{run}"),
+                Uuid::new_v4(),
+                None,
+                Some(format!("http://{}", listener.local_addr().unwrap())),
+                0,
+                4,
+                4096,
+            );
+            tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+            fleet.upsert_host(&host).await.unwrap();
+            let now = Timestamp::now();
+            let disk = VolumeRecord {
+                id: Uuid::new_v4(),
+                owner_key: "test".into(),
+                name: format!("labels-{run}"),
+                provider: "local_block".into(),
+                storage_class: VolumeStorageClass::Block,
+                size_bytes: tarit_volume::MIN_BLOCK_VOLUME_BYTES,
+                status: VolumeStatus::Available,
+                capabilities: VolumeCapabilities {
+                    read_only_many: false,
+                    read_write_once: true,
+                    read_write_many: false,
+                    snapshots: true,
+                    clones: true,
+                },
+                host_id: Some(host.host_id.clone()),
+                region: Some("local".into()),
+                zone: Some("local".into()),
+                generation: 1,
+                revision: 1,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+                init_fingerprint: None,
+                backing_key: None,
+            };
+            fleet.insert_volume(&disk).await.unwrap();
+            state.supervisor.set_cordoned(true);
+            let mut with_disk = body.clone();
+            with_disk["volumes"] =
+                serde_json::json!([{"volume_id": disk.id, "mode": "read_write"}]);
+            for body in [body, with_disk] {
+                // What an earlier release answers, and what this one does.
+                let mut older = serde_json::to_value(&vm).unwrap();
+                older["owner_key"] = "test".into();
+                older["api_key_id"] = vm.api_key_id.clone().into();
+                let mut newer = older.clone();
+                newer["labels"] = serde_json::json!({"stored": "there"});
+                for answers in [older, newer] {
+                    *theirs.lock().unwrap() = answers.clone();
+                    let (status, _, answer) = post_create(&state, body.clone()).await;
+                    assert_eq!(status, 201, "{body}: {answer}");
+                    assert_eq!(answer.get("labels"), answers.get("labels"), "{body}");
+                }
+            }
+            fleet
+                .begin_volume_delete("test", disk.id, disk.status, 1, None, now)
+                .await
+                .unwrap();
+            fleet
+                .delete_volume_metadata("test", disk.id, 2, None)
+                .await
+                .unwrap();
+            host.healthy = false;
+            fleet.upsert_host(&host).await.unwrap();
+            fleet.delete_vm(&vm).await.unwrap();
         });
         state.supervisor.stop_all().unwrap();
     }

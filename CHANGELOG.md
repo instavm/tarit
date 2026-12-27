@@ -75,11 +75,21 @@ versions may contain breaking changes.
   default. 0.2.0 to 0.2.2 refuse the field with `422`; 0.1 releases ignore it.
   The SDKs take it as `warm_only` and `warmOnly`, and send it only when it is
   set.
+- A create's answer (`POST /v1/vms`) now includes the VM's `labels`, as
+  `GET /v1/vms/{id}` does, so a caller that lets taritd choose the VM can match
+  the answer to its request. They are read back from where they are stored, not
+  repeated from the request. Without labels the answer is unchanged.
 - `TaritApiError.code` in the Python SDK: the server's machine-readable reason,
   such as `busy` or `no_warm_vm`, or `None`.
 
 ### Fixed
 
+- TypeScript SDK: `execute`, `waitExecution`, `fork`, `openPty` and
+  `deletePtySession` of `TaritClient` could hang past `deadlineMs` when the
+  server stalled in the middle of an answer. Node.js could collect the request
+  object while the body was read, and with it the abort at the deadline. Seen on
+  Node.js 20 and 22 in long-running processes. A server that does not answer at
+  all was not affected.
 - A VM hibernated in the last seconds before its host lost power or was reset
   could not be woken after the reboot. The API had answered `200`, and the memory
   and disk of the VM were on disk, but the database had not yet synced the

@@ -19,6 +19,17 @@ const MAX_VALUE_LEN: usize = 255;
 
 pub(crate) type Labels = BTreeMap<String, String>;
 
+/// A new VM's record with the labels stored for it, which the record itself
+/// does not hold. A peer answers a create with it: a node that does not know
+/// `labels` ignores them, and one that does not send them has none here.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LabelledVm {
+    #[serde(flatten)]
+    pub(crate) record: VmRecord,
+    #[serde(default, skip_serializing_if = "Labels::is_empty")]
+    pub(crate) labels: Labels,
+}
+
 fn valid_key(key: &str) -> bool {
     key.len() <= MAX_KEY_LEN
         && key
@@ -213,16 +224,19 @@ pub(crate) async fn seed_fleet(
     Ok(())
 }
 
-/// Store a VM's labels on this node and, in a fleet, for every node.
+/// Store a VM's labels on this node and, in a fleet, for every node. Returns
+/// what is stored now, as [`of_vm`] would read it: the writes give it back, so
+/// that costs no query.
 pub(crate) async fn set(
     state: &AppState,
     id: Uuid,
     owner: &str,
     labels: &Labels,
-) -> Result<(), OrchError> {
+) -> Result<Labels, OrchError> {
     validate(labels)?;
+    let mut in_fleet = None;
     if let Some(fleet) = &state.fleet {
-        crate::cluster::fleet_lookup(
+        let stored = crate::cluster::fleet_lookup(
             "fleet set_vm_labels",
             fleet.set_vm_labels(owner, id, labels),
         )
@@ -231,13 +245,15 @@ pub(crate) async fn set(
             tarit_fleet::FleetError::Conflict(message) => OrchError::Conflict(message),
             other => crate::cluster::fleet_error("fleet labels", other),
         })?;
+        in_fleet = Some(stored);
     }
-    state
+    let here = state
         .store
         .lock()
         .map_err(|_| OrchError::Internal("store lock poisoned".into()))?
         .set_vm_labels(owner, id, labels, Timestamp::now())
-        .map_err(store_error)
+        .map_err(store_error)?;
+    Ok(in_fleet.unwrap_or(here))
 }
 
 /// A fork has its source's labels, within the same tenant, wherever the
@@ -256,7 +272,8 @@ pub(crate) async fn inherit(
     if labels.is_empty() {
         return Ok(());
     }
-    set(state, child_id, child_owner, &labels).await
+    set(state, child_id, child_owner, &labels).await?;
+    Ok(())
 }
 
 async fn local_vm(

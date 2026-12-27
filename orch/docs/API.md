@@ -84,11 +84,13 @@ See [Service keys](CONFIGURATION.md#service-keys).
   "memory_mib": 256,
   "vcpus": 1,
   "created_at": "2026-07-02T00:00:00Z",
-  "updated_at": "2026-07-02T00:00:01Z"
+  "updated_at": "2026-07-02T00:00:01Z",
+  "labels": { "user": "u-123" }
 }
 ```
 
-This public representation deliberately omits the physical host id, tenant
+`labels` is in the answers to a create, a list and a read of one VM, if the VM
+has any. This public representation deliberately omits the physical host id, tenant
 ownership metadata, kernel/rootfs/socket paths, kernel command line, and VMM
 process id. Those fields exist only in node persistence and authenticated peer
 RPC. Successfully deleted records are not returned by list or get.
@@ -325,7 +327,11 @@ A fork inherits its source's egress policy. Networked guests get the resolvers
 in `TARIT_GUEST_DNS`; allow them in the egress policy (for example
 `<resolver>/32:53/udp`) for name resolution to work.
 
-Response `201`: `VmRecord`.
+Response `201`: `VmRecord`, with the VM's labels as they are stored. A caller
+that lets taritd choose the VM can match the answer to its request by a label of
+its own. While a fleet is upgraded, the answer has them only if both the node
+that receives the create and the one that runs the VM have this release;
+`GET /v1/vms/{id}` has them on either.
 
 Status codes:
 
@@ -1767,14 +1773,16 @@ api "$TARIT_URL/v1/vms?label=user=u-123&label=session"      # all selectors must
 ```
 
 - `GET` returns them, `PUT` replaces them, `{}` removes them; set them at
-  create with `labels`. `GET /v1/vms` and `GET /v1/vms/{id}` include them.
+  create with `labels`. The answer to a create, `GET /v1/vms` and
+  `GET /v1/vms/{id}` include them.
 - A fork gets its source's labels. A deleted VM keeps them in its record until
   the record is pruned.
 - At most 16. Keys are 1-63 lower-case letters, digits, `.`, `_`, `/` or `-`,
   starting with a letter or digit; values at most 255 bytes without control
   characters.
-- They are kept by the node that runs the VM. In a fleet, listings do not
-  include them and a `label` filter is refused with `400`.
+- They are kept by the node that runs the VM and, in a fleet, in its database,
+  so every node lists and filters by the same labels. `GET` and `PUT` here still
+  need the node that runs the VM.
 
 ### Recordings: `/v1/vms/{id}/recordings`
 

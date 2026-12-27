@@ -194,6 +194,36 @@ test("successful execution clears its deadline timer", async () => {
   assert.equal(signal?.aborted, false);
 });
 
+// Once the headers are in, nothing keeps the Request, and a collected Request does not pass the
+// abort on. So fetch must get the caller's signal itself, and it alone must end the body.
+for (const [name, call] of [
+  ["fork", (client) => client.fork(vmId, { deadlineMs: 20 })],
+  ["execute", (client) => client.execute(vmId, "true", { deadlineMs: 20 })],
+  ["waitExecution", (client) => client.waitExecution(executionId, { deadlineMs: 20 })],
+  ["openPty", (client) => client.openPty(vmId, { deadlineMs: 20 })],
+  ["deletePtySession", (client) => client.deletePtySession(vmId, "pty-1", { deadlineMs: 20 })],
+] as [string, (client: TaritClient) => Promise<unknown>][]) {
+  test(`${name} ends at its deadline when the answer stalls in its body`, async () => {
+    const statuses = { fork: 201, execute: 202, waitExecution: 200, openPty: 201, deletePtySession: 500 };
+    let requests = 0;
+    const fetch: typeof globalThis.fetch = async (_request, init) => {
+      requests += 1;
+      const signal = init?.signal;
+      assert.ok(signal, "fetch got no signal of its own");
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"id":"'));
+          signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        },
+      });
+      return new Response(body, { status: statuses[name as keyof typeof statuses] });
+    };
+    const client = new TaritClient({ baseUrl: "https://tarit.test", apiKey: "key", fetch });
+    await assert.rejects(() => call(client), TaritDeadlineExceeded);
+    assert.equal(requests, 1);
+  });
+}
+
 test("execution deadlines do not replace unrelated transport errors", async () => {
   const failure = new TypeError("connection failed");
   let requests = 0;
@@ -257,11 +287,13 @@ test("submission body timeout cannot claim an execution ID from unread bytes", a
   let aborted = false;
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init);
+    // Not the request's own signal: once the request is collected, that one never aborts.
+    const signal = init?.signal ?? request.signal;
     const body = new ReadableStream({
       start(controller) {
-        request.signal.addEventListener("abort", () => {
+        signal.addEventListener("abort", () => {
           aborted = true;
-          controller.error(request.signal.reason);
+          controller.error(signal.reason);
         }, { once: true });
       },
     });

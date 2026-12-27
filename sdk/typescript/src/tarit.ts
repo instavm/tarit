@@ -433,17 +433,30 @@ export class TaritClient {
   readonly raw: Client<paths>;
   private readonly baseUrl: string;
   private readonly webSocketFactory: PtyWebSocketFactory;
+  private readonly fetch: typeof globalThis.fetch;
 
   constructor(options: TaritClientOptions) {
     if (!options.apiKey) throw new TypeError("apiKey must not be empty");
     if (/[\r\n]/.test(options.apiKey)) throw new TypeError("apiKey must not contain CR or LF");
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
     this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
+    this.fetch = options.fetch ?? globalThis.fetch;
     this.raw = createClient<paths>({
       baseUrl: this.baseUrl,
       headers: { "X-API-Key": options.apiKey },
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     });
+  }
+
+  /**
+   * Request options that end the request when `signal` aborts. The signal also goes to `fetch`
+   * itself. Without that it reaches `fetch` only through the `Request` made for the call, and once
+   * the answer's headers are in, nothing keeps that object: Node 20 can collect it and the abort is
+   * lost, so an answer that stalls in its body would hang past the deadline.
+   */
+  private until(signal: AbortSignal) {
+    const send = this.fetch;
+    return { signal, fetch: (request: Request) => send(request, { signal }) };
   }
 
   async openPty(vmId: string, options: PtyOptions = {}): Promise<PtyConnection> {
@@ -462,7 +475,7 @@ export class TaritClient {
       const result = await this.raw.POST("/v1/vms/{id}/pty/sessions", {
         params: { path: { id: vmId } },
         body: { cols, rows, ...(options.shell === undefined ? {} : { shell: options.shell }) },
-        signal: controller.signal,
+        ...this.until(controller.signal),
       });
       if (result.response.status !== 201 || result.data === undefined) {
         throw new TaritApiError(
@@ -511,7 +524,7 @@ export class TaritClient {
     return withExecutionDeadline(options.deadlineMs ?? 5_000, message, async (signal) => {
       const result = await this.raw.DELETE("/v1/vms/{id}/pty/sessions/{pty_id}", {
         params: { path: { id: vmId, pty_id: ptyId } },
-        signal,
+        ...this.until(signal),
       });
       if (result.response.status === 204 || result.response.status === 404) return;
       throw new TaritApiError("delete PTY session", result.response.status, errorMessage(result.error), result.error);
@@ -538,7 +551,7 @@ export class TaritClient {
         const result = await this.raw.POST("/v1/vms/{id}/fork", {
           params: { path: { id: vmId } },
           body: { id: childId },
-          signal: controller.signal,
+          ...this.until(controller.signal),
         });
         // A complete response is authoritative even when it lands after the deadline: a
         // late 201/200 means the child exists and a late 4xx is a definite rejection. Only
@@ -579,7 +592,7 @@ export class TaritClient {
       async (signal, deadline) => {
         const result = await this.raw.POST("/v1/execute_async", {
           body: { vm_id: vmId, command, timeout_ms: timeoutMs },
-          signal,
+          ...this.until(signal),
         });
         if (result.response.status !== 202 || result.data === undefined) {
           throw new TaritApiError(
@@ -620,7 +633,7 @@ export class TaritClient {
       }
       const result = await this.raw.GET("/v1/executions/{id}", {
         params: { path: { id: executionId } },
-        signal,
+        ...this.until(signal),
       });
       if (RETRYABLE_STATUS.has(result.response.status)) {
         const delay = Math.max(pollInterval, retryDelay(retryAttempt++));
