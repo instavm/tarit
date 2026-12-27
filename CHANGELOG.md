@@ -10,6 +10,15 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Many simultaneous creates that found their warm pool empty could use up all of
+  taritd's blocking threads and wait for each other forever. It took about 512
+  such creates at once, on a node with room for as many VMs.
+- A VM that failed to start or restore for the warm pool left a small file in
+  `runtime-deaths` below the socket directory. A class whose restores kept
+  failing added thousands a day. Existing files are not removed.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2
