@@ -80,6 +80,12 @@ versions may contain breaking changes.
 
 ### Fixed
 
+- TypeScript SDK: `execute`, `waitExecution`, `fork`, `openPty` and
+  `deletePtySession` of `TaritClient` could hang past `deadlineMs` when the
+  server stalled in the middle of an answer. Node.js could collect the request
+  object while the body was read, and with it the abort at the deadline. Seen on
+  Node.js 20 and 22 in long-running processes. A server that does not answer at
+  all was not affected.
 - A VM hibernated in the last seconds before its host lost power or was reset
   could not be woken after the reboot. The API had answered `200`, and the memory
   and disk of the VM were on disk, but the database had not yet synced the

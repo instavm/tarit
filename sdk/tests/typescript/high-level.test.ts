@@ -220,8 +220,10 @@ test("fork aborts an in-flight request at its deadline", async () => {
   const fetch: typeof globalThis.fetch = async (request, init) => {
     const incoming = request instanceof Request ? request : new Request(request, init);
     return new Promise((_resolve, reject) => {
-      incoming.signal.throwIfAborted();
-      incoming.signal.addEventListener("abort", () => reject(incoming.signal.reason), { once: true });
+      // Not the request's own signal: once the request is collected, that one never aborts.
+      const signal = init?.signal ?? incoming.signal;
+      signal.throwIfAborted();
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
   };
   const client = new TaritClient({ baseUrl: "https://tarit.test", apiKey: "tenant-key", fetch });
@@ -279,8 +281,10 @@ test("fork deadline exposes the SDK-generated child ID sent to the server", asyn
     const incoming = request instanceof Request ? request : new Request(request, init);
     sentId = (await incoming.json() as { id: string }).id;
     return new Promise((_resolve, reject) => {
-      incoming.signal.throwIfAborted();
-      incoming.signal.addEventListener("abort", () => reject(incoming.signal.reason), { once: true });
+      // Not the request's own signal: once the request is collected, that one never aborts.
+      const signal = init?.signal ?? incoming.signal;
+      signal.throwIfAborted();
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
   };
   const client = new TaritClient({ baseUrl: "https://tarit.test", apiKey: "tenant-key", fetch });
