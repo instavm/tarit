@@ -5,7 +5,7 @@
 # are on. Run as root, with the binaries and guest assets of e2e_jail_pool.sh.
 #
 #   LIVE_SNAPSHOT_SOURCES   VMs that write at the same time (default 2)
-#   LIVE_SNAPSHOT_ROUNDS    snapshots and restores of each (default 25)
+#   LIVE_SNAPSHOT_ROUNDS    snapshots and restores of each (default 10)
 #   TARIT_TEST_SOCKET_ROOT  where the run directory is made; must be on a file
 #                           system with reflinks, which forks need
 #   TARIT_TEST_KEEP_DIR=1   keep the run directory, taritd log included
