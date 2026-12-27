@@ -106,19 +106,23 @@ BASE_MD5=$(md5sum "$ROOTFS" | awk '{print $1}')
 echo "  base md5=$BASE_MD5"
 
 # A class with require_post_fork_hook pools a clone only after the guest's hook
-# succeeded. The prewarm command puts the hook into the golden, so each clone
-# starts with it. The golden itself is not restored and never runs it.
+# succeeded. The prewarm command puts the hook into the golden, or makes sure
+# that there is none, so each clone starts that way. If it cannot, there is no
+# golden and the case fails. The golden is not restored and never runs the hook.
+HOOK=/usr/libexec/tarit/post-fork
 metric() {
   "$TARIT" metrics 2>/dev/null | awk -v prefix="$1{class=\"$LABEL_PREFIX" \
     'index($1, prefix) == 1 { print $2; exit }'
 }
 start_with_hook() { # $1: line of the hook script; empty for no hook
   kill "$SP" 2>/dev/null; wait "$SP" 2>/dev/null
-  local prewarm=true
-  [ -z "$1" ] || prewarm="d=/usr/libexec/tarit; mkdir -p \$d && printf '#!/bin/sh\\n%s\\n' '$1' > \$d/post-fork && chmod 0755 \$d/post-fork"
+  LOG_START=$(($(wc -l < "$LOG") + 1))
+  local prewarm="rm -f $HOOK && test ! -e $HOOK && test ! -L $HOOK"
+  [ -z "$1" ] || prewarm="mkdir -p ${HOOK%/*} && printf '#!/bin/sh\\n%s\\n' '$1' > $HOOK && chmod 0755 $HOOK && test -x $HOOK"
   cat > "$CONFIG" <<TOML
 [warm_pool]
 enabled = true
+learn_classes = 0
 
 [[warm_pool.class]]
 vcpus = 1
@@ -133,51 +137,86 @@ TOML
   "$TARIT" serve >>"$LOG" 2>&1 &
   SP=$!
 }
-create_field() { # $1: JSON field; reads the create response
-  python3 -c 'import sys,json;print(json.load(sys.stdin).get(sys.argv[1],""))' "$1"
+logged() { # every argument on one line that this taritd logged
+  local lines word
+  lines=$(tail -n "+$LOG_START" "$LOG")
+  for word in "$@"; do lines=$(grep -aF -- "$word" <<<"$lines"); done
+  [ -n "$lines" ]
 }
+wait_for() { # $1: metric, $2: least value, $3: seconds
+  local value
+  for _ in $(seq 1 "$3"); do
+    value=$(metric "$1")
+    [ "${value:-0}" -ge "$2" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+create() { # sets VM and STARTED
+  local answer
+  answer=$("$TARIT" --json vm create --vcpus 1 --memory-mib 512)
+  VM=$(python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])' <<<"$answer")
+  STARTED=$(python3 -c 'import sys,json;print(json.load(sys.stdin)["startup_path"])' <<<"$answer")
+}
+fail() { echo "FAIL: $*"; PASS=0; }
+
 for hook in "" "exit 1" "sleep 600"; do
   echo ""
   echo "=== class requires the hook; hook: '${hook:-missing}' ==="
   start_with_hook "$hook"
-  failures=0
-  for _ in $(seq 1 45); do
-    failures=$(metric taritd_warm_pool_restore_failures_total)
-    [ "${failures:-0}" -ge 1 ] && break
-    sleep 2
-  done
-  depth=$(metric taritd_warm_pool_depth)
-  VM=$("$TARIT" --json vm create --vcpus 1 --memory-mib 512)
-  path=$(echo "$VM" | create_field startup_path)
-  echo "  restore failures=${failures:-none} depth=${depth:-none} create=${path:-failed}"
-  [ "${failures:-0}" -ge 1 ] || { echo "FAIL: no failed restore was counted"; PASS=0; }
-  [ "${depth:-none}" = 0 ] || { echo "FAIL: a clone without its hook is in the pool"; PASS=0; }
-  [ "$path" = cold ] || { echo "FAIL: the create was not booted cold"; PASS=0; }
-  "$TARIT" vm delete "$(echo "$VM" | create_field id)" >/dev/null 2>&1 || true
+  wait_for taritd_warm_pool_restore_failures_total 1 75 || fail "no failed restore was counted"
+  logged "warm golden snapshot created" || fail "the golden was not made as the case needs it"
+  # "userspace" is the step of the repair that runs the hook.
+  logged "warm restore spawn failed" "clone repair failed" "at stage userspace" \
+    || fail "the restore did not fail in the hook"
+  [ "$(metric taritd_warm_pool_depth)" = 0 ] || fail "a clone without its hook is in the pool"
+  create
+  [ "$STARTED" = cold ] || fail "the create was not booted cold: $STARTED"
+  "$TARIT" vm delete "$VM" >/dev/null 2>&1 || true
 done
+
+echo ""
+echo "=== an empty pool restores for a create; the hook fails from now on ==="
+# No clone may have failed before this create, or it would boot cold without
+# trying one. So the hook succeeds until a point in time, and the pool fills.
+# With room for three VMs a refill, which leaves room for two, stops for good
+# once one VM exists; only a create restores then.
+FAILS_FROM=$(($(date +%s) + 60))
+export TARIT_MAX_VMS=3
+start_with_hook "[ \$(date +%s) -lt $FAILS_FROM ]"
+wait_for taritd_warm_pool_depth 1 55 || fail "the pool did not fill while the hook succeeded"
+create; FIRST=$VM
+[ "$STARTED" = warm ] || fail "the create was not served from the pool: $STARTED"
+while [ "$(date +%s)" -le "$((FAILS_FROM + 1))" ]; do sleep 1; done
+[ "$(metric taritd_warm_pool_depth)" = 0 ] || fail "the pool was refilled"
+[ "$(metric taritd_warm_pool_restore_failures_total)" = 0 ] || fail "a restore failed too early"
+create
+[ "$STARTED" = cold ] || fail "the create was not booted cold: $STARTED"
+[ "$(metric taritd_warm_pool_restore_failures_total)" = 1 ] || fail "the create did not try one restore"
+logged "on-demand warm restore failed" "clone repair failed" "at stage userspace" \
+  || fail "the restore for the create did not fail in the hook"
+"$TARIT" vm delete "$VM" >/dev/null 2>&1 || true
+"$TARIT" vm delete "$FIRST" >/dev/null 2>&1 || true
+export TARIT_MAX_VMS=8
 
 echo ""
 echo "=== class requires the hook; the hook succeeds ==="
 start_with_hook ": > /run/pool-hook-ran"
-for _ in $(seq 1 45); do
-  [ "$(metric taritd_warm_pool_depth)" = 1 ] && break
-  sleep 2
-done
-VM=$("$TARIT" --json vm create --vcpus 1 --memory-mib 512)
-HOOKED=$(echo "$VM" | create_field id)
-path=$(echo "$VM" | create_field startup_path)
-[ "$path" = warm ] || { echo "FAIL: the create was not served from the pool: ${path:-failed}"; PASS=0; }
-"$TARIT" exec "$HOOKED" "test -e /run/pool-hook-ran && echo HOOK_RAN" | grep -q HOOK_RAN \
-  || { echo "FAIL: the hook did not run in the pooled VM"; PASS=0; }
+wait_for taritd_warm_pool_depth 1 75 || fail "the pool did not fill"
+create
+[ "$STARTED" = warm ] || fail "the create was not served from the pool: $STARTED"
+"$TARIT" exec "$VM" "test -e /run/pool-hook-ran && echo HOOK_RAN" | grep -q HOOK_RAN \
+  || fail "the hook did not run in the pooled VM"
 # The class says nothing about what its VMs become: without a hook, and on a
 # node that requires none, this one still sleeps and wakes.
-"$TARIT" exec "$HOOKED" "rm -f /usr/libexec/tarit/post-fork" >/dev/null
+"$TARIT" exec "$VM" "rm -f $HOOK && test ! -e $HOOK && echo HOOK_GONE" | grep -q HOOK_GONE \
+  || fail "the hook was not removed"
 curl -fsS --max-time 120 -H "X-API-Key: $TARIT_API_KEY" -H 'Content-Type: application/json' -d '{}' \
-  "$TARIT_BASE_URL/v1/vms/$HOOKED/hibernate" | grep -q '"status":"hibernated"' \
-  || { echo "FAIL: hibernate without a hook"; PASS=0; }
-"$TARIT" exec "$HOOKED" "echo AWAKE" | grep -q AWAKE \
-  || { echo "FAIL: wake without a hook"; PASS=0; }
-"$TARIT" vm delete "$HOOKED" >/dev/null 2>&1 || true
+  "$TARIT_BASE_URL/v1/vms/$VM/hibernate" | grep -q '"status":"hibernated"' \
+  || fail "hibernate without a hook"
+"$TARIT" exec "$VM" "test ! -e $HOOK && echo AWAKE" | grep -q AWAKE \
+  || fail "wake without a hook"
+"$TARIT" vm delete "$VM" >/dev/null 2>&1 || true
 
 echo ""
 if [ "$PASS" = 1 ]; then echo "RESULT: WARMPOOL_RESTORE_PASS"; exit 0; else echo "RESULT: WARMPOOL_RESTORE_FAIL"; exit 1; fi

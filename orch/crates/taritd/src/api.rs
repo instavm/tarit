@@ -3714,15 +3714,20 @@ async fn place_on_peer(
     identity: &ApiIdentity,
 ) -> Result<Option<VmRecord>, ApiError> {
     let candidates = cluster::place_candidates(state, req.vcpus, req.memory_mib).await;
+    // A peer serves the create from its own warm classes, which may hand out a
+    // clone restored without the hook that this node or its class requires.
+    let requires_hook = !candidates.is_empty()
+        && (state.config.require_post_fork_hook || ops::warm_class_requires_hook(state, req).await);
     for rpc in candidates {
         // v0.2.0 refuses a boot disk (a `/` mount) with 400; skip the RPC.
         if crate::volume_mounts::has_root(&req.volumes) && !rpc.serves_sandbox_routes {
             continue;
         }
-        // An old peer may hand out a warm clone restored without the hook.
-        if let Err(error) = cluster::ensure_peer_repair_policy(state, &rpc).await {
-            tracing::debug!(peer = %rpc, "create: skipping peer: {error}");
-            continue;
+        if requires_hook {
+            if let Err(error) = cluster::ensure_peer_requires_hook(state, &rpc).await {
+                tracing::debug!(peer = %rpc, "create: skipping peer: {error}");
+                continue;
+            }
         }
         let peer = Arc::clone(&state.peer);
         let req = req.clone();
@@ -7986,6 +7991,29 @@ pub(crate) mod tests {
                 *calls.lock().unwrap(),
                 vec!["POST /internal/v1/vms".to_string()]
             );
+            // A create of a class that requires the hook goes only to a peer
+            // where every restore does, although this node does not ask that
+            // of its other restores. Any other create still goes to both.
+            front.config.warm_pool.enabled = true;
+            let mut class = crate::config::WarmClass::learned(1, 256, None, 1, None);
+            class.require_post_fork_hook = true;
+            front.config.warm_pool.classes = vec![class];
+            let mut other = plain.clone();
+            other.memory_mib = 512;
+            for advertises in [false, true] {
+                fleet
+                    .upsert_host_with_repair_policy(&host, advertises)
+                    .await
+                    .unwrap();
+                for (create, placed) in [(&plain, advertises), (&other, true)] {
+                    calls.lock().unwrap().clear();
+                    let record = place_on_peer(&front, create, &identity)
+                        .await
+                        .unwrap_or_else(|e| panic!("{}", e.0));
+                    assert_eq!(record.is_some(), placed, "advertises {advertises}");
+                    assert_eq!(calls.lock().unwrap().len(), usize::from(placed));
+                }
+            }
             host.healthy = false;
             fleet.upsert_host(&host).await.unwrap();
             server.abort();

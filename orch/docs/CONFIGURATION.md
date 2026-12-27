@@ -178,6 +178,7 @@ require_post_fork_hook = true
 
 - A restored VM whose hook is missing, fails, or does not finish within the 30 seconds a guest has for its repair is destroyed and never handed out. This covers the refill and the restore a create starts when it finds the pool empty.
 - The setting ends at the pool. Snapshots, forks and wakes, also of VMs that came from the class, follow the node's `TARIT_REQUIRE_POST_FORK_HOOK`. Where the node requires the hook, every class does, whatever it sets.
+- In a fleet, set the class the same way on every node. A create that this node has no room for goes on only to a node with `TARIT_REQUIRE_POST_FORK_HOOK=1`, because nodes do not tell each other what their classes require. If there is none, it waits and is then refused, as when the fleet is full.
 - The hook does not run in a VM that boots cold. When no VM can be restored, a create still falls back to a cold boot, so the image must set up at boot what the hook sets up in a copy.
 - Each failure is logged and counted in `taritd_warm_pool_restore_failures_total`, by class. The metric counts every failed restore of the class, not only failed hooks; the log has the reason. taritd tries again after 1 second, then waits twice as long each time, up to a minute.
 - It needs `restore = true`, the default. With `restore = false`, taritd does not start. It also needs a VMM and a guest agent that know the required-hook mode; with older ones no VM enters the pool.

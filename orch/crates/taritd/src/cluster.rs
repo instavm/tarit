@@ -79,6 +79,15 @@ pub(crate) async fn ensure_peer_repair_policy(
     if !state.config.require_post_fork_hook {
         return Ok(());
     }
+    ensure_peer_requires_hook(state, target).await
+}
+
+/// Whether every restore on `target` requires the hook, whatever this node's
+/// own setting. A peer does not advertise what its warm classes require.
+pub(crate) async fn ensure_peer_requires_hook(
+    state: &AppState,
+    target: &PeerTarget,
+) -> Result<(), OrchError> {
     if let Some(fleet) = &state.fleet {
         if fleet_lookup(
             "fleet peer_requires_post_fork_hook",

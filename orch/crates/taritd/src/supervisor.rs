@@ -12368,8 +12368,7 @@ fn path_exists(p: &Path) -> bool {
     p.exists()
 }
 
-/// Stand-ins for `vmm serve` that answer a restore as a VMM does whose guest
-/// has a post-fork hook that succeeds, or none that does.
+/// Stand-ins for `vmm serve`.
 #[cfg(test)]
 pub(crate) mod fake_vmm {
     use super::*;
@@ -12385,9 +12384,28 @@ pub(crate) mod fake_vmm {
         restores: Arc<Mutex<Vec<Option<CloneRepairPolicy>>>>,
     }
 
+    /// Answers a restore as a VMM does whose guest has a post-fork hook that
+    /// succeeds, or none that does.
+    pub(crate) fn guest(
+        hook_succeeds: bool,
+    ) -> impl Fn(Option<CloneRepairPolicy>) -> ApiResponse + Send + 'static {
+        move |repair| match repair {
+            Some(CloneRepairPolicy::RequireHook) if !hook_succeeds => ApiResponse::Err {
+                msg: "guest clone repair failed with status 1 at stage userspace".into(),
+                code: None,
+            },
+            Some(policy) => ApiResponse::CloneRepaired { policy },
+            None => ApiResponse::Restored,
+        }
+    }
+
     impl FakeVmms {
-        /// Point `config` at the stand-ins and serve their sockets.
-        pub(crate) fn start(config: &mut Config, hook_succeeds: bool) -> Self {
+        /// Point `config` at the stand-ins and serve their sockets. `restore`
+        /// answers a restore that asks for this repair.
+        pub(crate) fn start(
+            config: &mut Config,
+            restore: impl Fn(Option<CloneRepairPolicy>) -> ApiResponse + Send + 'static,
+        ) -> Self {
             let dir = PathBuf::from(format!("target/fake-vmm-{}", Uuid::new_v4().simple()));
             let sockets = dir.join("s");
             std::fs::create_dir_all(&sockets).unwrap();
@@ -12429,7 +12447,7 @@ pub(crate) mod fake_vmm {
                         while let Ok((stream, _)) = listener.accept() {
                             stream.set_nonblocking(false).unwrap();
                             // A client that gave up is not this test's concern.
-                            let _ = answer(stream, hook_succeeds, &seen);
+                            let _ = answer(stream, &restore, &seen);
                         }
                     }
                     std::thread::sleep(Duration::from_millis(1));
@@ -12459,7 +12477,7 @@ pub(crate) mod fake_vmm {
 
     fn answer(
         mut stream: std::os::unix::net::UnixStream,
-        hook_succeeds: bool,
+        restore: &dyn Fn(Option<CloneRepairPolicy>) -> ApiResponse,
         restores: &Mutex<Vec<Option<CloneRepairPolicy>>>,
     ) -> std::io::Result<()> {
         let mut length = [0_u8; 4];
@@ -12469,14 +12487,7 @@ pub(crate) mod fake_vmm {
         let response = match serde_json::from_slice(&body)? {
             ApiRequest::Restore { repair, .. } => {
                 restores.lock().unwrap().push(repair);
-                match repair {
-                    Some(CloneRepairPolicy::RequireHook) if !hook_succeeds => ApiResponse::Err {
-                        msg: "guest clone repair failed with status 1 at stage userspace".into(),
-                        code: None,
-                    },
-                    Some(policy) => ApiResponse::CloneRepaired { policy },
-                    None => ApiResponse::Restored,
-                }
+                restore(repair)
             }
             ApiRequest::Exec { .. } => ApiResponse::Exec {
                 exit_code: 0,
@@ -16997,7 +17008,8 @@ mod tests {
         class.require_post_fork_hook = class_requires;
         config.warm_pool.classes = vec![class];
         config.require_post_fork_hook = node_requires;
-        let vmms = super::fake_vmm::FakeVmms::start(&mut config, hook_succeeds);
+        let vmms =
+            super::fake_vmm::FakeVmms::start(&mut config, super::fake_vmm::guest(hook_succeeds));
         let spec = VmSpawnConfig::from_warm_class(&config, &config.warm_pool.classes[0]);
         let supervisor = Arc::new(VmmSupervisor::new(config));
         supervisor.publish_missing_golden_for_test(spec.clone());

@@ -2213,6 +2213,22 @@ async fn warm_pool_spawn_config(
     )
 }
 
+/// Whether the warm class here that serves `req` requires the post-fork hook.
+pub(crate) async fn warm_class_requires_hook(state: &AppState, req: &CreateVmRequest) -> bool {
+    let classes = &state.config.warm_pool.classes;
+    if !classes.iter().any(|class| class.require_post_fork_hook) {
+        return false;
+    }
+    match warm_pool_spawn_config(state, req).await {
+        Ok(Some(spec)) => classes.iter().any(|class| {
+            class.require_post_fork_hook
+                && VmSpawnConfig::from_warm_class(&state.config, class) == spec
+        }),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 /// Keep warm VMs for the shape of a pool-eligible create that no configured
 /// class covers, or note fresh demand for one already learned.
 fn learn_warm_class(state: &AppState, spec: &VmSpawnConfig) {
@@ -11008,7 +11024,7 @@ mod tests {
                 config.warm_pool.classes = vec![class];
                 vmms = Some(crate::supervisor::fake_vmm::FakeVmms::start(
                     config,
-                    hook_succeeds,
+                    crate::supervisor::fake_vmm::guest(hook_succeeds),
                 ));
             });
             let vmms = vmms.unwrap();
@@ -11050,6 +11066,57 @@ mod tests {
                 "{failures}"
             );
             state.supervisor.stop_all().unwrap();
+        }
+    }
+
+    /// Only the acknowledgement that names the required policy counts.
+    #[test]
+    fn a_restore_without_the_right_acknowledgement_never_reaches_the_pool() {
+        use tarit_proto::CloneRepairPolicy::Identity;
+        use tarit_vmm_client::ApiResponse;
+        let answers: [fn() -> ApiResponse; 3] = [
+            || ApiResponse::Restored,
+            || ApiResponse::Ok,
+            || ApiResponse::CloneRepaired { policy: Identity },
+        ];
+        for answer in answers {
+            for on_demand in [false, true] {
+                let mut vmms = None;
+                let (state, _writes) = test_state_with_config(|config| {
+                    config.warm_pool.enabled = true;
+                    let mut class =
+                        crate::config::WarmClass::learned(1, 256, Some("rootfs".into()), 1, None);
+                    class.require_post_fork_hook = true;
+                    config.warm_pool.classes = vec![class];
+                    vmms = Some(crate::supervisor::fake_vmm::FakeVmms::start(
+                        config,
+                        move |_| answer(),
+                    ));
+                });
+                let class = state.config.warm_pool.classes[0].clone();
+                let spec = VmSpawnConfig::from_warm_class(&state.config, &class);
+                state
+                    .supervisor
+                    .publish_missing_golden_for_test(spec.clone());
+                let runtime = test_runtime();
+                if on_demand {
+                    assert!(matches!(
+                        runtime.block_on(restore_warm_on_demand(&state, &spec)),
+                        OnDemandRestore::Unavailable
+                    ));
+                } else {
+                    let bundle = state.supervisor.golden(&spec).unwrap();
+                    let supervisor = Arc::clone(&state.supervisor);
+                    let error = runtime
+                        .block_on(supervisor.spawn_warm_restore(class, bundle, false))
+                        .unwrap_err();
+                    assert!(error.to_string().contains("acknowledgement"), "{error}");
+                }
+                assert_eq!(vmms.as_ref().unwrap().restores().len(), 1);
+                assert_eq!(state.supervisor.warm_count(&spec), 0);
+                assert_eq!(state.supervisor.restore_failure_count(&spec), 1);
+                state.supervisor.stop_all().unwrap();
+            }
         }
     }
 
