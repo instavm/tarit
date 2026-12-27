@@ -3004,6 +3004,8 @@ impl Store {
                SELECT 1 FROM vms WHERE id = ?1
                UNION ALL
                SELECT 1 FROM vm_fork_operations WHERE child_vm_id = ?1
+               UNION ALL
+               SELECT 1 FROM create_operations WHERE vm_id = ?1
              )",
             params![id.to_string()],
             |row| row.get(0),

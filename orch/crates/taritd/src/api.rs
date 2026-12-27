@@ -654,6 +654,7 @@ impl ShareApiError {
                 Self::NotFound
             }
             error @ (OrchError::Conflict(_)
+            | OrchError::SnapshotReferenced(_)
             | OrchError::ShareCollision(_)
             | OrchError::ShareTargetChanged) => {
                 tracing::debug!(%error, "share request conflicted");

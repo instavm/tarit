@@ -18,7 +18,8 @@ versions may contain breaking changes.
   while a failed child still holds it, and removes it at a later start.
 - A pooled VM whose failed create could not be cleared from the create journal
   is torn down. A later create could be given it, and the next start of `taritd`
-  then stopped that VM.
+  then stopped that VM. Without PostgreSQL, a request for a new VM under that id
+  is refused with 409 until then.
 
 ## [0.2.3] - 2026-12-26
 

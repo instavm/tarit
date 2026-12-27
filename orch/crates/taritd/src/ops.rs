@@ -1169,6 +1169,11 @@ async fn retire_snapshot_local(
                 .await
             {
                 Ok(_) | Err(tarit_fleet::FleetError::NotFound) => {}
+                Err(tarit_fleet::FleetError::ArtifactReferenced(count)) => {
+                    return Err(OrchError::SnapshotReferenced(format!(
+                        "snapshot {snapshot_id} is still referenced: artifact has {count} references"
+                    )));
+                }
                 Err(tarit_fleet::FleetError::Conflict(message)) => {
                     return Err(OrchError::Conflict(format!(
                         "snapshot {snapshot_id} is still referenced: {message}"
@@ -2053,7 +2058,7 @@ pub(crate) async fn remove_interrupted_setups(state: &AppState) -> Result<(), Or
             Ok(()) | Err(OrchError::NotFound(_)) => {}
             // A failed child holds its reference until it is deleted. Keep
             // the capture and its entry for a later start.
-            Err(OrchError::Conflict(reason)) => {
+            Err(OrchError::SnapshotReferenced(reason)) => {
                 tracing::warn!(snapshot = %id, %reason, "kept an interrupted fork's snapshot");
                 continue;
             }
@@ -9269,7 +9274,43 @@ mod tests {
             let kept = fleet.get_artifact(&owner, snapshot_id).await.unwrap();
             assert_eq!(kept.reference_count, 1);
 
+            // Other conflicts still stop the start: a count that lost the
+            // child's reference, which PostgreSQL refuses to delete...
+            let (sql, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            let count = "UPDATE fleet_artifacts SET reference_count = $2 WHERE artifact_id = $1";
+            sql.execute(count, &[&snapshot_id, &0_i64]).await.unwrap();
+            let stopped = remove_interrupted_setups(&state).await;
+            assert!(
+                matches!(stopped, Err(OrchError::Conflict(_))),
+                "{stopped:?}"
+            );
+            sql.execute(count, &[&snapshot_id, &1_i64]).await.unwrap();
+
             stop_local(&state, child.id).await.unwrap();
+
+            // ...and a local record that names another file.
+            let replace_local = |artifact: &ArtifactRecord| {
+                let store = state.store.lock().unwrap();
+                store
+                    .delete_artifact_if_unreferenced(&owner, snapshot_id)
+                    .unwrap();
+                store.insert_artifact(artifact).unwrap();
+            };
+            replace_local(&ArtifactRecord {
+                storage_locator: format!("{}.other", snapshot.path),
+                ..artifact.clone()
+            });
+            let stopped = remove_interrupted_setups(&state).await;
+            assert!(
+                matches!(stopped, Err(OrchError::Conflict(_))),
+                "{stopped:?}"
+            );
+            assert_eq!(captures().unwrap(), [(snapshot_id, owner.clone())]);
+            replace_local(&artifact);
+
             remove_interrupted_setups(&state).await.unwrap();
             assert!(captures().unwrap().is_empty());
             assert!(!Path::new(&snapshot.path).exists());
@@ -13556,9 +13597,19 @@ mod tests {
             let served = create_local(&state, &plain).await.unwrap().id;
             assert_eq!(served, fresh, "the create was given the stale entry's VM");
 
+            // Nor may a caller choose the id while the entry is there.
+            let reserve = || {
+                let expiry = Timestamp::now() + time::SignedDuration::minutes(1);
+                let store = state.store.lock().unwrap();
+                store.reserve_vm_quota("test", stale, usize::MAX, expiry)
+            };
+            let refused = tarit_store::VmQuotaReservationOutcome::IdConflict;
+            assert_eq!(reserve().unwrap(), refused);
+
             // The next start removes the entry and no VM.
             remove_interrupted_setups(&state).await.unwrap();
             assert!(journal().unwrap().is_empty());
+            assert_ne!(reserve().unwrap(), refused);
             assert_eq!(vm_get(&state, served).unwrap().status, VmStatus::Running);
             stale
         });
