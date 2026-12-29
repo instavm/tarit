@@ -10,6 +10,15 @@ versions may contain breaking changes.
 
 ## [Unreleased]
 
+### Known issues
+
+- A VM that was suspended in place and resumed, and has used most of its RAM
+  since, can be killed when it is hibernated. The fix for woken VMs in 0.2.3
+  (#304) does not reach it, because its suspend image is mapped directly as the
+  guest's RAM. It was seen with snapshots on a loop device without direct I/O and
+  a kernel with multi-generation reclaim. Hibernating the VM instead of
+  suspending it avoids this.
+
 ## [0.2.3] - 2026-12-26
 
 ### Upgrading from 0.2.2
