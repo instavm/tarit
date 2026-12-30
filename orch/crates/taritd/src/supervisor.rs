@@ -73,7 +73,7 @@ const EXEC_OP_MARGIN: Duration = Duration::from_secs(10);
 /// Status is a fast RPC, but under host CPU contention the VMM can hold the
 /// response past the plain client's 5s per-read timeout. Give it a modest
 /// real deadline instead of surfacing EAGAIN as a 500.
-const STATUS_OP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const STATUS_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTORE_NETWORK_EXEC_TIMEOUT: Duration = Duration::from_secs(5);
 const NORMAL_CGROUP_CPU_WEIGHT: u64 = 100;
 #[cfg(target_os = "linux")]
@@ -923,7 +923,7 @@ fn infer_legacy_nonjailed_runtime_layout_platform(
 /// the number. Re-adoption runs only on Linux hosts; the non-Linux stub exists
 /// so the crate still builds on developer machines.
 #[cfg(target_os = "linux")]
-fn pidfd_open(pid: u32) -> std::io::Result<OwnedFd> {
+pub(crate) fn pidfd_open(pid: u32) -> std::io::Result<OwnedFd> {
     use std::os::fd::FromRawFd;
     if !valid_process_id(pid) {
         return Err(std::io::Error::new(
@@ -939,7 +939,7 @@ fn pidfd_open(pid: u32) -> std::io::Result<OwnedFd> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pidfd_open(_pid: u32) -> std::io::Result<OwnedFd> {
+pub(crate) fn pidfd_open(_pid: u32) -> std::io::Result<OwnedFd> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "pidfd requires Linux",
@@ -9494,6 +9494,9 @@ impl VmmSupervisor {
         let operation = gate.lock_owned().await;
         let observed = self.status_vm(record.id);
         drop(operation);
+        if matches!(&observed, Ok(status) if status.state == tarit_vmm_client::VmState::Stopped) {
+            record.status = VmStatus::Stopped; // For the billed end; fenced below.
+        }
         let observed = match observed.and_then(|status| match status.state {
             tarit_vmm_client::VmState::Running => Ok(VmStatus::Running),
             tarit_vmm_client::VmState::Paused => Ok(VmStatus::Paused),
@@ -13225,6 +13228,7 @@ mod tests {
             warm_pool: WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            readopt_max_wait: None,
             verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
@@ -13782,6 +13786,7 @@ mod tests {
             warm_pool: WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            readopt_max_wait: None,
             verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),
@@ -14262,6 +14267,288 @@ mod tests {
         supervisor.stop_vm(good_id).unwrap();
         assert!(supervisor.scheduler.release(good_id));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A VMM that answers its n-th status question with the state `answer(n)`,
+    /// or with an error for "". Gives the number of questions so far.
+    #[cfg(target_os = "linux")]
+    fn answer_status(socket: &Path, answer: fn(usize) -> &'static str) -> Arc<AtomicUsize> {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let questions = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::clone(&questions);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().map(Result::unwrap) {
+                let mut length = [0_u8; 4];
+                stream.read_exact(&mut length).unwrap();
+                let mut body = vec![0; u32::from_be_bytes(length) as usize];
+                stream.read_exact(&mut body).unwrap();
+                let mut reply = r#"{"status":"ok"}"#.to_string();
+                if body == br#"{"op":"status"}"# {
+                    reply = match answer(asked.fetch_add(1, Ordering::SeqCst) + 1) {
+                        "" => r#"{"status":"err","msg":"busy"}"#.into(),
+                        state => format!(
+                            r#"{{"status":"vm_status","state":"{state}","uptime_ms":1,"vcpus":1,"mem_mib":256,"volumes":0,"nets":0,"kernel":"","vcpu_alive":true}}"#
+                        ),
+                    };
+                }
+                // Nobody may be waiting for a late answer any more.
+                let _ = stream.write_all(&(reply.len() as u32).to_be_bytes());
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        questions
+    }
+
+    /// The wait before the takeover: who did not answer, whose guest had
+    /// stopped, and the seconds taken.
+    #[cfg(target_os = "linux")]
+    fn wait_for_answers(records: &[VmRecord], max_wait: u64) -> (HashSet<Uuid>, Vec<Uuid>, u64) {
+        let (started, max_wait) = (Instant::now(), Duration::from_secs(max_wait));
+        let wait = crate::readopt_wait::wait_for_answers(records, "test-host", max_wait);
+        let (silent, first_stops) = test_runtime().block_on(wait);
+        let stopped = first_stops.into_keys().map(|(id, _)| id).collect();
+        (silent, stopped, started.elapsed().as_secs())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_wait_before_the_takeover_ends_once_no_vm_needs_it() {
+        let root = PathBuf::from(format!("target/readopt-answers-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let supervisor = VmmSupervisor::new(supervisor_config(&root));
+        let vm = |socket: &str, pid: u32| {
+            let mut record = restart_record(&supervisor, Uuid::new_v4(), &root.join(socket));
+            record.pid = Some(pid);
+            record
+        };
+        let late = answer_status(&root.join("late"), |_| {
+            thread::sleep(Duration::from_millis(1500));
+            "running"
+        });
+        let errors = answer_status(&root.join("errors"), |n| if n > 2 { "paused" } else { "" });
+        let stopped = answer_status(&root.join("stopped"), |_| "stopped");
+        let not_asked = answer_status(&root.join("not-live"), |_| "running");
+        let bind = |name| std::os::unix::net::UnixListener::bind(root.join(name)).unwrap();
+        let _silent = bind("exits");
+        drop(bind("refused"));
+        let mut exits = Command::new("sleep").arg("1").spawn().unwrap();
+        let alive = std::process::id();
+        let mut records = vec![vm("exits", exits.id())];
+        records.extend(["late", "errors", "stopped", "refused", "missing"].map(|s| vm(s, alive)));
+        let mut not_live = [(); 4].map(|()| vm("not-live", alive));
+        not_live[0].host_id = "another-host".into();
+        not_live[1].status = VmStatus::Creating;
+        not_live[2].status = VmStatus::Hibernated;
+        not_live[3].pid = None;
+        records.extend(not_live);
+
+        let (silent, had_stopped, took) = wait_for_answers(&records, 20);
+        assert!(
+            silent.is_empty() && (2..10).contains(&took),
+            "{took} {silent:?}"
+        );
+        let questions = [late, errors, stopped, not_asked].map(|n| n.load(Ordering::SeqCst));
+        assert_eq!(questions, [1, 3, 1, 0]);
+        assert_eq!(had_stopped, [records[3].id]);
+        exits.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn silent_vms_share_one_wait_and_no_question_outlives_it() {
+        let root = PathBuf::from(format!("target/readopt-silent-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let supervisor = VmmSupervisor::new(supervisor_config(&root));
+        let (mut records, mut listeners) = (Vec::new(), Vec::new());
+        for n in 0..100 {
+            let socket = root.join(n.to_string());
+            let mut record = restart_record(&supervisor, Uuid::new_v4(), &socket);
+            record.pid = Some(std::process::id());
+            records.push(record);
+            listeners.push(std::os::unix::net::UnixListener::bind(socket).unwrap());
+        }
+        let (silent, _, took) = wait_for_answers(&records, 2);
+        assert!(
+            silent.len() == 100 && (2..5).contains(&took),
+            "{took} {silent:?}"
+        );
+        for listener in listeners {
+            listener.set_nonblocking(true).unwrap();
+            let (mut question, _) = listener.accept().unwrap();
+            question.set_nonblocking(true).unwrap();
+            let mut asked = Vec::new();
+            question
+                .read_to_end(&mut asked)
+                .expect("the question is still open");
+            assert!(asked.ends_with(br#"{"op":"status"}"#));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The VM is silent for longer than the wait, and for longer than the
+    /// takeover alone allows: it still gets the takeover's whole question.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_takeover_after_the_wait_asks_as_it_does_without_it() {
+        let root = PathBuf::from(format!("target/readopt-after-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = supervisor_config(&root);
+        config.vmm_bin = PathBuf::from("sh");
+        let supervisor = Arc::new(VmmSupervisor::new(config));
+        let socket = root.join("vmm.sock");
+        let questions = answer_status(&socket, |question| {
+            thread::sleep(Duration::from_secs(if question == 1 { 35 } else { 0 }));
+            "paused"
+        });
+        let mut vmm = Command::new("sh")
+            .args(["-c", "read _line", "tarit-vmm", "serve", "--socket"])
+            .arg(&socket)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut records = vec![restart_record(&supervisor, Uuid::new_v4(), &socket)];
+        records[0].pid = Some(vmm.id());
+        let id = records[0].id;
+
+        let (silent, _, took) = wait_for_answers(&records, 30);
+        assert!(silent.contains(&id) && took < 34, "{took} {silent:?}");
+        let failures = test_runtime()
+            .block_on(supervisor.readopt_running_vms(&mut records, &HashMap::new()))
+            .unwrap();
+        assert!(failures.is_empty());
+        assert_eq!(supervisor.test_runtime_pid(id), Some(vmm.id()));
+        assert_eq!(
+            (records[0].status, records[0].revision),
+            (VmStatus::Paused, 9)
+        );
+        assert_eq!(questions.load(Ordering::SeqCst), 2);
+        supervisor.stop_vm(id).unwrap();
+        vmm.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A guest shut itself down before a start on which another VM is silent for
+    /// 2.5 seconds. Gives how many of the seconds after the start it is billed.
+    #[cfg(target_os = "linux")]
+    fn stopped_guest_is_billed(max_wait: Option<Duration>) -> f64 {
+        let root = PathBuf::from(format!("target/readopt-billing-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = supervisor_config(&root);
+        config.vmm_bin = PathBuf::from("sh");
+        let supervisor = Arc::new(VmmSupervisor::new(config));
+        let store = tarit_store::Store::open(":memory:").unwrap();
+        let answers: [fn(usize) -> &'static str; 2] = [
+            |question| {
+                thread::sleep(Duration::from_millis(if question == 1 { 2500 } else { 0 }));
+                "running"
+            },
+            |_| "stopped",
+        ];
+        let vms = answers.map(|answer| {
+            let id = Uuid::new_v4();
+            let socket = root.join(id.to_string());
+            answer_status(&socket, answer);
+            let vmm = Command::new("sh")
+                .args(["-c", "read _line", "tarit-vmm", "serve", "--socket"])
+                .arg(&socket)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut record = restart_record(&supervisor, id, &socket);
+            record.pid = Some(vmm.id());
+            store.insert_vm(&record).unwrap();
+            (record, vmm)
+        });
+        let (mut records, mut vmms): (Vec<_>, Vec<_>) = vms.into_iter().unzip();
+        thread::sleep(Duration::from_millis(100));
+
+        let started = tarit_types::Timestamp::now();
+        let failures = test_runtime().block_on(async {
+            let mut first_stops = Default::default();
+            if let Some(max_wait) = max_wait {
+                let wait = crate::readopt_wait::wait_for_answers(&records, "test-host", max_wait);
+                (_, first_stops) = wait.await;
+            }
+            let volumes = HashMap::new();
+            let failures = supervisor.readopt_running_vms(&mut records, &volumes);
+            let failures = failures.await.unwrap();
+            let fence = crate::fence_unadoptable_vms;
+            fence(
+                &store,
+                &supervisor,
+                &mut records,
+                &[],
+                &failures,
+                &first_stops,
+            )
+            .unwrap();
+            failures
+        });
+        assert_eq!(failures.len(), 1);
+        assert_eq!(records[1].status, VmStatus::Error);
+        let usage = store.list_unsent_usage(10).unwrap();
+        assert_eq!((usage.len(), usage[0].vm_id), (1, records[1].id));
+        supervisor.stop_vm(records[0].id).unwrap();
+        for vmm in &mut vmms {
+            vmm.wait().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        (usage[0].window_end - started).as_seconds_f64()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guest_that_stopped_before_the_wait_is_not_billed_for_it() {
+        let billed = stopped_guest_is_billed(Some(Duration::from_secs(1)));
+        assert!((0.0..1.0).contains(&billed), "{billed}");
+        // As ever, up to the takeover, which first waits for the silent VM.
+        let billed = stopped_guest_is_billed(None);
+        assert!(billed >= 2.4, "{billed}");
+    }
+
+    #[test]
+    fn a_first_stop_counts_only_if_the_takeover_saw_that_process_stopped() {
+        let supervisor = test_supervisor();
+        // The state that the takeover saw, the process that had answered a
+        // minute ago, and how many seconds ago the VMM died.
+        for (seen, answered_by, died_ago, counts) in [
+            (VmStatus::Stopped, 42, 0, true),
+            (VmStatus::Stopped, 43, 0, false),
+            (VmStatus::Running, 42, 0, false),
+            (VmStatus::Stopped, 42, 120, false),
+        ] {
+            let first = Instant::now() - Duration::from_secs(60);
+            let id = Uuid::new_v4();
+            let mut record = restart_record(&supervisor, id, Path::new("unused.sock"));
+            record.pid = Some(42);
+            record.updated_at -= time::SignedDuration::hours(1);
+            let store = tarit_store::Store::open(":memory:").unwrap();
+            store.insert_vm(&record).unwrap();
+            record.status = seen;
+            let own_end = tarit_types::Timestamp::now() - time::SignedDuration::seconds(died_ago);
+            supervisor
+                .record_runtime_stopped_at(id, (own_end, Instant::now()))
+                .unwrap();
+            let reason = "stopped".into();
+            crate::fence_unadoptable_vms(
+                &store,
+                &supervisor,
+                &mut [record],
+                &[],
+                &[ReadoptWarning { id, reason }],
+                &HashMap::from([((id, Some(answered_by)), first)]),
+            )
+            .unwrap();
+            let billed_to = store.list_unsent_usage(10).unwrap()[0].window_end;
+            if counts {
+                let answered = own_end - time::SignedDuration::seconds(60);
+                let second = time::SignedDuration::seconds(1);
+                assert!(billed_to > answered - second && billed_to < answered + second);
+            } else {
+                assert_eq!(billed_to, own_end);
+            }
+        }
     }
 
     #[test]

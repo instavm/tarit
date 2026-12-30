@@ -1096,6 +1096,9 @@ pub struct Config {
     /// TARIT_REAP_ON_SHUTDOWN; default false with TARIT_PRODUCTION, true
     /// otherwise (see [`default_reap_on_shutdown`]).
     pub reap_on_shutdown: bool,
+    /// How long a start waits for running VMs to answer before it takes them
+    /// over. Env TARIT_READOPT_MAX_WAIT_SECS; unset does not wait.
+    pub(crate) readopt_max_wait: Option<std::time::Duration>,
     /// Topology labels advertised to the fleet for locality-aware placement and
     /// per-region autoscaling. Env TARIT_REGION / TARIT_ZONE / TARIT_CLOUD.
     pub region: String,
@@ -1530,6 +1533,7 @@ impl Config {
             warm_pool,
             admission_timeout_ms,
             reap_on_shutdown,
+            readopt_max_wait: readopt_max_wait()?,
             region,
             zone,
             cloud,
@@ -1601,6 +1605,7 @@ impl fmt::Debug for Config {
             .field("warm_pool", &self.warm_pool)
             .field("admission_timeout_ms", &self.admission_timeout_ms)
             .field("reap_on_shutdown", &self.reap_on_shutdown)
+            .field("readopt_max_wait", &self.readopt_max_wait)
             .field("region", &self.region)
             .field("zone", &self.zone)
             .field("cloud", &self.cloud)
@@ -2725,6 +2730,11 @@ fn verified_files_settings() -> Result<crate::verified_files::Settings> {
     })
 }
 
+fn readopt_max_wait() -> Result<Option<std::time::Duration>> {
+    let secs = env_optional_positive_u64("TARIT_READOPT_MAX_WAIT_SECS")?;
+    Ok(secs.map(|secs| std::time::Duration::from_secs(secs.min(600))))
+}
+
 fn env_positive_u64(key: &str, default: u64) -> Result<u64> {
     let Some(raw) = env::var(key).ok() else {
         return Ok(default);
@@ -3152,6 +3162,19 @@ mod tests {
         for value in ["0", "false", "FALSE", "no", "off"] {
             assert!(!parse_reap(Some(value)), "{value}");
         }
+    }
+
+    #[test]
+    fn a_start_waits_for_running_vms_ten_minutes_at_most() {
+        const MAX_WAIT: &str = "TARIT_READOPT_MAX_WAIT_SECS";
+        let _guard = env_lock();
+        assert_eq!(readopt_max_wait().unwrap(), None);
+        for (secs, waits) in [("120", 120), ("600", 600), ("3600", 600)] {
+            env::set_var(MAX_WAIT, secs);
+            let max_wait = std::time::Duration::from_secs(waits);
+            assert_eq!(readopt_max_wait().unwrap(), Some(max_wait));
+        }
+        env::remove_var(MAX_WAIT);
     }
 
     /// With the rest of the configuration, before anything is touched.

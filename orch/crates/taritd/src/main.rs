@@ -27,6 +27,7 @@ mod peer;
 mod peer_tls;
 mod proxy_headers;
 mod pty;
+mod readopt_wait;
 mod recordings;
 mod sandbox_api;
 mod scheduler;
@@ -198,6 +199,7 @@ fn fence_unadoptable_vms(
     persisted_vms: &mut [tarit_types::VmRecord],
     persisted_hibernations: &[tarit_store::HibernationRecord],
     failures: &[supervisor::ReadoptWarning],
+    first_stops: &readopt_wait::FirstStops,
 ) -> anyhow::Result<Vec<(String, Uuid)>> {
     let mut released = Vec::new();
     for failure in failures {
@@ -211,6 +213,10 @@ fn fence_unadoptable_vms(
                 );
             }
         };
+        // Counts only if the takeover, too, saw this process report the stop.
+        let first = first_stops
+            .get(&(vm.id, vm.pid))
+            .filter(|_| vm.status == VmStatus::Stopped);
         let recoverable_hibernation = persisted_hibernations
             .iter()
             .find(|hibernation| hibernation.vm_id == vm.id);
@@ -249,7 +255,12 @@ fn fence_unadoptable_vms(
         // An unadoptable runtime without a death journal has an unknown
         // crash tail. Do not charge downtime up to startup observation.
         let end = match confirmed_end {
-            Some(end) => Some(end),
+            Some(end) => Some(
+                first
+                    .and_then(|first| first.elapsed().try_into().ok())
+                    .and_then(|ago| tarit_types::Timestamp::now().checked_sub(ago))
+                    .map_or(end, |first| end.min(first)),
+            ),
             None => store
                 .get_billing_watermark(vm.id)
                 .context("read unconfirmed runtime usage tail")?,
@@ -680,6 +691,11 @@ async fn run_server(
         .context("reconcile legacy Creating VMs before runtime-layout backfill")?;
     backfill_legacy_runtime_layouts(&config, &store, &mut persisted_vms)
         .context("backfill legacy active VM runtime layouts")?;
+    let mut first_stops = Default::default();
+    if let Some(max_wait) = config.readopt_max_wait {
+        (_, first_stops) =
+            readopt_wait::wait_for_answers(&persisted_vms, &config.host_id, max_wait).await;
+    }
     // Re-adopt VMs that survived this restart so the control plane can manage
     // them again. Their network policy was reconciled during supervisor
     // construction; this restores the exec/pause/snapshot/delete path. VMs that
@@ -704,6 +720,7 @@ async fn run_server(
             &mut persisted_vms,
             &persisted_hibernations,
             &failures,
+            &first_stops,
         )?;
         for vm in &persisted_vms {
             if vm.host_id == config.host_id
@@ -3146,6 +3163,7 @@ mod tests {
                 &mut records,
                 hibernations,
                 &failures,
+                &Default::default(),
             )
             .unwrap();
             (records.remove(0), released)
@@ -3324,6 +3342,7 @@ mod tests {
             &mut records,
             &[],
             &[],
+            &Default::default(),
         )
         .unwrap();
 
@@ -4429,6 +4448,7 @@ mod tests {
             warm_pool: config::WarmPoolConfig::default(),
             admission_timeout_ms: 1,
             reap_on_shutdown: true,
+            readopt_max_wait: None,
             verified_files: Default::default(),
             region: "local".into(),
             zone: "local".into(),

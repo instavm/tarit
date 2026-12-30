@@ -51,9 +51,26 @@ BASE_URL="http://127.0.0.1:$PORT"
 TARITD_PID=""
 TARITD_PGID=""
 ROOTFS_MOUNT=""
+FROZEN=""
+THAW_PID=""
+
+start_time() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
+# Signal each process in FROZEN ("pid:start time") that is still the same one.
+signal_frozen() {
+  local entry
+  for entry in $FROZEN; do
+    [ "$(start_time "${entry%:*}")" != "${entry#*:}" ] || kill "-$1" "${entry%:*}"
+  done
+}
 
 cleanup() {
   local status=$?
+  if [ -n "$THAW_PID" ]; then
+    kill "$THAW_PID" 2>/dev/null || true
+    wait "$THAW_PID" 2>/dev/null || true
+  fi
+  # taritd may not have taken this VM over yet, so nothing else would end it.
+  signal_frozen KILL || true
   if [ -n "$ROOTFS_MOUNT" ] && mountpoint -q "$ROOTFS_MOUNT"; then
     umount "$ROOTFS_MOUNT" || true
   fi
@@ -246,6 +263,7 @@ PY
 }
 
 start_taritd() {
+  local health_tries=${1:-100}
   TARIT_API_KEY="$KEY" \
   TARIT_LISTEN="127.0.0.1:$PORT" \
   TARIT_RPC_ADDR="$BASE_URL" \
@@ -279,7 +297,7 @@ start_taritd() {
   setsid "$TARITD" serve 9<"$DIR/fd-sentinel" >>"$DIR/taritd.log" 2>&1 &
   TARITD_PID=$!
   TARITD_PGID=$TARITD_PID
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 "$health_tries"); do
     curl -fsS --max-time 1 "$BASE_URL/health" >/dev/null 2>&1 && return 0
     kill -0 "$TARITD_PID" 2>/dev/null || { tail -160 "$DIR/taritd.log" >&2; return 1; }
     sleep 0.2
@@ -336,6 +354,41 @@ READOPTED_PID=$(vmm_pid_for_id "$VM_ID")
 expect_exec "$VM_ID" 'cat /root/tarit-crash-proof' crash-recovery-proof
 
 check_jail "$VM_ID" "$READOPTED_PID"
+
+echo "== wait for a VMM that is frozen for longer than one status question =="
+kill -KILL "$TARITD_PID"
+wait "$TARITD_PID" 2>/dev/null || true
+# The launcher and its child in the PID namespace: the child is the VMM.
+for pid in $ORIGINAL_CONTROL_PIDS; do
+  FROZEN="$FROZEN $pid:$(start_time "$pid")"
+done
+signal_frozen STOP
+# The first question gets no answer for its 30 seconds, counted from this line.
+(
+  for _ in $(seq 1 300); do
+    grep -q 'waiting for running VMs to answer' "$DIR/taritd.log" && break
+    sleep 0.2
+  done
+  grep -q 'waiting for running VMs to answer' "$DIR/taritd.log" || exit 1
+  sleep 35
+  signal_frozen CONT
+) &
+THAW_PID=$!
+TARIT_READOPT_MAX_WAIT_SECS=90 start_taritd 500
+wait "$THAW_PID" || { echo "FAIL: the frozen VMM was not thawed during the wait" >&2; exit 1; }
+THAW_PID=""
+grep -q "running VM answered when asked again.*$VM_ID" "$DIR/taritd.log" || {
+  echo "FAIL: the frozen VMM did not answer a later question" >&2
+  exit 1
+}
+[ "$(vmm_pid_for_id "$VM_ID")" = "$ORIGINAL_VMM_PID" ] &&
+  [ "$(start_time "$ORIGINAL_VMM_PID")" = "$ORIGINAL_START_TIME" ] &&
+  [ "$(control_runtime_pids "$VM_ID")" = "$ORIGINAL_CONTROL_PIDS" ] || {
+  echo "FAIL: the frozen VMM was not re-adopted in its process" >&2
+  exit 1
+}
+expect_exec "$VM_ID" 'cat /root/tarit-crash-proof' crash-recovery-proof
+FROZEN=""
 
 echo "== hibernate and HTTP-resume the re-adopted runtime =="
 api -H 'Content-Type: application/json' -d '{}' "$BASE_URL/v1/vms/$VM_ID/hibernate" | grep -q '"status":"hibernated"'

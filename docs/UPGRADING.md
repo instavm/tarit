@@ -152,6 +152,32 @@ process, its socket, its cgroup, its network allocation and that it answers;
 the log shows `re-adopted running VM after restart` for each. A VM that fails
 those checks is stopped and marked `error`.
 
+A healthy VM can fail them because it is slow to answer: its VMM is silent while
+it copies the guest's memory for a snapshot or a hibernation, and on an
+overloaded host. taritd stops a VM that does not answer within 30 seconds. With
+`TARIT_READOPT_MAX_WAIT_SECS=120` it first asks all of them, at once and again,
+until each has answered or 120 seconds are over, and only then takes them over
+as described above. Set it to more than the longest such copy takes.
+
+- It does not save every VM. One that stays silent is still stopped. One that
+  answers early can fall silent later: when taritd then takes it over, it has 30
+  seconds to answer, as without the wait.
+- Limits are not waited for. A VM whose cgroup limits cannot be written is
+  stopped. If only the I/O limits of its attached volumes cannot be written, it
+  is kept without those, with a warning.
+- A guest that had already shut down is billed until it first answered so, if
+  the takeover also finds it shut down and the start completes. Otherwise it is
+  billed as without the wait.
+- taritd serves nothing during the wait, `/health` included. In a fleet, the
+  other nodes count this one as down after 15 seconds.
+- Egress rules that name a host keep their old addresses until taritd serves.
+- Each VM that stays silent adds the 30 seconds of the takeover, one after the
+  other, to the wait.
+- Stopping taritd during the wait leaves the VMs running.
+- Every 10 seconds the log says how many VMs it still waits for, and at the end
+  which ones. A VM whose process has gone, or on whose socket nobody listens, is
+  not waited for and not in that list.
+
 A re-adopted VM keeps its network while taritd starts if its TAP and firewall
 rules are exactly what this taritd would install for its saved egress policy.
 Otherwise taritd takes that TAP down and rebuilds its rules first, which stops

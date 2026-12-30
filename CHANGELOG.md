@@ -81,6 +81,9 @@ versions may contain breaking changes.
   repeated from the request. Without labels the answer is unchanged.
 - `TaritApiError.code` in the Python SDK: the server's machine-readable reason,
   such as `busy` or `no_warm_vm`, or `None`.
+- `TARIT_READOPT_MAX_WAIT_SECS`: how long taritd waits at start for running VMs
+  that are slow to answer, before it takes them over. Unset, nothing changes.
+  (#323)
 
 ### Fixed
 
