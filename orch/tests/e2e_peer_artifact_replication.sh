@@ -355,14 +355,26 @@ wait_health() {
   return 1
 }
 
+# Print the answer. If the request fails, print nothing on stdout, show the
+# answer on stderr and fail as `curl -f` does.
 api_json() {
-  local method=$1 url=$2 body=${3:-}
+  local method=$1 url=$2 body=${3:-} answer code status=0
+  answer=$(mktemp "$DIR/answer.XXXXXX")
+  local request=(-sS --max-time 180 -X "$method" -H "X-API-Key: $API_KEY")
   if [ -n "$body" ]; then
-    curl -fsS --max-time 180 -X "$method" -H "X-API-Key: $API_KEY" \
-      -H 'Content-Type: application/json' -d "$body" "$url"
-  else
-    curl -fsS --max-time 180 -X "$method" -H "X-API-Key: $API_KEY" "$url"
+    request+=(-H 'Content-Type: application/json' -d "$body")
   fi
+  code=$(curl "${request[@]}" -o "$answer" -w '%{http_code}' "$url") || status=$?
+  if [ "$status" -eq 0 ] && [ "$code" -ge 400 ]; then
+    status=22
+  fi
+  if [ "$status" -eq 0 ]; then
+    cat "$answer" || status=$?
+  else
+    echo "FAIL: $method $url: HTTP $code, curl status $status: $(head -c 4096 "$answer")" >&2
+  fi
+  rm -f -- "$answer"
+  return "$status"
 }
 
 wait_exec_ubuntu() {
