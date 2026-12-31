@@ -6073,26 +6073,26 @@ pub async fn localize_branch_artifact(
         cleanup_replica_paths([&staging_ram, &staging_overlay, &staging_integrity]);
         return Err(error);
     }
-    std::fs::rename(&staging_ram, &final_ram)
-        .and_then(|_| {
-            if descriptor.has_overlay {
-                std::fs::rename(&staging_overlay, &final_overlay)
-            } else {
-                Ok(())
-            }
-        })
-        .and_then(|_| std::fs::rename(&staging_integrity, &final_integrity))
-        .map_err(|error| {
-            cleanup_replica_paths([
-                &staging_ram,
-                &staging_overlay,
-                &staging_integrity,
-                &final_ram,
-                &final_overlay,
-                &final_integrity,
-            ]);
-            OrchError::Internal(format!("publish localized artifact files: {error}"))
-        })?;
+    let mut files = vec![
+        (&staging_ram, &final_ram),
+        (&staging_integrity, &final_integrity),
+    ];
+    files.extend(
+        descriptor
+            .has_overlay
+            .then_some((&staging_overlay, &final_overlay)),
+    );
+    publish_replica_files(&files).map_err(|error| {
+        cleanup_replica_paths([
+            &staging_ram,
+            &staging_overlay,
+            &staging_integrity,
+            &final_ram,
+            &final_overlay,
+            &final_integrity,
+        ]);
+        OrchError::Internal(format!("publish localized artifact files: {error}"))
+    })?;
     let final_snapshot = tarit_store::SnapshotRecord {
         path: final_ram.display().to_string(),
         overlay_path: descriptor
@@ -6229,6 +6229,21 @@ fn create_private_directory(path: &std::path::Path, purpose: &str) -> Result<(),
         return Err(OrchError::Unavailable(format!(
             "{purpose} is not a private real directory"
         )));
+    }
+    Ok(())
+}
+
+/// Give the verified files of a replica their final names. They can be as old as
+/// their download, so they are dated now first, and never back: the artifact
+/// sweep then sees that they are newer than the references it has read.
+fn publish_replica_files(files: &[(&PathBuf, &PathBuf)]) -> std::io::Result<()> {
+    for (staging, _) in files {
+        let file = std::fs::File::open(staging)?;
+        let modified = file.metadata()?.modified()?;
+        file.set_modified(modified.max(std::time::SystemTime::now()))?;
+    }
+    for (staging, destination) in files {
+        std::fs::rename(staging, destination)?;
     }
     Ok(())
 }
@@ -13201,6 +13216,88 @@ mod tests {
         assert!(list_snapshots_local(&state, Some("tenant-b"))
             .unwrap()
             .is_empty());
+    }
+
+    /// The artifact sweep reads which files are referenced, and deletes files
+    /// later. A replica published in between, or not yet recorded when it read,
+    /// is not in its list.
+    #[test]
+    fn a_replica_published_during_an_artifact_sweep_keeps_its_files() {
+        let hour = Duration::from_secs(3600);
+        for sweep_takes in [Duration::ZERO, hour] {
+            let root = PathBuf::from(format!("target/replica-sweep-{}", Uuid::new_v4()));
+            let (state, _writes) =
+                test_state_with_config(|config| config.socket_dir = root.clone());
+            let read_references = || {
+                let read_at = std::time::SystemTime::now();
+                let snapshots = state.store.lock().unwrap().list_snapshots().unwrap();
+                crate::artifact_references(read_at, &[], &snapshots)
+            };
+            let removed = |references| {
+                let report = state.supervisor.sweep_owned_artifacts(references).unwrap();
+                report.removed_files
+            };
+            let paths = |prefix: String| {
+                ["ram", "ram.integrity", "cow"]
+                    .map(|kind| root.join("snapshots").join(format!("{prefix}.{kind}")))
+            };
+            let grow_older = |paths: &[PathBuf; 3], by: Duration| {
+                for path in paths {
+                    let file = std::fs::File::open(path).unwrap();
+                    let modified = file.metadata().unwrap().modified().unwrap();
+                    file.set_modified(modified - by).unwrap();
+                }
+            };
+            let id = Uuid::new_v4();
+            let staging = paths(format!(".replica-stage-{id}"));
+            let replica = paths(format!("replica-{id}-{}", Uuid::new_v4()));
+            let abandoned = paths(format!("replica-{id}-{}", Uuid::new_v4()));
+            for files in [&staging, &abandoned] {
+                for path in files {
+                    create_private_replica_file(path).unwrap();
+                }
+                grow_older(files, 24 * hour);
+            }
+
+            let before = read_references();
+            publish_replica_files(&staging.iter().zip(&replica).collect::<Vec<_>>()).unwrap();
+            let unrecorded = read_references();
+            let snapshot = tarit_store::SnapshotRecord {
+                snapshot_id: Uuid::new_v4(),
+                path: replica[0].display().to_string(),
+                overlay_path: Some(replica[2].display().to_string()),
+                ..crate::api::tests::snapshot_fixture(&state, "tenant-a", false)
+            };
+            state
+                .store
+                .lock()
+                .unwrap()
+                .insert_snapshot(&snapshot)
+                .unwrap();
+
+            grow_older(&replica, sweep_takes);
+            for (mut references, expected) in [(before, 3), (unrecorded, 0)] {
+                references.read_at -= sweep_takes;
+                assert_eq!(removed(references), expected);
+                assert!(replica.iter().all(|path| path.exists()));
+            }
+            assert!(!abandoned.iter().any(|path| path.exists()));
+
+            // A deletion that ends between the record and the files leaves
+            // them to a later sweep.
+            inject_lifecycle_fault(&state, LifecycleFault::CommitSync);
+            test_runtime()
+                .block_on(delete_snapshot_local(
+                    &state,
+                    Some("tenant-a"),
+                    snapshot.snapshot_id,
+                ))
+                .unwrap_err();
+            assert!(replica.iter().all(|path| path.exists()));
+            grow_older(&replica, hour);
+            assert_eq!(removed(read_references()), 3);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

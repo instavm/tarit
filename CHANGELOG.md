@@ -87,6 +87,13 @@ versions may contain breaking changes.
 
 ### Fixed
 
+- In a fleet, a node that had just copied a snapshot from another node could
+  delete its copy again. The periodic cleanup of unreferenced files did not know
+  the copy yet if it ran at that moment. The copy still counted as good, so if the
+  other node was then lost, a hibernated VM, branch or fork that needed it could
+  not start. The cleanup now leaves files alone that are newer than its list of
+  the files in use. It also logs the path of each file it deletes. Nodes without a
+  fleet were not affected. (#324)
 - TypeScript SDK: `execute`, `waitExecution`, `fork`, `openPty` and
   `deletePtySession` of `TaritClient` could hang past `deadlineMs` when the
   server stalled in the middle of an answer. Node.js could collect the request

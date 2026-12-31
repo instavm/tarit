@@ -476,11 +476,27 @@ fn filesystem_usage(path: &Path) -> std::io::Result<(u64, u64)> {
     Ok((space.used_bytes, space.used_inodes))
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ArtifactReferences {
+    /// A moment before the recorded snapshots were read. What was published
+    /// later is not in `snapshot_paths`.
+    pub(crate) read_at: SystemTime,
     pub(crate) active_vm_ids: HashSet<Uuid>,
     pub(crate) snapshot_paths: HashSet<PathBuf>,
     pub(crate) runtime_paths: HashSet<PathBuf>,
+}
+
+#[cfg(test)]
+impl ArtifactReferences {
+    /// References read now that name nothing.
+    pub(crate) fn none() -> Self {
+        Self {
+            read_at: SystemTime::now(),
+            active_vm_ids: HashSet::new(),
+            snapshot_paths: HashSet::new(),
+            runtime_paths: HashSet::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -539,7 +555,7 @@ fn sweep_owned_files(
         }
         if references.snapshot_paths.contains(&path)
             || references.runtime_paths.contains(&path)
-            || !old_enough(&path, min_age)?
+            || !old_enough(&path, references, min_age)?
             || !safe_owned_file(&path)?
         {
             continue;
@@ -547,6 +563,7 @@ fn sweep_owned_files(
         std::fs::remove_file(&path).map_err(|error| {
             OrchError::Internal(format!("remove owned artifact {}: {error}", path.display()))
         })?;
+        tracing::info!(path = %path.display(), "swept unreferenced artifact file");
         report.removed_files = report.removed_files.saturating_add(1);
     }
     Ok(())
@@ -581,7 +598,7 @@ fn sweep_owned_jails(
         else {
             continue;
         };
-        if references.active_vm_ids.contains(&id) || !old_enough(&path, min_age)? {
+        if references.active_vm_ids.contains(&id) || !old_enough(&path, references, min_age)? {
             continue;
         }
         let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
@@ -666,13 +683,22 @@ fn unlink_owned_file(path: &Path) -> Result<bool, OrchError> {
     }
 }
 
-fn old_enough(path: &Path, min_age: Duration) -> Result<bool, OrchError> {
+/// Whether a file had the minimum age when the references were read. One that
+/// was published since had not, however long the sweep takes. The age now counts
+/// if it is lower, because the clock was set back.
+fn old_enough(
+    path: &Path,
+    references: &ArtifactReferences,
+    min_age: Duration,
+) -> Result<bool, OrchError> {
     let modified = std::fs::symlink_metadata(path)
         .and_then(|metadata| metadata.modified())
         .map_err(|error| {
             OrchError::Internal(format!("read artifact age {}: {error}", path.display()))
         })?;
-    Ok(SystemTime::now()
+    Ok(references
+        .read_at
+        .min(SystemTime::now())
         .duration_since(modified)
         .unwrap_or_default()
         >= min_age)
@@ -976,7 +1002,7 @@ mod tests {
         }
         std::fs::hard_link(&stale, &unsafe_link).unwrap();
 
-        let mut references = ArtifactReferences::default();
+        let mut references = ArtifactReferences::none();
         references.snapshot_paths.insert(referenced.clone());
         let report = sweep_owned_artifacts(&root, None, &references, Duration::ZERO).unwrap();
 
@@ -1002,6 +1028,28 @@ mod tests {
     }
 
     #[test]
+    fn a_file_must_have_had_the_minimum_age_when_the_references_were_read() {
+        let root = test_root("age");
+        std::fs::create_dir_all(&root).unwrap();
+        let (path, start) = (root.join("file"), SystemTime::now());
+        let file = std::fs::File::create(&path).unwrap();
+        let minute = Duration::from_secs(60);
+        for (modified, read_at, expected) in [
+            (start - minute, start, true),
+            // A long sweep: the file is old enough by now, but was not then.
+            (start - 10 * minute, start - 10 * minute, false),
+            // The clock was set back after the references were read.
+            (start - minute / 2, start + 10 * minute, false),
+        ] {
+            file.set_modified(modified).unwrap();
+            let mut references = ArtifactReferences::none();
+            references.read_at = read_at;
+            assert_eq!(old_enough(&path, &references, minute).unwrap(), expected);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn gc_removes_only_unreferenced_owned_artifacts() {
         let root = test_root("remove");
         let overlays = root.join("overlays");
@@ -1018,7 +1066,7 @@ mod tests {
         }
 
         let report =
-            sweep_owned_artifacts(&root, None, &ArtifactReferences::default(), Duration::ZERO)
+            sweep_owned_artifacts(&root, None, &ArtifactReferences::none(), Duration::ZERO)
                 .unwrap();
         assert_eq!(report.removed_files, 2);
         assert!(!overlay.exists());

@@ -15270,7 +15270,7 @@ mod tests {
         supervisor.register_artifact_owner(live).unwrap();
         let references = || ArtifactReferences {
             active_vm_ids: HashSet::from([recorded]),
-            ..ArtifactReferences::default()
+            ..ArtifactReferences::none()
         };
         let report = supervisor.sweep_owned_artifacts(references()).unwrap();
         assert_eq!(report.removed_files, 1);
@@ -16827,7 +16827,7 @@ mod tests {
         );
         assert!(!supervisor.is_running(id));
         let report = supervisor
-            .sweep_owned_artifacts(ArtifactReferences::default())
+            .sweep_owned_artifacts(ArtifactReferences::none())
             .unwrap();
         assert_eq!(report.removed_files, 0);
         assert!(
@@ -16885,7 +16885,7 @@ mod tests {
         pause.wait_until_entered();
         assert!(!supervisor.is_running(id));
         let report = supervisor
-            .sweep_owned_artifacts(ArtifactReferences::default())
+            .sweep_owned_artifacts(ArtifactReferences::none())
             .unwrap();
         assert_eq!(report.removed_jails, 0);
         assert!(
@@ -19799,7 +19799,7 @@ mod tests {
 
         let registered = supervisor.publish_artifacts(&mut publications).unwrap();
         let report = supervisor
-            .sweep_owned_artifacts(ArtifactReferences::default())
+            .sweep_owned_artifacts(ArtifactReferences::none())
             .unwrap();
         assert_eq!(report.removed_files, 0);
         assert!(destination.exists());
@@ -19832,7 +19832,7 @@ mod tests {
             }
         }
         let report = supervisor
-            .sweep_owned_artifacts(ArtifactReferences::default())
+            .sweep_owned_artifacts(ArtifactReferences::none())
             .unwrap();
         assert_eq!(report.removed_files, 1);
         assert!(!destination.exists());

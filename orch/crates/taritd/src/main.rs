@@ -768,7 +768,9 @@ async fn run_server(
     // Only sweep after every durable Creating/live record and every owned
     // unpersisted jail/cgroup runtime has been adopted or confirmed dead.
     // Otherwise GC could remove a live jail or free its UID/GID lease.
+    let read_at = std::time::SystemTime::now();
     let startup_references = artifact_references(
+        read_at,
         &persisted_vms,
         &store
             .list_snapshots()
@@ -1242,7 +1244,9 @@ async fn run_server(
     .await
 }
 
+/// `read_at` is a moment before `snapshots` was read.
 fn artifact_references(
+    read_at: std::time::SystemTime,
     vms: &[tarit_types::VmRecord],
     snapshots: &[tarit_store::SnapshotRecord],
 ) -> disk::ArtifactReferences {
@@ -1277,6 +1281,7 @@ fn artifact_references(
         }
     }
     disk::ArtifactReferences {
+        read_at,
         active_vm_ids,
         snapshot_paths,
         runtime_paths,
@@ -1464,6 +1469,7 @@ fn spawn_artifact_gc(
                 _ = wait_for_shutdown(shutdown_rx.clone()) => break,
                 _ = interval.tick() => {}
             }
+            let read_at = std::time::SystemTime::now();
             let vms = state
                 .vm_cache
                 .read()
@@ -1557,7 +1563,7 @@ fn spawn_artifact_gc(
             }
             match state
                 .supervisor
-                .sweep_owned_artifacts(artifact_references(&vms, &snapshots))
+                .sweep_owned_artifacts(artifact_references(read_at, &vms, &snapshots))
             {
                 Ok(report) if report.removed_files > 0 || report.removed_jails > 0 => {
                     tracing::info!(
@@ -2760,7 +2766,7 @@ mod tests {
             updated_at: now,
         };
 
-        let references = artifact_references(&[vm], &[]);
+        let references = artifact_references(std::time::SystemTime::now(), &[vm], &[]);
         assert!(references.runtime_paths.contains(&persisted_overlay));
         assert!(references.runtime_paths.contains(&persisted_jail));
         assert!(references
